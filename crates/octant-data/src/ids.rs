@@ -166,12 +166,20 @@ impl TimeScale {
 }
 
 /// Kind of series stored in a section.
+///
+/// The meaning of a kind is schema-relative. Kind `2` is a multi-argument
+/// sine for schemas 2/3 and the `S*sin(F) + C*cos(F)` linear-phase combination
+/// for schema 5; kind `3` is a multi-argument cosine.
 #[repr(u8)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SeriesKind {
-    /// Cosine series `A * cos(B + C*T) * T^alpha`.
+    /// Cosine series `A * cos(B + C*T) * T^alpha` (v1 layout).
     Cosine = 1,
+    /// Multi-argument sine, or `S*sin(F) + C*cos(F)` for schema 5.
+    Sine = 2,
+    /// Multi-argument cosine series `A * cos(B + Σ m_j*arg_j) * T^alpha`.
+    MultiArgCosine = 3,
 }
 
 impl SeriesKind {
@@ -186,6 +194,8 @@ impl SeriesKind {
     pub const fn from_id(id: u8) -> Option<Self> {
         match id {
             1 => Some(Self::Cosine),
+            2 => Some(Self::Sine),
+            3 => Some(Self::MultiArgCosine),
             _ => None,
         }
     }
@@ -196,8 +206,15 @@ impl SeriesKind {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TermSchema {
-    /// Version 1: three little-endian `f64` values `A`, `B`, `C`.
+    /// Version 1: three little-endian `f64` values `A`, `B`, `C` (24 bytes).
     V1 = 1,
+    /// Multi-argument AoS terms with a variable record size.
+    MultiArg = 2,
+    /// SoA term bank with an 80-byte header and column arrays.
+    Bank = 3,
+    /// Linear-phase SoA bank with `phi0`, `phi1`, `S` and `C` planes
+    /// (128-byte bank header).
+    LinearPhase = 5,
 }
 
 impl TermSchema {
@@ -212,15 +229,139 @@ impl TermSchema {
     pub const fn from_id(id: u16) -> Option<Self> {
         match id {
             1 => Some(Self::V1),
+            2 => Some(Self::MultiArg),
+            3 => Some(Self::Bank),
+            5 => Some(Self::LinearPhase),
             _ => None,
         }
     }
+}
+
+/// Fundamental argument identifiers used by v2 sections.
+///
+/// The identifiers are global and stable across theories; a section lists the
+/// ones it uses in `arg_ids` and stores multipliers in that order.
+pub mod argument_id {
+    /// Moon's mean elongation `D`.
+    pub const D: u8 = 0;
+    /// Moon's mean anomaly `l'` (`lp`).
+    pub const LP: u8 = 1;
+    /// Moon's mean longitude `l`.
+    pub const L: u8 = 2;
+    /// Moon's argument of latitude `F`.
+    pub const F: u8 = 3;
+    /// Mercury mean longitude.
+    pub const MERCURY: u8 = 4;
+    /// Venus mean longitude.
+    pub const VENUS: u8 = 5;
+    /// Earth–Moon barycentre mean longitude.
+    pub const EARTH_MOON: u8 = 6;
+    /// Mars mean longitude.
+    pub const MARS: u8 = 7;
+    /// Jupiter mean longitude.
+    pub const JUPITER: u8 = 8;
+    /// Saturn mean longitude.
+    pub const SATURN: u8 = 9;
+    /// Uranus mean longitude.
+    pub const URANUS: u8 = 10;
+    /// Neptune mean longitude.
+    pub const NEPTUNE: u8 = 11;
+    /// Precession argument `ζ` (`zeta`).
+    pub const ZETA: u8 = 12;
+    /// Vesta mean longitude (VSOP2010/2013).
+    pub const VESTA: u8 = 13;
+    /// Iris mean longitude (VSOP2010/2013).
+    pub const IRIS: u8 = 14;
+    /// Bamberga mean longitude (VSOP2010/2013).
+    pub const BAMBERGA: u8 = 15;
+    /// Ceres mean longitude (VSOP2010/2013).
+    pub const CERES: u8 = 16;
+    /// Pallas mean longitude (VSOP2010/2013).
+    pub const PALLAS: u8 = 17;
+    /// Jupiter–Saturn beat frequency `μ` (Pluto in VSOP, all TOP bodies).
+    pub const MU: u8 = 18;
+    /// Number of defined argument identifiers.
+    pub const COUNT: usize = 19;
+}
+
+/// Calibration parameter identifiers used by v2 sections.
+pub mod calibration_param_id {
+    /// `DELNU` (ELP82B).
+    pub const DELNU: u8 = 0;
+    /// `DELNP` (ELP82B).
+    pub const DELNP: u8 = 1;
+    /// `DELG` (ELP82B).
+    pub const DELG: u8 = 2;
+    /// `DELE` (ELP82B).
+    pub const DELE: u8 = 3;
+    /// `DELEP` (ELP82B).
+    pub const DELEP: u8 = 4;
+    /// Number of defined calibration parameters.
+    pub const COUNT: usize = 5;
+}
+
+/// Catalogs of fundamental arguments (`arg_set`).
+pub mod arg_set {
+    /// Theory-specific or custom argument set.
+    pub const CUSTOM: u8 = 0;
+    /// ELP2000-82B argument set.
+    pub const ELP2000_82B: u8 = 1;
+    /// ELP/MPP02 argument set.
+    pub const ELP_MPP02: u8 = 2;
+    /// VSOP2013 argument set.
+    pub const VSOP2013: u8 = 3;
+    /// VSOP2010 argument set.
+    pub const VSOP2010: u8 = 4;
+    /// TOP2013 argument set.
+    pub const TOP2013: u8 = 5;
+    /// TOP2010 argument set.
+    pub const TOP2010: u8 = 6;
+}
+
+/// Parameter-set selectors (`param_set`).
+pub mod param_set {
+    /// Fixed by the theory; no calibration.
+    pub const THEORY: u8 = 0;
+    /// ELP2000-82B with DE200/LE200 constants.
+    pub const ELP82B_DE200: u8 = 1;
+    /// ELP/MPP02 with LLR constants.
+    pub const MPP02_LLR: u8 = 2;
+    /// ELP/MPP02 with DE405 constants.
+    pub const MPP02_DE405: u8 = 3;
+    /// ELP/MPP02 with DE406 constants.
+    pub const MPP02_DE406: u8 = 4;
+    /// Planetary masses of INPOP10a (VSOP2013, TOP2013).
+    pub const INPOP10A: u8 = 5;
+    /// Planetary masses of DE405 (VSOP2010, TOP2010).
+    pub const DE405: u8 = 6;
+}
+
+/// Calibration kinds (`cal_kind`).
+pub mod calibration_kind {
+    /// No calibration data.
+    pub const NONE: u8 = 0;
+    /// ELP2000-82B main-problem calibration.
+    pub const ELP82B_MAIN: u8 = 1;
 }
 
 /// Converts a container frame identifier into an [`octant_core::Frame`].
 #[must_use]
 pub const fn frame_from_id(id: u8) -> Option<octant_core::Frame> {
     octant_core::Frame::from_id(id)
+}
+
+/// Container frame identifier for geocentric ecliptic coordinates referred to
+/// the J2000.0 equinox (ELP82B and later lunar theories).
+///
+/// The identifier is part of the v2 container format. `octant-core` does not
+/// expose a matching [`octant_core::Frame`] variant yet, so this constant is
+/// defined next to the wire identifiers it belongs to.
+pub const FRAME_GEOCENTRIC_ECLIPTIC_J2000: u8 = 4;
+
+/// Returns whether `id` is a frame identifier known to the container format.
+#[must_use]
+pub const fn frame_id_known(id: u8) -> bool {
+    matches!(id, 1..=FRAME_GEOCENTRIC_ECLIPTIC_J2000)
 }
 
 /// Returns the container frame identifier for a [`octant_core::Frame`].
@@ -240,10 +381,16 @@ mod tests {
             assert_eq!(system.id(), id);
             let scale = TimeScale::from_id(id).expect("known time scale");
             assert_eq!(scale.id(), id);
+            let kind = SeriesKind::from_id(id).expect("known series kind");
+            assert_eq!(kind.id(), id);
         }
         for id in 1..=4 {
             let units = Units::from_id(id).expect("known units");
             assert_eq!(units.id(), id);
+        }
+        for id in [1_u16, 2, 3, 5] {
+            let schema = TermSchema::from_id(id).expect("known term schema");
+            assert_eq!(schema.id(), id);
         }
         assert_eq!(Units::from_id(4), Some(Units::ArcsecKm));
         assert_eq!(theory_id::ELP2000_82B, 10);
@@ -253,8 +400,20 @@ mod tests {
         assert_eq!(CoordinateSystem::from_id(0), None);
         assert_eq!(Units::from_id(0), None);
         assert_eq!(TimeScale::from_id(0), None);
-        assert_eq!(SeriesKind::from_id(2), None);
-        assert_eq!(TermSchema::from_id(2), None);
+        assert_eq!(SeriesKind::from_id(0), None);
+        assert_eq!(SeriesKind::from_id(4), None);
+        assert_eq!(TermSchema::from_id(0), None);
+        assert_eq!(TermSchema::from_id(4), None);
+        assert_eq!(argument_id::COUNT, 19);
+        assert_eq!(argument_id::MU as usize, argument_id::COUNT - 1);
+        assert_eq!(calibration_param_id::COUNT, 5);
+        assert_eq!(arg_set::ELP2000_82B, 1);
+        assert_eq!(arg_set::VSOP2013, 3);
+        assert_eq!(arg_set::TOP2010, 6);
+        assert_eq!(param_set::ELP82B_DE200, 1);
+        assert_eq!(param_set::INPOP10A, 5);
+        assert_eq!(param_set::DE405, 6);
+        assert_eq!(calibration_kind::ELP82B_MAIN, 1);
     }
 
     #[test]

@@ -76,6 +76,58 @@ pub enum DataError {
     InvalidHeader,
     /// A section record is inconsistent.
     InvalidSection,
+    /// The v2 section extension or its term bank is corrupt.
+    CorruptSection,
+    /// `arg_count` is outside `0..=17`.
+    BadArgumentCount {
+        /// Value found in the section.
+        found: u8,
+    },
+    /// An argument identifier is outside the known range.
+    BadArgumentId {
+        /// Identifier found in `arg_ids`.
+        found: u8,
+    },
+    /// `arg_max_power` is outside `0..=4`.
+    BadArgumentPower {
+        /// Power found in the section.
+        found: u8,
+    },
+    /// The same argument appears twice in `arg_ids`.
+    DuplicateArgument {
+        /// Duplicated identifier.
+        id: u8,
+    },
+    /// `coef_count` is outside `0..=6`.
+    BadCoefficientCount {
+        /// Value found in the section.
+        found: u8,
+    },
+    /// `cal_count` is outside `0..=8`.
+    BadCalibrationCount {
+        /// Value found in the section.
+        found: u8,
+    },
+    /// A calibration parameter identifier is unknown.
+    BadCalibrationParameter {
+        /// Identifier found in `cal_param_ids`.
+        found: u8,
+    },
+    /// The calibration kind is unknown.
+    UnsupportedCalibrationKind {
+        /// Value found in the section.
+        found: u8,
+    },
+    /// The fundamental-argument catalog is unknown.
+    UnsupportedArgSet {
+        /// Value found in the section.
+        found: u8,
+    },
+    /// The parameter set selector is unknown.
+    UnsupportedParamSet {
+        /// Value found in the section.
+        found: u8,
+    },
     /// The coordinate component is zero or outside the coordinate system.
     BadCoordinate {
         /// Coordinate byte found in the section.
@@ -171,6 +223,37 @@ impl fmt::Display for DataError {
             ),
             Self::InvalidHeader => f.write_str("invalid container header"),
             Self::InvalidSection => f.write_str("invalid section record"),
+            Self::CorruptSection => f.write_str("corrupt section extension or term bank"),
+            Self::BadArgumentCount { found } => {
+                write!(f, "invalid argument count {found}")
+            }
+            Self::BadArgumentId { found } => {
+                write!(f, "unknown fundamental argument id {found}")
+            }
+            Self::BadArgumentPower { found } => {
+                write!(f, "invalid argument polynomial power {found}")
+            }
+            Self::DuplicateArgument { id } => {
+                write!(f, "duplicate fundamental argument id {id}")
+            }
+            Self::BadCoefficientCount { found } => {
+                write!(f, "invalid coefficient count {found}")
+            }
+            Self::BadCalibrationCount { found } => {
+                write!(f, "invalid calibration count {found}")
+            }
+            Self::BadCalibrationParameter { found } => {
+                write!(f, "unknown calibration parameter id {found}")
+            }
+            Self::UnsupportedCalibrationKind { found } => {
+                write!(f, "unsupported calibration kind {found}")
+            }
+            Self::UnsupportedArgSet { found } => {
+                write!(f, "unsupported argument set id {found}")
+            }
+            Self::UnsupportedParamSet { found } => {
+                write!(f, "unsupported parameter set id {found}")
+            }
             Self::BadCoordinate { found } => {
                 write!(f, "invalid coordinate component {found}")
             }

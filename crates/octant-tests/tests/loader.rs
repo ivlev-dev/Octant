@@ -106,13 +106,20 @@ fn bad_header_fields_are_rejected() {
     bytes[..8].copy_from_slice(b"BADMAGIC");
     assert!(matches!(expect_error(&bytes), DataError::InvalidMagic));
 
+    // Format version 2 is supported by the reader, so relabelling a v1 header
+    // is a structural error (the section table would be 112 bytes per section)
+    // rather than an unsupported version.
     let mut bytes = valid.clone();
     set_u16(&mut bytes, 8, 2);
+    assert!(matches!(expect_error(&bytes), DataError::InvalidHeader));
+
+    let mut bytes = valid.clone();
+    set_u16(&mut bytes, 8, 3);
     assert!(matches!(
         expect_error(&bytes),
         DataError::UnsupportedVersion {
-            found: 2,
-            supported: 1
+            found: 3,
+            supported: 2
         }
     ));
 

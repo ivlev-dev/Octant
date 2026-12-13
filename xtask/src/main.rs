@@ -5,7 +5,9 @@
 //! - `convert` — raw VSOP87 → `.octant` + `manifest.toml` + `SHA256SUMS`;
 //! - `check`   — verify raw hashes and byte-for-byte reproducibility;
 //! - `dump`    — inspect a generated container;
-//! - `package` — build the deterministic data release archive.
+//! - `package` — build the deterministic data release archive;
+//! - `elp82b`  — ELP2000-82B converter;
+//! - `planetary` — VSOP2013/2010 and TOP2013/2010 converters.
 //!
 //! The tool is dependency-free and deliberately independent from the library
 //! crates so it can run before they exist.
@@ -17,10 +19,12 @@ mod config;
 mod container;
 mod convert;
 mod dump;
+mod elp82b;
 mod inputs;
 mod manifest_out;
 mod package;
 mod parse;
+mod planetary;
 mod sha256;
 mod spec;
 mod sums;
@@ -38,6 +42,8 @@ commands:
   check                   verify raw hashes and byte-for-byte reproducibility
   dump <file.octant>      print the header and section table
   package                 build dist/octant-data-v1.tar.zst
+  elp82b <command>        ELP2000-82B converter (convert, check, dump)
+  planetary <command>     VSOP/TOP converter (convert, check, dump)
 
 options:
   --root <dir>            repository root (default: .)
@@ -59,6 +65,18 @@ fn run() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.is_empty() {
         print!("{USAGE}");
+        return Ok(());
+    }
+
+    if arguments.first().map(String::as_str) == Some("elp82b") {
+        let report = elp82b::run_cli(&arguments[1..])?;
+        print!("{report}");
+        return Ok(());
+    }
+
+    if arguments.first().map(String::as_str) == Some("planetary") {
+        let report = planetary::run_cli(&arguments[1..])?;
+        print!("{report}");
         return Ok(());
     }
 

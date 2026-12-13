@@ -3,7 +3,7 @@
 /// Reference frame of a coordinate triple.
 ///
 /// The enum is non-exhaustive because future Octant releases add frames
-/// (geocentric and equatorial frames are already planned).
+/// (equatorial and other geocentric frames are already planned).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Frame {
@@ -13,6 +13,10 @@ pub enum Frame {
     HeliocentricEclipticOfDate,
     /// Barycentric ecliptic coordinates referred to the J2000.0 equinox.
     BarycentricEclipticJ2000,
+    /// Geocentric ecliptic coordinates referred to the J2000.0 equinox.
+    ///
+    /// Used by lunar theories such as ELP2000-82B and ELP/MPP02.
+    GeocentricEclipticJ2000,
 }
 
 impl Frame {
@@ -23,6 +27,7 @@ impl Frame {
             Self::HeliocentricEclipticJ2000 => 1,
             Self::HeliocentricEclipticOfDate => 2,
             Self::BarycentricEclipticJ2000 => 3,
+            Self::GeocentricEclipticJ2000 => 4,
         }
     }
 
@@ -35,6 +40,7 @@ impl Frame {
             1 => Some(Self::HeliocentricEclipticJ2000),
             2 => Some(Self::HeliocentricEclipticOfDate),
             3 => Some(Self::BarycentricEclipticJ2000),
+            4 => Some(Self::GeocentricEclipticJ2000),
             _ => None,
         }
     }
@@ -50,10 +56,12 @@ mod tests {
             Frame::HeliocentricEclipticJ2000,
             Frame::HeliocentricEclipticOfDate,
             Frame::BarycentricEclipticJ2000,
+            Frame::GeocentricEclipticJ2000,
         ] {
             assert_eq!(Frame::from_id(frame.id()), Some(frame));
         }
+        assert_eq!(Frame::from_id(4), Some(Frame::GeocentricEclipticJ2000));
         assert_eq!(Frame::from_id(0), None);
-        assert_eq!(Frame::from_id(4), None);
+        assert_eq!(Frame::from_id(5), None);
     }
 }

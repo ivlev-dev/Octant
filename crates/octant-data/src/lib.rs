@@ -43,11 +43,14 @@
 //! # Container layout (summary)
 //!
 //! ```text
-//! header (128 B) | section table (64 B × N) | terms (24 B × count) | metadata
+//! v1: header (128 B) | section table (64 B × N) | terms (24 B × count) | metadata
+//! v2: header (128 B) | section table (112 B × N) | terms (schema 1/2/3/5) | metadata
 //! ```
 //!
-//! All multi-byte values are little-endian. See [`Container::parse`] for the
-//! full invariant list.
+//! All multi-byte values are little-endian. v2 adds `series_id` and the
+//! multi-argument extension; term schema `3` is an SoA bank with an 80-byte
+//! header. See [`Container::parse`] and [`Section::terms_view`] for the full
+//! invariant list.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![deny(unsafe_code)]
@@ -67,8 +70,13 @@ mod store;
 
 pub use checksum::{sha256, verify_sha256};
 pub use container::{
-    ALTERNATE_COORDINATE_OFFSET, COORDINATE_OFFSET, Container, ENDIANNESS_MARKER, FORMAT_VERSION,
-    HEADER_LEN, Header, MAGIC, SECTION_LEN, Section, Sections, TERM_SIZE, Verify,
+    ALTERNATE_COORDINATE_OFFSET, BANK_HEADER_LEN, BANK_MAGIC, COORDINATE_OFFSET, Calibration,
+    Container, ENDIANNESS_MARKER, F64Array, F64Iter, FORMAT_VERSION, FORMAT_VERSION_V2, HEADER_LEN,
+    Header, I16Array, I16Iter, I32Array, I32Iter, LATEST_FORMAT_VERSION,
+    LINEAR_PHASE_BANK_HEADER_LEN, LINEAR_PHASE_BANK_MAGIC, LinearPhaseBank, LinearPhaseIter,
+    LinearPhaseTerm, MAGIC, MAX_ARGUMENTS, MAX_CALIBRATION_PARAMS, MAX_COEFFICIENTS, MultiArgTerms,
+    SECTION_LEN, SECTION_LEN_V2, Section, Sections, TERM_SIZE, TermBank, TermView, Verify,
+    multi_arg_term_size,
 };
 pub use error::DataError;
 
