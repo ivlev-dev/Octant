@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Fail if a published crate would contain data files.
+#
+# The data layer ships as a separate `octant-data-v1.tar.zst` release asset; raw
+# VSOP87 files and generated `.octant` containers must never end up in a .crate.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+
+crates=(octant-core octant-data octant-vsop87 octant)
+temporary="$(mktemp -d)"
+trap 'rm -rf "$temporary"' EXIT
+
+status=0
+for crate in "${crates[@]}"; do
+    list="$temporary/$crate.txt"
+    cargo package --list --allow-dirty --locked -p "$crate" >"$list"
+
+    if grep -Eq '(^|/)(data|dist)/|\.octant$|\.tar\.zst$' "$list"; then
+        echo "error: $crate would package data files:" >&2
+        grep -En '(^|/)(data|dist)/|\.octant$|\.tar\.zst$' "$list" >&2
+        status=1
+    fi
+    if grep -Eq '^target/' "$list"; then
+        echo "error: $crate would package build output" >&2
+        status=1
+    fi
+    echo "$crate: $(wc -l <"$list") files, no data payload"
+done
+
+exit "$status"

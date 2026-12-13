@@ -1,0 +1,26 @@
+[package]
+name = "octant-data"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Unified .octant data container and read-only loaders for Octant"
+keywords = ["astronomy", "ephemeris", "mmap", "data"]
+categories = ["science", "no-std"]
+
+[dependencies]
+octant-core = { path = "../octant-core", version = "0.1.0", default-features = false }
+sha2 = { version = "=0.10.9", default-features = false }
+memmap2 = { version = "=0.9.12", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+[features]
+default = ["std", "mmap"]
+std = []
+mmap = ["std", "dep:memmap2"]
+copy-fallback = ["std"]
+
+[lints]
+workspace = true

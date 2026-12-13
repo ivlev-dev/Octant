@@ -1,0 +1,14 @@
+[package]
+name = "octant-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Core time and coordinate types for the Octant ephemeris library"
+keywords = ["astronomy", "ephemeris", "time", "coordinates"]
+categories = ["science", "no-std"]
+
+[dependencies]
+
+[lints]
+workspace = true

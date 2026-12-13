@@ -1,0 +1,61 @@
+# NOTICE
+
+## Octant (software)
+
+Copyright (c) 2026 Octant contributors.
+
+The source code of the Octant project is distributed under the terms of
+either the MIT License or the Apache License, Version 2.0, at your option
+(`MIT OR Apache-2.0`). The full license texts are in `LICENSE-MIT` and
+`LICENSE-APACHE`.
+
+## VSOP87 data
+
+The files under `data/vsop87/` (the official `VSOP87A`..`VSOP87E` series,
+`vsop87.doc`, `vsop87.chk` and the upstream `README`) are the VSOP87
+planetary theory data of Bretagnon & Francou.
+
+Attribution:
+
+- Bretagnon P., Francou G., 1988, *Planetary theories in rectangular and
+  spherical variables: VSOP87 solution*, Astronomy & Astrophysics **202**,
+  309.
+- Bretagnon P., 1982, *Theorie du mouvement de l'ensemble des planetes
+  (VSOP82)*, Astronomy & Astrophysics **114**, 278 (predecessor theory).
+- Computed at Bureau des Longitudes (BDL-9502), distributed by
+  IMCCE -- Observatoire de Paris, 77 avenue Denfert-Rochereau,
+  F-75014 Paris, France. Source archive:
+  <https://ftp.imcce.fr/pub/ephem/planets/vsop87/>. CDS catalogue VI/81.
+
+Data license status:
+
+- The VSOP87 files are treated by this project as **public domain**. The
+  upstream distribution does not include an explicit license statement.
+- The MIT and Apache-2.0 licenses in this repository apply to the **software
+  only**. They do not relicense the VSOP87 data, and no new license is
+  asserted over the data.
+- Redistributors of the data are responsible for their own legal assessment.
+  This NOTICE is not legal advice.
+
+Risk acceptance:
+
+- The absence of an explicit upstream license creates legal uncertainty.
+  The project accepts this risk for v0.1: the data are redistributed
+  unmodified with full attribution, without any warranty, and are not
+  relicensed under the project's software licenses.
+- The data are provided "as is"; the project makes no representation about
+  fitness for any purpose.
+
+## Generated data containers
+
+`data/vsop87/octant/*.octant` are byte-for-byte reproducible conversions of
+the raw VSOP87 series produced by `xtask`. They contain the same numerical
+coefficients as the source data (see `docs/container.md`) and are covered by
+the same attribution and public-domain risk statement above. They are not
+relicensed under MIT/Apache-2.0.
+
+## Third-party software
+
+The Rust code depends on third-party crates as declared in the individual
+`Cargo.toml` files. Their licenses are listed by `cargo metadata` / their
+respective packages and are not reproduced here.

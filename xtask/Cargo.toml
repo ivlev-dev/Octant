@@ -1,0 +1,14 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Build automation for the Octant data containers"
+
+# Standalone workspace: xtask can be built and run before the library crates
+# exist. The root workspace explicitly excludes it.
+[workspace]
+
+[dependencies]

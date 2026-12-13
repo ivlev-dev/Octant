@@ -1,0 +1,6 @@
+[alias]
+# Runs the standalone xtask workspace; works before the library crates exist.
+xtask = "run --quiet --manifest-path xtask/Cargo.toml --"
+
+[term]
+color = "auto"

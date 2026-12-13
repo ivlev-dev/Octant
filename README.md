@@ -1,0 +1,124 @@
+# Octant
+
+Analytical planetary ephemerides in Rust, built around a single self-describing
+data container. Version 0.1 targets the VSOP87 A–E solutions: heliocentric and
+barycentric positions plus analytic velocities, in AU and radians.
+
+The library does not ship numerical data inside Rust crates. Data is installed
+separately (release archive, or the vendored tree during development) and is
+memory-mapped read-only, checksum-verified and path-restricted.
+
+## Status
+
+v0.1 implements the VSOP87 A–E solutions: the unified `.octant` container, a
+read-only mmap loader with path allowlisting and checksums, and positions plus
+analytic velocities for the nine VSOP87 bodies (including EMB and the Sun).
+The data pipeline is reproducible and the integration suite covers the official
+`vsop87.chk` oracle. See [`docs/architecture.md`](docs/architecture.md) for the
+design and [`docs/container.md`](docs/container.md) for the binary format.
+
+## Workspace
+
+| Crate | Role |
+|---|---|
+| `octant-core` | Time (`JulianDate<Tdb>`), coordinates, frames, core errors. `no_std`, no dependencies. |
+| `octant-data` | `.octant` container, `DataStore`/`DataRoot`/`MmapStore`, SHA-256, path security. |
+| `octant-vsop87` | VSOP87 semantics and evaluator, per-variant features. |
+| `octant` | Facade that re-exports the stable API. |
+| `octant-tests` | Cross-crate integration tests. |
+| `xtask` | Standalone data converter/checker/packager (not published). |
+
+## Build
+
+Toolchain: Rust stable (verified with 1.100.1), edition 2024 (see
+`rust-toolchain.toml`; MSRV 1.85). CI pins 1.100.1 explicitly.
+
+```bash
+cargo build --workspace --all-features
+cargo test --workspace --all-features
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+```
+
+## Data
+
+In a checkout the generated containers are already present:
+
+```bash
+cargo xtask check
+export OCTANT_DATA_DIR="$PWD/data/vsop87/octant"
+```
+
+To install a release archive:
+
+```bash
+mkdir -p "$HOME/.local/share/octant"
+tar --zstd -xf octant-data-v1.tar.zst -C "$HOME/.local/share/octant"
+(cd "$HOME/.local/share/octant" && sha256sum -c SHA256SUMS)
+export OCTANT_DATA_DIR="$HOME/.local/share/octant"
+```
+
+`OCTANT_DATA_DIR` must contain `vsop87a.octant` … `vsop87e.octant` and
+`manifest.toml`. Explicit per-variant paths (`OCTANT_VSOP87A_FILE` … `E`) are
+also accepted and must stay inside a data root. There is no implicit search and
+no network access.
+
+Regenerate and verify the data (requires the vendored raw files):
+
+```bash
+cargo xtask convert     # writes data/vsop87/octant/
+cargo xtask check       # hashes + byte-for-byte reproducibility
+./scripts/package-data.sh
+```
+
+## Usage
+
+```rust
+use octant::{
+    DataRoot, JulianDate, Tdb,
+    vsop87::a::{Body, File},
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Or use File::open_from_env() with OCTANT_DATA_DIR.
+    let root = DataRoot::new("data/vsop87/octant")?;
+    let file = File::open(&root)?;
+    let dataset = file.dataset()?;
+
+    let state = dataset.state(Body::Earth, JulianDate::<Tdb>::J2000)?;
+    println!(
+        "x = {:.9} AU, vx = {:.12} AU/day",
+        state.position.x, state.velocity.x
+    );
+    Ok(())
+}
+```
+
+Evaluation outside a body's validity window returns
+`EvalError::OutOfRange`. Extrapolation is explicit and opt-in:
+
+```rust
+let state = dataset.extrapolate().state(Body::Earth, time);
+```
+
+For `no_std` targets pass the container bytes directly:
+
+```toml
+octant = { version = "0.1", default-features = false, features = ["libm", "vsop87a"] }
+```
+
+```rust
+let dataset = octant::vsop87::a::Dataset::from_bytes(&FLASH_DATA)?;
+```
+
+See [`docs/data.md`](docs/data.md) for the data pipeline, validation rules,
+checksums and runtime security model, and [`docs/benchmarks.md`](docs/benchmarks.md)
+for performance work.
+
+## Data attribution and licensing
+
+The source code is `MIT OR Apache-2.0`. The VSOP87 data is treated as public
+domain, attributed to Bretagnon & Francou (1988) and distributed by IMCCE; it is
+**not** relicensed under the code licenses. Read [`NOTICE`](NOTICE) and
+[`data/vsop87/PROVENANCE.md`](data/vsop87/PROVENANCE.md) before redistributing
+the data.

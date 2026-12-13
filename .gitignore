@@ -1,0 +1,15 @@
+# Build output
+/target
+/xtask/target
+/dist
+**/*.rs.bk
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Local data overrides must never be committed
+/.octant-data/

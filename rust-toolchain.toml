@@ -1,0 +1,8 @@
+# Development toolchain. The environment uses the stable channel, currently
+# Rust 1.100.1. CI pins 1.100.1 explicitly (see .github/workflows/ci.yml) so a
+# stable-channel update cannot silently change the build; the MSRV is 1.85
+# because the crates use edition 2024.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

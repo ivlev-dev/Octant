@@ -1,0 +1,59 @@
+//! Reference frame identifiers.
+
+/// Reference frame of a coordinate triple.
+///
+/// The enum is non-exhaustive because future Octant releases add frames
+/// (geocentric and equatorial frames are already planned).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Frame {
+    /// Heliocentric ecliptic coordinates referred to the J2000.0 equinox.
+    HeliocentricEclipticJ2000,
+    /// Heliocentric ecliptic coordinates referred to the equinox of date.
+    HeliocentricEclipticOfDate,
+    /// Barycentric ecliptic coordinates referred to the J2000.0 equinox.
+    BarycentricEclipticJ2000,
+}
+
+impl Frame {
+    /// Returns the stable numeric identifier used by the `.octant` container.
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::HeliocentricEclipticJ2000 => 1,
+            Self::HeliocentricEclipticOfDate => 2,
+            Self::BarycentricEclipticJ2000 => 3,
+        }
+    }
+
+    /// Converts a container frame identifier into a [`Frame`].
+    ///
+    /// Returns `None` for unknown identifiers.
+    #[must_use]
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(Self::HeliocentricEclipticJ2000),
+            2 => Some(Self::HeliocentricEclipticOfDate),
+            3 => Some(Self::BarycentricEclipticJ2000),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_roundtrip() {
+        for frame in [
+            Frame::HeliocentricEclipticJ2000,
+            Frame::HeliocentricEclipticOfDate,
+            Frame::BarycentricEclipticJ2000,
+        ] {
+            assert_eq!(Frame::from_id(frame.id()), Some(frame));
+        }
+        assert_eq!(Frame::from_id(0), None);
+        assert_eq!(Frame::from_id(4), None);
+    }
+}

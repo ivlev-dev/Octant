@@ -1,0 +1,653 @@
+//! Data roots and read-only stores.
+
+use std::fs;
+#[cfg(any(feature = "mmap", feature = "copy-fallback"))]
+use std::fs::{File, Metadata, OpenOptions};
+use std::path::{Path, PathBuf};
+
+use crate::LoadError;
+#[cfg(any(feature = "mmap", feature = "copy-fallback"))]
+use crate::{DataStore, path};
+
+#[cfg(feature = "copy-fallback")]
+use std::io::Read;
+
+#[cfg(feature = "mmap")]
+use crate::mmap::map_read_only;
+
+/// Default upper bound for a data file: 64 MiB.
+///
+/// VSOP87 containers are about 5 MB; the limit leaves room for future theories
+/// while preventing accidental mapping of enormous files.
+pub const DEFAULT_MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
+
+/// A canonicalised data directory with a path allowlist.
+///
+/// Only available with the `std` feature.
+#[derive(Clone, Debug)]
+pub struct DataRoot {
+    root: PathBuf,
+    max_file_size: u64,
+}
+
+impl DataRoot {
+    /// Canonicalises `root` and prepares it for loading data files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoadError::FileNotFound`] when the directory is missing and
+    /// [`LoadError::NotAFile`] when the path is not a directory.
+    pub fn new(root: impl AsRef<Path>) -> Result<Self, LoadError> {
+        let requested = root.as_ref();
+        let canonical = fs::canonicalize(requested).map_err(|error| io_error(requested, error))?;
+        let metadata = fs::metadata(&canonical).map_err(|error| io_error(requested, error))?;
+        if !metadata.is_dir() {
+            return Err(LoadError::NotAFile { path: canonical });
+        }
+        Ok(Self {
+            root: canonical,
+            max_file_size: DEFAULT_MAX_FILE_SIZE,
+        })
+    }
+
+    /// Canonicalises `root` and sets a custom maximum file size.
+    ///
+    /// # Errors
+    ///
+    /// See [`DataRoot::new`].
+    pub fn with_max_file_size(
+        root: impl AsRef<Path>,
+        max_file_size: u64,
+    ) -> Result<Self, LoadError> {
+        let mut data_root = Self::new(root)?;
+        data_root.max_file_size = max_file_size;
+        Ok(data_root)
+    }
+
+    /// Reads `OCTANT_DATA_DIR` and opens it as a data root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoadError::DataDirNotSet`] when the variable is missing and
+    /// propagates [`DataRoot::new`] errors otherwise.
+    pub fn from_env() -> Result<Self, LoadError> {
+        let value = std::env::var_os("OCTANT_DATA_DIR").ok_or(LoadError::DataDirNotSet)?;
+        Self::new(value)
+    }
+
+    /// Returns the canonical root path.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns the configured maximum file size.
+    #[must_use]
+    pub const fn max_file_size(&self) -> u64 {
+        self.max_file_size
+    }
+
+    /// Opens a bundled container by file name through a read-only memory map.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoadError`] for unknown names, missing or non-regular files,
+    /// symlinks, size violations and mapping failures.
+    #[cfg(feature = "mmap")]
+    pub fn open(&self, file_name: &str) -> Result<MmapStore, LoadError> {
+        let path = self.resolve_name(file_name)?;
+        self.open_mmap(&path)
+    }
+
+    /// Opens an explicit path inside the data root through a read-only map.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoadError::PathNotAllowed`] when the resolved file is outside
+    /// the canonical root, and the same errors as [`DataRoot::open`].
+    #[cfg(feature = "mmap")]
+    pub fn open_path(&self, path: impl AsRef<Path>) -> Result<MmapStore, LoadError> {
+        let path = self.resolve_path(path.as_ref())?;
+        self.open_mmap(&path)
+    }
+
+    /// Opens a bundled container by copying it into memory.
+    ///
+    /// This is an explicit fallback for platforms where memory maps are not
+    /// usable. It is not enabled by default.
+    ///
+    /// # Errors
+    ///
+    /// See [`DataRoot::open`].
+    #[cfg(feature = "copy-fallback")]
+    pub fn open_copy(&self, file_name: &str) -> Result<CopyStore, LoadError> {
+        let path = self.resolve_name(file_name)?;
+        self.read_copy(&path)
+    }
+
+    /// Opens an explicit path inside the data root by copying it into memory.
+    ///
+    /// # Errors
+    ///
+    /// See [`DataRoot::open_path`].
+    #[cfg(feature = "copy-fallback")]
+    pub fn open_path_copy(&self, path: impl AsRef<Path>) -> Result<CopyStore, LoadError> {
+        let path = self.resolve_path(path.as_ref())?;
+        self.read_copy(&path)
+    }
+
+    #[cfg(any(feature = "mmap", feature = "copy-fallback"))]
+    fn resolve_name(&self, file_name: &str) -> Result<PathBuf, LoadError> {
+        path::validate_file_name(file_name)?;
+        if !path::is_allowed_file_name(file_name) {
+            return Err(LoadError::PathNotAllowed {
+                path: self.root.join(file_name),
+                root: self.root.clone(),
+            });
+        }
+        let full = self.root.join(file_name);
+        reject_symlink(&full)?;
+        Ok(full)
+    }
+
+    #[cfg(any(feature = "mmap", feature = "copy-fallback"))]
+    fn resolve_path(&self, requested: &Path) -> Result<PathBuf, LoadError> {
+        reject_symlink(requested)?;
+        let canonical = fs::canonicalize(requested).map_err(|error| io_error(requested, error))?;
+        if !canonical.starts_with(&self.root) {
+            return Err(LoadError::PathNotAllowed {
+                path: canonical,
+                root: self.root.clone(),
+            });
+        }
+        if !path::has_octant_extension(&canonical) {
+            return Err(LoadError::InvalidFileName {
+                name: canonical.display().to_string(),
+            });
+        }
+        Ok(canonical)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn open_mmap(&self, path: &Path) -> Result<MmapStore, LoadError> {
+        let before = checked_metadata(path, self.max_file_size)?;
+        let before_identity = file_identity(&before);
+        let file = open_read_only(path).map_err(|error| io_error(path, error))?;
+        let opened = file.metadata().map_err(|error| io_error(path, error))?;
+        if !opened.is_file() {
+            return Err(LoadError::NotAFile {
+                path: path.to_path_buf(),
+            });
+        }
+        if opened.len() != before.len() {
+            return Err(LoadError::SizeChanged {
+                path: path.to_path_buf(),
+            });
+        }
+        if file_identity(&opened) != before_identity {
+            return Err(LoadError::ConcurrentModification {
+                path: path.to_path_buf(),
+            });
+        }
+        let size = opened.len();
+
+        let mmap = map_read_only(&file).map_err(|_| LoadError::MmapFailed {
+            path: path.to_path_buf(),
+        })?;
+
+        let after = file.metadata().map_err(|error| io_error(path, error))?;
+        if after.len() != size {
+            return Err(LoadError::SizeChanged {
+                path: path.to_path_buf(),
+            });
+        }
+        if file_identity(&after) != file_identity(&opened) {
+            return Err(LoadError::ConcurrentModification {
+                path: path.to_path_buf(),
+            });
+        }
+        if mmap.len() as u64 != size {
+            return Err(LoadError::SizeChanged {
+                path: path.to_path_buf(),
+            });
+        }
+
+        Ok(MmapStore { _file: file, mmap })
+    }
+
+    #[cfg(feature = "copy-fallback")]
+    fn read_copy(&self, path: &Path) -> Result<CopyStore, LoadError> {
+        let before = checked_metadata(path, self.max_file_size)?;
+        let before_identity = file_identity(&before);
+        let mut file = open_read_only(path).map_err(|error| io_error(path, error))?;
+        let opened = file.metadata().map_err(|error| io_error(path, error))?;
+        if opened.len() != before.len() {
+            return Err(LoadError::SizeChanged {
+                path: path.to_path_buf(),
+            });
+        }
+        if file_identity(&opened) != before_identity {
+            return Err(LoadError::ConcurrentModification {
+                path: path.to_path_buf(),
+            });
+        }
+        let size = usize::try_from(opened.len()).map_err(|_| LoadError::TooLarge {
+            path: path.to_path_buf(),
+            size: opened.len(),
+            limit: self.max_file_size,
+        })?;
+        let mut bytes = Vec::with_capacity(size);
+        file.read_to_end(&mut bytes)
+            .map_err(|error| io_error(path, error))?;
+        if bytes.len() != size {
+            return Err(LoadError::SizeChanged {
+                path: path.to_path_buf(),
+            });
+        }
+        let after = file.metadata().map_err(|error| io_error(path, error))?;
+        if after.len() != opened.len() || file_identity(&after) != file_identity(&opened) {
+            return Err(LoadError::ConcurrentModification {
+                path: path.to_path_buf(),
+            });
+        }
+        Ok(CopyStore { bytes })
+    }
+}
+
+#[cfg(any(feature = "mmap", feature = "copy-fallback"))]
+fn reject_symlink(path: &Path) -> Result<(), LoadError> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| io_error(path, error))?;
+    if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
+        return Err(LoadError::SymlinkNotAllowed {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "mmap", feature = "copy-fallback"))]
+fn checked_metadata(path: &Path, limit: u64) -> Result<Metadata, LoadError> {
+    let metadata = fs::metadata(path).map_err(|error| io_error(path, error))?;
+    if !metadata.is_file() {
+        return Err(LoadError::NotAFile {
+            path: path.to_path_buf(),
+        });
+    }
+    let size = metadata.len();
+    if size == 0 {
+        return Err(LoadError::EmptyFile {
+            path: path.to_path_buf(),
+        });
+    }
+    if size > limit {
+        return Err(LoadError::TooLarge {
+            path: path.to_path_buf(),
+            size,
+            limit,
+        });
+    }
+    Ok(metadata)
+}
+
+#[cfg(any(feature = "mmap", feature = "copy-fallback"))]
+fn open_read_only(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+fn io_error(path: &Path, error: std::io::Error) -> LoadError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        LoadError::FileNotFound {
+            path: path.to_path_buf(),
+        }
+    } else {
+        LoadError::Io(error)
+    }
+}
+
+#[cfg(any(feature = "mmap", feature = "copy-fallback"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+#[cfg(any(feature = "mmap", feature = "copy-fallback"))]
+fn file_identity(metadata: &Metadata) -> FileIdentity {
+    FileIdentity {
+        #[cfg(unix)]
+        device: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.dev()
+        },
+        #[cfg(unix)]
+        inode: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.ino()
+        },
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    }
+}
+
+/// Returns whether `metadata` describes a Windows reparse point.
+///
+/// On Unix symbolic links are rejected before opening with `O_NOFOLLOW`. On
+/// Windows there is no portable `O_NOFOLLOW`; this attribute check rejects
+/// symlinks and junctions reported by `symlink_metadata`.
+#[cfg(all(windows, any(feature = "mmap", feature = "copy-fallback")))]
+fn is_reparse_point(metadata: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(all(not(windows), any(feature = "mmap", feature = "copy-fallback")))]
+fn is_reparse_point(_metadata: &Metadata) -> bool {
+    false
+}
+
+/// A read-only memory-mapped container.
+///
+/// The open [`File`] is retained so that the mapping stays valid for its whole
+/// lifetime. See the crate-level note about `SIGBUS` and concurrent file
+/// truncation.
+#[cfg(feature = "mmap")]
+pub struct MmapStore {
+    _file: File,
+    mmap: memmap2::Mmap,
+}
+
+#[cfg(feature = "mmap")]
+impl MmapStore {
+    /// Returns the mapped bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.mmap
+    }
+
+    /// Returns the mapped length in bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.mmap.len()
+    }
+
+    /// Returns whether the map is empty. Valid containers are never empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.mmap.is_empty()
+    }
+}
+
+#[cfg(feature = "mmap")]
+impl DataStore for MmapStore {
+    fn as_bytes(&self) -> &[u8] {
+        &self.mmap
+    }
+}
+
+/// A container fully copied into memory.
+///
+/// Only available with the `copy-fallback` feature.
+#[cfg(feature = "copy-fallback")]
+pub struct CopyStore {
+    bytes: Vec<u8>,
+}
+
+#[cfg(feature = "copy-fallback")]
+impl CopyStore {
+    /// Opens a bundled container through an existing data root.
+    ///
+    /// # Errors
+    ///
+    /// See [`DataRoot::open_copy`].
+    pub fn open_user(root: &DataRoot, file_name: &str) -> Result<Self, LoadError> {
+        root.open_copy(file_name)
+    }
+
+    /// Opens an explicit path through an existing data root.
+    ///
+    /// # Errors
+    ///
+    /// See [`DataRoot::open_path_copy`].
+    pub fn open_user_path(root: &DataRoot, path: impl AsRef<Path>) -> Result<Self, LoadError> {
+        root.open_path_copy(path)
+    }
+
+    /// Returns the copied bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[cfg(feature = "copy-fallback")]
+impl DataStore for CopyStore {
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// A loaded container, either memory-mapped or copied.
+#[cfg(any(feature = "mmap", feature = "copy-fallback"))]
+pub enum Store {
+    /// A read-only memory map.
+    #[cfg(feature = "mmap")]
+    Mmap(MmapStore),
+    /// An in-memory copy.
+    #[cfg(feature = "copy-fallback")]
+    Copy(CopyStore),
+}
+
+#[cfg(any(feature = "mmap", feature = "copy-fallback"))]
+impl DataStore for Store {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            #[cfg(feature = "mmap")]
+            Self::Mmap(store) => store.as_bytes(),
+            #[cfg(feature = "copy-fallback")]
+            Self::Copy(store) => store.as_bytes(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let unique = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let mut path = std::env::temp_dir();
+            path.push(format!(
+                "octant-data-test-{tag}-{}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn write(&self, name: &str, contents: &[u8]) -> PathBuf {
+            let path = self.path.join(name);
+            fs::write(&path, contents).expect("write temp file");
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    const DATA: &[u8] = b"octant-test-payload";
+
+    #[test]
+    fn root_rejects_missing_directory() {
+        let dir = TempDir::new("missing");
+        let missing = dir.path.join("absent");
+        assert!(matches!(
+            DataRoot::new(&missing),
+            Err(LoadError::FileNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn root_rejects_regular_file() {
+        let dir = TempDir::new("fileroot");
+        let file = dir.write("not-a-dir", DATA);
+        assert!(matches!(
+            DataRoot::new(&file),
+            Err(LoadError::NotAFile { .. })
+        ));
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn rejects_unknown_and_traversal_names() {
+        let dir = TempDir::new("names");
+        dir.write("vsop87a.octant", DATA);
+        let root = DataRoot::new(&dir.path).expect("root");
+
+        assert!(matches!(
+            root.open("other.octant"),
+            Err(LoadError::PathNotAllowed { .. })
+        ));
+        assert!(matches!(
+            root.open("../vsop87a.octant"),
+            Err(LoadError::InvalidFileName { .. })
+        ));
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn rejects_missing_and_empty_files() {
+        let dir = TempDir::new("missingfile");
+        let root = DataRoot::new(&dir.path).expect("root");
+        assert!(matches!(
+            root.open("vsop87a.octant"),
+            Err(LoadError::FileNotFound { .. })
+        ));
+
+        dir.write("vsop87a.octant", b"");
+        assert!(matches!(
+            root.open("vsop87a.octant"),
+            Err(LoadError::EmptyFile { .. })
+        ));
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn rejects_too_large_files() {
+        let dir = TempDir::new("large");
+        dir.write("vsop87a.octant", DATA);
+        let root = DataRoot::with_max_file_size(&dir.path, 2).expect("root");
+        assert!(matches!(
+            root.open("vsop87a.octant"),
+            Err(LoadError::TooLarge { .. })
+        ));
+    }
+
+    #[cfg(all(feature = "mmap", unix))]
+    #[test]
+    fn rejects_symlinks() {
+        {
+            let dir = TempDir::new("symlink");
+            let target = dir.write("target.bin", DATA);
+            let link = dir.path.join("vsop87a.octant");
+            std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+            let root = DataRoot::new(&dir.path).expect("root");
+            assert!(matches!(
+                root.open("vsop87a.octant"),
+                Err(LoadError::SymlinkNotAllowed { .. })
+            ));
+        }
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn rejects_paths_outside_root() {
+        let inside = TempDir::new("inside");
+        let outside = TempDir::new("outside");
+        let outside_file = outside.write("x.octant", DATA);
+        let root = DataRoot::new(&inside.path).expect("root");
+        assert!(matches!(
+            root.open_path(&outside_file),
+            Err(LoadError::PathNotAllowed { .. })
+        ));
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn rejects_non_octant_explicit_path() {
+        let dir = TempDir::new("explicit");
+        let file = dir.write("notes.txt", DATA);
+        let root = DataRoot::new(&dir.path).expect("root");
+        assert!(matches!(
+            root.open_path(&file),
+            Err(LoadError::InvalidFileName { .. })
+        ));
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn mmap_store_exposes_bytes() {
+        let dir = TempDir::new("mmap");
+        dir.write("vsop87a.octant", DATA);
+        let root = DataRoot::new(&dir.path).expect("root");
+        let store = root.open("vsop87a.octant").expect("open");
+        assert_eq!(store.as_bytes(), DATA);
+        assert_eq!(store.len(), DATA.len());
+        assert!(!store.is_empty());
+        assert_eq!(DataStore::as_bytes(&store), DATA);
+
+        let explicit = root
+            .open_path(dir.path.join("vsop87a.octant"))
+            .expect("open path");
+        assert_eq!(explicit.as_bytes(), DATA);
+    }
+
+    #[cfg(feature = "copy-fallback")]
+    #[test]
+    fn copy_store_exposes_bytes() {
+        let dir = TempDir::new("copy");
+        dir.write("vsop87a.octant", DATA);
+        let root = DataRoot::new(&dir.path).expect("root");
+        let store = CopyStore::open_user(&root, "vsop87a.octant").expect("copy");
+        assert_eq!(store.as_bytes(), DATA);
+        assert_eq!(
+            CopyStore::open_user_path(&root, dir.path.join("vsop87a.octant"))
+                .expect("copy path")
+                .as_bytes(),
+            DATA
+        );
+    }
+
+    #[cfg(all(feature = "mmap", feature = "copy-fallback"))]
+    #[test]
+    fn mmap_and_copy_agree() {
+        let dir = TempDir::new("agree");
+        dir.write("vsop87a.octant", DATA);
+        let root = DataRoot::new(&dir.path).expect("root");
+        let mapped = root.open("vsop87a.octant").expect("mmap");
+        let copied = root.open_copy("vsop87a.octant").expect("copy");
+        assert_eq!(mapped.as_bytes(), copied.as_bytes());
+    }
+}

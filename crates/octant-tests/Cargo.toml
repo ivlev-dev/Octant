@@ -1,0 +1,27 @@
+[package]
+name = "octant-tests"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Workspace-level integration tests and benchmarks for Octant v0.1 (VSOP87 A-E)"
+
+[lib]
+name = "octant_tests"
+path = "src/lib.rs"
+
+[dependencies]
+octant-core = { workspace = true }
+octant-data = { workspace = true }
+octant-vsop87 = { workspace = true }
+
+[dev-dependencies]
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "eval"
+harness = false
+
+[lints]
+workspace = true

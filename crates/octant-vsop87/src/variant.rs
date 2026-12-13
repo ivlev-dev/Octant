@@ -1,0 +1,502 @@
+//! Macro that generates the public API of one VSOP87 variant.
+//!
+//! The generated module contains a typed `Body` enum, a zero-size-free
+//! `Dataset` wrapper, an explicit `Extrapolating` view and the optional
+//! `std`-only `File` loader.
+
+macro_rules! define_vsop87_variant {
+    (
+        theory: $theory:expr,
+        file: $file:literal,
+        env: $env:literal,
+        frame: $frame:expr,
+        coordinates: $coordinates:expr,
+        position: $position:ty,
+        body_count: $body_count:expr,
+        bodies: { $($body:ident => ($body_name:literal, $body_id:expr)),+ $(,)? }
+    ) => {
+        use octant_core::{Frame, JulianDate, State, Tdb};
+            use octant_data::ids::{CoordinateSystem, TimeScale, Units};
+            use octant_data::{Container, DataError, DataStore};
+
+            #[cfg(all(
+                feature = "std",
+                any(feature = "mmap", feature = "copy-fallback")
+            ))]
+            use octant_data::LoadError;
+
+            const BODY_IDS: &[u16] = &[$($body_id),+];
+
+            const SPEC: crate::dataset::TheorySpec = crate::dataset::TheorySpec {
+                theory_id: $theory,
+                frame: FRAME.id(),
+                coordinate_system: COORDINATES.id(),
+                units: Units::AuRad.id(),
+                time_scale: TimeScale::Tdb.id(),
+                bodies: BODY_IDS,
+            };
+
+            /// VSOP87 theory identifier of this variant.
+            pub const THEORY_ID: u16 = $theory;
+
+            /// Reference frame of this variant.
+            pub const FRAME: Frame = $frame;
+
+            /// Coordinate system of this variant.
+            pub const COORDINATES: CoordinateSystem = $coordinates;
+
+            /// Container file name of this variant.
+            pub const FILE_NAME: &str = $file;
+
+            /// Bodies provided by this variant.
+            #[non_exhaustive]
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+            pub enum Body {
+                $(
+                    #[doc = concat!("The ", $body_name, " body.")]
+                    $body,
+                )+
+            }
+
+            impl Body {
+                /// Every body provided by this variant.
+                pub const ALL: [Self; $body_count] = [$(Self::$body),+];
+
+                /// Returns the human-readable body name.
+                #[must_use]
+                pub const fn name(self) -> &'static str {
+                    match self {
+                        $(Self::$body => $body_name),+
+                    }
+                }
+
+                /// Returns the global container body identifier.
+                #[must_use]
+                pub const fn body_id(self) -> u16 {
+                    match self {
+                        $(Self::$body => $body_id),+
+                    }
+                }
+            }
+
+            /// A validated VSOP87 dataset.
+            #[derive(Clone, Copy, Debug)]
+            pub struct Dataset<'a> {
+                container: Container<'a>,
+            }
+
+            impl<'a> Dataset<'a> {
+                /// Parses and validates a container from a byte slice.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`DataError`] when the container is malformed or
+                /// does not belong to this VSOP87 variant.
+                pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
+                    Ok(Self {
+                        container: crate::dataset::parse(bytes, &SPEC)?,
+                    })
+                }
+
+                /// Parses a container whose payload checksum has already been
+                /// verified by [`File::dataset`].
+                ///
+                /// Structural validation and variant checks still run.
+                #[cfg(all(
+                    feature = "std",
+                    any(feature = "mmap", feature = "copy-fallback")
+                ))]
+                pub(crate) fn from_verified_bytes(
+                    bytes: &'a [u8],
+                ) -> Result<Self, DataError> {
+                    Ok(Self {
+                        container: crate::dataset::parse_verified(bytes, &SPEC)?,
+                    })
+                }
+
+                /// Parses and validates a container from any data store.
+                ///
+                /// # Errors
+                ///
+                /// See [`Dataset::from_bytes`].
+                pub fn from_store<S>(store: &'a S) -> Result<Self, DataError>
+                where
+                    S: DataStore + ?Sized,
+                {
+                    Ok(Self {
+                        container: crate::dataset::parse_store(store, &SPEC)?,
+                    })
+                }
+
+                /// Returns the underlying container view.
+                #[must_use]
+                pub fn container(&self) -> &Container<'a> {
+                    &self.container
+                }
+
+                /// Evaluates the position of `body` at `time`.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`crate::EvalError::OutOfRange`] when `time` lies
+                /// outside the body's validity interval.
+                pub fn position(
+                    &self,
+                    body: Body,
+                    time: JulianDate<Tdb>,
+                ) -> Result<$position, crate::EvalError> {
+                    let body_id = body.body_id();
+                    crate::dataset::ensure_in_range(&self.container, body_id, time.to_jd())?;
+                    let position = crate::dataset::position(
+                        &self.container,
+                        body_id,
+                        crate::dataset::time_argument(time),
+                    );
+                    Ok(<$position>::new(position[0], position[1], position[2]))
+                }
+
+                /// Evaluates position and analytical velocity of `body`.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`crate::EvalError::OutOfRange`] when `time` lies
+                /// outside the body's validity interval.
+                pub fn state(
+                    &self,
+                    body: Body,
+                    time: JulianDate<Tdb>,
+                ) -> Result<State<$position>, crate::EvalError> {
+                    let body_id = body.body_id();
+                    crate::dataset::ensure_in_range(&self.container, body_id, time.to_jd())?;
+                    let (position, velocity) = crate::dataset::state(
+                        &self.container,
+                        body_id,
+                        crate::dataset::time_argument(time),
+                    );
+                    Ok(State::new(
+                        <$position>::new(position[0], position[1], position[2]),
+                        <$position>::new(velocity[0], velocity[1], velocity[2]),
+                    ))
+                }
+
+                /// Returns an explicit extrapolating view.
+                ///
+                /// Methods on the returned value do not check the validity
+                /// interval. Use it only when extrapolation is intended.
+                #[must_use]
+                pub fn extrapolate(&self) -> Extrapolating<'_> {
+                    Extrapolating { dataset: self }
+                }
+            }
+
+            /// Explicitly extrapolating view over a [`Dataset`].
+            ///
+            /// Obtained from [`Dataset::extrapolate`]; no validity checks are
+            /// performed.
+            pub struct Extrapolating<'a> {
+                dataset: &'a Dataset<'a>,
+            }
+
+            impl Extrapolating<'_> {
+                /// Evaluates the position of `body` at `time` without a range
+                /// check.
+                #[must_use]
+                pub fn position(&self, body: Body, time: JulianDate<Tdb>) -> $position {
+                    let position = crate::dataset::position(
+                        &self.dataset.container,
+                        body.body_id(),
+                        crate::dataset::time_argument(time),
+                    );
+                    <$position>::new(position[0], position[1], position[2])
+                }
+
+                /// Evaluates position and velocity without a range check.
+                #[must_use]
+                pub fn state(&self, body: Body, time: JulianDate<Tdb>) -> State<$position> {
+                    let (position, velocity) = crate::dataset::state(
+                        &self.dataset.container,
+                        body.body_id(),
+                        crate::dataset::time_argument(time),
+                    );
+                    State::new(
+                        <$position>::new(position[0], position[1], position[2]),
+                        <$position>::new(velocity[0], velocity[1], velocity[2]),
+                    )
+                }
+            }
+
+            /// A loaded, memory-mapped (or copied) container file.
+            #[cfg(all(
+                feature = "std",
+                any(feature = "mmap", feature = "copy-fallback")
+            ))]
+            pub struct File {
+                data: crate::file::FileData,
+            }
+
+            #[cfg(all(
+                feature = "std",
+                any(feature = "mmap", feature = "copy-fallback")
+            ))]
+            impl File {
+                /// Bundled file name of this variant.
+                pub const FILE_NAME: &'static str = $file;
+
+                /// Opens the variant through a read-only memory map.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`LoadError`] when the file cannot be resolved,
+                /// opened or mapped.
+                #[cfg(feature = "mmap")]
+                pub fn open(root: &octant_data::DataRoot) -> Result<Self, LoadError> {
+                    Ok(Self {
+                        data: crate::file::FileData::open_mmap(root, Self::FILE_NAME)?,
+                    })
+                }
+
+                /// Opens an explicit path through a read-only memory map.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`LoadError`] when the path is outside `root` or
+                /// cannot be mapped.
+                #[cfg(feature = "mmap")]
+                pub fn open_path(
+                    root: &octant_data::DataRoot,
+                    path: impl AsRef<std::path::Path>,
+                ) -> Result<Self, LoadError> {
+                    Ok(Self {
+                        data: crate::file::FileData::open_path_mmap(root, path)?,
+                    })
+                }
+
+                /// Opens the variant by copying it into memory.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`LoadError`] when the file cannot be read.
+                #[cfg(feature = "copy-fallback")]
+                pub fn open_copy(root: &octant_data::DataRoot) -> Result<Self, LoadError> {
+                    Ok(Self {
+                        data: crate::file::FileData::open_copy(root, Self::FILE_NAME)?,
+                    })
+                }
+
+                /// Opens an explicit path by copying it into memory.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`LoadError`] when the path is outside `root` or
+                /// cannot be read.
+                #[cfg(feature = "copy-fallback")]
+                pub fn open_path_copy(
+                    root: &octant_data::DataRoot,
+                    path: impl AsRef<std::path::Path>,
+                ) -> Result<Self, LoadError> {
+                    Ok(Self {
+                        data: crate::file::FileData::open_path_copy(root, path)?,
+                    })
+                }
+
+                /// Opens the variant from `OCTANT_VSOP87*_FILE` or
+                /// `OCTANT_DATA_DIR`.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`LoadError::DataDirNotSet`] when neither the
+                /// variant-specific variable nor `OCTANT_DATA_DIR` is set.
+                pub fn open_from_env() -> Result<Self, LoadError> {
+                    Ok(Self {
+                        data: crate::file::FileData::open_from_env(Self::FILE_NAME, $env)?,
+                    })
+                }
+
+                /// Returns the loaded bytes.
+                #[must_use]
+                pub fn as_bytes(&self) -> &[u8] {
+                    self.data.as_bytes()
+                }
+
+                /// Parses the loaded file.
+                ///
+                /// The payload SHA-256 is verified once per [`File`]; later
+                /// calls reuse that result. Structural validation still runs on
+                /// every call, so bind the returned [`Dataset`] once and reuse
+                /// it instead of calling this method in a hot loop.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`DataError`] when the payload checksum fails or the
+                /// container is malformed.
+                pub fn dataset(&self) -> Result<Dataset<'_>, DataError> {
+                    self.data.ensure_verified()?;
+                    Dataset::from_verified_bytes(self.data.as_bytes())
+                }
+            }
+
+            #[cfg(all(test, feature = "std"))]
+            mod tests {
+                use super::*;
+                use crate::dataset::fixture::{self, SectionSpec};
+
+                const VALIDITY: (f64, f64) = (
+                    octant_core::JD_J2000 - 10.0,
+                    octant_core::JD_J2000 + 10.0,
+                );
+
+                fn basic_bytes() -> Vec<u8> {
+                    fixture::build(
+                        THEORY_ID,
+                        FRAME.id(),
+                        COORDINATES.id(),
+                        fixture::basic_sections(BODY_IDS, VALIDITY),
+                    )
+                }
+
+                #[test]
+                fn parses_and_evaluates_every_body() {
+                    let bytes = basic_bytes();
+                    let dataset = Dataset::from_bytes(&bytes).expect("valid fixture");
+                    for body in Body::ALL {
+                        let position = dataset
+                            .position(body, JulianDate::J2000)
+                            .expect("position");
+                        assert_eq!(position.to_array(), [1.0, 2.0, 3.0]);
+                        let state = dataset.state(body, JulianDate::J2000).expect("state");
+                        assert_eq!(state.position.to_array(), [1.0, 2.0, 3.0]);
+                        assert_eq!(state.velocity.to_array(), [0.0, 0.0, 0.0]);
+                        assert!(body.body_id() > 0);
+                        assert!(!body.name().is_empty());
+                    }
+                }
+
+                #[test]
+                fn from_store_matches_from_bytes() {
+                    let bytes = basic_bytes();
+                    let dataset = Dataset::from_store(bytes.as_slice()).expect("store");
+                    assert_eq!(
+                        Dataset::from_bytes(&bytes)
+                            .expect("bytes")
+                            .position(Body::ALL[0], JulianDate::J2000)
+                            .expect("position")
+                            .to_array(),
+                        dataset
+                            .position(Body::ALL[0], JulianDate::J2000)
+                            .expect("position")
+                            .to_array()
+                    );
+                }
+
+                #[test]
+                fn rejects_corrupted_and_foreign_containers() {
+                    let mut bytes = basic_bytes();
+                    bytes[0] = b'X';
+                    assert!(matches!(
+                        Dataset::from_bytes(&bytes),
+                        Err(DataError::InvalidMagic)
+                    ));
+
+                    let foreign = fixture::build(
+                        THEORY_ID + 1,
+                        FRAME.id(),
+                        COORDINATES.id(),
+                        fixture::basic_sections(BODY_IDS, VALIDITY),
+                    );
+                    assert!(matches!(
+                        Dataset::from_bytes(&foreign),
+                        Err(DataError::MissingTheory { .. })
+                    ));
+                }
+
+                #[test]
+                fn rejects_missing_body_and_wrong_coordinate_system() {
+                    let missing = fixture::build(
+                        THEORY_ID,
+                        FRAME.id(),
+                        COORDINATES.id(),
+                        fixture::basic_sections(&BODY_IDS[1..], VALIDITY),
+                    );
+                    assert!(matches!(
+                        Dataset::from_bytes(&missing),
+                        Err(DataError::MissingBody { .. })
+                    ));
+
+                    let wrong_system = COORDINATES.id().wrapping_add(1);
+                    let wrong = fixture::build(
+                        THEORY_ID,
+                        FRAME.id(),
+                        wrong_system,
+                        fixture::basic_sections(BODY_IDS, VALIDITY),
+                    );
+                    assert!(matches!(
+                        Dataset::from_bytes(&wrong),
+                        Err(DataError::UnsupportedCoordinateSystem { .. })
+                    ));
+                }
+
+                #[test]
+                fn reports_out_of_range_and_extrapolates() {
+                    let bytes = basic_bytes();
+                    let dataset = Dataset::from_bytes(&bytes).expect("valid fixture");
+                    let start = JulianDate::from_jd(VALIDITY.0).expect("start");
+                    let end = JulianDate::from_jd(VALIDITY.1).expect("end");
+                    assert!(dataset.position(Body::ALL[0], start).is_ok());
+                    assert!(dataset.position(Body::ALL[0], end).is_ok());
+
+                    let outside =
+                        JulianDate::from_jd(VALIDITY.1 + 1.0).expect("outside");
+                    assert!(matches!(
+                        dataset.position(Body::ALL[0], outside),
+                        Err(crate::EvalError::OutOfRange { .. })
+                    ));
+                    assert!(matches!(
+                        dataset.state(Body::ALL[0], outside),
+                        Err(crate::EvalError::OutOfRange { .. })
+                    ));
+                    assert_eq!(
+                        dataset
+                            .extrapolate()
+                            .position(Body::ALL[0], outside)
+                            .to_array(),
+                        [1.0, 2.0, 3.0]
+                    );
+                    assert_eq!(
+                        dataset
+                            .extrapolate()
+                            .state(Body::ALL[0], outside)
+                            .velocity
+                            .to_array(),
+                        [0.0, 0.0, 0.0]
+                    );
+                }
+
+                #[test]
+                fn evaluates_alpha_one_velocity() {
+                    let mut sections = fixture::basic_sections(BODY_IDS, VALIDITY);
+                    sections.push(SectionSpec::new(
+                        BODY_IDS[0],
+                        1,
+                        1,
+                        VALIDITY,
+                        vec![(1.0, 0.0, 0.0)],
+                    ));
+                    let bytes =
+                        fixture::build(THEORY_ID, FRAME.id(), COORDINATES.id(), sections);
+                    let dataset = Dataset::from_bytes(&bytes).expect("valid fixture");
+                    let time =
+                        JulianDate::from_jd(octant_core::JD_J2000 + 5.0).expect("finite");
+                    let state = dataset.state(Body::ALL[0], time).expect("state");
+                    let t = time.julian_millennia();
+                    let position = state.position.to_array();
+                    let velocity = state.velocity.to_array();
+                    assert!((position[0] - (1.0 + t)).abs() < 1e-12);
+                    assert_eq!(position[1], 2.0);
+                    assert_eq!(position[2], 3.0);
+                    assert!((velocity[0] - 1.0 / octant_core::DAYS_PER_JULIAN_MILLENNIUM).abs() < 1e-18);
+                    assert_eq!(velocity[1], 0.0);
+                    assert_eq!(velocity[2], 0.0);
+                }
+            }
+    };
+}

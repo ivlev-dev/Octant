@@ -1,0 +1,29 @@
+[package]
+name = "octant"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Ephemeris calculations for the Solar System: VSOP87 A-E positions and velocities"
+keywords = ["astronomy", "ephemeris", "vsop87", "planets", "no-std"]
+categories = ["science", "no-std"]
+
+[dependencies]
+octant-core = { path = "../octant-core", version = "0.1.0", default-features = false }
+octant-data = { path = "../octant-data", version = "0.1.0", default-features = false }
+octant-vsop87 = { path = "../octant-vsop87", version = "0.1.0", default-features = false }
+
+[features]
+default = ["std", "mmap", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
+std = ["octant-data/std", "octant-vsop87/std"]
+mmap = ["std", "octant-vsop87/mmap"]
+copy-fallback = ["std", "octant-vsop87/copy-fallback"]
+libm = ["octant-vsop87/libm"]
+vsop87a = ["octant-vsop87/vsop87a"]
+vsop87b = ["octant-vsop87/vsop87b"]
+vsop87c = ["octant-vsop87/vsop87c"]
+vsop87d = ["octant-vsop87/vsop87d"]
+vsop87e = ["octant-vsop87/vsop87e"]
+
+[lints]
+workspace = true
