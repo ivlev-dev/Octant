@@ -12,13 +12,23 @@ categories = ["science", "no-std"]
 octant-core = { path = "../octant-core", version = "0.1.0", default-features = false }
 octant-data = { path = "../octant-data", version = "0.1.0", default-features = false }
 libm = { version = "=0.2.16", optional = true }
+rayon = { version = "=1.12.0", optional = true }
 
 [features]
-default = ["std", "mmap", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
+default = ["std", "mmap", "simd", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
 std = ["octant-data/std"]
 mmap = ["std", "octant-data/mmap"]
 copy-fallback = ["std", "octant-data/copy-fallback"]
 libm = ["dep:libm"]
+# Runtime SIMD dispatch (AVX2/SSE4.1). Requires `std` for `is_x86_feature_detected!`.
+simd = ["std"]
+# Never select a SIMD kernel. Only changes run-time selection, so the SIMD code
+# stays compiled and linted; CI uses it to exercise the portable path.
+force-scalar = []
+# Evaluate batches of bodies on a rayon pool.
+parallel = ["std", "dep:rayon"]
+# Measurement hooks for benchmarks and cross-kernel tests (not a stable API).
+bench-kernels = []
 vsop87a = []
 vsop87b = []
 vsop87c = []

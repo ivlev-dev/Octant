@@ -101,6 +101,41 @@ Evaluation outside a body's validity window returns
 let state = dataset.extrapolate().state(Body::Earth, time);
 ```
 
+Batch evaluation fills caller-provided slices and allocates nothing:
+
+```rust
+// Many epochs of one body (four per pass on AVX2).
+let times: Vec<JulianDate<Tdb>> = /* ... */;
+let mut states = vec![dataset.state(Body::Earth, times[0])?; times.len()];
+dataset.states_into(Body::Earth, &times, &mut states)?;
+
+// Many bodies at one epoch; with `parallel` this uses the rayon pool.
+let bodies = Body::ALL;
+let mut states = vec![dataset.state(bodies[0], time)?; bodies.len()];
+dataset.states_for_bodies_into(&bodies, time, &mut states)?;
+```
+
+## Performance
+
+The evaluator picks a kernel once per dataset: AVX2+FMA (4 terms at a time),
+SSE4.1+FMA (2 terms), or a portable scalar kernel with the crate's own
+`sin`/`cos`. Measured on a Ryzen 5 3500U (Zen+, `conservative` governor):
+
+| Case | Before | After |
+|---|---|---|
+| Earth, `state` at J2000 | 195 µs | 32 µs (6.2×) |
+| Saturn, `state` at J2000 | 419 µs | 65 µs (6.5×) |
+| 9 bodies, batch, sequential | ~2.0 ms | 376 µs (5.3×) |
+| 9 bodies, batch, `parallel` | — | 128 µs (15.6×) |
+
+The portable kernel alone is 2.2× faster than the previous implementation
+without any `unsafe`. See [`docs/benchmarks.md`](docs/benchmarks.md) for the
+full tables, the kernel comparison, the performance gate and the accuracy
+budget.
+
+Features that affect performance: `simd` (default), `force-scalar` (never use
+SIMD, for CI and debugging), `parallel` (`rayon` for `states_for_bodies_into`).
+
 For `no_std` targets pass the container bytes directly:
 
 ```toml

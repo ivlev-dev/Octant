@@ -111,6 +111,12 @@ jobs:
             cmd: cargo test -p octant-tests --test oracle --locked
           - name: vsop87 libm smoke test
             cmd: cargo test -p octant-vsop87 --no-default-features --features libm,vsop87a --test libm_smoke --locked
+          - name: portable kernels only (no simd code)
+            cmd: cargo test -p octant-vsop87 --no-default-features --features std,force-scalar,vsop87a --locked
+          - name: force scalar dispatch
+            cmd: cargo test -p octant-tests --features force-scalar --test oracle --test batch --test kernels --locked
+          - name: parallel batch
+            cmd: cargo test -p octant-tests --features parallel --test batch --test consistency --test kernels --locked
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -155,6 +161,7 @@ jobs:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo bench -p octant-tests --no-run --locked
+      - run: cargo bench -p octant-tests --no-run --features parallel --locked
 
   package-size:
     name: crate contents
@@ -172,13 +179,67 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: unsafe is confined to the read-only mmap helper
+      - name: unsafe is confined to the two documented sites
         run: |
           set -euo pipefail
-          matches="$(grep -rnE '\bunsafe[[:space:]]*\{' crates --include='*.rs' | grep -v '^crates/octant-data/src/mmap.rs:' || true)"
-          if [ -n "$matches" ]; then
-            echo "$matches"
-            echo "error: unsafe blocks must not appear outside crates/octant-data/src/mmap.rs" >&2
+          expected=$'crates/octant-data/src/mmap.rs\ncrates/octant-vsop87/src/eval/x86.rs'
+          actual="$(grep -rl 'allow(unsafe_code)' crates --include='*.rs' | sort)"
+          printf 'unsafe sites:\n%s\n' "$actual"
+          if [ "$actual" != "$expected" ]; then
+            echo "error: the set of allow(unsafe_code) sites changed." >&2
+            echo "Update docs/architecture.md (B10), this allowlist and the SAFETY notes." >&2
             exit 1
           fi
-          test "$(grep -c 'allow(unsafe_code)' crates/octant-data/src/mmap.rs)" -eq 1
+          for file in crates/octant-data/src/mmap.rs crates/octant-vsop87/src/eval/x86.rs; do
+            test "$(grep -c 'allow(unsafe_code)' "$file")" -eq 1
+          done
+      - name: no unsafe blocks outside the two sites
+        run: |
+          set -euo pipefail
+          matches="$(grep -rnE '\bunsafe[[:space:]]*\{' crates --include='*.rs' \
+            | grep -vE '^crates/(octant-data/src/mmap.rs|octant-vsop87/src/eval/x86.rs):' || true)"
+          if [ -n "$matches" ]; then
+            echo "$matches"
+            echo "error: unsafe blocks must not appear outside the two documented sites" >&2
+            exit 1
+          fi
+      - name: everything else forbids unsafe
+        run: |
+          set -euo pipefail
+          grep -q 'forbid(unsafe_code)' crates/octant-core/src/lib.rs
+          grep -q 'forbid(unsafe_code)' crates/octant/src/lib.rs
+          grep -q 'forbid(unsafe_code)' crates/octant-tests/src/lib.rs
+          ! grep -q 'forbid(unsafe_code)' crates/octant-vsop87/src/lib.rs
+
+  generated-constants:
+    name: generated coefficients are current
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The script pins the interpreter because `math.fma` is 3.13+; older
+      # Pythons use the Decimal fallback, which must produce the same file.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: regenerate sin/cos coefficients
+        run: python3 scripts/gen_sincos.py
+      - name: fail on drift
+        run: |
+          git diff --exit-code -- crates/octant-vsop87/src/eval/coeffs.rs
+          test -f crates/octant-vsop87/src/eval/coeffs.rs
+      - name: portable FMA fallback writes the same file
+        run: |
+          python3 scripts/gen_sincos.py --portable-fma
+          git diff --exit-code -- crates/octant-vsop87/src/eval/coeffs.rs
+
+  perf-gate:
+    name: perf gate (non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release -p octant-tests --features bench-kernels --test perf -- --ignored --nocapture --test-threads=1

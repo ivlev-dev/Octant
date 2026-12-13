@@ -16,6 +16,13 @@ octant-core = { workspace = true }
 octant-data = { workspace = true }
 octant-vsop87 = { workspace = true }
 
+[features]
+default = ["bench-kernels"]
+# Cross-kernel benchmarks and accuracy tests (see docs/benchmarks.md).
+bench-kernels = ["octant-vsop87/bench-kernels"]
+parallel = ["octant-vsop87/parallel"]
+force-scalar = ["octant-vsop87/force-scalar"]
+
 [dev-dependencies]
 criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
 

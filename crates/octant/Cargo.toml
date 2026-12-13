@@ -14,11 +14,15 @@ octant-data = { path = "../octant-data", version = "0.1.0", default-features = f
 octant-vsop87 = { path = "../octant-vsop87", version = "0.1.0", default-features = false }
 
 [features]
-default = ["std", "mmap", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
+default = ["std", "mmap", "simd", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
 std = ["octant-data/std", "octant-vsop87/std"]
 mmap = ["std", "octant-vsop87/mmap"]
 copy-fallback = ["std", "octant-vsop87/copy-fallback"]
 libm = ["octant-vsop87/libm"]
+simd = ["std", "octant-vsop87/simd"]
+force-scalar = ["octant-vsop87/force-scalar"]
+parallel = ["std", "octant-vsop87/parallel"]
+bench-kernels = ["octant-vsop87/bench-kernels"]
 vsop87a = ["octant-vsop87/vsop87a"]
 vsop87b = ["octant-vsop87/vsop87b"]
 vsop87c = ["octant-vsop87/vsop87c"]

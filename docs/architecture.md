@@ -10,6 +10,7 @@
 - **B1:** по умолчанию `position/state -> Result`, вне validity — `EvalError::OutOfRange`; экстраполяция только явным `extrapolate()`; clamp отсутствует.
 - **B2:** EMB (A) и Sun (E) — first-class тела; feature-флаги по вариантам.
 - **B6/B7:** mmap **везде** (bundled и пользовательские пути); core `forbid(unsafe_code)`; loader `deny(unsafe_code)` + ровно один `#[allow(unsafe_code)]`; checksum, fstat/TOCTOU, read-only, path allowlist, документированный SIGBUS. Copy fallback — опционально, не по умолчанию.
+- **B10 (v0.2, SIMD):** ровно **два** unsafe-сайта в workspace: `octant-data/src/mmap.rs` (mmap) и `octant-vsop87/src/eval/x86.rs` (AVX2/SSE4.1 intrinsics). Каждый — один `#[allow(unsafe_code)]` + SAFETY-комментарии; всё остальное `deny(unsafe_code)`. SIMD включается feature `simd` (default), отключается `force-scalar`, параллелизм — `parallel`. См. §6.3.
 - **B5:** **VSOP87**-данные считаются public domain по решению пользователя; явной лицензии нет; `NOTICE` + атрибуция Bretagnon & Francou (1988); код MIT/Apache; данные не перелицензируются; риск зафиксирован. Для ELP82B/MPP02 статус отдельный (не предполагать public domain автоматически).
 - **B8:** отдельный data-архив `tar.zst` + manifest + `SHA256SUMS`; явный путь/`OCTANT_DATA_DIR`; данные не входят в `.crate`.
 - **Roadmap:** v0.1 VSOP87 A–E → v0.2 **ELP2000-82B** → v0.3 VSOP2013+TOP2013 → v0.4 VSOP2010+TOP2010 → v0.5 ELP/MPP02 (official-only) → v0.6 JPL DE.
@@ -83,13 +84,20 @@ Octant/
 │   │       ├── checksum.rs              # SHA256/CRC32C helpers
 │   │       ├── ids.rs                   # theory/body/frame/coord/units enums
 │   │       ├── path.rs                  # allowlist, canonicalization, fstat/TOCTOU
-│   │       └── mmap.rs                  # ровно один unsafe-блок
+│   │       └── mmap.rs                  # unsafe-сайт №1 (mmap)
 │   ├── octant-vsop87/
 │   │   ├── Cargo.toml
 │   │   ├── src/
 │   │   │   ├── lib.rs
 │   │   │   ├── error.rs                 # EvalError
-│   │   │   ├── eval.rs                  # &[u8] terms -> position/velocity
+│   │   │   ├── eval/                    # kernels
+│   │   │   │   ├── mod.rs               # dispatch, T^alpha, derivative
+│   │   │   │   ├── coeffs.rs            # GENERATED sin/cos coefficients
+│   │   │   │   ├── sincos.rs            # portable sin/cos + reduction
+│   │   │   │   ├── scalar.rs            # portable kernels
+│   │   │   │   ├── reference.rs         # libm kernels (fallback + oracle)
+│   │   │   │   ├── x86.rs               # unsafe-сайт №2 (AVX2/SSE4.1)
+│   │   │   │   └── tests.rs
 │   │   │   ├── dataset.rs               # generic VSOP87 dataset over container
 │   │   │   └── vsop87/{mod.rs,a.rs,b.rs,c.rs,d.rs,e.rs}
 │   │   └── tests/{format.rs,oracle.rs,consistency.rs,derivative.rs,security.rs}
@@ -212,7 +220,7 @@ pub enum TimeError { NonFinite }
 
 ## 4. `octant-data`: stores, container, security
 
-`#![no_std]` по умолчанию; `std`/`mmap` — features. `#![deny(unsafe_code)]`; ровно один `#[allow(unsafe_code)]` в `mmap.rs`.
+`#![no_std]` по умолчанию; `std`/`mmap` — features. `#![deny(unsafe_code)]`; ровно один `#[allow(unsafe_code)]` в `mmap.rs` (unsafe-сайт №1).
 
 ### 4.1. `DataStore`, `DataRoot`, `MmapStore`
 
@@ -635,7 +643,7 @@ Extension 64..112:
 
 ## 6. `octant-vsop87`
 
-`#![no_std]` при выключенном `std`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`.
+`#![no_std]` при выключенном `std`, `#![deny(unsafe_code)]` (+ один `#[allow(unsafe_code)]` в `eval/x86.rs`, unsafe-сайт №2), `#![deny(missing_docs)]`.
 
 ### 6.1. Семантика версий
 
@@ -679,6 +687,13 @@ pub mod a {
             -> Result<Cartesian, EvalError>;
         pub fn state(&self, body: Body, time: JulianDate<Tdb>)
             -> Result<State<Cartesian>, EvalError>;
+
+        /// Батч по датам: четыре эпохи за проход (AVX2), без аллокаций.
+        pub fn states_into(&self, body: Body, times: &[JulianDate<Tdb>],
+                           out: &mut [State<Cartesian>]) -> Result<(), EvalError>;
+        /// Батч по телам на один момент; под feature `parallel` — через rayon.
+        pub fn states_for_bodies_into(&self, bodies: &[Body], time: JulianDate<Tdb>,
+                                      out: &mut [State<Cartesian>]) -> Result<(), EvalError>;
 
         pub fn extrapolate(&self) -> Extrapolating<'_>;
     }
@@ -724,6 +739,8 @@ pub mod a {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EvalError {
     OutOfRange { body_id: u16, start_jd: f64, end_jd: f64, jd: f64 },
+    /// Длина выходного среза не совпадает с длиной входного.
+    LengthMismatch { expected: usize, found: usize },
 }
 ```
 
@@ -733,25 +750,80 @@ pub enum EvalError {
   - обязательные `body_id` присутствуют (включая EMB/Sun для A/E);
   - все секции тела имеют одинаковые metadata/validity;
   - `term_schema`/`term_size` поддерживаются.
+- Батчи (`states_into`, `states_for_bodies_into`):
+  - пишут в срез вызывающего, ничего не аллоцируют, работают в no_std;
+  - **сначала** валидируют все входы, потом пишут: при ошибке `out` не изменён;
+  - `LengthMismatch` вместо паники;
+  - `states_into` даёт значения, отличающиеся от одиночного `state` на последние биты
+    (другой порядок суммирования), `states_for_bodies_into` — бит-идентичен `state`.
 - `File` не является self-referential: он владеет `Store` + `DataRoot`, `dataset()` возвращает заимствованный `Dataset<'_>`.
 - Для no_std/embedded: `a::Dataset::from_bytes(flash_slice)`.
 - Для std: `a::File::open(&root)` (mmap), `a::File::open_copy(&root)` (опциональный copy-fallback) или `Dataset::from_bytes(&bytes)`.
 
 ### 6.3. Вычислитель
 
+Разбит на слои: `eval/mod.rs` (выбор ядра, `T^α`, производная), `eval/sincos.rs`
+(портируемый sin/cos), `eval/coeffs.rs` (сгенерированные коэффициенты),
+`eval/scalar.rs`, `eval/reference.rs`, `eval/x86.rs` (intrinsics).
+
 ```rust
-pub(crate) fn position_terms(terms: &[u8], t: f64) -> f64;
-pub(crate) fn state_terms(terms: &[u8], t: f64) -> (f64, f64);
+pub(crate) fn position_terms(k: &Kernels, terms: &[u8], t: f64, alpha: u8) -> f64;
+pub(crate) fn state_terms(k: &Kernels, terms: &[u8], t: f64, alpha: u8) -> (f64, f64);
+pub(crate) fn state_terms4(k: &Kernels, terms: &[u8], ts: [f64; 4], alpha: u8)
+    -> ([f64; 4], [f64; 4]);
 ```
 
-- `terms.len() % 24 == 0` гарантировано контейнером; внутри `chunks_exact(24)` + `from_le_bytes`.
-- `P(T) = Σ_{α=0..5} T^α Σ_i A_i cos(B_i + C_i T)`.
-- `V(T) = dP/dT / 365250`:
-  `Σ T^α Σ [-A_i C_i sin(...)] + Σ_{α=1..5} α T^(α-1) Σ A_i cos(...)`.
-- Степени `T^α` вычисляются заранее в `[f64; 6]`; `position` — только `cos`; `state` — `sin_cos`/`sin`+`cos`.
-- FMA разрешён (`mul_add`/`libm::fma`), Kahan не используется; данные/конвертация bit-exact, eval может отличаться на ULP между платформами.
-- `std` → `f64::sin_cos`; no_std+`libm` → `libm::sin`/`cos`.
-- Нет allocations, нет паник на валидных данных, нет `unsafe`.
+- `terms.len() % 24 == 0` гарантировано контейнером; внутри `chunks_exact(24)` + `from_le_bytes`
+  (скалярные ядра) либо прямая загрузка `f64` (x86, little-endian).
+- `P(T) = Σ_{α=0..5} T^α Σ_i A_i cos(B_i + C_i T)`, `V(T) = dP/dT / 365250`.
+- `T^α` и производная считаются один раз на секцию (`apply_alpha`), ядро отдаёт только
+  суммы `Σ A cos` и `Σ A C sin`.
+- Нет allocations, нет паник на валидных данных.
+
+#### 6.3.1. Ядра и dispatch
+
+| ядро | ширина | когда |
+|---|---|---|
+| `avx2` | 4 терма (256 бит) | x86-64 c `avx2`+`fma` (runtime) |
+| `sse4.1` | 2 терма (128 бит) | x86-64 c `sse4.1`+`fma` |
+| `scalar` | 1 | no_std, не-x86, `force-scalar` |
+| `reference` | 1 (libm) | аргументы вне безопасного диапазона; оракул в тестах |
+
+- Выбор делается **один раз** в `Dataset::from_bytes` (`Kernels::select`), результат — три
+  указателя на функции в `Dataset`. В горячем цикле — предсказуемый непрямой вызов на секцию
+  (≤ 18 на тело).
+- Диспетчеризация: `is_x86_feature_detected!` внутри `x86::detect()`; `OnceLock` не нужен,
+  потому что `Kernels` — `Copy` и живёт в `Dataset`.
+- `force-scalar` — runtime-переключатель (SIMD-код всё равно компилируется и линтуется);
+  `simd = ["std"]`, потому что детекция требует `std`.
+- AVX-512 не реализован; структура `#[target_feature]` позволяет добавить ядро одной функцией.
+  XOP/FMA4/3DNow! не используются: на Zen+ их нет, AMD-специфичного ускорения не существует.
+
+#### 6.3.2. Точность
+
+- `sin`/`cos`: собственные Remez-коэффициенты (`scripts/gen_sincos.py`, 40-значная
+  арифметика, генерация детерминирована), степени 5 по `u = r²` (13/14 по `r`).
+  Измеренная ошибка готового ядра — **1 ULP**, с FMA и без.
+- Редукция: два fused multiply-add к 106-битному `π/2`, погрешность `≈0.5 ULP` от `|r| ≤ π/4`.
+  Без аппаратного FMA — три константы (`PIO2_1` усечён до 24 бит, произведение `k·PIO2_1` точно),
+  погрешность `8.5e-18` при `|x| = 2.8e6` и ≤ 2 ULP при `|x| = 1e8`.
+- `MAX_SAFE_ARGUMENT = 1e8`: выше — `reference`-ядро (libm), чтобы квадрант не «поплыл».
+  Консервативная оценка `max|B| + max|C|·max|T|` для реальных данных достигает `2.82e6`
+  (B), `2.50e6` (D), `2.35e6` (A/C/E); фактический максимум по термам — `1.9e6`
+  (запас 35×); проверяется
+  один раз при загрузке
+  (`eval::max_argument`, один проход по термам).
+- Без аппаратного FMA скалярное ядро не может слить `C·T + B`, поэтому аргумент округляется
+  один раз (≤ 0.5 ULP его величины). На VSOP87 это ≤ `2.6e-10` AU на краю валидности; SIMD-ядра
+  и любая сборка с `+fma` свободны от этого. Зафиксировано в тесте `kernels.rs`.
+
+Измеренная разница ядер на всех данных (тест `crates/octant-tests/tests/kernels.rs`):
+
+| ядро | позиция, AU | скорость, AU/сут |
+|---|---|---|
+| `reference` (оракул) | 0 | 0 |
+| `avx2` / `sse4.1` | ≤ 5.7e-14 (A/C/E); ≤ 1.6e-10 абс. на компоненте `L ≈ 9e4` рад в B/D (1.7e-15 отн.) | ≤ 2.1e-16 |
+| `scalar` (без FMA) | ≤ 7.3e-12 | ≤ 2.3e-13 |
 
 ### 6.4. Features
 
@@ -769,11 +841,15 @@ copy-fallback = ["std"]
 
 ```toml
 [features]
-default = ["std", "mmap", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
+default = ["std", "mmap", "simd", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
 std = ["octant-data/std"]
 mmap = ["std", "octant-data/mmap"]
 copy-fallback = ["std", "octant-data/copy-fallback"]
 libm = ["dep:libm"]
+simd = ["std"]              # AVX2/SSE4.1 kernels + runtime dispatch
+force-scalar = []           # never select SIMD (code stays compiled and linted)
+parallel = ["std", "dep:rayon"]
+bench-kernels = []          # measurement hooks for benches/tests, not stable API
 vsop87a = []
 vsop87b = []
 vsop87c = []
@@ -785,11 +861,15 @@ vsop87e = []
 
 ```toml
 [features]
-default = ["std", "mmap", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
+default = ["std", "mmap", "simd", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
 std = ["octant-vsop87/std"]
 mmap = ["octant-vsop87/mmap"]
 copy-fallback = ["octant-vsop87/copy-fallback"]
 libm = ["octant-vsop87/libm"]
+simd = ["std", "octant-vsop87/simd"]
+force-scalar = ["octant-vsop87/force-scalar"]
+parallel = ["std", "octant-vsop87/parallel"]
+bench-kernels = ["octant-vsop87/bench-kernels"]
 vsop87a = ["octant-vsop87/vsop87a"]
 vsop87b = ["octant-vsop87/vsop87b"]
 vsop87c = ["octant-vsop87/vsop87c"]
@@ -798,6 +878,11 @@ vsop87e = ["octant-vsop87/vsop87e"]
 ```
 
 - `std` → intrinsic `sin_cos`; no_std → `libm` (compile_error, если варианты включены, а `std`/`libm` нет).
+- `simd` (default) — runtime dispatch AVX2/SSE4.1; `force-scalar` — принудительно портируемое ядро
+  (для CI-матрицы и отладки). Оба флага можно включить одновременно: `force-scalar` выигрывает
+  в runtime-выборе, поэтому `--all-features` остаётся валидной конфигурацией.
+- `parallel` — `rayon` для `states_for_bodies_into`; результат бит-идентичен
+  однопоточному, т.к. партиционирование идёт по телам.
 - `mmap` — default loader; `copy-fallback` — opt-in, не default.
 - no_std: `default-features = false, features = ["libm", "vsop87a"]` + `&[u8]`.
 - std без mmap: `features = ["std", "vsop87a"]` + `Dataset::from_bytes`/`from_store`; `File` mmap-методы недоступны.
@@ -972,11 +1057,11 @@ term_offset = 128+...
 ### 9.1. Unsafe
 
 - `octant-core`: `#![forbid(unsafe_code)]`.
-- `octant-vsop87`: `#![forbid(unsafe_code)]`.
+- `octant-vsop87`: `#![deny(unsafe_code)]`; **ровно один** `#[allow(unsafe_code)]` — модуль `src/eval/x86.rs` (AVX2/SSE4.1 kernels). Внутри модуля каждая `#[target_feature]`-функция несёт SAFETY-комментарий, а сам модуль достижим только через `is_x86_feature_detected!` (`detect`/`for_kind`), поэтому безопасный API не может выполнить неподдерживаемую инструкцию.
 - `octant-data`: `#![deny(unsafe_code)]`; **ровно один** `#[allow(unsafe_code)]` — на функцию создания read-only mmap в `src/mmap.rs`; внутри один `unsafe`-блок вокруг `MmapOptions::map`/аналога.
 - `MmapStore` — только read-only mapping; никаких `map_mut`, `flush`, записи.
 - `CopyStore` (optional feature) не использует unsafe.
-- CI `unsafe-audit`: `unsafe` только в `octant-data/src/mmap.rs` с одним allow.
+- CI `unsafe-audit`: `unsafe` только в `octant-data/src/mmap.rs` и `octant-vsop87/src/eval/x86.rs`, по одному allow в каждом.
 
 ### 9.2. MMAP и trust boundary (B6/B7)
 
@@ -1058,7 +1143,7 @@ term_offset = 128+...
 - `File::open` (mmap) и `File::open_copy` (optional copy-fallback) дают одинаковые результаты.
 - Copy fallback (feature) — те же результаты; off by default.
 - `OutOfRange` на границах и вне; `extrapolate()` явно.
-- `unsafe` audit: ровно один allow в mmap.rs.
+- `unsafe` audit: ровно два allow — mmap.rs и eval/x86.rs.
 - SIGBUS не тестируется разрушающе; документирован.
 
 ### 10.7. Feature matrix / no_std
@@ -1113,7 +1198,7 @@ CI: `cargo bench --no-run`.
 9. `docs` — rustdoc `-D warnings`.
 10. `bench-build` — `cargo bench --no-run`.
 11. `package-size` — `cargo package --list`/размер; raw/`.octant` не в `.crate`.
-12. `unsafe-audit` — `unsafe` только в `octant-data/src/mmap.rs` с одним `#[allow(unsafe_code)]`.
+12. `unsafe-audit` — `unsafe` только в `octant-data/src/mmap.rs` и `octant-vsop87/src/eval/x86.rs`, по одному `#[allow(unsafe_code)]`.
 
 ---
 
@@ -1236,7 +1321,7 @@ CI: `cargo bench --no-run`.
 | mmap на экзотических платформах | нет `MmapStore` | `mmap` feature; optional `copy-fallback`; no_std slice |
 | mmap SIGBUS/изменение файла | падение/мусор | read-only, fstat/TOCTOU, checksum, immutable data dir; риск документирован |
 | Path traversal/symlink | чтение чужого файла | `DataRoot`, path allowlist, `O_NOFOLLOW`/reparse check |
-| Один unsafe-блок | аудит | `deny(unsafe_code)`, один allow в mmap.rs, read-only |
+| Два unsafe-блока | аудит | `deny(unsafe_code)`, по одному allow в mmap.rs и eval/x86.rs |
 | SHA256 больших файлов | startup cost | v0.1 full; future header/per-section checks |
 | Неверный `theory_id`/`body_id` | чужие данные | numeric registry + semantic checks |
 | `OutOfRange` строг | нельзя считать вне | `extrapolate()`; validity в manifest; no clamp |
@@ -1267,6 +1352,7 @@ CI: `cargo bench --no-run`.
 
 1. Workspace, лицензии/NOTICE, `octant-core`, тесты времени/координат.
 2. `octant-data`: `DataStore`/`DataRoot`/`MmapStore` (один unsafe), optional `CopyStore`, `DataError`/`LoadError`, SHA256, container parser, IDs, path allowlist/fstat.
+2a. `octant-vsop87`: SIMD-ядра (один unsafe-модуль), runtime dispatch, batch API, `parallel`.
 3. `xtask`: manifest, parser, `A=hypot(S,K)`/B/C validation, converter, `manifest.toml`, `check`, `package`; synthetic format tests.
 4. `octant-vsop87`: semantic dataset, eval `&[u8]`, модуль A; oracle A.
 5. B–E, feature matrix, oracle 420/420 (EMB/Sun), consistency/derivative, OutOfRange/extrapolate.
@@ -1286,7 +1372,7 @@ DoD v0.1:
 - [ ] `cargo xtask check` + `git diff --exit-code`: raw→`.octant`/manifest байт-в-байт; SHA256/структура сходятся.
 - [ ] `cargo doc` без warnings.
 - [ ] package-size: raw/`.octant` не в `.crate`.
-- [ ] unsafe audit: ровно один allow в `octant-data/src/mmap.rs`.
+- [ ] unsafe audit: ровно два allow — `octant-data/src/mmap.rs` и `octant-vsop87/src/eval/x86.rs`.
 - [ ] `NOTICE`/`PROVENANCE` с атрибуцией; данные не перелицензированы.
 - [ ] Нет `TODO`/заглушек/отладочных принтов.
 - [ ] Коммиты Conventional Commits на русском.

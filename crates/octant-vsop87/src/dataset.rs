@@ -5,9 +5,10 @@
 //! with typed `Body` enums and coordinate types.
 
 use octant_core::{JulianDate, Tdb};
-use octant_data::ids::SeriesKind;
+use octant_data::ids::{SeriesKind, TermSchema};
 use octant_data::{Container, DataError, DataStore, Verify};
 
+use crate::eval::{Kernels, TERM_SIZE};
 use crate::{EvalError, eval};
 
 /// Highest `T` power emitted by VSOP87.
@@ -87,6 +88,20 @@ fn validate(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataErro
                 found: section.kind,
             });
         }
+        // The evaluator reads `A, B, C` triples. v2 containers can carry other
+        // term schemas (multi-argument AoS, SoA banks, linear-phase banks) that
+        // a VSOP87 dataset must never use; reject them instead of reading the
+        // bytes as if they were v1 records.
+        if section.term_schema != TermSchema::V1.id() {
+            return Err(DataError::UnsupportedTermSchema {
+                found: section.term_schema,
+            });
+        }
+        if usize::from(section.term_size) != TERM_SIZE {
+            return Err(DataError::UnsupportedTermSize {
+                found: section.term_size,
+            });
+        }
         if section.alpha > ALPHA_MAX {
             return Err(DataError::InvalidSection);
         }
@@ -131,11 +146,16 @@ pub(crate) fn ensure_in_range(
 ///
 /// Scans only the body's contiguous section run and accumulates all six
 /// `T^alpha` series in one pass.
-pub(crate) fn position(container: &Container<'_>, body_id: u16, t: f64) -> [f64; 3] {
+pub(crate) fn position(
+    kernels: &Kernels,
+    container: &Container<'_>,
+    body_id: u16,
+    t: f64,
+) -> [f64; 3] {
     let mut position = [0.0; 3];
     for section in container.sections_for_body(body_id) {
         if let Some(slot) = coordinate_slot(section.coordinate) {
-            position[slot] += eval::position_terms(section.terms, t, section.alpha);
+            position[slot] += eval::position_terms(kernels, section.terms, t, section.alpha);
         }
     }
     position
@@ -145,17 +165,46 @@ pub(crate) fn position(container: &Container<'_>, body_id: u16, t: f64) -> [f64;
 ///
 /// Scans only the body's contiguous section run and accumulates position and
 /// analytical velocity in one pass.
-pub(crate) fn state(container: &Container<'_>, body_id: u16, t: f64) -> ([f64; 3], [f64; 3]) {
+pub(crate) fn state(
+    kernels: &Kernels,
+    container: &Container<'_>,
+    body_id: u16,
+    t: f64,
+) -> ([f64; 3], [f64; 3]) {
     let mut position = [0.0; 3];
     let mut velocity = [0.0; 3];
     for section in container.sections_for_body(body_id) {
         if let Some(slot) = coordinate_slot(section.coordinate) {
-            let (p, v) = eval::state_terms(section.terms, t, section.alpha);
+            let (p, v) = eval::state_terms(kernels, section.terms, t, section.alpha);
             position[slot] += p;
             velocity[slot] += v;
         }
     }
     (position, velocity)
+}
+
+/// Evaluates [`state`] for four time arguments at once.
+///
+/// Each lane is summed in the same term order as [`state`], so the result only
+/// differs from four separate calls by the last bits of the `sin`/`cos` kernel.
+pub(crate) fn state4(
+    kernels: &Kernels,
+    container: &Container<'_>,
+    body_id: u16,
+    ts: [f64; 4],
+) -> [([f64; 3], [f64; 3]); 4] {
+    let mut position = [[0.0; 3]; 4];
+    let mut velocity = [[0.0; 3]; 4];
+    for section in container.sections_for_body(body_id) {
+        if let Some(slot) = coordinate_slot(section.coordinate) {
+            let (p, v) = eval::state_terms4(kernels, section.terms, ts, section.alpha);
+            for lane in 0..4 {
+                position[lane][slot] += p[lane];
+                velocity[lane][slot] += v[lane];
+            }
+        }
+    }
+    core::array::from_fn(|lane| (position[lane], velocity[lane]))
 }
 
 const fn coordinate_slot(coordinate: u8) -> Option<usize> {

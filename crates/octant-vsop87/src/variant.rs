@@ -83,6 +83,8 @@ macro_rules! define_vsop87_variant {
             #[derive(Clone, Copy, Debug)]
             pub struct Dataset<'a> {
                 container: Container<'a>,
+                /// Kernels picked once at load time; see `docs/architecture.md`.
+                kernels: crate::eval::Kernels,
             }
 
             impl<'a> Dataset<'a> {
@@ -93,9 +95,9 @@ macro_rules! define_vsop87_variant {
                 /// Returns [`DataError`] when the container is malformed or
                 /// does not belong to this VSOP87 variant.
                 pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
-                    Ok(Self {
-                        container: crate::dataset::parse(bytes, &SPEC)?,
-                    })
+                    let container = crate::dataset::parse(bytes, &SPEC)?;
+                    let kernels = crate::eval::Kernels::select(&container);
+                    Ok(Self { container, kernels })
                 }
 
                 /// Parses a container whose payload checksum has already been
@@ -109,9 +111,9 @@ macro_rules! define_vsop87_variant {
                 pub(crate) fn from_verified_bytes(
                     bytes: &'a [u8],
                 ) -> Result<Self, DataError> {
-                    Ok(Self {
-                        container: crate::dataset::parse_verified(bytes, &SPEC)?,
-                    })
+                    let container = crate::dataset::parse_verified(bytes, &SPEC)?;
+                    let kernels = crate::eval::Kernels::select(&container);
+                    Ok(Self { container, kernels })
                 }
 
                 /// Parses and validates a container from any data store.
@@ -123,9 +125,9 @@ macro_rules! define_vsop87_variant {
                 where
                     S: DataStore + ?Sized,
                 {
-                    Ok(Self {
-                        container: crate::dataset::parse_store(store, &SPEC)?,
-                    })
+                    let container = crate::dataset::parse_store(store, &SPEC)?;
+                    let kernels = crate::eval::Kernels::select(&container);
+                    Ok(Self { container, kernels })
                 }
 
                 /// Returns the underlying container view.
@@ -148,6 +150,7 @@ macro_rules! define_vsop87_variant {
                     let body_id = body.body_id();
                     crate::dataset::ensure_in_range(&self.container, body_id, time.to_jd())?;
                     let position = crate::dataset::position(
+                        &self.kernels,
                         &self.container,
                         body_id,
                         crate::dataset::time_argument(time),
@@ -169,6 +172,185 @@ macro_rules! define_vsop87_variant {
                     let body_id = body.body_id();
                     crate::dataset::ensure_in_range(&self.container, body_id, time.to_jd())?;
                     let (position, velocity) = crate::dataset::state(
+                        &self.kernels,
+                        &self.container,
+                        body_id,
+                        crate::dataset::time_argument(time),
+                    );
+                    Ok(State::new(
+                        <$position>::new(position[0], position[1], position[2]),
+                        <$position>::new(velocity[0], velocity[1], velocity[2]),
+                    ))
+                }
+
+                /// Evaluates position and velocity of one body for many times.
+                ///
+                /// `out` must have the same length as `times`. Every time is
+                /// validated before anything is written, so a range error leaves
+                /// `out` untouched.
+                ///
+                /// Four times are evaluated per pass on x86-64 with AVX2, which
+                /// reuses the loaded coefficients for all four epochs. Results
+                /// match [`Dataset::state`] up to the last bits of the
+                /// `sin`/`cos` kernel.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`crate::EvalError::LengthMismatch`] when the slices
+                /// differ in length and [`crate::EvalError::OutOfRange`] when a
+                /// time lies outside the body's validity interval.
+                pub fn states_into(
+                    &self,
+                    body: Body,
+                    times: &[JulianDate<Tdb>],
+                    out: &mut [State<$position>],
+                ) -> Result<(), crate::EvalError> {
+                    if times.len() != out.len() {
+                        return Err(crate::EvalError::LengthMismatch {
+                            expected: times.len(),
+                            found: out.len(),
+                        });
+                    }
+                    let body_id = body.body_id();
+                    for time in times {
+                        crate::dataset::ensure_in_range(
+                            &self.container,
+                            body_id,
+                            time.to_jd(),
+                        )?;
+                    }
+
+                    let mut index = 0;
+                    while index + 4 <= times.len() {
+                        let ts = [
+                            crate::dataset::time_argument(times[index]),
+                            crate::dataset::time_argument(times[index + 1]),
+                            crate::dataset::time_argument(times[index + 2]),
+                            crate::dataset::time_argument(times[index + 3]),
+                        ];
+                        let states = crate::dataset::state4(
+                            &self.kernels,
+                            &self.container,
+                            body_id,
+                            ts,
+                        );
+                        for (lane, (position, velocity)) in states.iter().enumerate() {
+                            out[index + lane] = State::new(
+                                <$position>::new(position[0], position[1], position[2]),
+                                <$position>::new(velocity[0], velocity[1], velocity[2]),
+                            );
+                        }
+                        index += 4;
+                    }
+                    while index < times.len() {
+                        let (position, velocity) = crate::dataset::state(
+                            &self.kernels,
+                            &self.container,
+                            body_id,
+                            crate::dataset::time_argument(times[index]),
+                        );
+                        out[index] = State::new(
+                            <$position>::new(position[0], position[1], position[2]),
+                            <$position>::new(velocity[0], velocity[1], velocity[2]),
+                        );
+                        index += 1;
+                    }
+                    Ok(())
+                }
+
+                /// Evaluates position and velocity of many bodies at one time.
+                ///
+                /// `out` must have the same length as `bodies`. Every body is
+                /// validated before anything is written. With the `parallel`
+                /// feature the bodies are spread over the rayon pool; the result
+                /// is identical either way because each output element depends
+                /// on exactly one body.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`crate::EvalError::LengthMismatch`] when the slices
+                /// differ in length and [`crate::EvalError::OutOfRange`] when
+                /// `time` lies outside a body's validity interval.
+                pub fn states_for_bodies_into(
+                    &self,
+                    bodies: &[Body],
+                    time: JulianDate<Tdb>,
+                    out: &mut [State<$position>],
+                ) -> Result<(), crate::EvalError> {
+                    if bodies.len() != out.len() {
+                        return Err(crate::EvalError::LengthMismatch {
+                            expected: bodies.len(),
+                            found: out.len(),
+                        });
+                    }
+                    let jd = time.to_jd();
+                    for body in bodies {
+                        crate::dataset::ensure_in_range(&self.container, body.body_id(), jd)?;
+                    }
+                    let t = crate::dataset::time_argument(time);
+
+                    #[cfg(feature = "parallel")]
+                    {
+                        use rayon::prelude::*;
+                        out.par_iter_mut()
+                            .zip(bodies.par_iter())
+                            .for_each(|(slot, body)| {
+                                let (position, velocity) = crate::dataset::state(
+                                    &self.kernels,
+                                    &self.container,
+                                    body.body_id(),
+                                    t,
+                                );
+                                *slot = State::new(
+                                    <$position>::new(position[0], position[1], position[2]),
+                                    <$position>::new(velocity[0], velocity[1], velocity[2]),
+                                );
+                            });
+                    }
+                    #[cfg(not(feature = "parallel"))]
+                    for (slot, body) in out.iter_mut().zip(bodies) {
+                        let (position, velocity) = crate::dataset::state(
+                            &self.kernels,
+                            &self.container,
+                            body.body_id(),
+                            t,
+                        );
+                        *slot = State::new(
+                            <$position>::new(position[0], position[1], position[2]),
+                            <$position>::new(velocity[0], velocity[1], velocity[2]),
+                        );
+                    }
+                    Ok(())
+                }
+
+                /// Name of the kernel used by this dataset.
+                ///
+                /// Returns `"avx2"`, `"sse4.1"`, `"scalar"` or `"reference"`.
+                /// Useful for logs and for recording how a benchmark was run;
+                /// the choice is made once, in [`Dataset::from_bytes`].
+                #[must_use]
+                pub fn kernel_name(&self) -> &'static str {
+                    self.kernels.kind().name()
+                }
+
+                /// Evaluates [`Dataset::state`] with an explicitly chosen kernel.
+                ///
+                /// Only available with the `bench-kernels` feature; intended for
+                /// benchmarks and cross-kernel accuracy tests. Unsupported
+                /// kernels fall back to the dataset's selection.
+                #[cfg(feature = "bench-kernels")]
+                #[doc(hidden)]
+                pub fn state_with_kernel(
+                    &self,
+                    kernel: crate::bench::Kernel,
+                    body: Body,
+                    time: JulianDate<Tdb>,
+                ) -> Result<State<$position>, crate::EvalError> {
+                    let kernels = kernel.resolve().unwrap_or(self.kernels);
+                    let body_id = body.body_id();
+                    crate::dataset::ensure_in_range(&self.container, body_id, time.to_jd())?;
+                    let (position, velocity) = crate::dataset::state(
+                        &kernels,
                         &self.container,
                         body_id,
                         crate::dataset::time_argument(time),
@@ -183,6 +365,12 @@ macro_rules! define_vsop87_variant {
                 ///
                 /// Methods on the returned value do not check the validity
                 /// interval. Use it only when extrapolation is intended.
+                ///
+                /// Accuracy holds while `|B + C*T| <= 1e8`; for VSOP87
+                /// frequencies that is about ±200 millennia from J2000. Far
+                /// beyond it the polynomial argument reduction loses quadrant
+                /// accuracy: results stay finite but the trailing digits are no
+                /// longer meaningful.
                 #[must_use]
                 pub fn extrapolate(&self) -> Extrapolating<'_> {
                     Extrapolating { dataset: self }
@@ -203,6 +391,7 @@ macro_rules! define_vsop87_variant {
                 #[must_use]
                 pub fn position(&self, body: Body, time: JulianDate<Tdb>) -> $position {
                     let position = crate::dataset::position(
+                        &self.dataset.kernels,
                         &self.dataset.container,
                         body.body_id(),
                         crate::dataset::time_argument(time),
@@ -214,6 +403,7 @@ macro_rules! define_vsop87_variant {
                 #[must_use]
                 pub fn state(&self, body: Body, time: JulianDate<Tdb>) -> State<$position> {
                     let (position, velocity) = crate::dataset::state(
+                        &self.dataset.kernels,
                         &self.dataset.container,
                         body.body_id(),
                         crate::dataset::time_argument(time),

@@ -23,6 +23,16 @@ pub enum EvalError {
         /// Requested Julian date.
         jd: f64,
     },
+    /// An output slice does not have the same length as the matching input.
+    ///
+    /// Batch entry points such as `Dataset::states_into` write into a caller
+    /// slice and therefore need the lengths to agree; they never allocate.
+    LengthMismatch {
+        /// Number of inputs (times or bodies).
+        expected: usize,
+        /// Number of output elements supplied by the caller.
+        found: usize,
+    },
 }
 
 impl fmt::Display for EvalError {
@@ -38,6 +48,12 @@ impl fmt::Display for EvalError {
                 "body {body_id} is valid in JD {start_jd}..={end_jd}, requested {jd}; \
                  use extrapolate() to evaluate outside"
             ),
+            Self::LengthMismatch { expected, found } => {
+                write!(
+                    f,
+                    "output length {found} does not match the {expected} input elements"
+                )
+            }
         }
     }
 }
@@ -59,5 +75,15 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("extrapolate()"));
         assert!(text.contains("30"));
+    }
+
+    #[test]
+    fn display_mentions_batch_lengths() {
+        let error = EvalError::LengthMismatch {
+            expected: 4,
+            found: 2,
+        };
+        let text = error.to_string();
+        assert!(text.contains('4') && text.contains('2'), "{text}");
     }
 }

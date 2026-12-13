@@ -7,11 +7,19 @@ compile (`cargo bench --no-run`); numbers are collected manually.
 ## Running
 
 ```bash
-cargo bench -p octant-tests
-cargo bench -p octant-tests -- a/j2000/state/Earth
+cargo bench -p octant-tests                                  # default kernel
+cargo bench -p octant-tests --features parallel               # rayon batch groups
+cargo bench -p octant-tests -- a/j2000/state/Earth            # one case
+cargo bench -p octant-tests -- 'A/(kernels|batch)'            # new groups only
+cargo bench -p octant-tests --no-default-features             # portable kernels only
 ```
 
 `-p octant-vsop87` has no bench target and runs nothing; use `octant-tests`.
+
+The `bench-kernels` feature (on by default in `octant-tests`) exposes
+`Dataset::kernel_name` and `Dataset::state_with_kernel`, which the `kernels`
+group uses to force each backend. It is a measurement hook, not part of the
+stable API.
 
 ## Scenarios
 
@@ -23,27 +31,129 @@ outside the timed region, then:
 | `<variant>/j2000/position/<body>` | `Dataset::position` at J2000 |
 | `<variant>/j2000/state/<body>` | `Dataset::state` at J2000 |
 | `<variant>/earth/epochs/state` | Earth `state` at J2000, +1000 and −2000 years |
+| `<variant>/kernels/state/<kernel>` | Earth `state` through `Auto`, `Scalar`, `Reference`, `Sse41`, `Avx2` |
+| `<variant>/batch/bodies/all` | `states_for_bodies_into` for every body of the variant |
+| `<variant>/batch/bodies/one` | the same call with a single body (call overhead) |
+| `<variant>/batch/dates/12` | `states_into` for 12 epochs of Earth |
 
 All bodies of the variant are included; for A that means nine bodies with EMB,
-for E nine bodies with the Sun. Each group reports `Throughput::Elements` as
-the number of terms in the body's sections, so the report shows terms per
-second. Inputs and outputs are passed through `std::hint::black_box`.
+for E nine with the Sun. Each group reports `Throughput::Elements` as the number
+of terms in the body's sections, so the report shows terms per second. Inputs and
+outputs are passed through `std::hint::black_box`.
 
-The benchmark does not measure container loading, checksum verification or the
-optional copy fallback.
+The benchmark does not measure container loading, checksum verification, the
+optional copy fallback or the one-off kernel selection (which includes a single
+pass over the terms to bound the argument magnitude).
+
+## Recorded numbers
+
+Machine: AMD Ryzen 5 3500U (Zen+, 4C/8T), `scaling_governor = conservative`,
+`scaling_max_freq = 2.1 GHz`, frequency during the runs 1.1–1.5 GHz,
+Linux x86_64, rustc 1.100.1, release profile, AVX2 + FMA selected.
+
+Absolute numbers on this laptop are roughly half of what a desktop Zen 2+ gives;
+the ratios are what the design was tuned against. Re-record the data archive
+SHA-256 and the governor next to any published figure.
+
+### Single body, `state` at J2000 (variant A)
+
+| Case | before (v0.1) | after | speedup |
+|---|---|---|---|
+| Earth (3 538 terms) | 195 µs | **31.7 µs** | **6.2×** |
+| Saturn (7 512 terms) | 419 µs | **64.8 µs** | **6.5×** |
+| Neptune (2 636 terms) | 139 µs | **23.2 µs** | **6.0×** |
+| Mercury (6 359 terms) | 355 µs | **53.3 µs** | 6.7× |
+| Venus (2 357 terms) | 126 µs | **21.0 µs** | 6.0× |
+| Mars (7 073 terms) | 386 µs | **62.1 µs** | 6.2× |
+| Jupiter (4 434 terms) | 241 µs | **38.3 µs** | 6.3× |
+| Uranus (5 289 terms) | 290 µs | **45.2 µs** | 6.4× |
+| EMB (3 322 terms) | 178 µs | **28.7 µs** | 6.2× |
+
+Throughput goes from ~18–19 Mterm/s to ~115 Mterm/s.
+
+### Kernels (Earth, variant A, J2000)
+
+| Kernel | Time | Throughput | vs `reference` |
+|---|---|---|---|
+| `reference` (libm, fused `mul_add`) | 201 µs | 17.6 Mterm/s | 1.0× |
+| `scalar` (own `sin`/`cos`, no SIMD) | 87.9 µs | 40.2 Mterm/s | 2.3× |
+| `sse4.1` (2 lanes) | 32.5 µs | 109 Mterm/s | 6.2× |
+| `avx2` (4 lanes) | 31.7 µs | 112 Mterm/s | 6.3× |
+| `Auto` (what users get) | 30.4 µs | 116 Mterm/s | 6.6× |
+
+`reference` is the pre-SIMD algorithm (platform `sin`/`cos`); it is 203 µs here
+versus 195 µs for v0.1 because v0.1 also paid for three software `f64::mul_add`
+calls per term, while `reference` issues the same calls but is measured through
+an indirect call. The portable kernel is 2.2× faster than v0.1 without any
+`unsafe`, and the SIMD kernels add another 2.8× on top.
+
+On Zen+ the 256-bit path is split into two 128-bit micro-ops, so AVX2 and SSE4.1
+land within 2 % of each other; AVX2 still wins on instruction count and is the
+default wherever it is available. On Zen 4/5 and Intel AVX2 parts the gap
+between the two is expected to widen in AVX2's favour.
+
+### Batch (variant A)
+
+| Case | Time | Throughput |
+|---|---|---|
+| `states_for_bodies_into`, 9 bodies, sequential | 376 µs | 113 Mterm/s |
+| `states_for_bodies_into`, 9 bodies, `parallel` (rayon) | 128 µs | 331 Mterm/s |
+| `states_for_bodies_into`, 1 body (call overhead) | 54 µs | — |
+| `states_into`, 12 epochs of Earth | 307 µs | 138 Mterm/s |
+
+Against the v0.1 per-body baseline (~2.0 ms for the nine bodies, from
+`Σ terms / 18 Mterm/s`), the sequential batch is 5.3× and the parallel batch is
+**15.6×**. Four threads scale 2.95× on this 15 W APU; the AVX2 kernels are
+latency-bound enough for SMT to add ~10 % more.
+
+The date batch runs four epochs per pass: it loads each `A`, `B`, `C` once and
+keeps the four epochs in the four lanes, so it needs no 3×4 transpose. It reaches
+138 Mterm/s versus 113 Mterm/s for the single-epoch kernel.
+
+## Performance gate
+
+`crates/octant-tests/tests/perf.rs` compares the portable kernel with the
+dispatched one in a single process and asserts a ratio, so it does not depend on
+the CPU. It is `#[ignore]`d because it is timing sensitive and must run in
+release mode:
+
+```bash
+cargo test --release -p octant-tests --features bench-kernels --test perf -- --ignored --nocapture
+```
+
+Expected output on this machine:
+
+```
+dispatched=avx2: scalar 1276.6 µs, dispatched 367.4 µs, speedup 3.48×
+```
+
+The threshold is 1.8×: far below the measured 3.6× so a noisy runner cannot turn
+it red, and high enough to catch a lost intrinsic or a broken dispatch. The gate
+skips itself when no SIMD kernel is available or when the build selected
+`scalar`/`reference`.
 
 ## Numerical policy
 
-- The evaluator may use fused multiply-add: `f64::mul_add` with `std` and
-  `libm::fma` in `no_std`. FMA is allowed and used in the term accumulation.
-- As a consequence, evaluation results may differ by a few ULP between
-  platforms, compiler versions and `std`/`libm` paths. This is expected and is
-  not a reproducibility guarantee for computed ephemerides.
+- The kernels use fused multiply-add where available and their own `sin`/`cos`
+  polynomials (`scripts/gen_sincos.py`), accurate to 1 ULP.
+- Consequences: evaluation may differ by a few ULP between platforms, kernels,
+  compiler versions and between `state` and `states_into` (different summation
+  order). Tests compare with tolerances, never by bit equality.
+- Measured cross-kernel spread over every body of every variant
+  (`crates/octant-tests/tests/kernels.rs`): SIMD kernels within `5.7e-14` AU of
+  the platform reference on A/C/E, and within `1.6e-10` AU (absolute) on the
+  unwrapped `L` component of VSOP87B/D, which reaches `9e4` rad — that is
+  `1.7e-15` relative; the portable
+  kernel without hardware FMA within `7.3e-12` AU. Velocities within
+  `2.3e-13` AU/day. The `vsop87.chk` oracle tolerance is `1e-8` AU and
+  `5e-10` AU/day.
 - The **data** are reproducible: `xtask check` guarantees that the `.octant`
   files are rebuilt byte-for-byte from the raw series, and `A` is computed as
   `sqrt(S² + K²)` rather than platform-specific `hypot`.
 
 ## Running records
 
-Record machine, toolchain and the data archive SHA-256 next to any published
-numbers; absolute numbers are meaningless without them.
+Record machine, toolchain, governor, kernel name (`Dataset::kernel_name`) and the
+data archive SHA-256 next to any published numbers; absolute numbers are
+meaningless without them. This laptop throttles hard: a 15 % spread between runs
+is normal, which is why the design targets ratios.

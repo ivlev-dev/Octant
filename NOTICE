@@ -90,7 +90,36 @@ coefficients as the source data (see `docs/container.md`) and are covered by
 the same attribution and public-domain risk statement above. They are not
 relicensed under MIT/Apache-2.0.
 
+## Generated numerical constants
+
+`crates/octant-vsop87/src/eval/coeffs.rs` contains the minimax sine/cosine
+polynomial coefficients used by the evaluator. They are **generated** by
+`scripts/gen_sincos.py`, which is part of this repository and reproducible:
+
+```bash
+python3 scripts/gen_sincos.py            # rewrites coeffs.rs
+python3 scripts/gen_sincos.py --check    # prints the accuracy report only
+```
+
+Requires Python 3.9+ (`math.fma` is used on 3.13+, an 80-digit `Decimal`
+fallback below that); CI pins 3.13 and also re-runs the generator with the
+fallback to prove both write the same file.
+
+Method: Remez exchange on `u = r^2 in [0, (pi/4)^2]`, minimising the absolute
+error of `(sin(r)/r - 1)/u` and `(cos(r) - 1 + u/2)/u^2` for `|r| <= pi/4`, in
+40-digit decimal arithmetic, with an assertion that the error equioscillates
+before anything is written. The resulting kernel is measured at 1 ULP.
+
+No third-party coefficient tables (fdlibm, musl, SLEEF or similar) are copied
+into this project, so no third-party notice or attribution is required for
+them. The argument-reduction constants (`pi/2` split into one 53-bit value and
+a 24-bit-truncated triple) are mathematical constants computed from `pi`, not
+code.
+
 ## Third-party software
+
+The optional `parallel` feature adds [`rayon`](https://crates.io/crates/rayon)
+(`MIT OR Apache-2.0`) for batch parallelism; it is not used by default.
 
 The Rust code depends on third-party crates as declared in the individual
 `Cargo.toml` files. Their licenses are listed by `cargo metadata` / their
