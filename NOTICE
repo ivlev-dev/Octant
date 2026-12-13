@@ -46,6 +46,42 @@ Risk acceptance:
 - The data are provided "as is"; the project makes no representation about
   fitness for any purpose.
 
+## ELP2000-82B data
+
+The files under `data/elp82b/` (`ELP1` … `ELP36`, `README`, `elp82b.ps`)
+are the ELP2000-82B lunar theory data of Chapront-Touzé & Chapront.
+
+Attribution:
+
+- Chapront-Touzé M., Chapront J., 1983, *The lunar ephemeris ELP 2000*,
+  Astronomy & Astrophysics **124**, 50.
+- Chapront-Touzé M., Chapront J., 1988, *ELP 2000-85: a semi-analytical lunar
+  ephemeris adequate for historical times*, Astronomy & Astrophysics **190**,
+  342.
+- Solution ELP2000-82B, distributed by IMCCE -- Observatoire de Paris.
+  Source archive: <https://ftp.imcce.fr/pub/ephem/moon/elp82b/>.
+
+Data license status:
+
+- The ELP2000-82B files are treated by this project as **public domain**.
+  The upstream distribution does not include an explicit license statement.
+- The MIT and Apache-2.0 licenses in this repository apply to the **software
+  only**. They do not relicense the ELP2000-82B data, and no new license is
+  asserted over the data.
+- Fortran sources and binary ephemeris files from the upstream archive are
+  **not** vendored or distributed by this project.
+- Redistributors of the data are responsible for their own legal assessment.
+  This NOTICE is not legal advice.
+
+Risk acceptance:
+
+- The absence of an explicit upstream license creates legal uncertainty.
+  The project accepts this risk: the data are redistributed unmodified with
+  full attribution, without any warranty, and are not relicensed under the
+  project's software licenses.
+- The data are provided "as is"; the project makes no representation about
+  fitness for any purpose.
+
 ## Generated data containers
 
 `data/vsop87/octant/*.octant` are byte-for-byte reproducible conversions of

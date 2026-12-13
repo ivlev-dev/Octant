@@ -14,6 +14,13 @@ data/vsop87/README -text
 data/vsop87/SHA256SUMS -text
 data/vsop87/PROVENANCE.md -text
 
+# ELP2000-82B series and documentation: byte-exact, no EOL conversion.
+data/elp82b/ELP* -text
+data/elp82b/README -text
+data/elp82b/elp82b.ps binary
+data/elp82b/SHA256SUMS -text
+data/elp82b/PROVENANCE.md -text
+
 # Binary artifacts.
 *.octant binary
 *.tar.zst binary
