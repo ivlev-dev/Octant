@@ -188,7 +188,7 @@ impl Theory {
             .find(|row| row.0 == planet)
             .copied()
             .unwrap_or((planet, -3_000.0, 3_000.0));
-        (j2000_plus_years(row.1), j2000_plus_years(row.2))
+        (calendar_year_to_jd(row.1), calendar_year_to_jd(row.2))
     }
 
     /// GM of a planet (au^3/day^2) by official planet index.
@@ -244,10 +244,15 @@ pub const fn body_name(body_id: u16) -> &'static str {
     }
 }
 
-/// `JD 2.451_545e6 + years * 365.25`.
+/// Converts a **calendar year** (astronomical numbering) to a Julian date.
+///
+/// The IMCCE README tables are labelled by calendar year
+/// (`TIME INTERVAL [-4000; +8000]`, Pluto `[1500; 3000]`), not by offsets from
+/// J2000. J2000.0 is the calendar year 2000, hence the `- 2000` term; omitting
+/// it shifts every window by 2000 years (the bug this function used to have).
 #[must_use]
-pub fn j2000_plus_years(years: f64) -> f64 {
-    2.451_545e6 + years * 365.25
+pub fn calendar_year_to_jd(year: f64) -> f64 {
+    2_451_545.0 + (year - 2_000.0) * 365.25
 }
 
 const VSOP_ARG_IDS: [u8; 17] = [
@@ -408,7 +413,11 @@ pub const EPS_21_40960: f64 = 23.0 + 26.0 / 60.0 + 21.409_6 / 3_600.0;
 /// Pole offset used with [`EPS_21_40960`].
 pub const PHI_0_05028: f64 = -0.050_28;
 
-/// Declared long-range validity for the 2013 family.
+/// Declared long-range validity for the 2013 family, in **calendar years**.
+///
+/// Planets: `VSOP2013/solution/README.pdf`, table "TIME INTERVAL [-4000; +8000]".
+/// Pluto: `VSOP2013/ephemerides/README.pdf` publishes its Chebyshev ephemerides
+/// only for 1500..3000, so that narrower window is used here.
 const VALIDITY_2013: &[(u16, f64, f64)] = &[
     (1, -4_000.0, 8_000.0),
     (2, -4_000.0, 8_000.0),
@@ -421,7 +430,10 @@ const VALIDITY_2013: &[(u16, f64, f64)] = &[
     (9, 1_500.0, 3_000.0),
 ];
 
-/// Declared long-range validity for the 2010 family.
+/// Declared long-range validity for the 2010 family, in **calendar years**.
+///
+/// Planets: `VSOP2010/README.pdf`, table "TIME INTERVAL [-3000; +3000]".
+/// Pluto is not listed there; the same documented 1500..3000 window is used.
 const VALIDITY_2010: &[(u16, f64, f64)] = &[
     (1, -3_000.0, 3_000.0),
     (2, -3_000.0, 3_000.0),
@@ -601,13 +613,39 @@ mod tests {
     }
 
     #[test]
-    fn validity_windows() {
+    fn validity_windows_are_calendar_years() {
+        // The README tables are calendar years: [-4000; +8000] for the 2013
+        // planets and [1500; 3000] for Pluto. Treating them as offsets from
+        // J2000 (the original bug) shifted every window by +2000 years.
+        assert!((calendar_year_to_jd(2000.0) - 2_451_545.0).abs() < 1e-9);
+
         let (start, end) = VSOP2013.validity(1);
-        assert!((start - 990_545.0).abs() < 1e-6);
-        assert!((end - 5.373_545e6).abs() < 1e-6);
+        assert!((start - 260_045.0).abs() < 1e-6, "Mercury start {start}");
+        assert!((end - 4_643_045.0).abs() < 1e-6, "Mercury end {end}");
+
         let (start, end) = VSOP2013.validity(9);
-        assert!((start - 2.999_42e6).abs() < 1e-6);
-        assert!((end - 3.547_295e6).abs() < 1e-6);
+        assert!((start - 2_268_920.0).abs() < 1e-6, "Pluto start {start}");
+        assert!((end - 2_816_795.0).abs() < 1e-6, "Pluto end {end}");
+
+        let (start, end) = VSOP2010.validity(1);
+        assert!((start - 625_295.0).abs() < 1e-6);
+        assert!((end - 2_816_795.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn control_epochs_are_inside_every_window() {
+        // The official `.ctl` files sample 1890..2000; every body must accept
+        // all of it, otherwise `planetary check` cannot run at all.
+        for theory in ALL {
+            for &planet in theory.planets {
+                let (start, end) = theory.validity(planet);
+                assert!(
+                    start <= 2_411_545.0 && 2_451_545.0 <= end,
+                    "{} planet {planet}: [{start}, {end}] excludes the .ctl grid",
+                    theory.name
+                );
+            }
+        }
     }
 
     #[test]

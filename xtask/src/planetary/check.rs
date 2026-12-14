@@ -184,6 +184,24 @@ pub fn run(
                 path.display()
             ));
         }
+        // The reference dates must be inside the declared windows: a shifted
+        // window (the +2000-year regression) would otherwise still "pass"
+        // because both sides use the same table.
+        for reference in &references {
+            let Some(planet) = crate::planetary::eval::planet_of(&reference.body) else {
+                continue;
+            };
+            let (start, end) = theory.theory.validity(planet);
+            if reference.jd < start || reference.jd > end {
+                return Err(format!(
+                    "{}: .ctl date {} ({}) is outside the declared window [{start}, {end}]",
+                    path.display(),
+                    reference.jd,
+                    reference.body
+                ));
+            }
+        }
+
         let comparisons = eval::compare(&bodies, &references, theory.theory);
         let mut worst = 0.0_f64;
         let mut records = 0_usize;
