@@ -5,26 +5,20 @@
 //! ```text
 //! cargo xtask elp82b convert
 //! cargo xtask elp82b check
-//! cargo xtask elp82b convert6 --out <dir>
-//! cargo xtask elp82b check6  --out <dir>
 //! cargo xtask elp82b dump [file.octant] [--terms <section>]
 //! ```
 //!
-//! `convert`/`check` own the committed schema-3 `elp82b.octant`. The `*6`
-//! commands build and verify the schema-6 revision-2 staging container outside
-//! the repository (multi-argument main problem + linear per-term perturbations).
+//! `convert`/`check` own the committed schema-6 revision-2 `elp82b.octant`
+//! (multi-argument main problem + linear per-term perturbations).
+//! `convert6`/`check6` remain as aliases.
 
 pub mod args;
 pub mod calibration;
-pub mod check;
 pub mod check6;
-pub mod container;
-pub mod convert;
 pub mod convert6;
 pub mod dump;
 pub mod inputs;
 pub mod manifest6_out;
-pub mod manifest_out;
 pub mod parse;
 #[cfg(test)]
 mod reference;
@@ -67,10 +61,10 @@ const USAGE: &str = "\
 usage: cargo xtask elp82b <command> [options]
 
 commands:
-  convert                 build elp82b.octant + manifest.toml + SHA256SUMS (schema 3)
-  check                   verify raw hashes and byte-for-byte reproducibility (schema 3)
-  convert6                build the schema-6 rev2 staging container (requires --out)
-  check6                  verify the schema-6 rev2 staging container (requires --out)
+  convert                 build elp82b.octant + manifest.toml + SHA256SUMS (schema 6 rev2)
+  check                   verify raw hashes and byte-for-byte reproducibility (schema 6 rev2)
+  convert6                alias of convert
+  check6                  alias of check
   dump [file.octant]      print the v2 header, sections and optional terms
 
 options:
@@ -153,40 +147,19 @@ pub fn run_cli(arguments: &[String]) -> Result<String, String> {
     if let Some(raw) = raw {
         config.raw_dir = raw;
     }
-    let staging = matches!(command.as_str(), "convert6" | "check6");
-    if staging && out.is_none() {
-        return Err(format!(
-            "'{command}' is a staging command: pass --out <dir> outside the repository \
-             (for example /tmp/opencode/elp82b-schema6)"
-        ));
-    }
     if let Some(out) = out {
         config.out_dir = out;
     }
 
     match command.as_str() {
-        "convert" => {
-            ensure_no_positional(&positional)?;
-            if terms.is_some() {
-                return Err("--terms is only valid for dump".to_string());
-            }
-            convert::run(&config)
-        }
-        "check" => {
-            ensure_no_positional(&positional)?;
-            if terms.is_some() {
-                return Err("--terms is only valid for dump".to_string());
-            }
-            check::run(&config)
-        }
-        "convert6" => {
+        "convert" | "convert6" => {
             ensure_no_positional(&positional)?;
             if terms.is_some() {
                 return Err("--terms is only valid for dump".to_string());
             }
             convert6::run(&config)
         }
-        "check6" => {
+        "check" | "check6" => {
             ensure_no_positional(&positional)?;
             if terms.is_some() {
                 return Err("--terms is only valid for dump".to_string());
@@ -195,7 +168,7 @@ pub fn run_cli(arguments: &[String]) -> Result<String, String> {
         }
         "dump" => {
             let file = match positional.as_slice() {
-                [] => config.out_dir.join(convert::CONTAINER_FILE),
+                [] => config.out_dir.join(convert6::CONTAINER_FILE),
                 [file] => PathBuf::from(file),
                 _ => return Err("dump accepts at most one container path".to_string()),
             };

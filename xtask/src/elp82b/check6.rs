@@ -1,4 +1,4 @@
-//! `elp82b check6`: verify the schema-6 revision-2 staging container.
+//! `elp82b check`: verify the schema-6 revision-2 container.
 //!
 //! The check performs, in order:
 //!
@@ -6,8 +6,8 @@
 //! 2. an independent rebuild and a byte-for-byte comparison with `--out`;
 //! 3. structural parsing through `container6::parse`;
 //! 4. per-section layout/flag/extension checks;
-//! 5. term parity against the raw parser and against the schema-3 converter
-//!    built in memory (the evaluator's current format);
+//! 5. term parity against the raw parser, bit-for-bit, plus the audit-only
+//!    period cross-check for the linear perturbation banks;
 //! 6. `manifest.toml`/`SHA256SUMS` comparison and digests.
 
 use std::collections::BTreeSet;
@@ -20,7 +20,6 @@ use crate::container6::{
     SectionView, TERM_SCHEMA, TIME_UNIT_CENTURY,
 };
 use crate::elp82b::args;
-use crate::elp82b::container as schema3;
 use crate::elp82b::convert6::{self, CONTAINER_FILE, MANIFEST_FILE, Output};
 use crate::elp82b::parse::{Dataset, SeriesData};
 use crate::elp82b::spec::{self, Group};
@@ -36,7 +35,7 @@ const PERIOD_ROUNDING_YEARS: f64 = 5.0e-4;
 /// Relative tolerance of the period audit for short-period terms.
 const PERIOD_RELATIVE_TOLERANCE: f64 = 2.0e-2;
 
-/// `check6` command.
+/// `check` command (also reachable as `check6`).
 pub fn run(config: &crate::elp82b::Config) -> Result<String, String> {
     let output = convert6::build_outputs(&config.raw_dir)?;
     let rebuilt = convert6::build_outputs(&config.raw_dir)?;
@@ -55,7 +54,7 @@ pub fn run(config: &crate::elp82b::Config) -> Result<String, String> {
     let path = config.out_dir.join(CONTAINER_FILE);
     let committed = fs::read(&path).map_err(|error| {
         format!(
-            "{}: {error}\nrun `cargo xtask elp82b convert6 --out <dir>` to regenerate the data",
+            "{}: {error}\nrun `cargo xtask elp82b convert` to regenerate the data",
             path.display()
         )
     })?;
@@ -96,10 +95,7 @@ pub fn run(config: &crate::elp82b::Config) -> Result<String, String> {
         ));
     }
 
-    let schema3_output = schema3::build(&output.dataset, spec::validity())?;
-    let schema3_view = schema3::parse(&schema3_output.bytes)?;
-    let (max_period_deviation, max_period_absolute, audited_periods) =
-        check_sections(&output, &schema3_output, &schema3_view)?;
+    let (max_period_deviation, max_period_absolute, audited_periods) = check_sections(&output)?;
 
     let mut main_terms = 0_u64;
     let mut perturbation_terms = 0_u64;
@@ -117,14 +113,14 @@ pub fn run(config: &crate::elp82b::Config) -> Result<String, String> {
     }
 
     let report = format!(
-        "check6 OK\n\
+        "check OK\n\
          \x20 raw files: {} SHA-256 verified\n\
          \x20 container: {CONTAINER_FILE}, {} bytes, {} sections ({} multi-arg, {} linear), \
          {} terms (main {}, perturbations {})\n\
          \x20 layouts: main multi-arg (bank_mode {BANK_MODE_MULTI_ARG}), perturbations linear \
          per-term (bank_mode {BANK_MODE_LINEAR_PER_TERM}), time_unit {TIME_UNIT_CENTURY}\n\
          \x20 sha256 {}  payload {}\n\
-         \x20 term parity: raw parser and schema-3 converter, bit-for-bit; period audit of \
+         \x20 term parity: raw parser, bit-for-bit; period audit of \
          {audited_periods} short-period terms, max deviation {:.4}% / {max_period_absolute:.6} \
          years (longer periods are audit-only)\n\
          \x20 deterministic rebuild and manifest.toml/SHA256SUMS match\n",
@@ -190,11 +186,7 @@ fn series_for(dataset: &Dataset, series_id: u16) -> Result<&SeriesData, String> 
         .ok_or_else(|| format!("container section has unknown series_id {series_id}"))
 }
 
-fn check_sections(
-    output: &Output,
-    schema3_output: &schema3::BuiltContainer,
-    schema3_view: &schema3::ContainerView,
-) -> Result<(f64, f64, usize), String> {
+fn check_sections(output: &Output) -> Result<(f64, f64, usize), String> {
     let mut max_period_deviation = 0.0_f64;
     let mut max_period_absolute = 0.0_f64;
     let mut audited_periods = 0_usize;
@@ -208,33 +200,10 @@ fn check_sections(
             ));
         }
         check_section_shape(section, series)?;
-        let schema3_section = schema3_view
-            .sections
-            .iter()
-            .find(|candidate| candidate.series_id == section.series_id)
-            .ok_or_else(|| format!("schema-3 container lost series {}", series.spec.name))?;
-        if schema3_section.term_count != section.term_count {
-            return Err(format!(
-                "{}: {} terms in rev2, {} in schema 3",
-                series.spec.name, section.term_count, schema3_section.term_count
-            ));
-        }
-        let schema3_terms = schema3::read_terms(&schema3_output.bytes, schema3_section)
-            .map_err(|error| format!("{}: schema-3 decode failed: {error}", series.spec.name))?;
-        let count = schema3_terms.len();
-        if count != series.terms.len() {
-            return Err(format!(
-                "{}: decoded {} schema-3 terms, raw has {}",
-                series.spec.name,
-                count,
-                series.terms.len()
-            ));
-        }
         if matches!(series.spec.group, Group::Main) {
-            check_multi_parity(output, section, series, &schema3_terms)?;
+            check_multi_parity(output, section, series)?;
         } else {
-            let (deviation, absolute, audited) =
-                check_linear_parity(output, section, series, &schema3_terms)?;
+            let (deviation, absolute, audited) = check_linear_parity(output, section, series)?;
             max_period_deviation = max_period_deviation.max(deviation);
             max_period_absolute = max_period_absolute.max(absolute);
             audited_periods += audited;
@@ -380,7 +349,6 @@ fn check_multi_parity(
     output: &Output,
     section: &SectionView,
     series: &SeriesData,
-    schema3_terms: &[schema3::TermView],
 ) -> Result<(), String> {
     let name = series.spec.name;
     let count = series.terms.len();
@@ -400,62 +368,44 @@ fn check_multi_parity(
             "{name}: multi-argument plane sizes do not match the raw terms"
         ));
     }
-    for (index, (term, schema3_term)) in series.terms.iter().zip(schema3_terms).enumerate() {
-        if planes.amplitude(index).to_bits() != term.amplitude.to_bits()
-            || planes.amplitude(index).to_bits() != schema3_term.amplitude.to_bits()
-        {
+    for (index, term) in series.terms.iter().enumerate() {
+        if planes.amplitude(index).to_bits() != term.amplitude.to_bits() {
             return Err(format!("{name}: amplitude mismatch at term {}", index + 1));
         }
-        if planes.phases[index].to_bits() != term.phase.to_bits()
-            || planes.phases[index].to_bits() != schema3_term.phase.to_bits()
-        {
+        if planes.phases[index].to_bits() != term.phase.to_bits() {
             return Err(format!("{name}: phase mismatch at term {}", index + 1));
         }
-        if planes.cal_bias[index].to_bits() != term.cal_b.to_bits()
-            || planes.cal_bias[index].to_bits() != schema3_term.cal_b.to_bits()
-        {
+        if planes.cal_bias[index].to_bits() != term.cal_b.to_bits() {
             return Err(format!("{name}: cal.b mismatch at term {}", index + 1));
         }
-        for argument in 0..arg_count {
-            let expected = term.multipliers[argument];
-            if planes.multiplier(index, argument, count) != expected
-                || schema3_term.multipliers[argument] != expected
-            {
+        for (argument, &expected) in term.multipliers.iter().enumerate().take(arg_count) {
+            if planes.multiplier(index, argument, count) != expected {
                 return Err(format!(
                     "{name}: multiplier {argument} mismatch at term {}",
                     index + 1
                 ));
             }
         }
-        for coefficient in 0..coef_count {
-            let expected = term.coefs[coefficient];
+        for (coefficient, &expected) in term.coefs.iter().enumerate().take(coef_count) {
             let at = coefficient * count + index;
-            if planes.coefficients[at].to_bits() != expected.to_bits()
-                || schema3_term.coefs[coefficient].to_bits() != expected.to_bits()
-            {
+            if planes.coefficients[at].to_bits() != expected.to_bits() {
                 return Err(format!(
                     "{name}: coefficient {coefficient} mismatch at term {}",
                     index + 1
                 ));
             }
         }
-        for parameter in 0..cal_count {
-            let expected = term.cal_partials[parameter];
+        for (parameter, &expected) in term.cal_partials.iter().enumerate().take(cal_count) {
             let at = parameter * count + index;
-            if planes.cal_partials[at].to_bits() != expected.to_bits()
-                || schema3_term.cal_partials[parameter].to_bits() != expected.to_bits()
-            {
+            if planes.cal_partials[at].to_bits() != expected.to_bits() {
                 return Err(format!(
                     "{name}: calibration partial {parameter} mismatch at term {}",
                     index + 1
                 ));
             }
         }
-        if schema3_term.period.is_some() {
-            return Err(format!(
-                "{name}: schema-3 main term {} has a period",
-                index + 1
-            ));
+        if term.period.is_some() {
+            return Err(format!("{name}: main term {} has a period", index + 1));
         }
     }
     Ok(())
@@ -465,7 +415,6 @@ fn check_linear_parity(
     output: &Output,
     section: &SectionView,
     series: &SeriesData,
-    schema3_terms: &[schema3::TermView],
 ) -> Result<(f64, f64, usize), String> {
     let name = series.spec.name;
     let count = series.terms.len();
@@ -478,10 +427,8 @@ fn check_linear_parity(
     let mut max_deviation = 0.0_f64;
     let mut max_absolute = 0.0_f64;
     let mut audited = 0_usize;
-    for (index, (term, schema3_term)) in series.terms.iter().zip(schema3_terms).enumerate() {
-        if s[index].to_bits() != term.amplitude.to_bits()
-            || s[index].to_bits() != schema3_term.amplitude.to_bits()
-        {
+    for (index, term) in series.terms.iter().enumerate() {
+        if s[index].to_bits() != term.amplitude.to_bits() {
             return Err(format!(
                 "{name}: S/amplitude mismatch at term {}",
                 index + 1
@@ -501,21 +448,9 @@ fn check_linear_parity(
                 term.multipliers
             ));
         }
-        let (schema0, schema1) = args::linear_phase(
-            schema3_term.phase,
-            &schema3_term.multipliers,
-            series.spec.arg_ids,
-        );
-        if schema0.to_bits() != phi0[index].to_bits() || schema1.to_bits() != phi1[index].to_bits()
-        {
-            return Err(format!(
-                "{name}: schema-3 phase mismatch at term {}",
-                index + 1
-            ));
-        }
-        let published = schema3_term
+        let published = term
             .period
-            .ok_or_else(|| format!("{name}: schema-3 term {} has no period", index + 1))?;
+            .ok_or_else(|| format!("{name}: term {} has no period", index + 1))?;
         // A constant term (all multipliers zero) has a zero phase rate; the raw
         // files mark it with the sentinel period 99999.999.
         if phi1[index] == 0.0 {
@@ -553,7 +488,7 @@ fn check_linear_parity(
 fn verify_output_directory(dir: &Path, expected: &BTreeSet<String>) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|error| {
         format!(
-            "{}: {error}\nrun `cargo xtask elp82b convert6 --out <dir>` to generate the data",
+            "{}: {error}\nrun `cargo xtask elp82b convert` to generate the data",
             dir.display()
         )
     })?;

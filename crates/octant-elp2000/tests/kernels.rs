@@ -1,16 +1,16 @@
 //! Cross-kernel agreement on the real container.
 //!
 //! Requires the `bench-kernels` measurement hook. Every available kernel is
-//! compared against the portable scalar reference, in both phase modes (derived
-//! linear-phase cache and direct multiplier evaluation). This is the test that
-//! would catch a broken `i16` transpose, a bad reduction constant, a wrong
-//! quadrant select, or a mistake in the phase cache.
+//! compared against the portable scalar reference, which exercises both the
+//! main-problem multi-argument bank and the linear perturbation banks. This is
+//! the test that would catch a broken `i16` transpose, a bad reduction
+//! constant, a wrong quadrant select, or a wrong linear phase.
 
 #![cfg(feature = "bench-kernels")]
 
 use octant_core::{JulianDate, Tdb};
 use octant_elp2000::Elp82b;
-use octant_elp2000::bench::{Kernel, Phases};
+use octant_elp2000::bench::Kernel;
 
 const DATA: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -34,13 +34,13 @@ fn dates() -> Vec<f64> {
 }
 
 #[test]
-fn kernels_and_phase_modes_agree() {
+fn kernels_agree() {
     let Some(bytes) = std::fs::read(DATA).ok() else {
         eprintln!("skipping: {DATA} is not present");
         return;
     };
     let dataset = Elp82b::from_bytes(&bytes).expect("valid container");
-    assert!(dataset.linear_terms() > 0, "linear-phase cache is empty");
+    assert_eq!(dataset.linear_terms(), 35_227, "linear banks are missing");
 
     let mut worst_position = 0.0_f64;
     let mut worst_velocity = 0.0_f64;
@@ -48,24 +48,22 @@ fn kernels_and_phase_modes_agree() {
     for jd in dates() {
         let date = JulianDate::<Tdb>::from_jd(jd).expect("finite");
         let reference = dataset
-            .state_cartesian_with(date, Kernel::Scalar, Phases::Direct)
+            .state_cartesian_with(date, Kernel::Scalar)
             .expect("in range");
         for kernel in Kernel::ALL {
             if !kernel.supports() {
                 continue;
             }
-            for phases in Phases::ALL {
-                let other = dataset
-                    .state_cartesian_with(date, kernel, phases)
-                    .expect("in range");
-                for component in 0..3 {
-                    worst_position = worst_position
-                        .max((reference.position()[component] - other.position()[component]).abs());
-                    worst_velocity = worst_velocity
-                        .max((reference.velocity()[component] - other.velocity()[component]).abs());
-                }
-                compared += 1;
+            let other = dataset
+                .state_cartesian_with(date, kernel)
+                .expect("in range");
+            for component in 0..3 {
+                worst_position = worst_position
+                    .max((reference.position()[component] - other.position()[component]).abs());
+                worst_velocity = worst_velocity
+                    .max((reference.velocity()[component] - other.velocity()[component]).abs());
             }
+            compared += 1;
         }
     }
     println!(
@@ -92,7 +90,7 @@ fn automatic_kernel_matches_the_scalar_reference() {
         let date = JulianDate::<Tdb>::from_jd(jd).expect("finite");
         let automatic = dataset.state_cartesian(date).expect("in range");
         let scalar = dataset
-            .state_cartesian_with(date, Kernel::Scalar, Phases::Direct)
+            .state_cartesian_with(date, Kernel::Scalar)
             .expect("in range");
         for component in 0..3 {
             assert!(

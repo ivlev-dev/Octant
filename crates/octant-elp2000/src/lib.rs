@@ -1,9 +1,9 @@
 //! ELP2000-82B lunar theory: geocentric positions and analytical velocities.
 //!
 //! The crate evaluates the official ELP2000-82B series (36 files, 37 872 terms)
-//! from an `elp82b.octant` container and reproduces the reference Fortran
-//! (`ELP82B_1`/`ELP82B_2`, BDL MCJCGF.9601). It is `no_std` compatible and
-//! performs no allocations while evaluating a state.
+//! from a schema-6 revision-2 `elp82b.octant` container and reproduces the
+//! reference Fortran (`ELP82B_1`/`ELP82B_2`, BDL MCJCGF.9601). It is `no_std`
+//! compatible and performs no allocations while evaluating a state.
 //!
 //! # Units, frame and time
 //!
@@ -55,12 +55,11 @@
 //!   is the `no_std`, non-x86 and `force-scalar` path;
 //! * a portable scalar loop, used as the correctness reference in tests.
 //!
-//! The kernel is selected once, in [`Elp82b::from_bytes`]. With the
-//! `linear-phase` feature (default) the perturbation series (93 % of the terms,
-//! whose phases are linear in `t`) are additionally reduced to
-//! `phi0 + phi1*t` at load time, which removes the `i16` multiplier work from
-//! the hot loop and is worth about 1.8x. Main-problem terms keep the
-//! degree-4 argument polynomials.
+//! The kernel is selected once, in [`Elp82b::from_bytes`]. The container
+//! already stores the perturbation series (93 % of the terms, whose phases are
+//! linear in `t`) as `S*sin(phi0 + phi1*t) + C*cos(phi0 + phi1*t)`, so the hot
+//! loop performs no `i16` multiplier work for them. Main-problem terms keep the
+//! degree-4 argument polynomials and the calibrated amplitudes.
 //!
 //! # Features
 //!
@@ -71,7 +70,6 @@
 //! | `copy-fallback` | no | read the file into memory instead of mapping it |
 //! | `simd` | yes | compile the AVX2 kernel and dispatch at run time |
 //! | `force-scalar` | no | never select the intrinsic kernel |
-//! | `linear-phase` | yes | precompute the perturbation phases at load time |
 //! | `parallel` | no | evaluate `state_batch` dates on a rayon pool |
 //! | `libm` | no | `sin`/`cos`/`atan2` for `no_std` builds |
 //! | `bench-kernels` | no | cross-kernel measurement hooks (not stable) |
@@ -84,12 +82,13 @@
 //! Outside `std`, enable `libm` and evaluate from a byte slice:
 //!
 //! ```toml
-//! octant-elp2000 = { version = "0.1", default-features = false, features = ["libm", "linear-phase"] }
+//! octant-elp2000 = { version = "0.1", default-features = false, features = ["libm"] }
 //! ```
 //!
-//! The dataset allocates its decoded section table (and, with `linear-phase`,
-//! the phase cache) once at construction, so a `no_std` target needs an
-//! allocator; evaluation itself is allocation-free.
+//! The dataset allocates its decoded section table, the calibrated main-problem
+//! amplitudes and (on a foreign-endian host) a decoded copy of the linear
+//! planes once at construction, so a `no_std` target needs an allocator;
+//! evaluation itself is allocation-free.
 //!
 //! # `unsafe`
 //!
@@ -154,7 +153,6 @@ compile_error!("the `parallel` feature requires `std`");
 const _: fn(f64) -> f64 = libm::sin;
 
 mod args;
-mod bytes;
 mod dataset;
 mod error;
 mod eval;
@@ -272,20 +270,6 @@ pub mod bench {
                 Self::Avx2 => crate::kernel::avx2_available(),
             }
         }
-    }
-
-    /// Phase-evaluation selector for the measurement hooks.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Phases {
-        /// Use the derived linear-phase cache when the dataset built one.
-        Auto,
-        /// Always evaluate the container's multipliers.
-        Direct,
-    }
-
-    impl Phases {
-        /// Every selector.
-        pub const ALL: [Self; 2] = [Self::Auto, Self::Direct];
     }
 }
 

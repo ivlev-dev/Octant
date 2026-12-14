@@ -148,7 +148,8 @@ pub const ARG_POLY: [[f64; 5]; ARG_COUNT] = {
 ///
 /// `multipliers` and `arg_ids` are in canonical order and must have the same
 /// length; `phase` is the raw phase in radians. The operation order matches the
-/// runtime linear-phase cache.
+/// evaluator's `phi0 + phi1*t` contraction and is checked bit-for-bit by
+/// `cargo xtask elp82b check`.
 #[must_use]
 pub fn linear_phase(phase: f64, multipliers: &[i16], arg_ids: &[u8]) -> (f64, f64) {
     debug_assert_eq!(multipliers.len(), arg_ids.len());

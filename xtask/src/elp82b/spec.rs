@@ -162,8 +162,6 @@ pub struct FileSpec {
     pub trig: Trig,
     /// Highest power of `t` in the fundamental arguments.
     pub arg_max_power: u8,
-    /// Whether the file has a period column in years.
-    pub has_period: bool,
     /// Number of auxiliary derivative coefficients per term (main only).
     pub coef_count: u8,
     /// Number of calibration partials per term (main only).
@@ -383,7 +381,6 @@ const fn make(number: u8) -> FileSpec {
             Trig::Sine
         },
         arg_max_power: if main { 4 } else { 1 },
-        has_period: !matches!(layout_for(number), Layout::A),
         coef_count: if main { 6 } else { 0 },
         cal_count: if main { 5 } else { 0 },
         expected_terms: TERMS[(number - 1) as usize],
@@ -468,9 +465,6 @@ pub const PARAM_SET_ID: u8 = 1;
 pub const KIND_SINE: u8 = 2;
 /// Section series-kind id for cosine series.
 pub const KIND_COSINE: u8 = 3;
-/// `term_schema` id for the SoA term bank.
-pub const TERM_SCHEMA_SOA: u16 = 3;
-
 /// `JD_J2000`, the ELP epoch.
 pub const JD_J2000: f64 = 2_451_545.0;
 /// Conservative validity half-width around J2000, in Julian years.

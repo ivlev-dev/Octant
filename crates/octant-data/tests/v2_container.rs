@@ -1265,17 +1265,27 @@ fn real_elp_container_parses_when_present() {
     );
 
     let mut terms = 0_u64;
+    let mut multi = 0_usize;
+    let mut linear = 0_usize;
     for section in container.sections() {
         assert_eq!(section.body_id, BODY_MOON);
         assert_eq!(section.frame, FRAME_GEOCENTRIC);
         assert_eq!(section.units, UNITS_ARCSEC_KM);
+        assert_eq!(section.term_schema, TermSchema::SharedLinearPhase.id());
         terms += section.term_count;
-        match section.terms_view().expect("term view") {
-            TermView::Bank(bank) => {
-                assert_eq!(bank.len() as u64, section.term_count);
-                assert!(bank.amplitude(0).is_some());
+        let bank = section.schema6_bank().expect("schema-6 bank");
+        assert_eq!(bank.revision(), 2, "ELP{}", section.series_id);
+        match bank.view() {
+            Schema6View::MultiArg(view) => {
+                multi += 1;
+                assert_eq!(view.len() as u64, section.term_count);
+                assert!(!view.is_empty());
             }
-            other => panic!("unexpected ELP layout: {other:?}"),
+            Schema6View::Linear(view) => {
+                linear += 1;
+                assert_eq!(view.len() as u64, section.term_count);
+                assert!(view.has_per_term_phases());
+            }
         }
     }
     assert!(container.section_count() > 0);
@@ -1286,6 +1296,7 @@ fn real_elp_container_parses_when_present() {
     );
     assert_eq!(container.section_count(), 36, "ELP82B has 36 series");
     assert_eq!(terms, 37_872, "ELP82B has 37 872 terms");
+    assert_eq!((multi, linear), (3, 33), "ELP82B bank split");
     eprintln!(
         "elp82b.octant: {} sections, {terms} terms",
         container.section_count()

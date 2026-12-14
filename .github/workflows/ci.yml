@@ -113,10 +113,8 @@ jobs:
             cmd: cargo test -p octant-vsop87 --no-default-features --features libm,vsop87a --test libm_smoke --locked
           - name: elp2000 libm smoke test
             cmd: cargo test -p octant-elp2000 --no-default-features --features libm --test libm_smoke --locked
-          - name: elp2000 libm + linear phase
-            cmd: cargo test -p octant-elp2000 --no-default-features --features libm,linear-phase --test libm_smoke --locked
           - name: elp2000 portable kernels (no simd)
-            cmd: cargo test -p octant-elp2000 --no-default-features --features std,mmap,linear-phase --locked
+            cmd: cargo test -p octant-elp2000 --no-default-features --features std,mmap --locked
           - name: elp2000 parallel batch
             cmd: cargo test -p octant-elp2000 --features parallel --test batch --test kernels --locked
           - name: planetary portable kernels (no simd)
@@ -155,7 +153,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p octant-data --no-default-features --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features libm,vsop87a --target thumbv7em-none-eabihf --locked
-      - run: cargo build -p octant-elp2000 --no-default-features --features libm,linear-phase --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant-elp2000 --no-default-features --features libm --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant-planetary --no-default-features --features libm --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features libm,elp2000,vsop87a --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features libm,planetary --target thumbv7em-none-eabihf --locked

@@ -1,25 +1,34 @@
 //! Validated ELP2000-82B dataset and its public evaluation API.
 //!
-//! The container is a v2 file with 36 `term_schema = 3` (SoA bank) sections,
-//! `theory_id = 10`, `frame = 4` (geocentric ecliptic J2000),
+//! The container is a v2 file whose 36 sections use `term_schema = 6`
+//! revision 2: `theory_id = 10`, `frame = 4` (geocentric ecliptic J2000),
 //! `coordinate_system = 2` (LBR), `units = 4` (arcsec, arcsec, km),
-//! `time_scale = 1` (TDB), `arg_set = 1` (ELP82B), `param_set = 1`
-//! (DE200/LE200) and one section per ELP file (`series_id = 1..36`).
+//! `time_scale = 1` (TDB), `time_unit = 2` (Julian century),
+//! `arg_set = 1` (ELP82B), `param_set = 1` (DE200/LE200), and one section per
+//! ELP file (`series_id = 1..36`).
+//!
+//! ELP1–3 are multi-argument banks (`bank_mode = 3`): raw `A`, phase `B`,
+//! `i16` multipliers, `B1..B6`, `cal.b` and five calibration partials. ELP4–36
+//! are linear per-term banks (`bank_mode = 2`): `S*sin(phi0 + phi1*t) +
+//! C*cos(phi0 + phi1*t)` with `S = A`, `C = 0`.
 
 use alloc::vec::Vec;
 
 use octant_core::{Frame, JulianDate, Tdb};
 use octant_data::ids::{
-    CoordinateSystem, TimeScale, Units, arg_set, body_id, param_set, theory_id,
+    BankMode, CoordinateSystem, SeriesKind, TermSchema, TimeScale, TimeUnit, Units, arg_set,
+    body_id, param_set, theory_id,
 };
-use octant_data::{Container, DataError, DataStore, Verify};
+use octant_data::{
+    Container, DataError, DataStore, FORMAT_VERSION_V2, SCHEMA6_BANK_VERSION, Schema6View, Verify,
+};
+use octant_series::KernelSet;
 
 use crate::EvalError;
-use crate::eval::{self, Evaluation, PhaseMode};
+use crate::eval::{self, Evaluation};
 use crate::kernel::KernelKind;
 use crate::model::ARG_COUNT;
-use crate::series::{KIND_COSINE, KIND_SINE, LinearCache, SeriesAudit, SeriesView};
-use octant_series::KernelSet;
+use crate::series::{LinearSeries, MainSeries, SeriesAudit, SeriesMeta, SeriesRef};
 
 /// `theory_id` of ELP2000-82B.
 pub const THEORY_ID: u16 = theory_id::ELP2000_82B;
@@ -32,24 +41,28 @@ pub const FILE_NAME: &str = "elp82b.octant";
 /// Environment variable that points at an explicit `elp82b.octant`.
 pub const FILE_ENV: &str = "OCTANT_ELP82B_FILE";
 
+/// Number of ELP series in the official theory.
+const SERIES_COUNT: u16 = 36;
+/// Last main-problem series (ELP1–3).
+const LAST_MAIN_SERIES: u16 = 3;
+
 /// A validated ELP2000-82B dataset.
 ///
-/// Construction validates the container, decodes the 36 series and (with the
-/// `linear-phase` feature) precomputes the perturbation phases. Evaluation
+/// Construction validates the container and decodes the 36 sections: the main
+/// problem keeps borrowed multi-argument banks plus one calibrated amplitude
+/// per term, the perturbations keep their amplitude/phase planes. Evaluation
 /// itself allocates nothing.
 pub struct Elp82b<'a> {
     container: Container<'a>,
-    series: Vec<SeriesView<'a>>,
-    /// Per-series effective amplitudes, derived once per dataset.
-    amplitudes: Vec<Vec<f64>>,
-    linear: Option<LinearCache>,
+    main: Vec<MainSeries<'a>>,
+    linear: Vec<LinearSeries<'a>>,
     /// Which loop shape to use (`scalar`, portable lanes, AVX2 lanes).
     kernels: KernelKind,
     /// The resolved `sin`/`cos` kernel, chosen once at load.
     ///
     /// The 256-bit AVX2+FMA kernel is the primary path; resolving it here keeps
     /// the run-time CPU probe and the strategy match out of the per-series hot
-    /// path, and guarantees that the main problem and the perturbation cache
+    /// path, and guarantees that the main problem and the perturbations
     /// evaluate with the same kernel.
     kernel: KernelSet,
     validity: (f64, f64),
@@ -64,8 +77,9 @@ impl<'a> Elp82b<'a> {
     /// # Errors
     ///
     /// Returns [`DataError`] for a malformed container, a wrong theory, frame,
-    /// coordinate system, units, time scale, argument set or parameter set, a
-    /// missing Moon body, or a term layout other than an SoA bank.
+    /// coordinate system, units, time scale, time unit, argument set or
+    /// parameter set, a missing Moon body, a term layout other than schema-6
+    /// revision 2, or a missing/duplicated ELP series.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
         Self::build(Container::parse(bytes, Verify::Payload)?)
     }
@@ -92,6 +106,12 @@ impl<'a> Elp82b<'a> {
 
     fn build(container: Container<'a>) -> Result<Self, DataError> {
         let header = container.header();
+        if header.format_version != FORMAT_VERSION_V2 {
+            return Err(DataError::UnsupportedVersion {
+                found: header.format_version,
+                supported: FORMAT_VERSION_V2,
+            });
+        }
         if header.theory_id != THEORY_ID {
             return Err(DataError::MissingTheory {
                 expected: THEORY_ID,
@@ -105,36 +125,56 @@ impl<'a> Elp82b<'a> {
             .body_validity(BODY_ID)
             .ok_or(DataError::MissingBody { body_id: BODY_ID })?;
 
-        let mut series = Vec::with_capacity(container.section_count());
+        let mut main = Vec::new();
+        let mut linear = Vec::new();
+        let mut seen = [false; SERIES_COUNT as usize + 1];
+
         for section in container.sections_for_body(BODY_ID) {
-            series.push(decode_series(section)?);
-        }
-        // The effective amplitude (the calibrated one) does not depend on the
-        // date, so materialise it once: the shared multi-argument bank kernel
-        // reads it as a plain `f64` column instead of re-deriving a calibation
-        // per term on every call.
-        let amplitudes: Vec<Vec<f64>> = series
-            .iter()
-            .map(|view| {
-                (0..view.count)
-                    .map(|index| view.effective_amplitude(index))
-                    .collect()
-            })
-            .collect();
-        if series.is_empty() {
-            return Err(DataError::MissingBody { body_id: BODY_ID });
+            validate_section(&section)?;
+            let series_id = section.series_id;
+            if !(1..=SERIES_COUNT).contains(&series_id) {
+                return Err(DataError::InvalidSection);
+            }
+            if seen[usize::from(series_id)] {
+                return Err(DataError::InvalidSection);
+            }
+            seen[usize::from(series_id)] = true;
+
+            let bank = section.schema6_bank()?;
+            if bank.revision() != SCHEMA6_BANK_VERSION {
+                return Err(DataError::UnsupportedBankVersion {
+                    found: bank.revision(),
+                });
+            }
+            let arg_ids = argument_ids(&section)?;
+            let arg_count = usize::from(section.arg_count);
+
+            match bank.view() {
+                Schema6View::MultiArg(view) if series_id <= LAST_MAIN_SERIES => {
+                    validate_main(&section, &view)?;
+                    main.push(MainSeries::new(meta(&section, arg_ids, arg_count), view));
+                }
+                Schema6View::Linear(view) if series_id > LAST_MAIN_SERIES => {
+                    validate_linear(&section, &view)?;
+                    linear.push(LinearSeries::new(meta(&section, arg_ids, arg_count), view));
+                }
+                _ => return Err(DataError::InvalidSection),
+            }
         }
 
-        #[cfg(feature = "linear-phase")]
-        let linear = Some(LinearCache::build(&series));
-        #[cfg(not(feature = "linear-phase"))]
-        let linear = None;
+        if main.len() + linear.len() != usize::from(SERIES_COUNT) || seen[1..].iter().any(|v| !v) {
+            return Err(DataError::InvalidSection);
+        }
+        if main.len() != usize::from(LAST_MAIN_SERIES)
+            || linear.len() != usize::from(SERIES_COUNT - LAST_MAIN_SERIES)
+        {
+            return Err(DataError::InvalidSection);
+        }
 
         let kernels = KernelKind::select();
         Ok(Self {
             container,
-            series,
-            amplitudes,
+            main,
             linear,
             kernels,
             kernel: kernels.kernel(),
@@ -157,13 +197,21 @@ impl<'a> Elp82b<'a> {
     /// Returns the number of series (36 for the official data).
     #[must_use]
     pub fn series_count(&self) -> usize {
-        self.series.len()
+        self.main.len() + self.linear.len()
     }
 
     /// Returns the total number of terms (37 872 for the official data).
     #[must_use]
     pub fn term_count(&self) -> usize {
-        self.series.iter().map(|series| series.count).sum()
+        self.main.iter().map(MainSeries::len).sum::<usize>()
+            + self.linear.iter().map(LinearSeries::len).sum::<usize>()
+    }
+
+    /// Returns the number of terms in the linear perturbation banks
+    /// (35 227 for the official data).
+    #[must_use]
+    pub fn linear_terms(&self) -> usize {
+        self.linear.iter().map(LinearSeries::len).sum()
     }
 
     /// Returns the name of the `sin`/`cos` kernel selected for this dataset.
@@ -248,21 +296,24 @@ impl<'a> Elp82b<'a> {
     /// Returns the audit view of one ELP series, if present.
     #[must_use]
     pub fn series(&self, series_id: u16) -> Option<SeriesAudit<'_>> {
-        self.series
+        if let Some(series) = self
+            .main
             .iter()
             .find(|series| series.series_id == series_id)
-            .map(|series| SeriesAudit { series })
+        {
+            return Some(SeriesAudit {
+                series: SeriesRef::Main(series),
+            });
+        }
+        self.linear
+            .iter()
+            .find(|series| series.series_id == series_id)
+            .map(|series| SeriesAudit {
+                series: SeriesRef::Linear(series),
+            })
     }
 
-    /// Returns the number of terms carried by the linear-phase cache.
-    ///
-    /// Zero when the `linear-phase` feature is off.
-    #[must_use]
-    pub fn linear_terms(&self) -> usize {
-        self.linear.as_ref().map_or(0, LinearCache::term_count)
-    }
-
-    /// Evaluates the Cartesian state with an explicit kernel and phase mode.
+    /// Evaluates the Cartesian state with an explicit kernel.
     ///
     /// Only available with the `bench-kernels` measurement feature.
     ///
@@ -274,17 +325,11 @@ impl<'a> Elp82b<'a> {
         &self,
         time: JulianDate<Tdb>,
         kernel: crate::bench::Kernel,
-        phases: crate::bench::Phases,
     ) -> Result<crate::LunarCartesianState, EvalError> {
         self.check(time)?;
         let kind = KernelKind::from_bench(kernel).unwrap_or(self.kernels);
-        let mode = match phases {
-            crate::bench::Phases::Auto => PhaseMode::Auto,
-            crate::bench::Phases::Direct => PhaseMode::Direct,
-        };
         let evaluation = Evaluation {
             dataset: self,
-            phase_mode: mode,
             kind,
             kernel: kind.kernel(),
         };
@@ -293,18 +338,13 @@ impl<'a> Elp82b<'a> {
     }
 
     #[inline]
-    /// The per-series effective amplitude columns.
-    pub(crate) fn amplitude_columns(&self) -> &[Vec<f64>] {
-        &self.amplitudes
-    }
-
-    pub(crate) fn views(&self) -> &[SeriesView<'a>] {
-        &self.series
+    pub(crate) fn main_series(&self) -> &[MainSeries<'a>] {
+        &self.main
     }
 
     #[inline]
-    pub(crate) fn linear(&self) -> Option<&LinearCache> {
-        self.linear.as_ref()
+    pub(crate) fn linear_series(&self) -> &[LinearSeries<'a>] {
+        &self.linear
     }
 
     #[inline]
@@ -322,12 +362,11 @@ impl<'a> Elp82b<'a> {
         Ok(())
     }
 
-    /// The evaluation context for the automatic phase mode.
+    /// The evaluation context for the selected kernel.
     #[inline]
     fn evaluation(&self) -> Evaluation<'_, 'a> {
         Evaluation {
             dataset: self,
-            phase_mode: PhaseMode::Auto,
             kind: self.kernels,
             kernel: self.kernel,
         }
@@ -375,8 +414,7 @@ impl Clone for Elp82b<'_> {
     fn clone(&self) -> Self {
         Self {
             container: self.container,
-            series: self.series.clone(),
-            amplitudes: self.amplitudes.clone(),
+            main: self.main.clone(),
             linear: self.linear.clone(),
             kernels: self.kernels,
             kernel: self.kernel,
@@ -388,7 +426,7 @@ impl Clone for Elp82b<'_> {
 impl core::fmt::Debug for Elp82b<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Elp82b")
-            .field("series", &self.series.len())
+            .field("series", &self.series_count())
             .field("terms", &self.term_count())
             .field("kernel", &self.kernels.name())
             .field("validity", &self.validity)
@@ -422,7 +460,25 @@ impl Extrapolating<'_> {
     }
 }
 
-fn decode_series<'a>(section: octant_data::Section<'a>) -> Result<SeriesView<'a>, DataError> {
+/// Builds the metadata shared by both bank shapes.
+fn meta(
+    section: &octant_data::Section<'_>,
+    arg_ids: [u8; ARG_COUNT],
+    arg_count: usize,
+) -> SeriesMeta {
+    SeriesMeta {
+        series_id: section.series_id,
+        coordinate: section.coordinate,
+        t_power: section.alpha,
+        cosine: section.kind == SeriesKind::MultiArgCosine.id(),
+        arg_max_power: section.arg_max_power,
+        arg_ids,
+        arg_count,
+    }
+}
+
+/// Common theory-level checks for every section.
+fn validate_section(section: &octant_data::Section<'_>) -> Result<(), DataError> {
     if section.frame != FRAME.id() {
         return Err(DataError::UnsupportedFrame {
             found: section.frame,
@@ -453,12 +509,27 @@ fn decode_series<'a>(section: octant_data::Section<'a>) -> Result<SeriesView<'a>
             found: section.param_set,
         });
     }
+    if section.term_schema != TermSchema::SharedLinearPhase.id() {
+        return Err(DataError::UnsupportedTermSchema {
+            found: section.term_schema,
+        });
+    }
+    if section.term_size != 0 {
+        return Err(DataError::UnsupportedTermSize {
+            found: section.term_size,
+        });
+    }
+    if section.time_unit() != Some(TimeUnit::Century) {
+        return Err(DataError::BadTimeUnit {
+            found: section.time_unit_id(),
+        });
+    }
     if !(1..=3).contains(&section.coordinate) {
         return Err(DataError::BadCoordinate {
             found: section.coordinate,
         });
     }
-    if section.kind != KIND_SINE && section.kind != KIND_COSINE {
+    if section.kind != SeriesKind::Sine.id() && section.kind != SeriesKind::MultiArgCosine.id() {
         return Err(DataError::UnsupportedSeriesKind {
             found: section.kind,
         });
@@ -466,6 +537,11 @@ fn decode_series<'a>(section: octant_data::Section<'a>) -> Result<SeriesView<'a>
     if section.alpha > 2 {
         return Err(DataError::InvalidSection);
     }
+    Ok(())
+}
+
+/// Validates the argument identifiers and returns them in the canonical array.
+fn argument_ids(section: &octant_data::Section<'_>) -> Result<[u8; ARG_COUNT], DataError> {
     let arg_count = usize::from(section.arg_count);
     if !(1..=ARG_COUNT).contains(&arg_count) {
         return Err(DataError::BadArgumentCount {
@@ -482,35 +558,97 @@ fn decode_series<'a>(section: octant_data::Section<'a>) -> Result<SeriesView<'a>
             return Err(DataError::DuplicateArgument { id });
         }
     }
-    // ELP82B has degree-4 (main) and degree-1 (perturbations) argument
-    // polynomials; a degree-0 section would silently use the linear form.
-    if !(1..=4).contains(&section.arg_max_power) {
+    Ok(arg_ids)
+}
+
+/// Main problem: multi-argument bank with calibration and source coefficients.
+fn validate_main(
+    section: &octant_data::Section<'_>,
+    view: &octant_data::MultiArgView<'_>,
+) -> Result<(), DataError> {
+    if section.bank_mode() != Some(BankMode::MultiArg) {
+        return Err(DataError::BadBankMode {
+            found: section.bank_mode_id(),
+        });
+    }
+    if section.arg_max_power != 4 {
         return Err(DataError::BadArgumentPower {
             found: section.arg_max_power,
         });
     }
-
-    let bank = section.term_bank()?;
-    if usize::from(bank.arg_count()) != arg_count {
+    let cosine = section.kind == SeriesKind::MultiArgCosine.id();
+    if (section.series_id == 3) != cosine {
         return Err(DataError::InvalidSection);
     }
-    if bank.calibration_count() != section.cal.count {
+    if usize::from(view.arg_count()) != usize::from(section.arg_count) {
         return Err(DataError::InvalidSection);
     }
-    if section.cal.count != 0 && section.cal.count != 5 {
-        return Err(DataError::BadCalibrationCount {
-            found: section.cal.count,
-        });
+    if view.len() != usize::try_from(section.term_count).map_err(|_| DataError::InvalidSection)? {
+        return Err(DataError::InvalidSection);
     }
-    if section.cal.count > 0 && section.coef_count != 6 {
+    if view.is_empty() {
+        return Err(DataError::InvalidSection);
+    }
+    if view.coefficient_count() != 6 || section.coef_count != 6 {
         return Err(DataError::BadCoefficientCount {
             found: section.coef_count,
         });
     }
-    let Some(view) = SeriesView::from_section(section, &bank) else {
-        return Err(DataError::CorruptSection);
-    };
-    Ok(view)
+    if view.calibration_count() != 5
+        || section.cal.count != 5
+        || section.cal.kind != 1
+        || view.calibration_bias_plane().is_none()
+        || view.calibration_partial_plane().is_none()
+        || view.coefficient_plane().is_none()
+    {
+        return Err(DataError::BadCalibrationCount {
+            found: section.cal.count,
+        });
+    }
+    if section.has_period || view.has_period() {
+        return Err(DataError::InvalidSection);
+    }
+    Ok(())
+}
+
+/// Perturbations: per-term linear bank, no coefficients, calibration or period.
+fn validate_linear(
+    section: &octant_data::Section<'_>,
+    view: &octant_data::LinearView<'_>,
+) -> Result<(), DataError> {
+    if section.bank_mode() != Some(BankMode::LinearPerTerm) {
+        return Err(DataError::BadBankMode {
+            found: section.bank_mode_id(),
+        });
+    }
+    if section.arg_max_power != 1 {
+        return Err(DataError::BadArgumentPower {
+            found: section.arg_max_power,
+        });
+    }
+    if section.kind != SeriesKind::Sine.id() {
+        return Err(DataError::UnsupportedSeriesKind {
+            found: section.kind,
+        });
+    }
+    if !view.has_per_term_phases() || view.has_shared_table() {
+        return Err(DataError::InvalidSection);
+    }
+    if section.coef_count != 0 || section.cal.count != 0 || section.has_period {
+        return Err(DataError::InvalidSection);
+    }
+    let count = usize::try_from(section.term_count).map_err(|_| DataError::InvalidSection)?;
+    if view.len() != count || count == 0 {
+        return Err(DataError::InvalidSection);
+    }
+    if view.sine_plane().len() != count
+        || view.cosine_plane().len() != count
+        || view.phase0_plane().len() != count
+        || view.phase1_plane().len() != count
+    {
+        return Err(DataError::InvalidSection);
+    }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "std"))]
@@ -533,6 +671,7 @@ mod tests {
         let dataset = Elp82b::from_bytes(&bytes).expect("container");
         assert_eq!(dataset.series_count(), 36);
         assert_eq!(dataset.term_count(), 37_872);
+        assert_eq!(dataset.linear_terms(), 35_227);
         assert_eq!(dataset.validity(), (990_545.0, 3_912_545.0));
         let elp1 = dataset.series(1).expect("ELP1");
         assert_eq!(elp1.arg_names(), vec!["D", "lp", "l", "F"]);
@@ -541,6 +680,8 @@ mod tests {
         let elp10 = dataset.series(10).expect("ELP10");
         assert_eq!(elp10.len(), 14_328);
         assert_eq!(elp10.arg_ids().len(), 11);
+        assert!(elp10.is_linear());
+        assert!(elp10.find_term(&[0, 0, 0, 0]).is_none());
         assert_eq!(dataset.kernel_name(), dataset.kernel_name());
     }
 

@@ -40,8 +40,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `octant-vsop87` evaluates arguments in chunks of 32 terms through
   `KernelSet::sin_cos_batch`; a call per four terms costs almost twice as much.
 - The public theory APIs are unchanged: `Dataset::kernel_name`, planetary
-  `KernelKind`, `Strategy`, the batch signatures and ELP's linear-phase cache all
-  keep their shape.
+  `KernelKind`, `Strategy` and the batch signatures keep their shape.
+- `octant-elp2000` reads the committed schema-6 revision-2 `elp82b.octant`
+  (main problem: multi-argument banks; perturbations: linear per-term banks)
+  and no longer carries the schema-3 `TermBank`/`SeriesView`/`LinearCache`
+  path. The `linear-phase` feature is gone: the perturbation phases are already
+  reduced in the container, so `Elp82b::from_bytes` only materialises the
+  calibrated main-problem amplitudes. `cargo xtask elp82b convert/check` now
+  owns the committed data; the staging `--out` workflow and the schema-3
+  `xtask` converter were removed.
 
 ### Performance
 
@@ -53,12 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - VSOP87: within 5 % of the previous fused kernel (Earth `state` 33 µs versus
   31.5 µs; the single-body 6× speedup over v0.1 is preserved).
 - Planetary: within 7 % (5.55 ns/term versus 5.19 ns/term on VSOP2013).
-- ELP2000: **38 % slower** (519 µs versus 375 µs per state). Its per-term phase
-  accumulation multiplies 13 fundamental arguments into the phase and the rate,
-  which the old kernel did four lanes wide; the theory crate now compiles for the
-  baseline ISA, so that part runs two lanes wide at best. Moving ELP's lane loop
-  into `octant-series` (or allowing a third `unsafe` site) is required to
-  recover it; see `docs/benchmarks.md`.
+- ELP2000 schema-6 revision 2: **156 µs** per state with AVX2 (~4.1 ns/term,
+  11.8× the official Fortran) and 48 µs per state for a 1 024-date `parallel`
+  batch; the container is 1 460 224 B instead of 1 931 936 B. See
+  `docs/elp2000.md`.
 
 ### Added (earlier)
 
@@ -93,14 +98,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and a `SeriesAudit` view.
 - ELP accuracy: notice Table H `5.241e-6` km; official `ELP82B_2` grid
   (5 280 dates) `2.636e-6` km over 1800–2200 and `1.951e-5` km over
-  `J2000 ± 4000` years (median `1.493e-7` km); kernel spread `≤1.2e-9` km.
-- ELP kernels: AVX2+FMA four-term lanes with a vectorised `sin_cos` (third
-  audited `unsafe` site, `crates/octant-elp2000/src/kernel/x86.rs`), portable
-  four-lane and scalar fallbacks, runtime dispatch, `force-scalar`, `simd`,
-  `linear-phase` (perturbation phases reduced to `phi0 + phi1·t` at load) and
-  `parallel` (`state_batch` on a rayon pool). Measured `374 µs` per state
-  (4.9× the official Fortran) and `86 µs` per state for a 1 024-date parallel
-  batch.
+  `J2000 ± 4000` years (median `1.491e-7` km); kernel spread `≤1e-9` km.
+- ELP kernels: AVX2+FMA four-term lanes with a vectorised `sin_cos`, portable
+  four-lane and scalar fallbacks, runtime dispatch, `force-scalar`, `simd` and
+  `parallel` (`state_batch` on a rayon pool).
 - `octant` facade: `elp2000` feature (default) re-exporting `octant_elp2000`.
 - `docs/elp2000.md`; `scripts/elp82b-reference.sh` regenerates the official
   Fortran comparison grid without vendoring the Fortran sources.

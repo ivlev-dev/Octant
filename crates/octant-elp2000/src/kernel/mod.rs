@@ -1,9 +1,9 @@
-//! Term kernels over the SoA bank.
+//! Term kernels over the schema-6 revision-2 banks.
 //!
-//! The arithmetic that is specific to ELP2000 lives here: the phase is
-//! `B + sum m_j * arg_j`, the amplitude comes from the calibration columns, and
-//! the rate is the derivative with respect to Julian centuries, carrying the
-//! `trig'(y) * y'` factor. The `sin`/`cos` calls themselves come from
+//! The arithmetic that is specific to ELP2000 lives here. The main problem is a
+//! multi-argument bank (`B + Σ m_j·arg_j`), and the perturbations are linear
+//! per-term banks (`phi0 + phi1·t`); the rate is the derivative with respect to
+//! Julian centuries. The `sin`/`cos` calls themselves come from
 //! [`octant_series`], which also owns the `unsafe` SIMD boundary.
 //!
 //! Three kernels are kept:
@@ -16,15 +16,13 @@
 //! * [`KernelKind::Scalar`] — one term at a time. It is the correctness
 //!   reference of the tests and is never selected automatically.
 //!
-//! Arguments that could exceed [`octant_series::LIMIT`] (the derived
-//! linear-phase cache can, in principle, extrapolate far) fall back to the
-//! platform `sin`/`cos` for the affected batch.
+//! Arguments that could exceed [`octant_series::LIMIT`] (extrapolation can, in
+//! principle) fall back to the platform `sin`/`cos` for the affected batch.
 
 use octant_series::{KernelSet, MultiArgBank, Strategy};
 
-use crate::bytes::{f64_at, i16_at};
 use crate::model::ARG_COUNT;
-use crate::series::{LinearSeries, SeriesView};
+use crate::series::{LinearSeries, MainSeries};
 
 /// Which term kernel a dataset evaluates with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,34 +101,29 @@ pub(crate) fn avx2_available() -> bool {
     KernelSet::of(Strategy::Avx2).is_some()
 }
 
-/// Accumulates one series with `kind`.
+/// Accumulates one main-problem series with `kind`.
 ///
-/// `amplitudes` are the effective (calibrated) amplitudes of the series, one per
-/// term; they do not depend on the date, so the dataset derives them once.
-/// `kernel` is the dataset's resolved `sin`/`cos` implementation: resolving it
-/// once per dataset instead of once per series keeps the run-time CPU probe out
-/// of the hot path and guarantees that every series uses the same 256-bit
-/// kernel.
+/// `values` and `rates` are indexed by the series' `arg_ids`; `amplitudes` are
+/// the effective (calibrated) amplitudes, one per term.
 #[must_use]
-pub(crate) fn accumulate(
-    series: &SeriesView<'_>,
-    amplitudes: &[f64],
-    args: &[f64; ARG_COUNT],
+pub(crate) fn accumulate_main(
+    series: &MainSeries<'_>,
+    values: &[f64; ARG_COUNT],
     rates: &[f64; ARG_COUNT],
     kind: KernelKind,
     kernel: KernelSet,
 ) -> (f64, f64) {
     if kind == KernelKind::Scalar {
-        scalar::accumulate(kernel, series, args, rates)
+        scalar::accumulate_main(kernel, series, values, rates)
     } else {
-        lanes::accumulate(kernel, series, amplitudes, args, rates)
+        lanes::accumulate_main(kernel, series, values, rates)
     }
 }
 
-/// Accumulates one linear-phase series with `kind`.
+/// Accumulates one linear perturbation series with `kind`.
 #[must_use]
 pub(crate) fn accumulate_linear(
-    series: &LinearSeries,
+    series: &LinearSeries<'_>,
     t: f64,
     kind: KernelKind,
     kernel: KernelSet,
@@ -146,32 +139,29 @@ pub(crate) fn accumulate_linear(
 pub(crate) mod scalar {
     use super::*;
 
-    /// `(sum, sum_rate)` for one series.
-    pub(crate) fn accumulate(
+    /// `(sum, sum_rate)` for one main-problem series.
+    pub(crate) fn accumulate_main(
         kernel: KernelSet,
-        series: &SeriesView<'_>,
-        args: &[f64; ARG_COUNT],
+        series: &MainSeries<'_>,
+        values: &[f64; ARG_COUNT],
         rates: &[f64; ARG_COUNT],
     ) -> (f64, f64) {
-        let count = series.count;
+        let view = series.view();
         let ids = &series.arg_ids[..series.arg_count];
-        let phases = series.phase_bytes();
-        let multipliers = series.multiplier_bytes();
-        let cosine = series.cosine;
+        let amplitudes = series.amplitudes();
         let mut sum = 0.0;
         let mut rate = 0.0;
 
-        for index in 0..count {
-            let mut phase = f64_at(phases, index);
+        for (index, &amplitude) in amplitudes.iter().enumerate() {
+            let mut phase = view.phase(index).unwrap_or(0.0);
             let mut phase_rate = 0.0;
             for (position, &argument) in ids.iter().enumerate() {
-                let multiplier = f64::from(i16_at(multipliers, position * count + index));
-                phase += multiplier * args[usize::from(argument)];
+                let multiplier = f64::from(view.multiplier(index, position).unwrap_or(0));
+                phase += multiplier * values[usize::from(argument)];
                 phase_rate += multiplier * rates[usize::from(argument)];
             }
-            let amplitude = series.effective_amplitude(index);
             let (sine, cosine_value) = kernel.sin_cos(phase);
-            if cosine {
+            if series.cosine {
                 sum += amplitude * cosine_value;
                 rate -= amplitude * phase_rate * sine;
             } else {
@@ -183,86 +173,83 @@ pub(crate) mod scalar {
         (sum, rate)
     }
 
-    /// `(sum, sum_rate)` for one linear-phase series, one term at a time.
+    /// `(sum, sum_rate)` for one linear perturbation series.
     pub(crate) fn accumulate_linear(
         kernel: KernelSet,
-        series: &LinearSeries,
+        series: &LinearSeries<'_>,
         t: f64,
     ) -> (f64, f64) {
+        let s = series.sine();
+        let c = series.cosine_plane();
+        let phi0 = series.phase0();
+        let phi1 = series.phase1();
         let mut sum = 0.0;
         let mut rate = 0.0;
-        for index in 0..series.phi0.len() {
-            let phase = series.phi0[index] + series.phi1[index] * t;
-            let amplitude = series.amplitude[index];
+        for index in 0..s.len() {
+            let phase = phi0[index] + phi1[index] * t;
             let (sine, cosine_value) = kernel.sin_cos(phase);
-            if series.cosine {
-                sum += amplitude * cosine_value;
-                rate -= amplitude * series.phi1[index] * sine;
-            } else {
-                sum += amplitude * sine;
-                rate += amplitude * series.phi1[index] * cosine_value;
-            }
+            sum += s[index] * sine + c[index] * cosine_value;
+            rate += (s[index] * cosine_value - c[index] * sine) * phi1[index];
         }
         (sum, rate)
     }
 }
 
-/// Four-term-lane kernel for the container's multiplier columns.
+/// Four-term-lane kernel over the container's planes.
 pub(crate) mod lanes {
     use super::*;
 
-    /// `(sum, sum_rate)` for one series.
+    /// `(sum, sum_rate)` for one main-problem series.
     ///
-    /// The phase is `phase0 + sum m_j * value_j`, so the whole series goes
-    /// through the shared multi-argument bank kernel: four terms per AVX2
-    /// vector, with the `i16` multiplier rows decoded inside the loop.
-    pub(crate) fn accumulate(
+    /// The phase is `B + Σ m_j·value_j`, so the whole series goes through the
+    /// shared multi-argument bank kernel: four terms per AVX2 vector, with the
+    /// `i16` multiplier rows decoded inside the loop.
+    pub(crate) fn accumulate_main(
         kernel: KernelSet,
-        series: &SeriesView<'_>,
-        amplitudes: &[f64],
-        args: &[f64; ARG_COUNT],
+        series: &MainSeries<'_>,
+        values: &[f64; ARG_COUNT],
         rates: &[f64; ARG_COUNT],
     ) -> (f64, f64) {
+        let view = series.view();
         let arg_count = series.arg_count;
-        let mut values = [0.0_f64; ARG_COUNT];
-        let mut value_rates = [0.0_f64; ARG_COUNT];
-        for (position, &argument) in series.arg_ids[..arg_count].iter().enumerate() {
-            values[position] = args[usize::from(argument)];
-            value_rates[position] = rates[usize::from(argument)];
-        }
         let bank = MultiArgBank {
-            phases: series.phase_bytes(),
-            multipliers: series.multiplier_bytes(),
-            count: series.count,
+            phases: view.phase_plane().as_bytes(),
+            multipliers: view.multiplier_plane().as_bytes(),
+            count: series.len(),
             arg_count,
             cosine: series.cosine,
         };
         kernel.multi_arg_phase(
             &bank,
             &values[..arg_count],
-            &value_rates[..arg_count],
-            amplitudes,
+            &rates[..arg_count],
+            series.amplitudes(),
         )
     }
 
-    /// `(sum, sum_rate)` for one linear-phase series.
+    /// `(sum, sum_rate)` for one linear perturbation series.
     ///
-    /// The whole series is `sum A*trig(phi0 + phi1*t)`, so it goes through the
-    /// shared linear-phase bank kernel, four terms per AVX2 vector. That is what
-    /// keeps the derived perturbation cache (35 227 of the 37 872 terms) at full
-    /// speed while the theory crate stays `forbid(unsafe_code)`.
+    /// The shipped banks have `C = 0`, so this is one `linear_phase` pass over
+    /// the sine amplitudes. A non-zero cosine plane adds the second pass.
     pub(crate) fn accumulate_linear(
         kernel: KernelSet,
-        series: &LinearSeries,
+        series: &LinearSeries<'_>,
         t: f64,
     ) -> (f64, f64) {
-        kernel.linear_phase(
-            &series.phi0,
-            &series.phi1,
-            &series.amplitude,
-            series.cosine,
-            t,
-        )
+        let (mut sum, mut rate) =
+            kernel.linear_phase(series.phase0(), series.phase1(), series.sine(), false, t);
+        if series.has_cosine {
+            let (cosine_sum, cosine_rate) = kernel.linear_phase(
+                series.phase0(),
+                series.phase1(),
+                series.cosine_plane(),
+                true,
+                t,
+            );
+            sum += cosine_sum;
+            rate += cosine_rate;
+        }
+        (sum, rate)
     }
 }
 
@@ -292,23 +279,21 @@ mod tests {
             }
             for t in [-1.5, 0.0, 0.37, 1.9] {
                 let args = crate::args::Args::new(t);
-                for (index, series) in dataset.views().iter().enumerate() {
-                    let (values, rates) = args.for_max_power(series.arg_max_power);
-                    let amplitudes = &dataset.amplitude_columns()[index];
-                    let reference = scalar::accumulate(scalar_kernel, series, values, rates);
-                    let lanes =
-                        lanes::accumulate(kernel_kind.kernel(), series, amplitudes, values, rates);
-                    // The vector path fuses the phase accumulation
-                    // (`fma(m, value, phase)`) while the scalar reference does
-                    // not; with phases of order `1e6` the last bit of the phase
-                    // moves `trig'` by a few parts in `1e9`. Table H is the
-                    // physical gate and is unaffected (1e-5 km).
+                for main in dataset.main_series() {
+                    let reference =
+                        scalar::accumulate_main(scalar_kernel, main, &args.full, &args.full_rate);
+                    let lanes = lanes::accumulate_main(
+                        kernel_kind.kernel(),
+                        main,
+                        &args.full,
+                        &args.full_rate,
+                    );
                     let scale = reference.0.abs().max(reference.1.abs()).max(1.0);
                     assert!(
                         (lanes.0 - reference.0).abs() < 1e-8 * scale,
                         "{} ELP{} value {} vs {}",
                         kernel_kind.name(),
-                        series.series_id,
+                        main.series_id,
                         lanes.0,
                         reference.0
                     );
@@ -316,41 +301,24 @@ mod tests {
                         (lanes.1 - reference.1).abs() < 1e-8 * scale,
                         "{} ELP{} rate {} vs {}",
                         kernel_kind.name(),
-                        series.series_id,
+                        main.series_id,
                         lanes.1,
                         reference.1
                     );
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn linear_kernels_agree() {
-        let Some(bytes) = dataset_bytes() else {
-            return;
-        };
-        let dataset = Elp82b::from_bytes(&bytes).expect("container");
-        let cache = dataset.linear();
-        let Some(cache) = cache else {
-            return;
-        };
-        for kind in [KernelKind::Lanes4, KernelKind::Avx2] {
-            if kind == KernelKind::Avx2 && !avx2_available() {
-                continue;
-            }
-            for t in [-2.0, 0.0, 1.4] {
-                for series in &cache.series {
+                for linear in dataset.linear_series() {
                     let reference =
-                        scalar::accumulate_linear(KernelKind::Scalar.kernel(), series, t);
-                    let lanes = lanes::accumulate_linear(kind.kernel(), series, t);
-                    // The rate sums `A*phi1*trig'`, so a fused, four-lane
-                    // accumulation differs from the serial scalar one by a few
-                    // parts in 1e11 of the sum. The physical gate is Table H
-                    // (1e-5 km), far tighter in absolute terms.
+                        scalar::accumulate_linear(KernelKind::Scalar.kernel(), linear, t);
+                    let lanes = lanes::accumulate_linear(kernel_kind.kernel(), linear, t);
                     let scale = reference.0.abs().max(reference.1.abs()).max(1.0);
-                    assert!((lanes.0 - reference.0).abs() < 1e-10 * scale);
-                    assert!((lanes.1 - reference.1).abs() < 1e-10 * scale);
+                    // A perturbation sum can cancel to zero (ELP15 at t=-1.5),
+                    // so a pure relative bound is meaningless there: the
+                    // absolute spread is then a few parts in 1e10 of the
+                    // individual terms. `1e-8 * scale` is the same bound as the
+                    // main-problem comparison below and still catches any
+                    // order-of-magnitude error.
+                    assert!((lanes.0 - reference.0).abs() < 1e-8 * scale);
+                    assert!((lanes.1 - reference.1).abs() < 1e-8 * scale);
                 }
             }
         }

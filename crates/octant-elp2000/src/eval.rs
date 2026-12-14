@@ -2,16 +2,22 @@
 //!
 //! # Series semantics
 //!
-//! Every section is a sum of terms
+//! The main problem (ELP1–3) is a multi-argument bank
 //!
 //! ```text
 //! sum_i A_eff(i) * trig(B_i + sum_j m_ij * arg_j(t)) * t^p
 //! ```
 //!
 //! with `trig = sin` (`kind = 2`) or `cos` (`kind = 3`), `p = alpha` and
-//! `A_eff = A + cal.b + sum_k partials_k * Delta_k` for the calibrated main
-//! problem. Longitude and latitude are in arcseconds, distance in kilometres;
-//! the distance sum is scaled by `A0/A_TH` exactly as in the reference Fortran.
+//! `A_eff = A + cal.b + sum_k partials_k * Delta_k`. Every perturbation series
+//! (ELP4–36) is a linear per-term bank
+//!
+//! ```text
+//! sum_i (S_i * sin(phi0_i + phi1_i * t) + C_i * cos(phi0_i + phi1_i * t)) * t^p
+//! ```
+//!
+//! Longitude and latitude are in arcseconds, distance in kilometres; the
+//! distance sum is scaled by `A0/A_TH` exactly as in the reference Fortran.
 //!
 //! # Derivatives
 //!
@@ -65,16 +71,6 @@ pub(crate) struct CenturyState {
     pub(crate) velocity: [f64; 3],
 }
 
-/// Whether the derived linear-phase cache is used for the perturbation series.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PhaseMode {
-    /// Use the cache when the dataset built one.
-    Auto,
-    /// Always evaluate the container's multipliers.
-    #[cfg_attr(not(feature = "bench-kernels"), allow(dead_code))]
-    Direct,
-}
-
 /// Everything a state evaluation needs from the dataset, resolved once.
 ///
 /// Grouping the dataset and the kernel choice keeps [`spherical`] and
@@ -84,8 +80,6 @@ pub(crate) enum PhaseMode {
 pub(crate) struct Evaluation<'a, 'd> {
     /// The validated dataset.
     pub(crate) dataset: &'a Elp82b<'d>,
-    /// Whether the derived linear-phase cache is used.
-    pub(crate) phase_mode: PhaseMode,
     /// Which loop shape to run.
     pub(crate) kind: KernelKind,
     /// The resolved `sin`/`cos` kernel (256-bit AVX2 on supported x86-64).
@@ -112,43 +106,25 @@ fn mean_longitude(t: f64) -> (f64, f64) {
 fn spherical(evaluation: &Evaluation<'_, '_>, args: &Args, t: f64) -> [Component; 3] {
     let Evaluation {
         dataset,
-        phase_mode,
         kind,
         kernel,
     } = *evaluation;
-    let series = dataset.views();
-    let amplitudes = dataset.amplitude_columns();
-    let linear = dataset.linear();
     let powers = powers(t);
     let mut components = [Component::default(); 3];
-    let use_linear = linear.is_some() && phase_mode == PhaseMode::Auto;
 
-    for (section, view) in series.iter().enumerate() {
-        if use_linear && linear.is_some_and(|cache| cache.covers(section)) {
-            continue;
-        }
-        let (argument_values, argument_rates) = args.for_max_power(view.arg_max_power);
-        let (sum, rate) = crate::kernel::accumulate(
-            view,
-            &amplitudes[section],
-            argument_values,
-            argument_rates,
-            kind,
-            kernel,
-        );
-        let (power, power_rate) = powers[usize::from(view.t_power)];
-        components[usize::from(view.coordinate) - 1]
+    for series in dataset.main_series() {
+        let (sum, rate) =
+            crate::kernel::accumulate_main(series, &args.full, &args.full_rate, kind, kernel);
+        let (power, power_rate) = powers[usize::from(series.t_power)];
+        components[usize::from(series.coordinate) - 1]
             .add(sum * power, rate * power + sum * power_rate);
     }
 
-    if use_linear {
-        if let Some(cache) = linear {
-            for view in &cache.series {
-                let (sum, rate) = crate::kernel::accumulate_linear(view, t, kind, kernel);
-                let (power, power_rate) = powers[usize::from(view.t_power)];
-                components[view.coordinate].add(sum * power, rate * power + sum * power_rate);
-            }
-        }
+    for series in dataset.linear_series() {
+        let (sum, rate) = crate::kernel::accumulate_linear(series, t, kind, kernel);
+        let (power, power_rate) = powers[usize::from(series.t_power)];
+        components[usize::from(series.coordinate) - 1]
+            .add(sum * power, rate * power + sum * power_rate);
     }
 
     components

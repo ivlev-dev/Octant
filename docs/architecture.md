@@ -109,11 +109,11 @@ Octant/
 │   │   ├── src/
 │   │   │   ├── lib.rs                   # Elp82b, LunarState, features
 │   │   │   ├── dataset.rs               # v2 validation, state/state_batch
-│   │   │   ├── series.rs                # SeriesView, SeriesAudit, linear-phase cache
+│   │   │   ├── series.rs                # MainSeries/LinearSeries, SeriesAudit
 │   │   │   ├── model.rs / args.rs       # constants, argument polynomials, calibration
 │   │   │   ├── precession.rs            # P/Q matrix and its derivative
 │   │   │   ├── eval.rs                  # spherical sums, assembly, conversions
-│   │   │   ├── math.rs / bytes.rs       # portable math, byte views
+│   │   │   ├── math.rs                  # portable math
 │   │   │   ├── kernel/mod.rs            # lanes/scalar dispatch (ядра в octant-series)
 │   │   │   └── file.rs                  # std mmap/copy loader
 │   │   ├── benches/elp82b.rs
@@ -546,7 +546,7 @@ pub enum TermSchema {
 Вклад: `A * cos(B + C*T) * T^alpha`.
 Термы одной секции непрерывны, в порядке исходного файла (для VSOP87 — по убыванию `|S| + |K|`).
 
-- `term_schema`/`term_size` — extension point. Schema 3 (ELP SoA bank) и schema 6 (shared linear-phase) добавляют мультипликаторы, калибровку и общую таблицу аргументов (§5.7); неизвестная схема → `DataError::UnsupportedTermSchema`.
+- `term_schema`/`term_size` — extension point. Schema 3 (legacy ELP SoA bank) и schema 6 (linear/multi-argument) добавляют мультипликаторы, калибровку и общую таблицу аргументов (§5.7); неизвестная схема → `DataError::UnsupportedTermSchema`.
 - `alpha` хранится в секции, не в каждом терме.
 - `A/B/C` — f64; `alpha` 0..5 для VSOP87.
 
@@ -591,8 +591,8 @@ pub enum TermSchema {
 | id | раскладка | используется |
 |---:|---|---|
 | `1` | AoS, 24 B: `A`, `B`, `C` f64 | legacy; reader принимает, writer не пишет |
-| `3` | SoA bank: 80-байтный header + колонки | ELP2000-82B (`elp82b.octant`) |
-| `6` | `OCTBANK3`: revision 1 (128 B) / revision 2 (192 B) linear-phase или multi-argument | VSOP87 A–E (rev2 per-term), VSOP2013/2010 и TOP2013/2010 (rev2 shared), ELP82B staging (rev2 multi-arg + per-term) |
+| `3` | SoA bank: 80-байтный header + колонки | legacy parser (reader принимает; writer не пишет) |
+| `6` | `OCTBANK3`: revision 1 (128 B) / revision 2 (192 B) linear-phase или multi-argument | VSOP87 A–E (rev2 per-term), VSOP2013/2010 и TOP2013/2010 (rev2 shared), ELP2000-82B (rev2 multi-arg + per-term) |
 
 - `term_schema = 2` и `term_schema = 5` (ранние прототипы) удалены; контейнер
   с таким значением отвергается как `UnsupportedTermSchema`.
@@ -602,19 +602,19 @@ pub enum TermSchema {
   `data/vsop87/octant/`. `cargo xtask convert`/`check` — это алиасы
   `vsop87 convert6`/`check6`; `check6` проверяет байт-в-байт
   воспроизводимость и побитовый parity термов.
-- Сделано: ELP2000-82B staging-конвертер `cargo xtask elp82b convert6/check6`
-  пишет schema 6 rev2: main problem — multi-argument `bank_mode = 3`,
-  возмущения — linear per-term `bank_mode = 2` (`time_unit = 2`), 36 секций,
-  37 872 терма. Коммитится по-прежнему schema-3 контейнер: evaluator
-  (`octant-elp2000`) не менялся; staging-файл живёт вне репозитория
-  (`--out` обязателен).
+- ELP2000-82B: `cargo xtask elp82b convert/check` пишет и проверяет schema 6
+  rev2: main problem — multi-argument `bank_mode = 3`, возмущения — linear
+  per-term `bank_mode = 2` (`time_unit = 2`), 36 секций, 37 872 терма.
+  `data/elp82b/octant/elp82b.octant` (1 460 224 B) — этот контейнер, и
+  `octant-elp2000` читает его напрямую.
 - Schema-6 revision 1 читается до финального перехода, но `xtask` её не пишет.
 
 #### v2 section — 112 байт
 
 Первые 64 байта совпадают с v1 (§5.2), со значениями:
 
-- `term_schema = 3` (ELP, SoA bank) или `6` (planetary, `OCTBANK3`);
+- `term_schema = 6` (`OCTBANK3`, revision 2) для всех поставляемых теорий;
+  schema 3 остаётся только в legacy reader;
 - `kind = 2` (multi-arg sine) или `3` (multi-arg cosine) для ELP; `1` для cosine;
 - `units = ArcsecKm` (4) для ELP, `AuRadElements` (2) для планет;
 - `coordinate_system = LBR` (2) для ELP, `Elements` (3) для планет;
@@ -658,11 +658,14 @@ Extension 64..112:
 
 #### v2 term banks
 
-- **schema 3 (ELP2000-82B):** SoA-банк с 80-байтным header и колонками
+- **schema 3 (legacy):** SoA-банк с 80-байтным header и колонками
   `A` (сырая амплитуда), `B` (фаза, rad), `C` (линейный коэффициент),
   `multipliers` (`i16 × arg_count`), `coefs` (B1..B6), `cal.b`,
-  `cal.partials`, `period_years` (опционально).
-  Точная раскладка — [`container.md`](container.md) §5.
+  `cal.partials`, `period_years` (опционально). Reader принимает; writer не
+  пишет. Точная раскладка — [`container.md`](container.md) §5.
+- **schema 6, ELP82B:** ELP1–3 — multi-argument (`A`, `B`, `m`, `coefs`,
+  `cal.b`, `cal.partials`), ELP4–36 — linear per-term (`S`, `C`, `phi0`,
+  `phi1`), `time_unit = 2` (юлианский век).
 - **schema 6 (planetary):** 192-байтный `OCTBANK3` header
   (`bank_version = 2`, `LINEAR|SHARED_TABLE`), одна таблица `(φ0, φ1)` на
   тело, `S`/`C` f64 и `idx` u32 на терм — 20 B/term плюс 16 B на уникальный
@@ -673,7 +676,8 @@ Extension 64..112:
 
 - schema 3, `kind=2`: `A_eff * sin(B + Σ i_j * arg_j(t)) * T^t_power`;
 - schema 3, `kind=3`: `A_eff * cos(B + Σ i_j * arg_j(t)) * T^t_power`;
-- schema 6: `S·sin(φ0 + φ1·T) + C·cos(φ0 + φ1·T)`, умноженное на `T^alpha`.
+- schema 6 linear: `S·sin(φ0 + φ1·T) + C·cos(φ0 + φ1·T)`, умноженное на `T^alpha`;
+- schema 6 multi-argument: `A_eff·sin_or_cos(B + Σ m_j·arg_j(T))·T^alpha`.
 
 `A_eff`:
 - если `cal_count=0`: `A_eff = A`;
@@ -1380,11 +1384,11 @@ CI: `cargo bench --no-run`.
   - `validity` по документации теории;
   - `term_schema = 6` revision 2 (реализовано, v0.3): 192-байтный `OCTBANK3`
     с одной таблицей `(φ0, φ1)` на тело.
-- ELP использует v2 container с `term_schema=3` (SoA bank, §5.7); staging —
-  schema 6 revision 2: main problem в multi-argument `bank_mode = 3`,
-  возмущения — в linear per-term `bank_mode = 2` (`phi0 = B + Σ m_j·c_j0`,
-  `phi1 = Σ m_j·c_j1`, период не хранится). Файл вне репозитория;
-  evaluator-крейт пока читает schema 3.
+- ELP использует schema 6 revision 2 (§5.7): main problem в multi-argument
+  `bank_mode = 3`, возмущения — в linear per-term `bank_mode = 2`
+  (`phi0 = B + Σ m_j·c_j0`, `phi1 = Σ m_j·c_j1`, период не хранится). Файл —
+  `data/elp82b/octant/elp82b.octant`, 1 460 224 B; evaluator читает его
+  напрямую.
 - VSOP87 в поставляемых данных — schema-6 revision 2 linear per-term
   (`bank_mode = 2`, `time_unit = 1`); конвертер `xtask vsop87
   convert6/check6`, он же `cargo xtask convert/check`, пишет
@@ -1400,13 +1404,13 @@ CI: `cargo bench --no-run`.
 - **Степени разделены:** `t_power` (амплитуда) — `t^0..t^2`; `arg_max_power` (полином аргументов) — main до `t^4`, возмущения `t^0..t^1`; `t^3` в ELP82B нет.
 - **Layouts:** A (ELP1–3) 99 символов; B (ELP4–9, 22–36) 45; C (ELP10–21) 63. Всего **37 872 терма**.
 - **Main problem calibration:** сырая амплитуда требует калибровки по официальному Fortran/PS. Официальные значения (Table G/H, проверено компиляцией `ELP82B_1`): `22639.55″ → 22639.585779999783″`, `385000.52719 км → 385000.5289868033 км`, `-20905.32206 км → -20905.35504324328 км`. Research-примеры `22639.38868`/`385000.518662` ошибочны (DELG применён к столбцу производной по `e`). В v2 — `cal.b` и `cal.partials` (DELNU/DELNP/DELG/DELE/DELEP; `B2=dA/dDELG`, `B3=dA/dDELE`, `B4=dA/dDELEP`, `-2A·DELNU/3` для всех термов ELP3); `A` остаётся сырой.
-- **Третья числовая колонка B/C** — период в годах; официальный Fortran её не читает; хранить опционально (`has_period`, `period_years`) для provenance/валидации.
+- **Третья числовая колонка B/C** — период в годах; официальный Fortran её не читает. В schema-6 linear bank периода нет: конвертер проверяет `2π/|phi1|` против опубликованного значения, в контейнер период не пишется.
 - Контейнер: `theory_id=10`, `body_id=Moon (12)`, `frame=GeocentricEclipticJ2000`, `coordinates=LBR`, `units=ArcsecKm`, `time_scale=TDB`; v2 section/term schema (см. §5.7); `arg_set=1`, `param_set=1`.
 - `xtask` converter: 36 файлов → `elp82b.octant` + manifest; строгий парсер layouts A/B/C (`4i3/5i3/11i3`) + phase/amplitude/coefs; проверка `arg_ids`, `A/cal`, `B1..B6`, `t_power`, `arg_max_power`, `period_years`, сортировка/диапазоны; **фаза ELP82B в градусах → радианы**; arcsec/km сохраняются; raw-текст — provenance.
 - API (**реализовано в v0.2**, подробности — [`elp2000.md`](elp2000.md)):
   ```rust
   // octant-elp2000
-  pub struct Elp82b<'a> { /* Container + v2 checks + kernels + linear-phase cache */ }
+  pub struct Elp82b<'a> { /* Container + v2 checks + multi-arg/linear banks + kernels */ }
   impl Elp82b<'a> {
       pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError>;
       pub fn from_store<S: DataStore + ?Sized>(store: &'a S) -> Result<Self, DataError>;

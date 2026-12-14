@@ -16,7 +16,7 @@ libm = { version = "=0.2.16", optional = true }
 rayon = { version = "=1.12.0", optional = true }
 
 [features]
-default = ["std", "mmap", "simd", "linear-phase"]
+default = ["std", "mmap", "simd"]
 std = ["octant-data/std", "octant-series/std"]
 mmap = ["std", "octant-data/mmap"]
 copy-fallback = ["std", "octant-data/copy-fallback"]
@@ -26,9 +26,6 @@ simd = ["std", "octant-series/simd"]
 # Never select the intrinsic kernel. Only changes run-time selection, so the
 # SIMD code stays compiled and linted; CI uses it to exercise the portable path.
 force-scalar = ["octant-series/force-scalar"]
-# Build the derived linear-phase cache for the perturbation series at load time
-# (equivalent in shape to `term_schema = 5`; see docs/elp2000.md).
-linear-phase = []
 # Evaluate `state_batch` dates on a rayon pool.
 parallel = ["std", "dep:rayon"]
 # Measurement hooks for benchmarks and cross-kernel tests (not a stable API).

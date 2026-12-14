@@ -81,7 +81,7 @@ fn main() {
     };
     let dataset = Elp82b::from_bytes(&bytes).expect("parse elp82b.octant");
     println!(
-        "series {}  terms {}  kernel {} (width {}, 256-bit if 4)  linear-phase terms {}",
+        "series {}  terms {}  kernel {} (width {}, 256-bit if 4)  linear terms {}",
         dataset.series_count(),
         dataset.term_count(),
         dataset.kernel_name(),
@@ -153,28 +153,26 @@ fn empty_state() -> LunarState {
 
 #[cfg(feature = "bench-kernels")]
 fn kernel_table(dataset: &Elp82b<'_>, dates: &[f64]) {
-    use octant_elp2000::bench::{Kernel, Phases};
+    use octant_elp2000::bench::Kernel;
 
-    println!("\n-- kernel x phase mode --");
+    println!("\n-- kernel --");
     for kernel in Kernel::ALL {
         if !kernel.supports() {
             println!("{kernel:?}: not supported on this CPU/build");
             continue;
         }
-        for phases in Phases::ALL {
-            let mut index = 0;
-            let per_state = best(|| {
-                let date = dates[index % dates.len()];
-                index += 1;
-                dataset
-                    .state_cartesian_with(jd(date), kernel, phases)
-                    .expect("in range")
-                    .x_km
-            });
-            println!(
-                "{kernel:>7?}/{phases:>6?}  {per_state:9.1} ns/state  {:5.2} ns/term",
-                per_state / dataset.term_count() as f64
-            );
-        }
+        let mut index = 0;
+        let per_state = best(|| {
+            let date = dates[index % dates.len()];
+            index += 1;
+            dataset
+                .state_cartesian_with(jd(date), kernel)
+                .expect("in range")
+                .x_km
+        });
+        println!(
+            "{kernel:>7?}  {per_state:9.1} ns/state  {:5.2} ns/term",
+            per_state / dataset.term_count() as f64
+        );
     }
 }

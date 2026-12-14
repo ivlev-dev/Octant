@@ -302,13 +302,16 @@ run-to-run spread on this laptop is ±5 %):
 | Planetary VSOP2013 all bodies (shared) | 5.19 ns/term | 5.68 ns/term | +9.4 % |
 | Planetary TOP2013 all bodies (shared) | 4.16 ns/term | 4.17 ns/term | +0.2 % |
 | Planetary VSOP2013 all bodies (dense, test-only) | 16.3 ns/term | 19.6 ns/term | +20 % |
-| ELP2000 `state` | 375 µs | 533 µs | **+42 %** |
+| ELP2000 `state` (schema-3, superseded) | 375 µs | 533 µs | **+42 %** |
 
-The planetary rows are pre-rev2 (schema-5) baselines. The container
+The ELP row is historical: the crate now reads the schema-6 revision-2 banks
+directly and evaluates a state in **156 µs** with AVX2 (4.1 ns/term), i.e. faster
+than both schema-3 figures. The planetary rows are pre-rev2 (schema-5)
+baselines. The container
 revision changes only where the shared argument table comes from, not the
 shared-kernel comparison, so the delta is expected to remain within noise.
 
-Why ELP2000 regresses: its phase accumulation multiplies 13 fundamental
+Why the schema-3 ELP2000 path regressed: its phase accumulation multiplied 13 fundamental
 arguments into both the phase and the rate for every term — about 26 multiply-add
 pairs per term. The old kernel kept that in AVX2 registers four lanes wide; with
 the loop back in the theory crate (compiled for the baseline ISA) the same code
@@ -325,12 +328,9 @@ per-body variation (`Venus` +13 % versus `Saturn` +5 %) follows the section
 count: short sections amortise the per-chunk buffer initialisation over fewer
 terms.
 
-Recovering ELP2000 requires one of:
-
-1. moving the ELP lane loop into `octant-series` as a shared multi-argument bank
-   kernel (the v2 bank layout is shared with the planetary theories anyway);
-2. allowing a third `unsafe` site for ELP's fused kernel;
-3. accepting the regression.
-
-Option 1 is the one that keeps the two-site invariant; it is a follow-up because
-the planetary argument table and batch traits are scheduled for the next stage.
+Recovering the old ELP2000 path required moving its lane loop into
+`octant-series` as a shared multi-argument bank kernel. That is exactly what the
+schema-6 revision-2 migration did: the main problem now calls
+`KernelSet::multi_arg_phase` and the perturbations call
+`KernelSet::linear_phase`, so the theory crate stays on the two-site `unsafe`
+invariant and no corn kernel lives in `octant-elp2000`.

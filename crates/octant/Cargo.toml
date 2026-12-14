@@ -39,7 +39,7 @@ simd = ["std", "octant-vsop87/simd", "octant-elp2000?/simd", "octant-planetary?/
 force-scalar = ["octant-vsop87/force-scalar", "octant-elp2000?/force-scalar", "octant-planetary?/force-scalar"]
 parallel = ["std", "dep:rayon", "octant-vsop87/parallel", "octant-elp2000?/parallel", "octant-planetary?/parallel"]
 bench-kernels = ["octant-vsop87/bench-kernels", "octant-elp2000?/bench-kernels", "octant-planetary?/bench-kernels"]
-elp2000 = ["dep:octant-elp2000", "octant-elp2000/linear-phase"]
+elp2000 = ["dep:octant-elp2000"]
 planetary = ["dep:octant-planetary"]
 # Mixed-theory systems: planets plus the Moon in one call.
 system = ["std", "planetary", "elp2000"]

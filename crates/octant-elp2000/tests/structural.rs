@@ -1,8 +1,9 @@
 //! Structural checks against the shipped `elp82b.octant`.
 //!
-//! These tests document the data contract the evaluator relies on: 36 series,
-//! 37 872 terms, one section per ELP file, `arg_ids` in the canonical basis, the
-//! published validity window and the std file loader.
+//! These tests document the data contract the evaluator relies on: 36
+//! schema-6 revision-2 sections, 37 872 terms, one section per ELP file,
+//! `arg_ids` in the canonical basis, the published validity window and the std
+//! file loader.
 
 use octant_core::JulianDate;
 use octant_data::{DataError, DataStore};
@@ -26,6 +27,7 @@ fn official_structure() {
     let dataset = Elp82b::from_bytes(&bytes).expect("valid container");
     assert_eq!(dataset.series_count(), 36);
     assert_eq!(dataset.term_count(), 37_872);
+    assert_eq!(dataset.linear_terms(), 35_227);
     assert_eq!(dataset.validity(), (990_545.0, 3_912_545.0));
     assert_eq!(dataset.container().header().theory_id, THEORY_ID);
     assert_eq!(THEORY_ID, 10);
@@ -35,30 +37,54 @@ fn official_structure() {
 }
 
 #[test]
+fn every_section_is_schema6_revision2() {
+    let Some(bytes) = load() else {
+        return;
+    };
+    let dataset = Elp82b::from_bytes(&bytes).expect("valid container");
+    let container = dataset.container();
+    assert_eq!(container.section_count(), 36);
+    for section in container.sections() {
+        assert_eq!(section.term_schema, 6, "ELP{}", section.series_id);
+        let bank = section.schema6_bank().expect("schema-6 bank");
+        assert_eq!(bank.revision(), 2, "ELP{}", section.series_id);
+        if section.series_id <= 3 {
+            assert!(bank.is_multi_arg(), "ELP{}", section.series_id);
+        } else {
+            assert!(!bank.is_multi_arg(), "ELP{}", section.series_id);
+        }
+    }
+}
+
+#[test]
 fn every_series_has_the_documented_shape() {
     let Some(bytes) = load() else {
         return;
     };
     let dataset = Elp82b::from_bytes(&bytes).expect("valid container");
-    let mut counts = [0_usize; 5];
+    let mut main_terms = 0_usize;
+    let mut linear_terms = 0_usize;
     for id in 1..=36 {
         let series = dataset.series(id).unwrap_or_else(|| panic!("ELP{id}"));
-        counts[usize::from(series.arg_max_power())] += series.len();
         assert!((1..=3).contains(&series.coordinate()), "ELP{id}");
         assert!(series.t_power() <= 2, "ELP{id}");
         assert!(!series.is_empty(), "ELP{id}");
-        // Main problem: degree 4, four Delaunay arguments. Perturbations:
-        // degree 1, a named subset of the 13-argument basis.
-        if series.arg_max_power() == 4 {
+        if id <= 3 {
+            assert!(series.is_main(), "ELP{id}");
+            assert_eq!(series.arg_max_power(), 4, "ELP{id}");
             assert_eq!(series.arg_names(), vec!["D", "lp", "l", "F"], "ELP{id}");
+            assert_eq!(series.is_cosine(), id == 3, "ELP{id}");
+            main_terms += series.len();
         } else {
+            assert!(series.is_linear(), "ELP{id}");
             assert_eq!(series.arg_max_power(), 1, "ELP{id}");
+            assert!(!series.is_cosine(), "ELP{id}");
+            linear_terms += series.len();
         }
     }
     // Main problem is 2 645 terms; perturbations are the rest.
-    assert_eq!(counts[4], 2_645);
-    assert_eq!(counts[1], 35_227);
-    assert_eq!(counts[0] + counts[2] + counts[3], 0);
+    assert_eq!(main_terms, 2_645);
+    assert_eq!(linear_terms, 35_227);
 }
 
 #[test]
@@ -81,6 +107,7 @@ fn calibration_series_are_the_main_problem() {
             series.amplitude(0),
             "ELP{id}"
         );
+        assert_eq!(series.cosine_amplitude(0), 0.0, "ELP{id}");
     }
 }
 
@@ -182,7 +209,7 @@ fn file_loader_reads_the_bundled_name() {
     }
     let root = DataRoot::new(directory).expect("data root");
     let file = File::open(&root).expect("open elp82b.octant");
-    assert_eq!(file.bytes().len(), 1_931_936);
+    assert_eq!(file.bytes().len(), 1_460_224);
     let dataset = file.dataset().expect("dataset");
     assert_eq!(dataset.term_count(), 37_872);
     // The second call reuses the verified checksum.

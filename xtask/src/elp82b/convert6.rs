@@ -1,4 +1,4 @@
-//! `elp82b convert6`: staging converter to schema-6 revision 2.
+//! `elp82b convert`: converter to schema-6 revision 2 (alias `convert6`).
 //!
 //! Layout (see `docs/container.md` §6.2 and §10):
 //!
@@ -19,6 +19,7 @@
 //! bytes.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
 
 use crate::container6::{
@@ -42,7 +43,7 @@ pub const MANIFEST_FILE: &str = "manifest.toml";
 /// Calibration kind of the ELP82B main problem.
 const CAL_KIND_ELP82B_MAIN: u8 = 1;
 
-/// Everything needed to write or verify the schema-6 staging artifacts.
+/// Everything needed to write or verify the schema-6 artifacts.
 pub struct Output {
     /// Parsed raw dataset.
     pub dataset: Dataset,
@@ -315,25 +316,42 @@ fn linear_terms(series: &SeriesData, spec: &SectionSpec) -> Result<Vec<LinearTer
     Ok(terms)
 }
 
-/// `convert6` command.
+/// Writes `bytes` atomically using a temporary file in the same directory.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let temporary = path.with_extension(format!("tmp{}", std::process::id()));
+    {
+        let mut file = fs::File::create(&temporary)
+            .map_err(|error| format!("{}: {error}", temporary.display()))?;
+        file.write_all(bytes)
+            .map_err(|error| format!("{}: {error}", temporary.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("{}: {error}", temporary.display()))?;
+    }
+    fs::rename(&temporary, path).map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        format!("{}: {error}", path.display())
+    })
+}
+
+/// `convert` command (also reachable as `convert6`).
 pub fn run(config: &crate::elp82b::Config) -> Result<String, String> {
     let output = build_outputs(&config.raw_dir)?;
     fs::create_dir_all(&config.out_dir)
         .map_err(|error| format!("{}: {error}", config.out_dir.display()))?;
     let container_path = config.out_dir.join(CONTAINER_FILE);
-    crate::elp82b::convert::write_atomic(&container_path, &output.built.bytes)?;
-    crate::elp82b::convert::write_atomic(
+    write_atomic(&container_path, &output.built.bytes)?;
+    write_atomic(
         &config.out_dir.join(MANIFEST_FILE),
         output.manifest.as_bytes(),
     )?;
-    crate::elp82b::convert::write_atomic(
+    write_atomic(
         &config.out_dir.join("SHA256SUMS"),
         output.checksums.as_bytes(),
     )?;
 
     let main_terms = output.dataset.group_terms(Group::Main);
     let mut report = String::new();
-    report.push_str("converted ELP2000-82B to schema-6 revision 2 (staging):\n");
+    report.push_str("converted ELP2000-82B to schema-6 revision 2:\n");
     report.push_str(&format!(
         "  layout: main multi-arg (bank_mode {BANK_MODE_MULTI_ARG}), \
          perturbations linear per-term (bank_mode {BANK_MODE_LINEAR_PER_TERM}), \

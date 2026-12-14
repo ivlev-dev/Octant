@@ -69,6 +69,7 @@ pub const PARAM_IDS: [u8; 5] = [0, 1, 2, 3, 4];
 /// Calibration parameter names, in partial-derivative order.
 pub const PARAM_NAMES: [&str; 5] = ["DELNU", "DELNP", "DELG", "DELE", "DELEP"];
 /// Calibration deviations, in partial-derivative order.
+#[cfg(test)]
 pub const DELTAS: [f64; 5] = [DELNU, DELNP, DELG, DELE, DELEP];
 
 /// Computes the five partial derivatives of the effective amplitude.
@@ -88,6 +89,7 @@ pub fn partials(coefs: &[f64], raw_a: f64, distance: bool) -> [f64; 5] {
 ///
 /// This mirrors the reference Fortran operation order and is used by tests and
 /// manifest spot checks; the container itself stores [`partials`] instead.
+#[cfg(test)]
 pub fn effective_amplitude(coefs: &[f64], raw_a: f64, distance: bool) -> f64 {
     debug_assert_eq!(coefs.len(), 6);
     let tgv = coefs[0] + DTASM * coefs[4];
@@ -99,6 +101,7 @@ pub fn effective_amplitude(coefs: &[f64], raw_a: f64, distance: bool) -> f64 {
 }
 
 /// Reconstructs `A_eff` from the stored raw amplitude and partials.
+#[cfg(test)]
 pub fn from_partials(raw_a: f64, partials: &[f64; 5]) -> f64 {
     let mut value = raw_a;
     for (partial, delta) in partials.iter().zip(DELTAS) {

@@ -73,8 +73,8 @@ export OCTANT_ELP82B_FILE="$PWD/data/elp82b/octant/elp82b.octant"
 
 The VSOP87 files are `data/vsop87/octant/vsop87a.octant` … `vsop87e.octant`
 (container format v2, schema-6 revision-2 linear per-term banks); the Moon is
-`data/elp82b/octant/elp82b.octant` (container format v2, 36 sections,
-37 872 terms).
+`data/elp82b/octant/elp82b.octant` (container format v2, schema-6 revision-2:
+3 multi-argument + 33 linear sections, 37 872 terms, 1 460 224 B).
 
 The planetary data are **not vendored** (IMCCE conditions of use). Fetch and
 convert them into a scratch directory:

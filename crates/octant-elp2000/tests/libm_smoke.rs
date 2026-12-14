@@ -2,14 +2,11 @@
 //!
 //! The library's unit tests are `std`-gated, so they cannot exercise the
 //! `libm` branch of `sin`/`cos`/`atan2`. This integration test is compiled only
-//! for `--no-default-features --features libm[,linear-phase]` and checks one
-//! official Table H epoch end-to-end through the `libm` code path. Without
-//! `linear-phase` it also covers the direct multiplier evaluation, which is the
-//! minimal `no_std` configuration.
+//! for `--no-default-features --features libm` and checks one official Table H
+//! epoch end-to-end through the `libm` code path.
 //!
 //! ```text
 //! cargo test -p octant-elp2000 --no-default-features --features libm --test libm_smoke
-//! cargo test -p octant-elp2000 --no-default-features --features libm,linear-phase --test libm_smoke
 //! ```
 
 #![cfg(all(not(feature = "std"), feature = "libm"))]
