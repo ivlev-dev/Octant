@@ -25,6 +25,8 @@ pub struct TheoryOutput {
     pub built: BuiltContainer,
     /// Container file name (`vsop2013.octant`).
     pub file: String,
+    /// Term layout written into the container.
+    pub layout: writer::Layout,
 }
 
 /// Everything produced by one `convert` run.
@@ -72,18 +74,20 @@ pub fn build_outputs(
     raw_dir: &Path,
     theories: &[&'static Theory],
     with_args: bool,
+    layout: writer::Layout,
 ) -> Result<Output, String> {
     let inputs = inputs::verify(raw_dir)?;
     let mut outputs = Vec::with_capacity(theories.len());
     for &theory in theories {
         let dataset = parse::parse_dataset(raw_dir, theory, with_args)?;
-        let metadata = manifest_out::metadata(&dataset, &inputs, theory);
-        let built = writer::build(theory, &dataset.bodies, &metadata)?;
+        let metadata = manifest_out::metadata(&dataset, &inputs, theory, layout);
+        let built = writer::build_with(theory, &dataset.bodies, &metadata, layout)?;
         outputs.push(TheoryOutput {
             theory,
             dataset,
             built,
             file: container_name(theory),
+            layout,
         });
     }
     let manifest = manifest_out::render(&outputs, &inputs);
@@ -111,7 +115,7 @@ pub fn run(
     config: &crate::planetary::Config,
     theories: &[&'static Theory],
 ) -> Result<String, String> {
-    let output = build_outputs(&config.raw_dir, theories, config.with_args)?;
+    let output = build_outputs(&config.raw_dir, theories, config.with_args, config.layout)?;
     fs::create_dir_all(&config.out_dir)
         .map_err(|error| format!("{}: {error}", config.out_dir.display()))?;
     for theory in &output.theories {
@@ -125,6 +129,11 @@ pub fn run(
 
     let mut report = String::new();
     report.push_str("planetary data: licensed by IMCCE; these files must not be committed\n");
+    report.push_str(&format!(
+        "  layout: {} (term_schema {})\n",
+        config.layout.name(),
+        config.layout.schema()
+    ));
     report.push_str(&format!(
         "  raw: {} files, {} bytes\n",
         inputs::SOURCES.len(),

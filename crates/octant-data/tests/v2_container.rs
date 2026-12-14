@@ -12,7 +12,8 @@ use octant_data::ids::{
 use octant_data::{
     BANK_HEADER_LEN, BANK_MAGIC, Container, DataError, FORMAT_VERSION, FORMAT_VERSION_V2,
     HEADER_LEN, LINEAR_PHASE_BANK_HEADER_LEN, LINEAR_PHASE_BANK_MAGIC, SECTION_LEN, SECTION_LEN_V2,
-    TERM_SIZE, TermView, Verify, multi_arg_term_size,
+    SHARED_ARGUMENT_LEN, SHARED_BANK_HEADER_LEN, SHARED_BANK_MAGIC, TERM_SIZE, TermView, Verify,
+    multi_arg_term_size,
 };
 
 const BODY_MOON: u16 = 12;
@@ -182,6 +183,25 @@ fn build_v2_with_order(sections: &[SectionSpec], metadata: &[u8], sort: bool) ->
 
         bytes[offsets[index]..offsets[index] + section.payload.len()]
             .copy_from_slice(&section.payload);
+    }
+
+    // A schema-6 argument table is addressed by absolute offset: the first
+    // such section of a body owns the table at `bank + 128`, and every other
+    // section of the body repeats that offset.
+    let mut owners: Vec<(u16, usize)> = Vec::new();
+    for (index, section) in sorted.iter().enumerate() {
+        if section.term_schema != TermSchema::SharedLinearPhase.id() {
+            continue;
+        }
+        let owner = match owners.iter().find(|(body, _)| *body == section.body_id) {
+            Some(&(_, offset)) => offset,
+            None => {
+                let offset = offsets[index] + SHARED_BANK_HEADER_LEN;
+                owners.push((section.body_id, offset));
+                offset
+            }
+        };
+        write_u64(&mut bytes, offsets[index] + 16, owner as u64);
     }
 
     if !metadata.is_empty() {
@@ -451,6 +471,85 @@ fn linear_section(
     }
 }
 
+/// Builds an `OCTBANK3` shared-argument bank.
+///
+/// `own_table` writes the `arguments` table at bank offset 128; the absolute
+/// `args_off` field is patched by [`build_v2_with_order`] once the bank
+/// offsets are known.
+fn shared_bank(arguments: &[(f64, f64)], terms: &[(usize, f64, f64)], own_table: bool) -> Vec<u8> {
+    let count = terms.len();
+    let mut cursor = SHARED_BANK_HEADER_LEN;
+    if own_table {
+        cursor += arguments.len() * SHARED_ARGUMENT_LEN;
+    }
+    let mut planes = [0_usize; 3];
+    for (offset, size) in planes.iter_mut().zip([8_usize, 8, 4]) {
+        cursor = align64(cursor);
+        *offset = cursor;
+        cursor += count * size;
+    }
+    let bank_len = align64(cursor);
+
+    let mut bytes = vec![0_u8; bank_len];
+    bytes[..8].copy_from_slice(&SHARED_BANK_MAGIC);
+    write_u64(&mut bytes, 8, count as u64);
+    write_u32(&mut bytes, 24, arguments.len() as u32);
+    for (index, offset) in planes.iter().enumerate() {
+        write_u64(&mut bytes, 32 + index * 8, *offset as u64);
+    }
+    write_u64(&mut bytes, 64, bank_len as u64);
+    if own_table {
+        for (slot, (phase0, phase1)) in arguments.iter().enumerate() {
+            write_f64(&mut bytes, SHARED_BANK_HEADER_LEN + slot * 8, *phase0);
+            write_f64(
+                &mut bytes,
+                SHARED_BANK_HEADER_LEN + arguments.len() * 8 + slot * 8,
+                *phase1,
+            );
+        }
+    }
+    for (slot, (argument, s, c)) in terms.iter().enumerate() {
+        write_f64(&mut bytes, planes[0] + slot * 8, *s);
+        write_f64(&mut bytes, planes[1] + slot * 8, *c);
+        let at = planes[2] + slot * 4;
+        bytes[at..at + 4].copy_from_slice(&(*argument as u32).to_le_bytes());
+    }
+    bytes
+}
+
+fn shared_section(
+    arguments: &[(f64, f64)],
+    terms: &[(usize, f64, f64)],
+    own_table: bool,
+    body_id: u16,
+    coordinate: u8,
+    alpha: u8,
+) -> SectionSpec {
+    SectionSpec {
+        body_id,
+        coordinate_system: 3,
+        units: 2,
+        coordinate,
+        series_id: 0,
+        alpha,
+        kind: SeriesKind::Sine.id(),
+        term_schema: TermSchema::SharedLinearPhase.id(),
+        arg_set: arg_set::VSOP2013,
+        param_set: param_set::INPOP10A,
+        arg_count: 2,
+        arg_max_power: 1,
+        arg_ids: arg_ids([argument_id::MERCURY, argument_id::MU]),
+        coef_count: 0,
+        cal_kind: 0,
+        cal_count: 0,
+        cal_param_ids: [0; 8],
+        has_period: false,
+        term_size: 0,
+        term_count: terms.len() as u64,
+        payload: shared_bank(arguments, terms, own_table),
+    }
+}
+
 struct MultiTerm {
     multipliers: [i16; 3],
     amplitude: f64,
@@ -709,6 +808,132 @@ fn linear_phase_bank_without_multipliers() {
     assert_eq!(bank.multiplier(0, 0), None);
     assert_eq!(bank.sine(0), Some(2.0));
     assert_eq!(bank.bank_len(), 384);
+}
+
+#[test]
+fn parses_shared_linear_phase_bank() {
+    // Four terms over two distinct arguments; the table is stored once.
+    let arguments = [(0.0, 0.0), (0.5, 2.0)];
+    let first = [(0, 1.5, -0.25), (1, -2.0, 3.0)];
+    let second = [(1, 0.5, 0.75), (0, -1.0, 4.0)];
+    let sections = [
+        shared_section(&arguments, &first, true, 1, 1, 0),
+        shared_section(&arguments, &second, false, 1, 2, 0),
+    ];
+    let bytes = build_v2(&sections, &[]);
+    let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
+    let parsed = container.section(0).expect("section");
+    assert_eq!(parsed.term_schema, TermSchema::SharedLinearPhase.id());
+    assert_eq!(parsed.term_size, 0);
+    assert_eq!(
+        parsed.shared_args.len(),
+        arguments.len() * SHARED_ARGUMENT_LEN
+    );
+
+    let TermView::SharedLinearPhase(bank) = parsed.terms_view().expect("view") else {
+        panic!("expected shared linear-phase view");
+    };
+    assert_eq!(bank.len(), 2);
+    assert_eq!(bank.argument_count(), 2);
+    assert_eq!(bank.argument(0), Some((0.0, 0.0)));
+    assert_eq!(bank.argument(1), Some((0.5, 2.0)));
+    assert_eq!(bank.argument(2), None);
+    assert_eq!(bank.argument_index(0), Some(0));
+    assert_eq!(bank.argument_index(1), Some(1));
+    assert_eq!(bank.sine(0), Some(1.5));
+    assert_eq!(bank.cosine(1), Some(3.0));
+    assert_eq!(bank.sine_plane().len(), 2);
+    assert_eq!(bank.index_plane().get(1), Some(1));
+    assert_eq!(
+        bank.args_offset(),
+        parsed.term_offset + SHARED_BANK_HEADER_LEN as u64
+    );
+    let collected: Vec<_> = bank.iter().collect();
+    assert_eq!(collected.len(), 2);
+    assert_eq!(collected[1].argument, 1);
+
+    // The second section repeats the first section's table offset.
+    let second_section = container.section(1).expect("section");
+    assert_eq!(second_section.shared_args, parsed.shared_args);
+    let TermView::SharedLinearPhase(other) = second_section.terms_view().expect("view") else {
+        panic!("expected shared linear-phase view");
+    };
+    assert_eq!(other.args_offset(), bank.args_offset());
+    assert_eq!(other.argument_count(), 2);
+    assert_eq!(other.argument_index(0), Some(1));
+}
+
+#[test]
+fn shared_linear_phase_rejects_an_out_of_range_index() {
+    let arguments = [(0.0, 0.0)];
+    let terms = [(0, 1.0, 2.0)];
+    let section = shared_section(&arguments, &terms, true, 1, 1, 0);
+    let mut bytes = build_v2(&[section], &[]);
+    let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
+    let parsed = container.section(0).expect("section");
+    // The `idx_off` field of the bank header tells where the index plane is.
+    let idx = read_u64(&bytes, parsed.term_offset as usize + 48) as usize;
+    let at = parsed.term_offset as usize + idx;
+    bytes[at..at + 4].copy_from_slice(&9_u32.to_le_bytes());
+    // Repatch the payload digest so the structural error is the one reported.
+    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
+    bytes[56..88].copy_from_slice(&digest);
+    assert_eq!(
+        Container::parse(&bytes, Verify::Payload).unwrap_err(),
+        DataError::CorruptSection
+    );
+}
+
+#[test]
+fn shared_linear_phase_rejects_a_different_table_per_section() {
+    let arguments = [(0.0, 0.0), (1.0, 2.0)];
+    let first = [(0, 1.0, 2.0)];
+    let second = [(1, 3.0, 4.0)];
+    let sections = [
+        shared_section(&arguments, &first, true, 1, 1, 0),
+        shared_section(&arguments, &second, false, 1, 2, 0),
+    ];
+    let mut bytes = build_v2(&sections, &[]);
+    let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
+    let second_offset = container.section(1).expect("section").term_offset as usize;
+    let stored = read_u64(&bytes, second_offset + 16);
+    write_u64(&mut bytes, second_offset + 16, stored + 8);
+    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
+    bytes[56..88].copy_from_slice(&digest);
+    assert_eq!(
+        Container::parse(&bytes, Verify::Payload).unwrap_err(),
+        DataError::CorruptSection
+    );
+}
+
+#[test]
+fn shared_linear_phase_rejects_non_finite_arguments() {
+    let arguments = [(f64::NAN, 0.0)];
+    let terms = [(0, 1.0, 2.0)];
+    let section = shared_section(&arguments, &terms, true, 1, 1, 0);
+    let bytes = build_v2(&[section], &[]);
+    assert!(matches!(
+        Container::parse(&bytes, Verify::Payload),
+        Err(DataError::NonFiniteTerm { .. })
+    ));
+}
+
+#[test]
+fn shared_linear_phase_rejects_a_table_outside_the_owner_bank() {
+    let arguments = [(0.0, 0.0)];
+    let terms = [(0, 1.0, 2.0)];
+    let sections = [
+        shared_section(&arguments, &terms, true, 1, 1, 0),
+        shared_section(&arguments, &terms, false, 1, 2, 0),
+    ];
+    let mut bytes = build_v2(&sections, &[]);
+    let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
+    let second_offset = container.section(1).expect("section").term_offset as usize;
+    // Point at a different location inside the first bank's header.
+    write_u64(&mut bytes, second_offset + 16, 0);
+    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
+    bytes[56..88].copy_from_slice(&digest);
+    assert!(Container::parse(&bytes, Verify::Payload).is_err());
 }
 
 #[test]

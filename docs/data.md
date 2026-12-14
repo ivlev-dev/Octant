@@ -242,8 +242,8 @@ The archive is **not** embedded in any `.crate`;
 - The per-file limit is 128 MiB. This is a resource limit, not a security
   boundary: it bounds `mmap` address space and parser work, while the trust
   boundary is the path allowlist plus the checksum. The largest containers
-  (VSOP2013 ≈80 MB, VSOP2010 ≈77 MB) fit well inside it. Special files, empty
-  files and symlinks are rejected.
+  (VSOP2013 ≈80 MB in schema 5, ≈55 MB in schema 6) fit well inside it. Special
+  files, empty files and symlinks are rejected.
 - Treat the data directory as immutable. Truncating a file after `mmap` can
   raise `SIGBUS`; this is a documented residual risk. Use the `copy-fallback`
   feature or a read-only mount if that matters.
@@ -259,9 +259,17 @@ archive, not in any crate and not in the fuzz corpus:
 
 ```bash
 ./scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
+# schema 5 (default) or schema 6 (shared argument table, ~31% smaller)
 cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant-planetary-out
-# point OCTANT_DATA_DIR or OCTANT_PLANETARY_FILE at /tmp/octant-planetary-out
+cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant-planetary-s6 --schema6
+# point OCTANT_DATA_DIR or OCTANT_PLANETARY_FILE at the chosen directory
 ```
+
+Both layouts describe the same series and evaluate bit-identically; schema 6
+just stores the deduplicated `(φ0, φ1)` table once per body instead of once per
+term. `cargo xtask planetary check` detects the layout of the on-disk
+containers, so it verifies whichever one was written. `dump <file>` prints the
+`term_schema` and, with `--terms`, the size of a section's shared table.
 
 The fetch script pins SHA-256 digests for all upstream files and writes only to
 the requested scratch directory. The converter refuses to write its output
@@ -277,6 +285,7 @@ they are not a pull-request dependency. The numerical coverage is split:
 |---|---|---|
 | `crates/octant-planetary/tests/structural.rs` | generated in memory | every push/PR (`ci.yml`) |
 | `crates/octant-planetary/tests/reference_synthetic.rs` | generated in memory | every push/PR (`ci.yml`) |
+| `crates/octant-planetary/tests/schema6.rs` | generated in memory; real containers when present | every push/PR (`ci.yml`) |
 | `crates/octant-planetary/tests/reference.rs` | official `.ctl` + converted containers | `.github/workflows/planetary-reference.yml` (weekly + `workflow_dispatch`) |
 
 `reference_synthetic.rs` builds a schema-5 container from fixed coefficients:

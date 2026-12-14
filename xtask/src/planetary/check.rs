@@ -43,8 +43,9 @@ pub fn run(
         on_disk.push(bytes);
     }
     let with_args = detect_multipliers(&on_disk, theories)?;
+    let layout = detect_layout(&on_disk, theories)?;
 
-    let output = convert::build_outputs(&config.raw_dir, theories, with_args)?;
+    let output = convert::build_outputs(&config.raw_dir, theories, with_args, layout)?;
     let mut report = String::new();
     report.push_str("planetary check\n");
     report.push_str(&format!(
@@ -53,17 +54,18 @@ pub fn run(
         output.inputs.bytes
     ));
     report.push_str(&format!(
-        "  layout: {}; {}\n",
-        if with_args {
-            "with provenance multipliers"
-        } else {
-            "plain (no multiplier plane)"
-        },
+        "  layout: {} (term_schema {}); {}\n",
+        layout.name(),
+        layout.schema(),
         if quick {
             "quick mode: numerical reference checks skipped"
         } else {
             "full mode: .ctl, long-range and LBR references"
         }
+    ));
+    report.push_str(&format!(
+        "  multipliers: {}\n",
+        if with_args { "with provenance" } else { "plain (none)" }
     ));
 
     let mut worst_all = 0.0_f64;
@@ -411,6 +413,31 @@ fn detect_multipliers(
         }
     }
     Ok(detected.unwrap_or(false))
+}
+
+/// Reads the term layout from every container and rejects a mixed set.
+fn detect_layout(
+    containers: &[Vec<u8>],
+    theories: &[&'static Theory],
+) -> Result<writer::Layout, String> {
+    let mut detected: Option<writer::Layout> = None;
+    for (bytes, theory) in containers.iter().zip(theories) {
+        let layout = writer::detect_layout(bytes)
+            .map_err(|error| format!("{}: {error}", theory.name))?;
+        match detected {
+            None => detected = Some(layout),
+            Some(previous) if previous != layout => {
+                return Err(format!(
+                    "containers disagree on the term layout ({} is {}); rebuild all \
+                     theories with the same --schema6 setting",
+                    theory.name,
+                    layout.name()
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    detected.ok_or_else(|| "no containers to check".to_string())
 }
 
 #[cfg(test)]

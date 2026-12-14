@@ -1,8 +1,8 @@
 # `octant-planetary`: VSOP2013, VSOP2010, TOP2013, TOP2010
 
 The crate evaluates the official IMCCE analytical planetary theories of
-Mercury..Pluto from a schema-5 `.octant` container and converts the elliptic
-elements to heliocentric states with the reference `ELLXYZ` algorithm.
+Mercury..Pluto from a schema-5 or schema-6 `.octant` container and converts the
+elliptic elements to heliocentric states with the reference `ELLXYZ` algorithm.
 
 | theory | fitted to | bodies | container |
 |---|---|---|---|
@@ -106,6 +106,13 @@ S·sin(φ0 + φ1·t) + C·cos(φ0 + φ1·t)
 and an element is `Σ_α t^α · Σ_terms(...)`. The same `(φ0, φ1)` appears in up
 to six coordinates and several powers: measured reuse is **7.96×** for VSOP2013
 and **12.36×** for TOP2010.
+
+Schema 6 stores the same series, but the `(φ0, φ1)` pairs are deduplicated in
+the file: one table per body plus a `u32` index per term
+(`cargo xtask planetary convert --schema6`). The loader reads that table
+zero-copy instead of rebuilding it, and the evaluated values are
+**bit-identical** to schema 5 (see `tests/schema6.rs`). The container shrinks
+from 176.0 to 120.9 MiB for the four theories (VSOP2013: 79.8 → 54.9 MiB).
 
 * `Strategy::Shared` (default) evaluates `sin`/`cos` once per distinct argument
   and gathers the value for every term.

@@ -32,6 +32,12 @@ pub fn run(path: &Path, terms: Option<usize>) -> Result<String, String> {
         crate::sha256::to_hex(&view.header.payload_sha256)
     ));
     let with_args = writer::uses_multipliers(&bytes);
+    let layout = writer::detect_layout(&bytes)?;
+    out.push_str(&format!(
+        "term_schema    {} ({})\n",
+        layout.schema(),
+        layout.name()
+    ));
     out.push_str(&format!(
         "multipliers    {}\n",
         if with_args {
@@ -72,6 +78,12 @@ pub fn run(path: &Path, terms: Option<usize>) -> Result<String, String> {
             section.coordinate,
             section.alpha
         ));
+        if section.term_schema == writer::Layout::Schema6.schema() {
+            out.push_str(&format!(
+                "  shared argument table: {} entries at {:#x}\n",
+                section.bank.arg_table_count, section.bank.args_offset
+            ));
+        }
         out.push_str(
             "  #          phi0                 phi1                    S                    C\n",
         );

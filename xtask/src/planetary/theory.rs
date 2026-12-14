@@ -109,6 +109,8 @@ pub mod container {
     pub const SECTION_LEN: usize = 112;
     /// `term_schema` identifier.
     pub const TERM_SCHEMA: u16 = 5;
+    /// `term_schema` identifier of the shared-argument layout.
+    pub const TERM_SCHEMA_SHARED: u16 = 6;
     /// `coordinate_system` identifier (elliptic elements).
     pub const COORDINATE_SYSTEM: u8 = 3;
     /// `units` identifier (au, rad, dimensionless).

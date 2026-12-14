@@ -2,8 +2,10 @@
 
 Status: v0.1 shipped version 1 (VSOP87 payload only). Version 2 is the
 multi-argument extension introduced for ELP2000-82B (and later ELP/MPP02,
-VSOP2013/TOP2013). Version 1 is unchanged: every v1 file keeps parsing exactly
-as before, and a v2 reader also accepts v1 files.
+VSOP2013/TOP2013). Term schema 6 (a compact, shared-argument variant of the
+schema-5 planetary bank) is additive: schema 5 and schema 6 both remain. Version
+1 is unchanged: every v1 file keeps parsing exactly as before, and a v2 reader
+also accepts v1 files.
 
 The container is a self-describing, mmap-friendly, little-endian binary file.
 One file represents one theory variant (for example `vsop87a.octant` or
@@ -22,7 +24,7 @@ assumptions: decoders use `from_le_bytes` on byte slices.
 |---|---|
 | container | one `.octant` file |
 | section | terms of one body, one coordinate component, one series and one time exponent |
-| term | one additive contribution of a series (see §5–§8) |
+| term | one additive contribution of a series (see §4–§8) |
 | `T` | theory time argument from J2000 (VSOP87: Julian millennia, ELP: Julian centuries) |
 | payload | every byte after the 128-byte header |
 
@@ -38,7 +40,7 @@ coordinate *kind* (XYZ or LBR) is stored per section as `coordinate_system`.
 | 10 | 2 | `header_len` | `128` |
 | 12 | 4 | `endianness` | `0x01020304` |
 | 16 | 4 | `flags` | `0`; bit 0 signals a metadata blob |
-| 20 | 2 | `theory_id` | see §10 |
+| 20 | 2 | `theory_id` | see §11 |
 | 22 | 2 | reserved | zero |
 | 24 | 8 | `total_len` | file length, multiple of 8 |
 | 32 | 8 | `section_table_offset` | `128` |
@@ -167,8 +169,8 @@ Only the first `cal_count` identifiers are used. `cal_count > 0` requires
 The extension is validated for every v2 section regardless of `term_schema`.
 Schema 1 does not encode arguments, calibration or periods, so it must leave
 `arg_count`, `coef_count`, `cal_count` and `has_period` at zero; a non-zero
-value is rejected instead of silently dropping data. Schema 5 uses `arg_count`
-and `arg_max_power` but not coefficients, calibration or periods.
+value is rejected instead of silently dropping data. Schemas 5 and 6 use
+`arg_count` and `arg_max_power` but not coefficients, calibration or periods.
 
 Numeric identifiers:
 
@@ -180,7 +182,7 @@ Numeric identifiers:
 | `units` | 1 AU + rad; 2 AU + rad + dimensionless; 3 km + rad; 4 arcsec + km (ELP) |
 | `time_scale` | 1 TDB; 2 TT; 3 UTC |
 | `kind` | 1 single-argument cosine; 2 multi-argument sine, or `S·sin(F)+C·cos(F)` for schema 5; 3 multi-argument cosine |
-| `term_schema` | 1, 2, 3, 5 (see §5) |
+| `term_schema` | 1, 2, 3, 5, 6 (see §4–§8) |
 | `arg_set` | 0 custom; 1 ELP82B; 2 ELP/MPP02; 3 VSOP2013; 4 VSOP2010; 5 TOP2013; 6 TOP2010 |
 | `param_set` | 0 theory default; 1 ELP82B DE200; 2..4 ELP/MPP02 models; 5 INPOP10a masses; 6 DE405 masses |
 
@@ -348,9 +350,90 @@ Rules:
 - the multiplier plane is provenance only; the evaluator can ignore it.
 
 The arguments themselves are named by the section `arg_ids`; `arg_max_power`
-is `1` because every argument is linear in `T` in these theories.
+is `1` because every argument is linear in `T` in these theories. Schema 5
+repeats the `(phi0, phi1)` pair of every term; schema 6 stores the
+deduplicated table once per body (§8).
 
-## 8. Calibration and provenance fields
+## 8. Term schema 6 — shared-argument linear-phase bank
+
+`term_size == 0`. This is a schema-5 series with the `(phi0, phi1)` pairs
+factored out into one table per body. The table is stored once, the term planes
+store only `S`, `C` and a `u32` argument index, so a term costs 20 bytes instead
+of 32 (plus 16 bytes per distinct argument). The official VSOP2013 container
+shrinks from 79.8 to 54.9 MiB with no change in evaluation.
+
+Bank header (128 bytes, relative to the bank start):
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 8 | magic `OCTBANK3` |
+| 8 | 8 | `count`, must equal `term_count` |
+| 16 | 8 | `args_off` — absolute file offset of the body argument table |
+| 24 | 4 | `arg_table_count` (`u32`, `>= 1`) |
+| 28 | 4 | reserved (zero) |
+| 32 | 8 | `s_off` — `count` × `f64` |
+| 40 | 8 | `c_off` — `count` × `f64` |
+| 48 | 8 | `idx_off` — `count` × `u32` |
+| 56 | 8 | flags (zero) |
+| 64 | 8 | `bank_len`, must equal `term_len` |
+| 72 | 56 | reserved (zero) |
+
+The argument table is at `args_off`: two contiguous `f64` planes of
+`arg_table_count` entries, `phi0[0..n]` then `phi1[0..n]`, so exactly `16*n`
+bytes.
+
+Contribution of term `i`:
+
+```text
+k = idx[i]                                  (0 <= k < arg_table_count)
+(S_i*sin(phi0[k] + phi1[k]*T) + C_i*cos(phi0[k] + phi1[k]*T)) * T^alpha
+```
+
+`kind = 2`, `coordinate_system = 3` and `units = 2` as for schema 5; `alpha`
+stays in the section record.
+
+### 8.1 One table per body, owned by its first bank
+
+The table is **per body**: not per section and not per file.
+
+- No `(phi0, phi1)` pair repeats inside one section: measured on the four
+  official theories, `distinct == term_count` in every section. A per-section
+  table would therefore cost 16 + 20 = 36 bytes per term, worse than schema 5.
+- A per-file table would share another 4% (187 797 distinct arguments for
+  VSOP2013 instead of 327 677) at the cost of a file-level region, a header
+  change and cross-body indexing. The evaluator's unit is a body, with its own
+  validity window and GM, so the per-body table is also the natural zero-copy
+  unit.
+- Measured per-body sharing is 7.96x (VSOP2013) and 12.36x (TOP2010).
+
+The table is stored inside the bank of the **first** section of the body in
+table order (the lowest key), and every other section of that body repeats the
+same absolute `args_off` and `arg_table_count`. The reader validates that
+equality, so a body cannot splice two different tables, and a reader never has
+to search for the owner.
+
+### 8.2 Alignment, padding and checksum
+
+- every plane offset is relative to the bank start, 8-aligned and `>= 128`; the
+  reference converter aligns `S`, `C` and `idx` to 64 bytes, so absolute plane
+  addresses are 64-aligned as well;
+- `idx` holds `count` little-endian `u32` values; every value must be
+  `< arg_table_count`;
+- the bank is padded to 64 bytes, so up to 63 bytes of trailing zero padding are
+  accepted;
+- `phi0`, `phi1`, `S` and `C` must be finite;
+- `arg_table_count` is not bounded by the section `term_count`: the owning
+  section of a body carries the whole body table, which is usually larger than
+  its own series;
+- there is no per-bank checksum, exactly as for schemas 3 and 5: the header
+  `payload_sha256` covers the section table, the argument tables and every bank,
+  and the external `SHA256SUMS` covers the whole file.
+
+Reading a schema-6 bank is allocation-free: `args_off` is resolved to the shared
+table once at parse time, and every plane is addressed in place (see
+`octant_data::SharedLinearPhaseBank`).
+
+## 9. Calibration and provenance fields
 
 `cal.b`/`cal.partials` and `period_years` are stored for provenance and for the
 theory evaluator; the container never applies them. For ELP82B the raw
@@ -359,7 +442,7 @@ series usually carry `cal_count = 0`. The third numeric column of the official
 ELP files is a period in years that the reference Fortran does not read; it is
 stored only when `has_period = 1`.
 
-## 9. Body identifiers
+## 10. Body identifiers
 
 | `body_id` | Body |
 |---:|---|
@@ -379,7 +462,7 @@ stored only when `has_period = 1`.
 The official VSOP87 body code `9` maps to EMB in version A and to the Sun in
 version E. B/C/D have no code 9.
 
-## 10. Theory identifiers
+## 11. Theory identifiers
 
 | `theory_id` | File | Frame | Coordinates | Bodies |
 |---:|---|---|---|---|
@@ -401,7 +484,7 @@ Mercury/Venus/Earth/Mars ±4000, Jupiter/Saturn ±2000, Uranus/Neptune ±6000,
 EMB ±4000, Sun ±4000. EMB and the Sun have no published `p0`; the conservative
 value is documented rather than invented.
 
-## 11. ELP2000-82B in a v2 container
+## 12. ELP2000-82B in a v2 container
 
 - `theory_id = 10`, `body_id = 12` (Moon), `frame = 4`,
   `coordinate_system = 2` (LBR), `units = 4` (arcsec + km), `time_scale = 1`;
@@ -419,7 +502,7 @@ value is documented rather than invented.
 The converter picks the layout (bank or multi-argument AoS); a reader supports
 both. Raw amplitudes are stored; calibration is applied by the evaluator.
 
-## 12. Size
+## 13. Size
 
 For VSOP87 v0.1:
 
@@ -432,11 +515,23 @@ For ELP82B: 37 872 terms; the SoA bank costs `8 bytes per f64 column element`
 plus the 80-byte header per section, so the file is roughly 2–4 MB depending on
 section layout and optional arrays.
 
-For the planetary families (schema 5): each term costs four `f64` values
-(32 bytes) plus alignment padding between planes; the prototype files are
-8–85 MB (`vsop2013` ≈ 84 MB, `top2013` ≈ 11 MB).
+For the planetary families, schema 5 stores four `f64` values per term
+(32 bytes); schema 6 stores `S`, `C` and the `u32` index (20 bytes) plus one
+16-byte argument per distinct `(phi0, phi1)` pair of each body. Measured
+containers:
 
-## 13. Validation
+| file | terms | distinct args | schema 5 | schema 6 |
+|---|---:|---:|---:|---:|
+| `vsop2013` | 2 607 947 | 327 677 | 83 666 752 B (79.8 MiB) | 57 598 656 B (54.9 MiB) |
+| `vsop2010` | 2 525 121 | 318 609 | 81 020 224 B (77.3 MiB) | 55 798 720 B (53.2 MiB) |
+| `top2013` | 336 428 | 34 538 | 10 898 608 B (10.4 MiB) | 7 405 488 B (7.1 MiB) |
+| `top2010` | 275 738 | 22 303 | 8 956 656 B (8.5 MiB) | 5 994 928 B (5.7 MiB) |
+| **total** | 5 745 234 | | 184 542 240 B (176.0 MiB) | 126 797 792 B (120.9 MiB) |
+
+Schema 6 is therefore 31% smaller for this family; the byte layout is chosen at
+conversion time and both layouts evaluate bit-identically.
+
+## 14. Validation
 
 A reader must validate, in order:
 
@@ -448,8 +543,9 @@ A reader must validate, in order:
    `param_set`, `arg_ids`, `arg_max_power`, calibration, `has_period`,
    `series_id`, reserved bytes);
 5. term layout for the schema: `term_size`, `term_len == term_count*term_size`
-   (schemas 1, 2), bank header and planes (schemas 3, 5), and finiteness of
-   every `f64` value;
+   (schemas 1, 2), bank header and planes (schemas 3, 5, 6), the schema-6
+   argument-table ownership/equality rule and every `u32` index
+   (`0 <= idx < arg_table_count`), and finiteness of every `f64` value;
 6. key ordering and per-body consistency;
 7. `payload_sha256`;
 8. metadata bounds.
@@ -466,7 +562,7 @@ a panic. The relevant `DataError` variants are `InvalidMagic`,
 `UnsupportedParamSet`, `InvalidIndex`, `SectionOverlap`, `Unaligned`,
 `InconsistentValidity`, `NonFiniteTerm`, `Truncated` and `ChecksumMismatch`.
 
-## 14. Compatibility notes
+## 15. Compatibility notes
 
 - A v1 file is never rewritten; v1 layout, key and validity rules are frozen.
 - A v2 reader accepts v1 files by dispatching on `format_version`; a v1-only
@@ -478,10 +574,17 @@ a panic. The relevant `DataError` variants are `InvalidMagic`,
   - schema 5 is a 128-byte `OCTBANK2` SoA bank with `phi0`/`phi1`/`S`/`C`
     planes and an optional `i32` provenance multiplier plane, matching the
     VSOP2013/TOP2013 prototype;
+  - schema 6 is a 128-byte `OCTBANK3` bank with `S`, `C` and `u32` index planes
+    plus one `phi0`/`phi1` table per body, owned by the body's first schema-6
+    section; every other section of the body repeats the same absolute
+    `args_off` and `arg_table_count`. Schema 5 and schema 6 evaluate
+    bit-identically, so the layout is a storage choice, not an accuracy choice;
   - v2 sections of one body may mix schemas, kinds and counts, but must share
-    frame, coordinate system, units, time scale and validity;
-  - a schema-3 bank may carry under 8 bytes of trailing padding; a schema-5
-    bank is padded to 64 bytes, so under 64 bytes are accepted;
+    frame, coordinate system, units, time scale and validity. The planetary
+    theory crate requires all sections of a body to use the same linear-phase
+    schema (5 or 6);
+  - a schema-3 bank may carry under 8 bytes of trailing padding; schema-5 and
+    schema-6 banks are padded to 64 bytes, so under 64 bytes are accepted;
   - schema 1 (inside a v2 container) must zero the extension counts;
   - unused `arg_ids` and the reserved tail must be zero;
   - `arg_set`/`param_set` accept the values used by the prototype: 0..=6.

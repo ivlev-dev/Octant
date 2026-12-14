@@ -215,6 +215,9 @@ pub enum TermSchema {
     /// Linear-phase SoA bank with `phi0`, `phi1`, `S` and `C` planes
     /// (128-byte bank header).
     LinearPhase = 5,
+    /// Shared-argument linear-phase bank: one `phi0`/`phi1` table per body
+    /// plus `S`, `C` and `u32` argument-index planes (128-byte bank header).
+    SharedLinearPhase = 6,
 }
 
 impl TermSchema {
@@ -232,6 +235,7 @@ impl TermSchema {
             2 => Some(Self::MultiArg),
             3 => Some(Self::Bank),
             5 => Some(Self::LinearPhase),
+            6 => Some(Self::SharedLinearPhase),
             _ => None,
         }
     }
@@ -388,10 +392,11 @@ mod tests {
             let units = Units::from_id(id).expect("known units");
             assert_eq!(units.id(), id);
         }
-        for id in [1_u16, 2, 3, 5] {
+        for id in [1_u16, 2, 3, 5, 6] {
             let schema = TermSchema::from_id(id).expect("known term schema");
             assert_eq!(schema.id(), id);
         }
+        assert_eq!(TermSchema::SharedLinearPhase.id(), 6);
         assert_eq!(Units::from_id(4), Some(Units::ArcsecKm));
         assert_eq!(theory_id::ELP2000_82B, 10);
         assert_eq!(theory_id::ELP_MPP02, 11);

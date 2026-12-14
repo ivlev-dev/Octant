@@ -1,26 +1,28 @@
 //! The validated planetary dataset and its evaluation API.
 //!
-//! A container is a v2 file with one `term_schema = 5` section per
+//! A container is a v2 file with one `term_schema = 5` or `6` section per
 //! `(body, coordinate, alpha)`: `theory_id` 6..9, `frame = 1` (heliocentric
 //! ecliptic J2000), `coordinate_system = 3` (elliptic elements),
 //! `units = 2` (au, rad, dimensionless), `time_scale = 1` (TDB),
-//! `arg_set`/`param_set` matching the theory and `series_id = 0`.
+//! `arg_set`/`param_set` matching the theory and `series_id = 0`. All sections
+//! of one body must use the same linear-phase schema.
 //!
-//! Construction decodes the sections, builds the shared argument table and
-//! reads the validity window **from the sections**; [`crate::Theory`] keeps the
+//! Construction decodes the sections, obtains the body argument table (built
+//! from the per-term pairs for schema 5, read zero-copy for schema 6) and reads
+//! the validity window **from the sections**; [`crate::Theory`] keeps the
 //! documented calendar-year window and is used as a cross-check.
 
 use alloc::vec::Vec;
 
 use octant_core::{Cartesian, JulianDate, State, Tdb};
-use octant_data::ids::{CoordinateSystem, TimeScale, Units, arg_set, param_set};
-use octant_data::{Container, DataError, DataStore, TermView, Verify};
+use octant_data::ids::{CoordinateSystem, TermSchema, TimeScale, Units, arg_set, param_set};
+use octant_data::{Container, DataError, DataStore, F64Array, TermView, Verify};
 use octant_series::KernelSet;
 
 use crate::error::EvalError;
 use crate::eval::{self, Elements};
 use crate::kernel::KernelKind;
-use crate::series::{BodyData, LANES, SectionData};
+use crate::series::{ArgumentTable, BodyData, LANES, SectionData};
 use crate::slots::ArgumentSlots;
 use crate::theory::{Body, Theory};
 
@@ -134,7 +136,7 @@ impl<'a> Planetary<'a> {
     ///
     /// Returns [`DataError`] for a malformed container, a theory outside
     /// VSOP2013/VSOP2010/TOP2013/TOP2010, a section layout other than a
-    /// schema-5 linear-phase bank, a mismatched frame/coordinate system/units/
+    /// linear-phase bank (schema 5 or 6), a mismatched frame/coordinate system/units/
     /// argument set/parameter set, a missing or unknown body, or sections of one
     /// body that disagree on their validity window.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
@@ -172,6 +174,9 @@ impl<'a> Planetary<'a> {
         // the `O(log n)` tree map that dominated the load time.
         let mut slots = ArgumentSlots::new();
         let mut max_argument = 0.0_f64;
+        // True once the current body took its argument table from a schema-6
+        // bank; schema 5 and schema 6 sections may not be mixed within a body.
+        let mut shared_table = false;
 
         for section in container.sections() {
             validate_section(&section, theory)?;
@@ -187,11 +192,12 @@ impl<'a> Planetary<'a> {
                 bodies.push(BodyData {
                     body,
                     rgm: body.rgm(theory),
-                    arguments: Vec::new(),
+                    arguments: ArgumentTable::Owned(Vec::new()),
                     sections: Vec::new(),
                     validity: (section.validity_start, section.validity_end),
                 });
                 slots.clear();
+                shared_table = false;
             }
             let data = bodies.last_mut().ok_or(DataError::InvalidSection)?;
             if data.validity != (section.validity_start, section.validity_end) {
@@ -200,42 +206,82 @@ impl<'a> Planetary<'a> {
                 });
             }
 
-            let TermView::LinearPhase(bank) = section.terms_view()? else {
-                return Err(DataError::UnsupportedTermSchema {
-                    found: section.term_schema,
-                });
-            };
-            // Walk the four planes in lockstep: four little-endian `f64` reads
-            // per term, no `LinearPhaseTerm` construction.
-            let mut table = Vec::with_capacity(bank.len());
-            let mut phase0 = bank.phase0_plane().as_bytes().chunks_exact(8);
-            let mut phase1 = bank.phase1_plane().as_bytes().chunks_exact(8);
-            for (p0, p1) in (&mut phase0).zip(&mut phase1) {
-                let p0 = read_f64(p0);
-                let p1 = read_f64(p1);
-                max_argument = max_argument.max(p0.abs() + p1.abs() * MAX_ABS_T);
-                let key = (p0.to_bits(), p1.to_bits());
-                let slot = match slots.get(key) {
-                    Some(slot) => slot,
-                    None => {
-                        let slot = u32::try_from(data.arguments.len())
-                            .map_err(|_| DataError::InvalidSection)?;
-                        data.arguments.push((p0, p1));
-                        slots.insert(key, slot);
-                        slot
+            match section.terms_view()? {
+                TermView::LinearPhase(bank) => {
+                    if shared_table {
+                        return Err(DataError::InvalidSection);
                     }
-                };
-                table.push(slot);
+                    // Walk the four planes in lockstep: four little-endian
+                    // `f64` reads per term, no `LinearPhaseTerm` construction.
+                    let mut table = Vec::with_capacity(bank.len());
+                    let mut phase0 = bank.phase0_plane().as_bytes().chunks_exact(8);
+                    let mut phase1 = bank.phase1_plane().as_bytes().chunks_exact(8);
+                    for (p0, p1) in (&mut phase0).zip(&mut phase1) {
+                        let p0 = read_f64(p0);
+                        let p1 = read_f64(p1);
+                        max_argument = max_argument.max(p0.abs() + p1.abs() * MAX_ABS_T);
+                        let key = (p0.to_bits(), p1.to_bits());
+                        let slot = match slots.get(key) {
+                            Some(slot) => slot,
+                            None => {
+                                let slot = u32::try_from(data.arguments.len())
+                                    .map_err(|_| DataError::InvalidSection)?;
+                                match &mut data.arguments {
+                                    ArgumentTable::Owned(values) => values.push((p0, p1)),
+                                    ArgumentTable::Shared { .. } => {
+                                        return Err(DataError::InvalidSection);
+                                    }
+                                }
+                                slots.insert(key, slot);
+                                slot
+                            }
+                        };
+                        table.push(slot);
+                    }
+                    data.sections.push(SectionData::new_owned(
+                        section.coordinate,
+                        section.alpha,
+                        table,
+                        bank.phase0_plane(),
+                        bank.phase1_plane(),
+                        bank.sine_plane(),
+                        bank.cosine_plane(),
+                    ));
+                }
+                TermView::SharedLinearPhase(bank) => {
+                    let phase0 = bank.argument_phase0_plane();
+                    let phase1 = bank.argument_phase1_plane();
+                    if shared_table {
+                        if bank.argument_count() != data.arguments.len() {
+                            return Err(DataError::InvalidSection);
+                        }
+                    } else {
+                        if !matches!(data.arguments, ArgumentTable::Owned(ref values) if values.is_empty())
+                        {
+                            return Err(DataError::InvalidSection);
+                        }
+                        for index in 0..bank.argument_count() {
+                            let p0 = phase0.get(index).unwrap_or(0.0);
+                            let p1 = phase1.get(index).unwrap_or(0.0);
+                            max_argument = max_argument.max(p0.abs() + p1.abs() * MAX_ABS_T);
+                        }
+                        data.arguments = ArgumentTable::Shared { phase0, phase1 };
+                        shared_table = true;
+                    }
+                    data.sections.push(SectionData::new_shared(
+                        section.coordinate,
+                        section.alpha,
+                        bank.index_plane(),
+                        bank.sine_plane(),
+                        bank.cosine_plane(),
+                    ));
+                }
+                _ => {
+                    return Err(DataError::UnsupportedTermSchema {
+                        found: section.term_schema,
+                    });
+                }
             }
-            data.sections.push(SectionData::new(
-                section.coordinate,
-                section.alpha,
-                table,
-                bank.phase0_plane(),
-                bank.phase1_plane(),
-                bank.sine_plane(),
-                bank.cosine_plane(),
-            ));
         }
 
         for data in &bodies {
@@ -737,24 +783,16 @@ impl<'a> Planetary<'a> {
             Strategy::Shared => {
                 let count = data.arguments.len();
                 workspace.ensure(count);
-                let mut index = 0;
-                while index + LANES <= count {
-                    let mut phases = [0.0_f64; LANES];
-                    for lane in 0..LANES {
-                        let (phase0, phase1) = data.arguments[index + lane];
-                        phases[lane] = phase0 + phase1 * t;
+                match &data.arguments {
+                    ArgumentTable::Owned(values) => {
+                        fill_trig(self.kernels, count, workspace, |index| {
+                            let (phase0, phase1) = values[index];
+                            phase0 + phase1 * t
+                        });
                     }
-                    let (sin, cos) = self.kernels.sin_cos4(phases);
-                    workspace.sin[index..index + LANES].copy_from_slice(&sin);
-                    workspace.cos[index..index + LANES].copy_from_slice(&cos);
-                    index += LANES;
-                }
-                while index < count {
-                    let (phase0, phase1) = data.arguments[index];
-                    let (sin, cos) = self.kernels.sin_cos(phase0 + phase1 * t);
-                    workspace.sin[index] = sin;
-                    workspace.cos[index] = cos;
-                    index += 1;
+                    ArgumentTable::Shared { phase0, phase1 } => {
+                        fill_trig_planes(self.kernels, *phase0, *phase1, t, count, workspace);
+                    }
                 }
                 data.elements_shared(t, &workspace.sin, &workspace.cos)
             }
@@ -811,7 +849,73 @@ fn read_f64(chunk: &[u8]) -> f64 {
     f64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]))
 }
 
-/// Rejects sections that do not belong to a planetary schema-5 container.
+/// Fills the workspace `sin`/`cos` tables for `count` distinct arguments whose
+/// `(phi0, phi1)` pairs live in two zero-copy planes.
+fn fill_trig_planes(
+    kernels: KernelSet,
+    phase0: F64Array<'_>,
+    phase1: F64Array<'_>,
+    t: f64,
+    count: usize,
+    workspace: &mut Workspace,
+) {
+    let mut pairs = phase0
+        .as_bytes()
+        .chunks_exact(8)
+        .zip(phase1.as_bytes().chunks_exact(8));
+    let mut index = 0;
+    while index + LANES <= count {
+        let mut phases = [0.0_f64; LANES];
+        for phase in &mut phases {
+            if let Some((left, right)) = pairs.next() {
+                *phase = read_f64(left) + read_f64(right) * t;
+            }
+        }
+        let (sin, cos) = kernels.sin_cos4(phases);
+        workspace.sin[index..index + LANES].copy_from_slice(&sin);
+        workspace.cos[index..index + LANES].copy_from_slice(&cos);
+        index += LANES;
+    }
+    while index < count {
+        if let Some((left, right)) = pairs.next() {
+            let (sin, cos) = kernels.sin_cos(read_f64(left) + read_f64(right) * t);
+            workspace.sin[index] = sin;
+            workspace.cos[index] = cos;
+        }
+        index += 1;
+    }
+}
+
+/// Fills the workspace `sin`/`cos` tables for `count` distinct arguments.
+///
+/// The phases are produced by `phase_at`; the closure form keeps the hot loop
+/// free of a per-argument `match` on the argument-table representation.
+fn fill_trig(
+    kernels: KernelSet,
+    count: usize,
+    workspace: &mut Workspace,
+    phase_at: impl Fn(usize) -> f64,
+) {
+    let mut index = 0;
+    while index + LANES <= count {
+        let mut phases = [0.0_f64; LANES];
+        for (lane, phase) in phases.iter_mut().enumerate() {
+            *phase = phase_at(index + lane);
+        }
+        let (sin, cos) = kernels.sin_cos4(phases);
+        workspace.sin[index..index + LANES].copy_from_slice(&sin);
+        workspace.cos[index..index + LANES].copy_from_slice(&cos);
+        index += LANES;
+    }
+    while index < count {
+        let (sin, cos) = kernels.sin_cos(phase_at(index));
+        workspace.sin[index] = sin;
+        workspace.cos[index] = cos;
+        index += 1;
+    }
+}
+
+/// Rejects sections that do not belong to a planetary schema-5/6 container.
 fn validate_section(section: &octant_data::Section<'_>, theory: Theory) -> Result<(), DataError> {
     if section.frame != octant_data::ids::frame_id(octant_core::Frame::HeliocentricEclipticJ2000) {
         return Err(DataError::UnsupportedFrame {
@@ -833,7 +937,9 @@ fn validate_section(section: &octant_data::Section<'_>, theory: Theory) -> Resul
             found: section.units,
         });
     }
-    if section.term_schema != octant_data::ids::TermSchema::LinearPhase.id() {
+    if section.term_schema != TermSchema::LinearPhase.id()
+        && section.term_schema != TermSchema::SharedLinearPhase.id()
+    {
         return Err(DataError::UnsupportedTermSchema {
             found: section.term_schema,
         });

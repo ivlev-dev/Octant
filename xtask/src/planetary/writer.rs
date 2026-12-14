@@ -34,8 +34,53 @@ pub const BANK_MAGIC: [u8; 8] = *b"OCTBANK2";
 pub const BANK_HEADER_LEN: usize = 128;
 /// Bank flag: multiplier plane present.
 pub const BANK_FLAG_MULTIPLIERS: u64 = 1;
+/// Shared-argument bank magic (schema 6).
+pub const SHARED_BANK_MAGIC: [u8; 8] = *b"OCTBANK3";
+/// Shared-argument bank header length.
+pub const SHARED_BANK_HEADER_LEN: usize = 128;
 /// Endianness marker.
 pub const ENDIANNESS_MARKER: u32 = 0x0102_0304;
+
+/// Term layout written by the converter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// Schema 5: `phi0`/`phi1` repeated per term (32 bytes per term).
+    Schema5,
+    /// Schema 6: one shared `phi0`/`phi1` table per body plus per-term `S`,
+    /// `C` and a `u32` argument index (20 bytes per term plus 16 bytes per
+    /// distinct argument).
+    Schema6,
+}
+
+impl Layout {
+    /// Container `term_schema` identifier.
+    #[must_use]
+    pub const fn schema(self) -> u16 {
+        match self {
+            Self::Schema5 => theory::container::TERM_SCHEMA,
+            Self::Schema6 => theory::container::TERM_SCHEMA_SHARED,
+        }
+    }
+
+    /// Resolves a `term_schema` identifier.
+    #[must_use]
+    pub const fn from_schema(schema: u16) -> Option<Self> {
+        match schema {
+            value if value == theory::container::TERM_SCHEMA => Some(Self::Schema5),
+            value if value == theory::container::TERM_SCHEMA_SHARED => Some(Self::Schema6),
+            _ => None,
+        }
+    }
+
+    /// CLI/`dump` name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Schema5 => "schema5",
+            Self::Schema6 => "schema6",
+        }
+    }
+}
 
 /// Metadata of one written section.
 #[derive(Clone, Debug)]
@@ -141,11 +186,72 @@ pub struct BodySummary {
     pub validity_end: f64,
 }
 
-/// Builds the container for one theory.
+/// Builds the container for one theory with the schema-5 layout.
+#[cfg(test)]
 pub fn build(
     theory: &Theory,
     bodies: &[BodyData],
     metadata: &str,
+) -> Result<BuiltContainer, String> {
+    build_with(theory, bodies, metadata, Layout::Schema5)
+}
+
+/// Per-body argument tables of a schema-6 container.
+struct BodyTables {
+    /// `(body_id, argument table)` in first-appearance order.
+    bodies: Vec<(u16, Vec<(f64, f64)>)>,
+    /// Per-term argument index, one vector per planned section.
+    indices: Vec<Vec<u32>>,
+}
+
+/// Deduplicates the `(phi0, phi1)` pairs of every body, in first-occurrence
+/// order over the planned section sequence.
+fn build_body_tables(planned: &[(u16, &crate::planetary::parse::Series)]) -> BodyTables {
+    use std::collections::HashMap;
+
+    let mut bodies: Vec<(u16, Vec<(f64, f64)>)> = Vec::new();
+    let mut indices: Vec<Vec<u32>> = Vec::with_capacity(planned.len());
+    let mut slots: HashMap<(u64, u64), u32> = HashMap::new();
+    for (body_id, series) in planned {
+        if bodies.last().map(|entry| entry.0) != Some(*body_id) {
+            slots.clear();
+            bodies.push((*body_id, Vec::new()));
+        }
+        let table = &mut bodies.last_mut().expect("a body was just pushed").1;
+        let mut index = Vec::with_capacity(series.terms.len());
+        for term in &series.terms {
+            let key = (term.phi0.to_bits(), term.phi1.to_bits());
+            let slot = *slots.entry(key).or_insert_with(|| {
+                let slot = u32::try_from(table.len()).expect("argument table exceeds u32");
+                table.push((term.phi0, term.phi1));
+                slot
+            });
+            index.push(slot);
+        }
+        indices.push(index);
+    }
+    BodyTables { bodies, indices }
+}
+
+/// One bank layout decision.
+#[derive(Clone, Copy, Debug)]
+struct BankPlan {
+    /// Absolute bank offset.
+    offset: usize,
+    /// Bank length.
+    length: usize,
+    /// Absolute argument-table offset (schema 6 only; zero otherwise).
+    args_offset: u64,
+    /// Number of distinct arguments (schema 6 only; zero otherwise).
+    arg_count: usize,
+}
+
+/// Builds the container for one theory with an explicit term layout.
+pub fn build_with(
+    theory: &Theory,
+    bodies: &[BodyData],
+    metadata: &str,
+    layout: Layout,
 ) -> Result<BuiltContainer, String> {
     let mut planned: Vec<(u16, &crate::planetary::parse::Series)> = Vec::new();
     for body in bodies {
@@ -176,6 +282,7 @@ pub fn build(
             ));
         }
     }
+    let tables = (layout == Layout::Schema6).then(|| build_body_tables(&planned));
 
     let section_count = planned.len();
     let table_len = section_count
@@ -185,11 +292,53 @@ pub fn build(
         .checked_add(table_len)
         .ok_or_else(|| "section table offset overflow".to_string())?;
 
+    // `(body_id, absolute argument-table offset, argument count)`.
+    let mut body_args: Vec<(u16, u64, usize)> = Vec::with_capacity(theory.planets.len());
     let mut layouts = Vec::with_capacity(section_count);
-    for (_, series) in &planned {
+    for (body_id, series) in &planned {
         cursor = align(cursor, 64);
-        let length = bank_len(series.terms.len(), series.multipliers.is_some());
-        layouts.push((cursor, length));
+        let length = match layout {
+            Layout::Schema5 => bank_len(series.terms.len(), series.multipliers.is_some()),
+            Layout::Schema6 => {
+                let owned = body_args.last().map(|entry| entry.0) != Some(*body_id);
+                if owned {
+                    let arguments = tables
+                        .as_ref()
+                        .and_then(|tables| {
+                            tables
+                                .bodies
+                                .iter()
+                                .find(|entry| entry.0 == *body_id)
+                                .map(|entry| entry.1.len())
+                        })
+                        .ok_or_else(|| format!("no argument table for body {body_id}"))?;
+                    if arguments == 0 {
+                        return Err(format!("body {body_id}: empty argument table"));
+                    }
+                    let args_offset = u64::try_from(cursor + SHARED_BANK_HEADER_LEN)
+                        .map_err(|_| "argument table offset overflow".to_string())?;
+                    body_args.push((*body_id, args_offset, arguments));
+                    bank_len6(series.terms.len(), Some(arguments))
+                } else {
+                    bank_len6(series.terms.len(), None)
+                }
+            }
+        };
+        let (args_offset, arg_count) = if layout == Layout::Schema6 {
+            let entry = body_args
+                .iter()
+                .find(|entry| entry.0 == *body_id)
+                .ok_or_else(|| format!("no argument table for body {body_id}"))?;
+            (entry.1, entry.2)
+        } else {
+            (0, 0)
+        };
+        layouts.push(BankPlan {
+            offset: cursor,
+            length,
+            args_offset,
+            arg_count,
+        });
         cursor = cursor
             .checked_add(length)
             .ok_or_else(|| "term bank length overflow".to_string())?;
@@ -226,7 +375,7 @@ pub fn build(
 
     let mut sections = Vec::with_capacity(section_count);
     for (index, (body_id, series)) in planned.iter().enumerate() {
-        let (offset, length) = layouts[index];
+        let plan = layouts[index];
         let table = HEADER_LEN + index * SECTION_LEN;
         let (start, end) = windows
             .iter()
@@ -242,7 +391,7 @@ pub fn build(
         write_u16(&mut bytes, table + 4, theory::container::UNITS);
         bytes[table + 6] = theory::container::TIME_SCALE;
         bytes[table + 7] = theory::container::KIND;
-        write_u16(&mut bytes, table + 8, theory::container::TERM_SCHEMA);
+        write_u16(&mut bytes, table + 8, layout.schema());
         bytes[table + 10] = series.alpha;
         bytes[table + 11] = series.coord;
         // term_size stays zero for the SoA bank.
@@ -251,8 +400,8 @@ pub fn build(
         bytes[table + 15] = 0;
         write_f64(&mut bytes, table + 16, start);
         write_f64(&mut bytes, table + 24, end);
-        write_u64(&mut bytes, table + 32, u64::try_from(offset).unwrap_or(0));
-        write_u64(&mut bytes, table + 40, u64::try_from(length).unwrap_or(0));
+        write_u64(&mut bytes, table + 32, u64::try_from(plan.offset).unwrap_or(0));
+        write_u64(&mut bytes, table + 40, u64::try_from(plan.length).unwrap_or(0));
         write_u64(&mut bytes, table + 48, term_count);
 
         let extension = table + 64;
@@ -268,19 +417,53 @@ pub fn build(
         bytes[extension + 25..extension + 33].fill(0);
         write_u16(&mut bytes, table + 97, theory::container::SERIES_ID);
 
-        write_bank(
-            &mut bytes[offset..offset + length],
-            &series.terms,
-            series.multipliers.as_deref(),
-        )?;
+        let buffer = &mut bytes[plan.offset..plan.offset + plan.length];
+        match layout {
+            Layout::Schema5 => write_bank(
+                buffer,
+                &series.terms,
+                series.multipliers.as_deref(),
+            )?,
+            Layout::Schema6 => {
+                let tables = tables
+                    .as_ref()
+                    .ok_or_else(|| "schema 6 without argument tables".to_string())?;
+                // The first planned section of a body owns the argument table;
+                // every following section points back at the same absolute
+                // offset.
+                let owner = planned[..index]
+                    .iter()
+                    .all(|(id, _)| id != body_id);
+                let table_slice = if owner {
+                    Some(
+                        tables
+                            .bodies
+                            .iter()
+                            .find(|entry| entry.0 == *body_id)
+                            .map(|entry| entry.1.as_slice())
+                            .ok_or_else(|| format!("no argument table for body {body_id}"))?,
+                    )
+                } else {
+                    None
+                };
+                write_bank6(
+                    buffer,
+                    &series.terms,
+                    table_slice,
+                    &tables.indices[index],
+                    plan.args_offset,
+                    plan.arg_count,
+                )?;
+            }
+        }
 
         sections.push(SectionInfo {
             body_id: *body_id,
             coord: series.coord,
             alpha: series.alpha,
             term_count,
-            term_offset: u64::try_from(offset).unwrap_or(0),
-            term_len: u64::try_from(length).unwrap_or(0),
+            term_offset: u64::try_from(plan.offset).unwrap_or(0),
+            term_len: u64::try_from(plan.length).unwrap_or(0),
             validity_start: start,
             validity_end: end,
         });
@@ -321,6 +504,23 @@ pub fn bank_len(count: usize, with_multipliers: bool) -> usize {
     if with_multipliers {
         length = align(length, 64);
         length += count * 17 * 4;
+    }
+    align(length, 64)
+}
+
+/// Bank length for a schema-6 bank, including padding to 64 bytes.
+///
+/// `arguments` is `Some(n)` for the section that owns the body argument table
+/// and `None` for every other section of that body.
+#[must_use]
+pub fn bank_len6(count: usize, arguments: Option<usize>) -> usize {
+    let mut length = SHARED_BANK_HEADER_LEN;
+    if let Some(arguments) = arguments {
+        length += arguments * 16;
+    }
+    for size in [8_usize, 8, 4] {
+        length = align(length, 64);
+        length += count * size;
     }
     align(length, 64)
 }
@@ -389,6 +589,70 @@ fn write_bank(
                 buffer[at..at + 4].copy_from_slice(&value.to_le_bytes());
             }
         }
+    }
+    Ok(())
+}
+
+fn write_bank6(
+    buffer: &mut [u8],
+    terms: &[Term],
+    table: Option<&[(f64, f64)]>,
+    index: &[u32],
+    args_offset: u64,
+    arg_count: usize,
+) -> Result<(), String> {
+    let count = terms.len();
+    if index.len() != count {
+        return Err(format!(
+            "bank has {count} terms but {} argument indices",
+            index.len()
+        ));
+    }
+    if arg_count == 0 {
+        return Err("schema 6 bank has an empty argument table".to_string());
+    }
+    if index.iter().any(|&slot| slot as usize >= arg_count) {
+        return Err("argument index is outside the body table".to_string());
+    }
+    if table.is_some() && table.map_or(0, <[(f64, f64)]>::len) != arg_count {
+        return Err("owned argument table length does not match arg_count".to_string());
+    }
+    if buffer.len() != bank_len6(count, table.map(<[(f64, f64)]>::len)) {
+        return Err("schema 6 bank buffer has the wrong length".to_string());
+    }
+
+    let mut cursor = SHARED_BANK_HEADER_LEN;
+    if let Some(table) = table {
+        for (slot, &(phase0, phase1)) in table.iter().enumerate() {
+            write_f64(buffer, cursor + slot * 8, phase0);
+            write_f64(buffer, cursor + arg_count * 8 + slot * 8, phase1);
+        }
+        cursor += arg_count * 16;
+    }
+    let mut plane = |bytes: usize| -> usize {
+        cursor = align(cursor, 64);
+        let start = cursor;
+        cursor += bytes;
+        start
+    };
+    let s_off = plane(count * 8);
+    let c_off = plane(count * 8);
+    let idx_off = plane(count * 4);
+
+    buffer[0..8].copy_from_slice(&SHARED_BANK_MAGIC);
+    write_u64(buffer, 8, u64::try_from(count).unwrap_or(0));
+    write_u64(buffer, 16, args_offset);
+    write_u32(buffer, 24, u32::try_from(arg_count).unwrap_or(0));
+    write_u64(buffer, 32, u64::try_from(s_off).unwrap_or(0));
+    write_u64(buffer, 40, u64::try_from(c_off).unwrap_or(0));
+    write_u64(buffer, 48, u64::try_from(idx_off).unwrap_or(0));
+    write_u64(buffer, 64, u64::try_from(buffer.len()).unwrap_or(0));
+
+    for (slot, term) in terms.iter().enumerate() {
+        write_f64(buffer, s_off + slot * 8, term.s);
+        write_f64(buffer, c_off + slot * 8, term.c);
+        let at = idx_off + slot * 4;
+        buffer[at..at + 4].copy_from_slice(&index[slot].to_le_bytes());
     }
     Ok(())
 }
@@ -471,6 +735,13 @@ pub struct BankView {
     pub c: u64,
     /// Bank flags (bit 0: multiplier plane present).
     pub flags: u64,
+    /// Offset of the `u32` argument-index plane (schema 6; zero otherwise).
+    pub idx: u64,
+    /// Absolute offset of the body argument table (schema 6; zero otherwise).
+    pub args_offset: u64,
+    /// Number of distinct arguments in the body table (schema 6; zero
+    /// otherwise).
+    pub arg_table_count: u32,
 }
 
 /// Parsed section.
@@ -612,6 +883,9 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
     let mut sections = Vec::with_capacity(section_count as usize);
     let mut previous_key: Option<(u16, u8, u8)> = None;
     let mut previous_end = terms_start;
+    // Argument table of the current body: `(args_offset, arg_table_count)`.
+    let mut shared_table: Option<(u64, u32)> = None;
+    let mut shared_body: Option<u16> = None;
     for index in 0..section_count as usize {
         let offset = HEADER_LEN + index * SECTION_LEN;
         let raw = bytes
@@ -656,9 +930,16 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
                 s: 0,
                 c: 0,
                 flags: 0,
+                idx: 0,
+                args_offset: 0,
+                arg_table_count: 0,
             },
         };
         validate_section(&section, bytes.len())?;
+        if shared_body != Some(section.body_id) {
+            shared_body = Some(section.body_id);
+            shared_table = None;
+        }
 
         let start = usize::try_from(section.term_offset).map_err(|_| "bank offset too large")?;
         let length = usize::try_from(section.term_len).map_err(|_| "bank length too large")?;
@@ -678,7 +959,29 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
         previous_end = start + length;
 
         let bank = &bytes[start..start + length];
-        let bank_view = parse_bank(bank, section.term_count)?;
+        let bank_view = parse_bank(bank, section.term_count, section.term_schema)?;
+        if section.term_schema == Layout::Schema6.schema() {
+            let entry = (bank_view.args_offset, bank_view.arg_table_count);
+            match shared_table {
+                None => {
+                    let header_end = section.term_offset + SHARED_BANK_HEADER_LEN as u64;
+                    let table_end = entry.0 + u64::from(entry.1) * 16;
+                    if entry.0 % 8 != 0 || entry.0 < header_end || table_end > section.term_offset + length as u64
+                    {
+                        return Err(format!(
+                            "section {index}: argument table is outside its bank"
+                        ));
+                    }
+                    shared_table = Some(entry);
+                }
+                Some(owner) if owner != entry => {
+                    return Err(format!(
+                        "section {index}: argument table differs from the body's first bank"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
         sections.push(SectionView {
             bank: bank_view,
             ..section
@@ -721,7 +1024,7 @@ fn validate_section(section: &SectionView, file_len: usize) -> Result<(), String
     if section.kind != theory::container::KIND {
         return Err(format!("unexpected kind {}", section.kind));
     }
-    if section.term_schema != theory::container::TERM_SCHEMA {
+    if Layout::from_schema(section.term_schema).is_none() {
         return Err(format!("unexpected term_schema {}", section.term_schema));
     }
     if section.term_size != 0 {
@@ -788,7 +1091,10 @@ fn validate_section(section: &SectionView, file_len: usize) -> Result<(), String
     Ok(())
 }
 
-fn parse_bank(bank: &[u8], term_count: u64) -> Result<BankView, String> {
+fn parse_bank(bank: &[u8], term_count: u64, schema: u16) -> Result<BankView, String> {
+    if schema == Layout::Schema6.schema() {
+        return parse_bank6(bank, term_count);
+    }
     if bank.len() < BANK_HEADER_LEN {
         return Err("bank is shorter than its header".to_string());
     }
@@ -875,6 +1181,100 @@ fn parse_bank(bank: &[u8], term_count: u64) -> Result<BankView, String> {
         s,
         c,
         flags,
+        idx: 0,
+        args_offset: 0,
+        arg_table_count: 0,
+    })
+}
+
+fn parse_bank6(bank: &[u8], term_count: u64) -> Result<BankView, String> {
+    if bank.len() < SHARED_BANK_HEADER_LEN {
+        return Err("schema 6 bank is shorter than its header".to_string());
+    }
+    if bank[0..8] != SHARED_BANK_MAGIC {
+        return Err("bad schema 6 bank magic".to_string());
+    }
+    if read_u64(bank, 8) != Some(term_count) {
+        return Err("schema 6 bank count does not match the section".to_string());
+    }
+    if read_u64(bank, 56) != Some(0) {
+        return Err("schema 6 bank flags must be zero".to_string());
+    }
+    let len = read_u64(bank, 64).ok_or("truncated bank")?;
+    if usize::try_from(len).ok() != Some(bank.len()) {
+        return Err("schema 6 bank length does not match the section".to_string());
+    }
+    if bank.len() % 8 != 0 {
+        return Err("schema 6 bank length is not 8-aligned".to_string());
+    }
+    if bank[72..SHARED_BANK_HEADER_LEN].iter().any(|&byte| byte != 0) {
+        return Err("reserved schema 6 bank header bytes are not zero".to_string());
+    }
+    let count = usize::try_from(term_count).map_err(|_| "term count too large")?;
+    let args_offset = read_u64(bank, 16).ok_or("truncated bank")?;
+    let arg_table_count = read_u32(bank, 24).ok_or("truncated bank")?;
+    if read_u32(bank, 28) != Some(0) {
+        return Err("reserved schema 6 bank field is not zero".to_string());
+    }
+    let arg_count = usize::try_from(arg_table_count).map_err(|_| "argument count too large")?;
+    if arg_count == 0 {
+        return Err("schema 6 argument count is zero".to_string());
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(4);
+    let mut plane = |offset: u64, items: usize, item_size: usize| -> Result<(), String> {
+        let start = usize::try_from(offset).map_err(|_| "plane offset too large")?;
+        if start % 8 != 0 || start < SHARED_BANK_HEADER_LEN {
+            return Err("plane offset is not 8-aligned".to_string());
+        }
+        let end = start
+            .checked_add(items.checked_mul(item_size).ok_or("plane size overflow")?)
+            .ok_or("plane end overflow")?;
+        if end > bank.len() {
+            return Err("plane is out of bounds".to_string());
+        }
+        ranges.push((start, end));
+        Ok(())
+    };
+
+    let s = read_u64(bank, 32).ok_or("truncated bank")?;
+    let c = read_u64(bank, 40).ok_or("truncated bank")?;
+    let idx = read_u64(bank, 48).ok_or("truncated bank")?;
+    plane(s, count, 8)?;
+    plane(c, count, 8)?;
+    plane(idx, count, 4)?;
+
+    ranges.sort_unstable();
+    for pair in ranges.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err("planes overlap".to_string());
+        }
+    }
+    let end = ranges.last().map_or(SHARED_BANK_HEADER_LEN, |range| range.1);
+    if bank.len() - end >= 64 {
+        return Err("bank has more than 63 bytes of trailing padding".to_string());
+    }
+
+    // Every index must address the body table.
+    let start = usize::try_from(idx).map_err(|_| "index plane offset too large")?;
+    for slot in 0..count {
+        let at = start + slot * 4;
+        let value = read_u32(bank, at).ok_or("truncated index plane")?;
+        if value as usize >= arg_count {
+            return Err("argument index is outside the body table".to_string());
+        }
+    }
+
+    Ok(BankView {
+        count: term_count,
+        phi0: 0,
+        phi1: 0,
+        s,
+        c,
+        flags: 0,
+        idx,
+        args_offset,
+        arg_table_count,
     })
 }
 
@@ -927,6 +1327,10 @@ pub fn read_multipliers(bytes: &[u8], section: &SectionView) -> Option<Vec<[i32;
 }
 
 /// Decodes the four planes of a bank.
+///
+/// For a schema-6 bank the `phi0`/`phi1` planes are expanded from the body
+/// argument table through the `u32` index plane, so callers see the same
+/// per-term layout as schema 5.
 #[must_use]
 pub fn read_planes(bytes: &[u8], section: &SectionView) -> [Vec<f64>; 4] {
     let start = section.term_offset as usize;
@@ -941,12 +1345,80 @@ pub fn read_planes(bytes: &[u8], section: &SectionView) -> [Vec<f64>; 4] {
             })
             .collect()
     };
+    if section.term_schema == Layout::Schema6.schema() {
+        let (table0, table1, index) = read_shared(bytes, section);
+        let mut phi0 = Vec::with_capacity(count);
+        let mut phi1 = Vec::with_capacity(count);
+        for slot in index {
+            let slot = slot as usize;
+            phi0.push(table0.get(slot).copied().unwrap_or(0.0));
+            phi1.push(table1.get(slot).copied().unwrap_or(0.0));
+        }
+        return [phi0, phi1, read(section.bank.s), read(section.bank.c)];
+    }
     [
         read(section.bank.phi0),
         read(section.bank.phi1),
         read(section.bank.s),
         read(section.bank.c),
     ]
+}
+
+/// Decodes the shared argument table and the per-term index of a schema-6
+/// section: `(phi0, phi1, index)`.
+#[must_use]
+pub fn read_shared(bytes: &[u8], section: &SectionView) -> (Vec<f64>, Vec<f64>, Vec<u32>) {
+    let args = section.bank.args_offset as usize;
+    let arguments = section.bank.arg_table_count as usize;
+    let read = |index: usize| -> f64 {
+        let at = args + index * 8;
+        f64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]))
+    };
+    let table0: Vec<f64> = (0..arguments).map(read).collect();
+    let table1: Vec<f64> = (0..arguments)
+        .map(|index| read(arguments + index))
+        .collect();
+    let bank = &bytes[section.term_offset as usize
+        ..(section.term_offset + section.term_len) as usize];
+    let count = section.bank.count as usize;
+    let idx_off = section.bank.idx as usize;
+    let index = (0..count)
+        .map(|slot| {
+            let at = idx_off + slot * 4;
+            u32::from_le_bytes(bank[at..at + 4].try_into().unwrap_or([0; 4]))
+        })
+        .collect();
+    (table0, table1, index)
+}
+
+/// Resolves the term layout of an on-disk container.
+///
+/// Every section must agree; a container that mixes schemas 5 and 6 is
+/// rejected instead of guessing which one to rebuild.
+pub fn detect_layout(bytes: &[u8]) -> Result<Layout, String> {
+    let section_count = read_u32(bytes, 48).ok_or("truncated header")?;
+    if section_count == 0 {
+        return Err("container has no sections".to_string());
+    }
+    let mut layout: Option<Layout> = None;
+    for index in 0..section_count as usize {
+        let table = HEADER_LEN + index * SECTION_LEN;
+        let schema = read_u16(bytes, table + 8).ok_or("truncated section")?;
+        let found = Layout::from_schema(schema)
+            .ok_or_else(|| format!("section {index}: unsupported term_schema {schema}"))?;
+        match layout {
+            None => layout = Some(found),
+            Some(previous) if previous != found => {
+                return Err(format!(
+                    "container mixes {} and {}; rebuild it with one layout",
+                    previous.name(),
+                    found.name()
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    layout.ok_or_else(|| "container has no sections".to_string())
 }
 
 #[must_use]
@@ -1134,6 +1606,116 @@ mod tests {
         let theory = &crate::planetary::theory::VSOP2013;
         let bodies = vec![body(1, vec![series(1, 0, 1), series(1, 0, 2)])];
         assert!(build(theory, &bodies, "{}").is_err());
+    }
+
+    fn shaped_series(coord: u8, alpha: u8) -> Series {
+        let terms = vec![
+            Term {
+                phi0: 0.0,
+                phi1: 0.0,
+                s: 0.0,
+                c: 4.0,
+            },
+            Term {
+                phi0: 1.0,
+                phi1: 2.0,
+                s: 3.0,
+                c: 4.0,
+            },
+            Term {
+                phi0: 1.0,
+                phi1: 2.0,
+                s: -3.0,
+                c: 0.5,
+            },
+            Term {
+                phi0: -1.0,
+                phi1: 0.5,
+                s: 0.25,
+                c: 0.75,
+            },
+        ];
+        Series {
+            coord,
+            alpha,
+            terms,
+            multipliers: None,
+        }
+    }
+
+    #[test]
+    fn schema6_bank_lengths_are_stable() {
+        assert_eq!(bank_len6(0, None), 128);
+        assert_eq!(bank_len6(1, None), 320);
+        assert_eq!(bank_len6(1, Some(1)), 384);
+        for count in [0, 1, 7, 8, 9, 1000] {
+            assert_eq!(bank_len6(count, None) % 64, 0);
+            assert_eq!(bank_len6(count, Some(3)) % 64, 0);
+        }
+        assert!(bank_len6(1000, None) < bank_len(1000, false));
+    }
+
+    #[test]
+    fn schema6_round_trips_and_is_deterministic() {
+        let theory = &crate::planetary::theory::VSOP2013;
+        let bodies = vec![
+            body(1, vec![shaped_series(1, 0), shaped_series(2, 0)]),
+            body(4, vec![shaped_series(1, 0)]),
+        ];
+        let built =
+            build_with(theory, &bodies, "{\"a\":1}\n", Layout::Schema6).expect("build");
+        let view = parse(&built.bytes).expect("parse");
+        assert_eq!(view.sections.len(), 3);
+        for section in &view.sections {
+            assert_eq!(section.term_schema, Layout::Schema6.schema());
+            assert_eq!(section.term_size, 0);
+            assert_eq!(section.bank.arg_table_count, 3, "four terms, three args");
+        }
+        // One table per body: the second section points at the first one.
+        assert_eq!(
+            view.sections[0].bank.args_offset,
+            view.sections[1].bank.args_offset
+        );
+        assert_ne!(
+            view.sections[0].bank.args_offset,
+            view.sections[2].bank.args_offset
+        );
+        // The expanded planes are exactly the input terms.
+        let [phi0, phi1, s, c] = read_planes(&built.bytes, &view.sections[0]);
+        let expected = shaped_series(1, 0).terms;
+        for (index, term) in expected.iter().enumerate() {
+            assert_eq!(phi0[index].to_bits(), term.phi0.to_bits());
+            assert_eq!(phi1[index].to_bits(), term.phi1.to_bits());
+            assert_eq!(s[index].to_bits(), term.s.to_bits());
+            assert_eq!(c[index].to_bits(), term.c.to_bits());
+        }
+        // Determinism.
+        let again = build_with(theory, &bodies, "{\"a\":1}\n", Layout::Schema6).expect("build");
+        assert_eq!(built.bytes, again.bytes);
+        assert_eq!(detect_layout(&built.bytes).expect("layout"), Layout::Schema6);
+        assert_eq!(detect_layout(&build(theory, &bodies, "{}").expect("s5").bytes)
+            .expect("layout"), Layout::Schema5);
+    }
+
+    #[test]
+    fn schema6_is_smaller_than_schema5() {
+        let theory = &crate::planetary::theory::VSOP2013;
+        let bodies = vec![body(1, vec![shaped_series(1, 0), shaped_series(2, 0)])];
+        let five = build_with(theory, &bodies, "{}", Layout::Schema5).expect("schema 5");
+        let six = build_with(theory, &bodies, "{}", Layout::Schema6).expect("schema 6");
+        assert!(six.bytes.len() < five.bytes.len());
+    }
+
+    #[test]
+    fn schema6_rejects_an_out_of_range_index() {
+        let theory = &crate::planetary::theory::VSOP2013;
+        let bodies = vec![body(1, vec![shaped_series(1, 0)])];
+        let mut built = build_with(theory, &bodies, "{}", Layout::Schema6).expect("build");
+        let view = parse(&built.bytes).expect("parse");
+        let section = &view.sections[0];
+        let at = section.term_offset as usize + section.bank.idx as usize;
+        built.bytes[at..at + 4].copy_from_slice(&7_u32.to_le_bytes());
+        assert!(parse(&built.bytes).is_err());
     }
 
     #[test]

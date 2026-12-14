@@ -40,6 +40,8 @@ pub struct Config {
     pub out_dir: PathBuf,
     /// Keep the 17 multipliers as a provenance plane.
     pub with_args: bool,
+    /// Term layout written by `convert`; detected from disk by `check`.
+    pub layout: writer::Layout,
 }
 
 const USAGE: &str = "\
@@ -56,6 +58,9 @@ options:
   --theory <name|all>     vsop2013, vsop2010, top2013, top2010 (default: all)
   --with-args             store the 17 multipliers as a provenance plane
                           (convert only; check and dump detect it automatically)
+  --schema6               write the shared-argument layout (term_schema 6):
+                          one phi0/phi1 table per body plus S, C and u32
+                          argument indices (20 B/term instead of 32 B/term)
   --quick                 check only: skip the numerical .ctl/long-range/LBR
                           comparisons (raw hashes, rebuild, layout, manifest)
   --terms <index>         dump all terms of one section (dump only)
@@ -78,6 +83,7 @@ pub fn run_cli(arguments: &[String]) -> Result<String, String> {
     let mut terms: Option<usize> = None;
     let mut with_args = false;
     let mut quick = false;
+    let mut schema6 = false;
 
     let mut index = 0;
     while index < arguments.len() {
@@ -86,6 +92,7 @@ pub fn run_cli(arguments: &[String]) -> Result<String, String> {
             "-h" | "--help" => return Ok(USAGE.to_string()),
             "--with-args" => with_args = true,
             "--quick" => quick = true,
+            "--schema6" => schema6 = true,
             "--raw" => {
                 index += 1;
                 raw = Some(PathBuf::from(require_value(arguments, index, "--raw")?));
@@ -136,6 +143,11 @@ pub fn run_cli(arguments: &[String]) -> Result<String, String> {
                 raw_dir: require_dir(raw.clone(), "--raw", USAGE)?,
                 out_dir: require_dir(out.clone(), "--out", USAGE)?,
                 with_args,
+                layout: if schema6 {
+                    writer::Layout::Schema6
+                } else {
+                    writer::Layout::Schema5
+                },
             };
             guard_outside_repository(&config.out_dir)?;
             match command.as_str() {

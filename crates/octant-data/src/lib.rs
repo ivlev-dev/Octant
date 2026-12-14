@@ -44,7 +44,7 @@
 //!
 //! ```text
 //! v1: header (128 B) | section table (64 B × N) | terms (24 B × count) | metadata
-//! v2: header (128 B) | section table (112 B × N) | terms (schema 1/2/3/5) | metadata
+//! v2: header (128 B) | section table (112 B × N) | terms (schema 1/2/3/5/6) | metadata
 //! ```
 //!
 //! All multi-byte values are little-endian. v2 adds `series_id` and the
@@ -75,8 +75,9 @@ pub use container::{
     Header, I16Array, I16Iter, I32Array, I32Iter, LATEST_FORMAT_VERSION,
     LINEAR_PHASE_BANK_HEADER_LEN, LINEAR_PHASE_BANK_MAGIC, LinearPhaseBank, LinearPhaseIter,
     LinearPhaseTerm, MAGIC, MAX_ARGUMENTS, MAX_CALIBRATION_PARAMS, MAX_COEFFICIENTS, MultiArgTerms,
-    SECTION_LEN, SECTION_LEN_V2, Section, Sections, TERM_SIZE, TermBank, TermView, Verify,
-    multi_arg_term_size,
+    SECTION_LEN, SECTION_LEN_V2, SHARED_ARGUMENT_LEN, SHARED_BANK_HEADER_LEN, SHARED_BANK_MAGIC,
+    Section, Sections, SharedLinearPhaseBank, SharedLinearPhaseIter, SharedLinearPhaseTerm,
+    TERM_SIZE, TermBank, TermView, U32Array, U32Iter, Verify, multi_arg_term_size,
 };
 pub use error::DataError;
 

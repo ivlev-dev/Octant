@@ -15,7 +15,12 @@ use crate::planetary::theory::{self, Theory};
 
 /// Renders the JSON blob embedded in a container.
 #[must_use]
-pub fn metadata(dataset: &Dataset, inputs: &RawInputs, theory: &Theory) -> String {
+pub fn metadata(
+    dataset: &Dataset,
+    inputs: &RawInputs,
+    theory: &Theory,
+    layout: crate::planetary::writer::Layout,
+) -> String {
     let mut sources = String::new();
     for &planet in theory.planets {
         let Some(name) = theory.file_for(planet) else {
@@ -37,11 +42,12 @@ pub fn metadata(dataset: &Dataset, inputs: &RawInputs, theory: &Theory) -> Strin
         );
     }
     format!(
-        "{{\n  \"format\": \"octant-v2/term_schema5\",\n  \"generator\": \"xtask\",\n  \
+        "{{\n  \"format\": \"octant-v2/term_schema{}\",\n  \"generator\": \"xtask\",\n  \
          \"theory\": \"{}\",\n  \"theory_id\": {},\n  \"arg_set\": {},\n  \"param_set\": {},\n  \
          \"arg_count\": {},\n  \"sections\": {},\n  \"terms\": {},\n  \"max_alpha\": {},\n  \
          \"validity_policy\": \"declared\",\n  \"license\": \"IMCCE data; see NOTICE\",\n  \
          \"sources\": [\n{sources}\n  ]\n}}\n",
+        layout.schema(),
         theory.name,
         theory.theory_id,
         theory.arg_set,
@@ -63,8 +69,20 @@ pub fn render(outputs: &[TheoryOutput], inputs: &RawInputs) -> String {
     out.push_str("format_version = 2\n");
     out.push_str("generator = \"xtask\"\n");
     out.push_str("container = \"v2\"\n");
-    out.push_str("term_schema = 5\n");
-    out.push_str("term_layout = \"linear-phase-soa\"\n");
+    let layout = outputs.first().map_or(
+        crate::planetary::writer::Layout::Schema5,
+        |output| output.layout,
+    );
+    let _ = writeln!(out, "term_schema = {}", layout.schema());
+    let _ = writeln!(
+        out,
+        "term_layout = \"{}\"",
+        if layout == crate::planetary::writer::Layout::Schema6 {
+            "shared-linear-phase-soa"
+        } else {
+            "linear-phase-soa"
+        }
+    );
     out.push_str("coordinate_system = \"elements\"\n");
     out.push_str("coordinates = [\"a\", \"l\", \"k\", \"h\", \"q\", \"p\"]\n");
     out.push_str("units = [\"au\", \"rad\", \"1\", \"1\", \"1\", \"1\"]\n");
@@ -81,7 +99,7 @@ pub fn render(outputs: &[TheoryOutput], inputs: &RawInputs) -> String {
         let _ = writeln!(out, "label = \"{}\"", theory.label);
         let _ = writeln!(out, "theory_id = {}", theory.theory_id);
         let _ = writeln!(out, "file = \"{}\"", output.file);
-        let _ = writeln!(out, "term_schema = 5");
+        let _ = writeln!(out, "term_schema = {}", output.layout.schema());
         let _ = writeln!(out, "arg_set_id = {}", theory.arg_set);
         let _ = writeln!(out, "param_set_id = {}", theory.param_set);
         let _ = writeln!(
