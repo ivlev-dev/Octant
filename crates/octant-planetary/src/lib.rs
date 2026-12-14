@@ -35,17 +35,17 @@
 //!
 //! # Strategies and kernels
 //!
-//! A schema-5 or schema-6 bank stores each term as
+//! A schema-6 revision-2 bank stores each term as
 //! `S·sin(φ0 + φ1·t) + C·cos(φ0 + φ1·t)`. The same `(φ0, φ1)` appears in up to
 //! six coordinates and several time powers: measured reuse is 7.96x for
-//! VSOP2013 and 12.36x for TOP2010. Schema 6 stores that deduplicated table and
-//! the per-term `u32` index in the file; schema 5 repeats the pair per term and
-//! the loader deduplicates it. [`Strategy::Shared`] (default) evaluates
-//! `sin`/`cos` once per distinct argument and gathers it for every term;
-//! [`Strategy::Dense`] evaluates four consecutive terms per call and is the
-//! reference path in tests. Both return bit-identical results because
-//! [`KernelKind::sin_cos`] is lane 0 of [`KernelKind::sin_cos4`] for every
-//! kernel, and both schemas carry the same pairs, so they also agree exactly.
+//! VSOP2013 and 12.36x for TOP2010. The bank keeps that deduplicated table and
+//! the per-term `u32` index in the file, so the loader reads both zero-copy;
+//! `time_unit = 1` fixes `t` as Julian millennia.
+//! [`Strategy::Shared`] (default) evaluates `sin`/`cos` once per distinct
+//! argument and gathers it for every term; [`Strategy::Dense`] evaluates four
+//! consecutive terms per call and is the reference path in tests. Both return
+//! bit-identical results because [`KernelKind::sin_cos`] is lane 0 of
+//! [`KernelKind::sin_cos4`] for every kernel.
 //!
 //! # Batch evaluation
 //!
@@ -129,7 +129,6 @@ mod file;
 mod kernel;
 mod math;
 mod series;
-mod slots;
 mod theory;
 pub use dataset::{FILE_ENV, FILE_NAMES, PARALLEL_MIN_DATES, Planetary, Strategy, Workspace};
 pub use error::EvalError;

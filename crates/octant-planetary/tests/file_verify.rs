@@ -123,10 +123,10 @@ fn try_open_name(root: &DataRoot, name: &str) -> Option<LoadError> {
 }
 
 /// Path of a real container in `OCTANT_PLANETARY_DIR`
-/// (default `/tmp/opencode/planetary-out`), or `None` when it is absent.
+/// (default `/tmp/opencode/planetary-schema6rv2`), or `None` when it is absent.
 fn real_container(name: &str) -> Option<PathBuf> {
     let directory = std::env::var_os("OCTANT_PLANETARY_DIR").map_or_else(
-        || PathBuf::from("/tmp/opencode/planetary-out"),
+        || PathBuf::from("/tmp/opencode/planetary-schema6rv2"),
         PathBuf::from,
     );
     let path = directory.join(name);

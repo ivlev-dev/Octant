@@ -6,7 +6,7 @@ use octant_data::DataError;
 use octant_planetary::{Body, Planetary, Theory};
 
 #[test]
-fn accepts_a_minimal_schema_five_container() {
+fn accepts_a_minimal_schema_six_revision_two_container() {
     let bytes = support::single_body(vec![support::Term {
         phase0: 0.0,
         phase1: 1.0,
@@ -107,8 +107,61 @@ fn rejects_a_wrong_term_schema() {
         |record| record[8..10].copy_from_slice(&3_u16.to_le_bytes()),
     );
     // The generic reader validates a schema-3 bank first, so any parse error is
-    // acceptable here; what matters is that a non-schema-5 section is rejected.
+    // acceptable here; what matters is that a non-schema-6 section is rejected.
     assert!(Planetary::from_bytes(&bytes).is_err());
+}
+
+#[test]
+fn rejects_the_legacy_schema_five_layout() {
+    let bytes = support::build_with(
+        7,
+        octant_data::ids::arg_set::VSOP2013,
+        octant_data::ids::param_set::INPOP10A,
+        &[support::Section {
+            body_id: 1,
+            coordinate: 2,
+            alpha: 0,
+            validity_start: 0.0,
+            validity_end: 1.0,
+            terms: vec![support::Term {
+                phase0: 0.0,
+                phase1: 1.0,
+                s: 1.0,
+                c: 1.0,
+            }],
+        }],
+        |record| record[8..10].copy_from_slice(&5_u16.to_le_bytes()),
+    );
+    // A revision-2 bank under `term_schema = 5` is not a valid schema-5 bank,
+    // so the generic reader rejects it before the planetary checks run.
+    assert!(Planetary::from_bytes(&bytes).is_err());
+}
+
+#[test]
+fn rejects_a_non_millennium_time_unit() {
+    let bytes = support::build_with(
+        7,
+        octant_data::ids::arg_set::VSOP2013,
+        octant_data::ids::param_set::INPOP10A,
+        &[support::Section {
+            body_id: 1,
+            coordinate: 2,
+            alpha: 0,
+            validity_start: 0.0,
+            validity_end: 1.0,
+            terms: vec![support::Term {
+                phase0: 0.0,
+                phase1: 1.0,
+                s: 1.0,
+                c: 1.0,
+            }],
+        }],
+        |record| record[99] = 2,
+    );
+    match Planetary::from_bytes(&bytes) {
+        Err(DataError::BadTimeUnit { found }) => assert_eq!(found, 2),
+        other => panic!("expected BadTimeUnit, got {other:?}"),
+    }
 }
 
 #[test]

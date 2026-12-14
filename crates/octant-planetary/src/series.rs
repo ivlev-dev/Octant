@@ -1,18 +1,15 @@
 //! Per-body series storage and the two accumulation strategies.
 //!
-//! A section of a schema-5 or schema-6 container holds one coordinate (`a`,
+//! A section of a schema-6 revision-2 container holds one coordinate (`a`,
 //! `l`, `k`, `h`, `q`, `p`) for one time power. Its contribution is
 //!
 //! ```text
 //! sum_i (S_i·sin(φ0_i + φ1_i·t) + C_i·cos(φ0_i + φ1_i·t)) · t^alpha
 //! ```
 //!
-//! The two schemas differ only in how the `(φ0, φ1)` pairs are stored:
-//!
-//! * schema 5 stores a pair per term; the loader deduplicates them into a
-//!   [`ArgumentTable::Owned`] and builds a per-term index at load time;
-//! * schema 6 stores the deduplicated table and the per-term `u32` indices in
-//!   the file, so both are zero-copy [`ArgumentTable::Shared`] planes.
+//! The bank stores the deduplicated `(φ0, φ1)` table and the per-term `u32`
+//! argument indices in the file, so both are zero-copy [`ArgumentTable`] and
+//! [`U32Array`] planes.
 //!
 //! # Two strategies
 //!
@@ -22,9 +19,9 @@
 //! * [`Strategy::Shared`] evaluates `sin`/`cos` once per **distinct argument**
 //!   and gathers the value for every term. With the AVX2 kernel the arguments
 //!   are processed four at a time.
-//! * [`Strategy::Dense`] evaluates four **consecutive terms** per call, reading
-//!   the phase planes sequentially. It is the diagnostic/reference path: it is
-//!   about 3x slower than `Shared` but needs no index table.
+//! * [`Strategy::Dense`] evaluates four **consecutive terms** per call, walking
+//!   the term order and gathering the argument of each. It is the
+//!   diagnostic/reference path: it is about 3x slower than `Shared`.
 //!
 //! Both accumulate per section into a local sum and then add it to the element.
 //! That order is not cosmetic: at `|t| = 6.5` the mean longitude reaches
@@ -42,82 +39,38 @@ use octant_series::KernelSet;
 /// Number of terms evaluated per sine/cosine call.
 pub(crate) const LANES: usize = 4;
 
-/// Per-term index into the body argument table.
-#[derive(Clone)]
-pub(crate) enum TermIndex<'a> {
-    /// Deduplicated at load time from a schema-5 bank.
-    Owned(Vec<u32>),
-    /// Stored in a schema-6 `u32` plane.
-    Shared(U32Array<'a>),
-}
-
-impl TermIndex<'_> {
-    /// Number of terms.
-    #[must_use]
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Owned(values) => values.len(),
-            Self::Shared(values) => values.len(),
-        }
-    }
-
-    /// Argument index of term `i`; `0` is impossible for a validated bank.
-    #[must_use]
-    pub(crate) fn get(&self, index: usize) -> u32 {
-        match self {
-            Self::Owned(values) => values.get(index).copied().unwrap_or(0),
-            Self::Shared(values) => values.get(index).unwrap_or(0),
-        }
-    }
-}
-
 /// Distinct `(φ0, φ1)` pairs of one body.
-#[derive(Clone)]
-pub(crate) enum ArgumentTable<'a> {
-    /// Built in memory from a schema-5 bank at load time.
-    Owned(Vec<(f64, f64)>),
-    /// Two zero-copy `f64` planes of a schema-6 container.
-    Shared {
-        /// Constant-phase plane.
-        phase0: F64Array<'a>,
-        /// Phase-rate plane.
-        phase1: F64Array<'a>,
-    },
+#[derive(Clone, Copy)]
+pub(crate) struct ArgumentTable<'a> {
+    /// Constant-phase plane.
+    pub(crate) phase0: F64Array<'a>,
+    /// Phase-rate plane.
+    pub(crate) phase1: F64Array<'a>,
 }
 
 impl ArgumentTable<'_> {
     /// Number of distinct arguments.
     #[must_use]
     pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Owned(values) => values.len(),
-            Self::Shared { phase0, .. } => phase0.len(),
-        }
+        self.phase0.len()
     }
 
     /// `(φ0, φ1)` of argument `index`.
     #[must_use]
     pub(crate) fn pair(&self, index: usize) -> Option<(f64, f64)> {
-        match self {
-            Self::Owned(values) => values.get(index).copied(),
-            Self::Shared { phase0, phase1 } => Some((phase0.get(index)?, phase1.get(index)?)),
-        }
+        Some((self.phase0.get(index)?, self.phase1.get(index)?))
     }
 }
 
 /// One section: one coordinate of one body for one time power.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(crate) struct SectionData<'a> {
     /// Coordinate component 1..=6.
     pub(crate) coordinate: u8,
     /// Time power.
     pub(crate) alpha: u8,
     /// Argument index per term.
-    index: TermIndex<'a>,
-    /// Constant phase plane of a schema-5 term (absent for schema 6).
-    phase0: Option<F64Array<'a>>,
-    /// Phase rate plane of a schema-5 term (absent for schema 6).
-    phase1: Option<F64Array<'a>>,
+    index: U32Array<'a>,
     /// Sine amplitude plane.
     sine: F64Array<'a>,
     /// Cosine amplitude plane.
@@ -133,29 +86,8 @@ impl SectionData<'_> {
 }
 
 impl<'a> SectionData<'a> {
-    /// Creates a section from a schema-5 bank and its load-time index.
-    pub(crate) fn new_owned(
-        coordinate: u8,
-        alpha: u8,
-        index: Vec<u32>,
-        phase0: F64Array<'a>,
-        phase1: F64Array<'a>,
-        sine: F64Array<'a>,
-        cosine: F64Array<'a>,
-    ) -> Self {
-        Self {
-            coordinate,
-            alpha,
-            index: TermIndex::Owned(index),
-            phase0: Some(phase0),
-            phase1: Some(phase1),
-            sine,
-            cosine,
-        }
-    }
-
-    /// Creates a section from a schema-6 bank (zero-copy index plane).
-    pub(crate) fn new_shared(
+    /// Creates a section from a schema-6 revision-2 bank.
+    pub(crate) fn new(
         coordinate: u8,
         alpha: u8,
         index: U32Array<'a>,
@@ -165,26 +97,18 @@ impl<'a> SectionData<'a> {
         Self {
             coordinate,
             alpha,
-            index: TermIndex::Shared(index),
-            phase0: None,
-            phase1: None,
+            index,
             sine,
             cosine,
         }
     }
 
-    /// `(φ0, φ1)` of term `index`, from the section or the shared table.
+    /// `(φ0, φ1)` of term `index`, from the shared body table.
     #[inline]
     fn phase_of(&self, index: usize, arguments: &ArgumentTable<'a>) -> (f64, f64) {
-        match (self.phase0, self.phase1) {
-            (Some(phase0), Some(phase1)) => (
-                phase0.get(index).unwrap_or(0.0),
-                phase1.get(index).unwrap_or(0.0),
-            ),
-            _ => arguments
-                .pair(self.index.get(index) as usize)
-                .unwrap_or((0.0, 0.0)),
-        }
+        arguments
+            .pair(self.index.get(index).unwrap_or(0) as usize)
+            .unwrap_or((0.0, 0.0))
     }
 }
 
@@ -210,7 +134,7 @@ impl BodyData<'_> {
         self.sections.iter().map(SectionData::len).sum()
     }
 
-    /// Elements at `t` (Julian millennia) with the shared argument table.
+    /// Elements at `t` (in the section time unit) with the shared table.
     ///
     /// `sin`/`cos` must hold `self.arguments.len()` values.
     pub(crate) fn elements_shared(&self, t: f64, sin: &[f64], cos: &[f64]) -> Elements {
@@ -222,27 +146,12 @@ impl BodyData<'_> {
         for section in &self.sections {
             let scale = powers[usize::from(section.alpha)];
             let coordinate = usize::from(section.coordinate) - 1;
-            let sum = match &section.index {
-                TermIndex::Owned(index) => sum_terms(
-                    section.sine,
-                    section.cosine,
-                    index.iter().copied(),
-                    sin,
-                    cos,
-                    scale,
-                ),
-                TermIndex::Shared(index) => sum_terms(
-                    section.sine,
-                    section.cosine,
-                    index
-                        .as_bytes()
-                        .chunks_exact(4)
-                        .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap_or([0; 4]))),
-                    sin,
-                    cos,
-                    scale,
-                ),
-            };
+            let index = section
+                .index
+                .as_bytes()
+                .chunks_exact(4)
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap_or([0; 4])));
+            let sum = sum_terms(section.sine, section.cosine, index, sin, cos, scale);
             out[coordinate] += sum;
         }
         out[1] = normalise(out[1]);

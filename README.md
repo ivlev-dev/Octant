@@ -26,8 +26,8 @@ DE200/LE200, the notice's Table H oracle, the shared AVX2+FMA kernels, a
 portable `no_std` path and an optional rayon batch.
 
 v0.3 adds `octant-planetary`: the VSOP2013/VSOP2010 and TOP2013/TOP2010
-analytical theories of Mercury..Pluto in the schema-5 linear-phase container,
-with shared-argument evaluation (7.96x reuse on VSOP2013), shared AVX2+FMA
+analytical theories of Mercury..Pluto in the schema-6 revision-2 linear-phase
+container, with shared-argument evaluation (7.96x reuse on VSOP2013), shared AVX2+FMA
 `sin`/`cos` kernels, `no_std` + `libm` support and an optional rayon batch. The
 data are **fetch-only** (IMCCE conditions of use); see
 [`docs/planetary.md`](docs/planetary.md) for units, accuracy and provenance, and

@@ -3,8 +3,9 @@
 //! The IMCCE data are licence-restricted and never committed, so this test is a
 //! no-op unless the containers and the reference files are present:
 //!
-//! * `OCTANT_PLANETARY_DIR` (default `/tmp/opencode/planetary-out`) holds the
-//!   schema-5 containers produced by `cargo xtask planetary convert`;
+//! * `OCTANT_PLANETARY_DIR` (default `/tmp/opencode/planetary-schema6rv2`)
+//!   holds the schema-6 revision-2 containers produced by
+//!   `cargo xtask planetary convert`;
 //! * `OCTANT_PLANETARY_DATA` (default `/tmp/opencode/planetary/full`) holds the
 //!   official `.ctl` files fetched by `scripts/fetch-planetary-data.sh`.
 //!
@@ -24,8 +25,8 @@ use octant_core::{JulianDate, Tdb};
 use octant_planetary::{Body, Planetary, Theory};
 
 /// Largest tolerated difference against the `.ctl` values (they print ten
-/// decimals, so anything at or below 5.2e-11 is indistinguishable from exact).
-const CTL_TOLERANCE: f64 = 5.2e-11;
+/// decimals, so anything at or below 5.198e-11 is indistinguishable from exact).
+const CTL_TOLERANCE: f64 = 5.198e-11;
 /// Largest tolerated difference against the long-range Chebyshev ephemerides.
 const LONG_RANGE_TOLERANCE: f64 = 1e-8;
 const TAU: f64 = std::f64::consts::TAU;
@@ -35,7 +36,7 @@ fn dir(variable: &str, default: &str) -> PathBuf {
 }
 
 fn containers() -> PathBuf {
-    dir("OCTANT_PLANETARY_DIR", "/tmp/opencode/planetary-out")
+    dir("OCTANT_PLANETARY_DIR", "/tmp/opencode/planetary-schema6rv2")
 }
 
 fn raw() -> PathBuf {

@@ -1,9 +1,14 @@
-//! A tiny in-memory `.octant` v2 + `term_schema = 5` builder for the tests.
+//! A tiny in-memory `.octant` v2 + `term_schema = 6` builder for the tests.
+//!
+//! The builder writes the canonical revision-2 bank: a 192-byte `OCTBANK3`
+//! header (`bank_version = 2`), one body-level `(phi0, phi1)` table, and one
+//! `u32` argument index per term. That is exactly the layout
+//! `cargo xtask planetary convert` produces by default.
 //!
 //! The IMCCE containers are licence-restricted and live outside the repository,
 //! so the structural, batch and boundary tests build their own containers with
 //! a handful of terms. The reference-value tests read the real ones when
-//! `OCTANT_PLANETARY_DIR` (or `/tmp/opencode/planetary-out`) is present.
+//! `OCTANT_PLANETARY_DIR` (or `/tmp/opencode/planetary-schema6rv2`) is present.
 
 #![allow(dead_code)]
 
@@ -12,6 +17,19 @@ use octant_data::ids::{
     CoordinateSystem, SeriesKind, TermSchema, TimeScale, Units, arg_set, param_set,
 };
 use octant_data::sha256;
+
+/// Schema-6 revision-2 bank header length.
+const BANK6_HEADER: usize = 192;
+/// Schema-6 revision-2 `bank_version`.
+const BANK6_VERSION: u16 = 2;
+/// Bank flag: linear `S`/`C` terms.
+const BANK_FLAG_LINEAR: u64 = 1 << 0;
+/// Bank flag: body-level shared `(phi0, phi1)` table.
+const BANK_FLAG_SHARED_TABLE: u64 = 1 << 2;
+/// Section `time_unit`: Julian millennium.
+const TIME_UNIT_MILLENNIUM: u8 = 1;
+/// Section `bank_mode`: linear shared.
+const BANK_MODE_LINEAR_SHARED: u8 = 1;
 
 /// One term of a synthetic bank.
 #[derive(Clone, Copy, Debug)]
@@ -43,22 +61,23 @@ pub struct Section {
     pub terms: Vec<Term>,
 }
 
-/// Builds a container from sections.
+/// Builds a schema-6 revision-2 container from sections.
 #[must_use]
 pub fn build(theory_id: u16, arg_set_id: u8, param_set_id: u8, sections: &[Section]) -> Vec<u8> {
     build_with(theory_id, arg_set_id, param_set_id, sections, |_| {})
 }
 
-/// Builds the same sections with `term_schema = 6` (shared argument table).
+/// Builds a container, letting the caller patch each section record.
 ///
-/// Every body gets one `(phi0, phi1)` table, stored inside the bank of its
-/// first section; the remaining sections repeat the absolute table offset.
+/// The hook runs after the standard fields are written, so a test can corrupt
+/// one field to exercise a validation error.
 #[must_use]
-pub fn build_schema6(
+pub fn build_with(
     theory_id: u16,
     arg_set_id: u8,
     param_set_id: u8,
     sections: &[Section],
+    patch: impl Fn(&mut [u8]),
 ) -> Vec<u8> {
     const HEADER: usize = 128;
     const SECTION: usize = 112;
@@ -97,7 +116,7 @@ pub fn build_schema6(
             .find(|entry| entry.0 == section.body_id)
             .map_or(0, |entry| entry.1.len());
         let args_offset = if owner {
-            let offset = (cursor + 128) as u64;
+            let offset = (cursor + BANK6_HEADER) as u64;
             body_args.push((section.body_id, offset, arguments));
             offset
         } else {
@@ -139,9 +158,15 @@ pub fn build_schema6(
         write_u64(&mut record, 32, offset as u64);
         write_u64(&mut record, 40, length as u64);
         write_u64(&mut record, 48, section.terms.len() as u64);
+        record[64] = 0; // arg_count
+        record[65] = 0; // coef_count
         record[66] = arg_set_id;
         record[67] = param_set_id;
+        record[85] = 0; // arg_max_power
         write_u16(&mut record, 97, 0);
+        record[99] = TIME_UNIT_MILLENNIUM;
+        record[100] = BANK_MODE_LINEAR_SHARED;
+        patch(&mut record);
         bytes[table..table + SECTION].copy_from_slice(&record);
 
         let owner = sections[..index]
@@ -173,10 +198,10 @@ pub fn build_schema6(
     bytes
 }
 
-/// Bank length for a schema-6 bank.
+/// Bank length for a schema-6 revision-2 bank.
 #[must_use]
 pub fn bank_len6(count: usize, arguments: Option<usize>) -> usize {
-    let mut length = 128;
+    let mut length = BANK6_HEADER;
     if let Some(arguments) = arguments {
         length += arguments * 16;
     }
@@ -196,7 +221,7 @@ fn write_bank6(
     arguments: usize,
 ) {
     let count = terms.len();
-    let mut cursor = 128;
+    let mut cursor = BANK6_HEADER;
     if let Some(table) = table {
         for (slot, &(phase0, phase1)) in table.iter().enumerate() {
             write_f64(buffer, cursor + slot * 8, phase0);
@@ -215,127 +240,19 @@ fn write_bank6(
     let idx = plane(4);
 
     buffer[0..8].copy_from_slice(b"OCTBANK3");
-    write_u64(buffer, 8, count as u64);
-    write_u64(buffer, 16, args_offset);
-    write_u32(buffer, 24, arguments as u32);
-    write_u64(buffer, 32, sine as u64);
-    write_u64(buffer, 40, cosine as u64);
-    write_u64(buffer, 48, idx as u64);
-    write_u64(buffer, 64, buffer.len() as u64);
+    write_u64(buffer, 8, BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE);
+    write_u64(buffer, 16, count as u64);
+    write_u64(buffer, 24, args_offset);
+    write_u64(buffer, 32, arguments as u64);
+    write_u64(buffer, 40, sine as u64);
+    write_u64(buffer, 48, cosine as u64);
+    write_u64(buffer, 56, idx as u64);
+    write_u64(buffer, 136, buffer.len() as u64);
+    write_u16(buffer, 144, BANK6_VERSION);
     for (slot, term) in terms.iter().enumerate() {
         write_f64(buffer, sine + slot * 8, term.s);
         write_f64(buffer, cosine + slot * 8, term.c);
         buffer[idx + slot * 4..idx + slot * 4 + 4].copy_from_slice(&index[slot].to_le_bytes());
-    }
-}
-
-/// Builds a container, letting the caller patch each section record.
-///
-/// The hook runs after the standard fields are written, so a test can corrupt
-/// one field to exercise a validation error.
-#[must_use]
-pub fn build_with(
-    theory_id: u16,
-    arg_set_id: u8,
-    param_set_id: u8,
-    sections: &[Section],
-    patch: impl Fn(&mut [u8]),
-) -> Vec<u8> {
-    const HEADER: usize = 128;
-    const SECTION: usize = 112;
-
-    let mut offsets = Vec::with_capacity(sections.len());
-    let mut cursor = align(HEADER + SECTION * sections.len(), 64);
-    for section in sections {
-        let length = bank_len(section.terms.len());
-        offsets.push((cursor, length));
-        cursor += length;
-    }
-    let total = align(cursor, 8);
-    let mut bytes = vec![0_u8; total];
-
-    bytes[0..8].copy_from_slice(b"OCTANT\0\0");
-    write_u16(&mut bytes, 8, 2);
-    write_u16(&mut bytes, 10, HEADER as u16);
-    write_u32(&mut bytes, 12, 0x0102_0304);
-    write_u16(&mut bytes, 20, theory_id);
-    write_u64(&mut bytes, 24, total as u64);
-    write_u64(&mut bytes, 32, HEADER as u64);
-    write_u64(&mut bytes, 40, (SECTION * sections.len()) as u64);
-    write_u32(&mut bytes, 48, sections.len() as u32);
-
-    for (index, (section, &(offset, length))) in sections.iter().zip(offsets.iter()).enumerate() {
-        let table = HEADER + index * SECTION;
-        let mut record = [0_u8; SECTION];
-        write_u16(&mut record, 0, section.body_id);
-        record[2] = Frame::HeliocentricEclipticJ2000.id();
-        record[3] = CoordinateSystem::Elements.id();
-        write_u16(&mut record, 4, Units::AuRadElements.id());
-        record[6] = TimeScale::Tdb.id();
-        record[7] = SeriesKind::Sine.id();
-        write_u16(&mut record, 8, TermSchema::LinearPhase.id());
-        record[10] = section.alpha;
-        record[11] = section.coordinate;
-        write_f64(&mut record, 16, section.validity_start);
-        write_f64(&mut record, 24, section.validity_end);
-        write_u64(&mut record, 32, offset as u64);
-        write_u64(&mut record, 40, length as u64);
-        write_u64(&mut record, 48, section.terms.len() as u64);
-        record[64] = 0; // arg_count
-        record[65] = 0; // coef_count
-        record[66] = arg_set_id;
-        record[67] = param_set_id;
-        record[85] = 0; // arg_max_power
-        write_u16(&mut record, 97, 0);
-        patch(&mut record);
-        bytes[table..table + SECTION].copy_from_slice(&record);
-        write_bank(&mut bytes[offset..offset + length], &section.terms);
-    }
-
-    let digest = sha256(&bytes[HEADER..]);
-    bytes[56..88].copy_from_slice(&digest);
-    bytes
-}
-
-/// Bank length for `count` terms.
-#[must_use]
-pub fn bank_len(count: usize) -> usize {
-    let mut length = 128;
-    for _ in 0..4 {
-        length = align(length, 64);
-        length += count * 8;
-    }
-    align(length, 64)
-}
-
-fn write_bank(buffer: &mut [u8], terms: &[Term]) {
-    let count = terms.len();
-    let mut cursor = 128;
-    let mut plane = || {
-        cursor = align(cursor, 64);
-        let start = cursor;
-        cursor += count * 8;
-        start
-    };
-    let phase0 = plane();
-    let phase1 = plane();
-    let sine = plane();
-    let cosine = plane();
-
-    buffer[0..8].copy_from_slice(b"OCTBANK2");
-    write_u64(buffer, 8, count as u64);
-    write_u64(buffer, 16, phase0 as u64);
-    write_u64(buffer, 24, phase1 as u64);
-    write_u64(buffer, 32, sine as u64);
-    write_u64(buffer, 40, cosine as u64);
-    write_u64(buffer, 48, 0);
-    write_u64(buffer, 56, 0);
-    write_u64(buffer, 64, buffer.len() as u64);
-    for (index, term) in terms.iter().enumerate() {
-        write_f64(buffer, phase0 + index * 8, term.phase0);
-        write_f64(buffer, phase1 + index * 8, term.phase1);
-        write_f64(buffer, sine + index * 8, term.s);
-        write_f64(buffer, cosine + index * 8, term.c);
     }
 }
 

@@ -433,7 +433,7 @@ fn detect_layout(
             Some(previous) if previous != layout => {
                 return Err(format!(
                     "containers disagree on the term layout ({} is {}); rebuild all \
-                     theories with the same --schema6 setting",
+                     theories with the same --schema5/--schema6 setting",
                     theory.name,
                     layout.name()
                 ));

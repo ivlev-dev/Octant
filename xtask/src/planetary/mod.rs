@@ -1,17 +1,19 @@
-//! VSOP/TOP planetary converters (`term_schema = 5` or `6`).
+//! VSOP/TOP planetary converters (`term_schema = 6`, revision 2 by default).
 //!
 //! Commands:
 //!
 //! ```text
-//! cargo xtask planetary convert --raw <dir> --out <dir> [--theory vsop2013] [--schema6]
+//! cargo xtask planetary convert --raw <dir> --out <dir> [--theory vsop2013] [--schema5]
 //! cargo xtask planetary check   --raw <dir> --out <dir> [--theory vsop2013] [--quick]
 //! cargo xtask planetary dump    <file.octant> [--terms <section>]
 //! ```
 //!
 //! Four analytical theories are supported: VSOP2013, VSOP2010, TOP2013 and
 //! TOP2010. Each container stores elliptic elements (`a`, `l`, `k`, `h`, `q`,
-//! `p`) as linear-phase banks; `--schema6` writes the unified revision-2
-//! `OCTBANK3` bank (`bank_version = 2`); `ELLXYZ` is evaluated by the library.
+//! `p`) as linear-phase banks; `convert` writes the unified revision-2
+//! `OCTBANK3` bank (`bank_version = 2`) by default. `--schema5` keeps the
+//! legacy layout for rebuilding an old container; `ELLXYZ` is evaluated by the
+//! library.
 //!
 //! **Licensing.** The raw files come from IMCCE and their use is restricted.
 //! They are deliberately not vendored: provide `--raw` with a scratch directory
@@ -59,11 +61,13 @@ options:
   --theory <name|all>     vsop2013, vsop2010, top2013, top2010 (default: all)
   --with-args             store the 17 multipliers as a provenance plane
                           (convert only; check and dump detect it automatically)
-  --schema6               write the unified schema-6 revision 2 layout: a
-                          192-byte OCTBANK3 bank (`bank_version = 2`,
-                          LINEAR|SHARED_TABLE) with one phi0/phi1 table per
-                          body plus S, C and u32 argument indices
-                          (20 B/term instead of 32 B/term)
+  --schema6               write the unified schema-6 revision 2 layout
+                          (default): a 192-byte OCTBANK3 bank
+                          (`bank_version = 2`, LINEAR|SHARED_TABLE) with one
+                          phi0/phi1 table per body plus S, C and u32 argument
+                          indices (20 B/term instead of 32 B/term)
+  --schema5               legacy: write the schema-5 OCTBANK2 layout
+                          (32 B/term); only for rebuilding an old container
   --quick                 check only: skip the numerical .ctl/long-range/LBR
                           comparisons (raw hashes, rebuild, layout, manifest)
   --terms <index>         dump all terms of one section (dump only)
@@ -86,6 +90,7 @@ pub fn run_cli(arguments: &[String]) -> Result<String, String> {
     let mut terms: Option<usize> = None;
     let mut with_args = false;
     let mut quick = false;
+    let mut schema5 = false;
     let mut schema6 = false;
 
     let mut index = 0;
@@ -95,6 +100,7 @@ pub fn run_cli(arguments: &[String]) -> Result<String, String> {
             "-h" | "--help" => return Ok(USAGE.to_string()),
             "--with-args" => with_args = true,
             "--quick" => quick = true,
+            "--schema5" => schema5 = true,
             "--schema6" => schema6 = true,
             "--raw" => {
                 index += 1;
@@ -142,14 +148,19 @@ pub fn run_cli(arguments: &[String]) -> Result<String, String> {
             if terms.is_some() {
                 return Err("--terms is only valid for dump".to_string());
             }
+            if schema5 && schema6 {
+                return Err("--schema5 and --schema6 are mutually exclusive".to_string());
+            }
             let config = Config {
                 raw_dir: require_dir(raw.clone(), "--raw", USAGE)?,
                 out_dir: require_dir(out.clone(), "--out", USAGE)?,
                 with_args,
-                layout: if schema6 {
-                    writer::Layout::Schema6
-                } else {
+                // Revision 2 is the canonical layout; `--schema5` is a legacy
+                // escape hatch for rebuilding an old container.
+                layout: if schema5 {
                     writer::Layout::Schema5
+                } else {
+                    writer::Layout::Schema6
                 },
             };
             guard_outside_repository(&config.out_dir)?;
