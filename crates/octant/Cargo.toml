@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-description = "Ephemeris calculations for the Solar System: VSOP87 A-E planets and ELP2000-82B Moon"
+description = "Ephemeris calculations for the Solar System: VSOP87/VSOP2013 planets, ELP2000 Moon"
 keywords = ["astronomy", "ephemeris", "vsop87", "planets", "no-std"]
 categories = ["science", "no-std"]
 
@@ -13,6 +13,7 @@ octant-core = { path = "../octant-core", version = "0.1.0", default-features = f
 octant-data = { path = "../octant-data", version = "0.1.0", default-features = false }
 octant-vsop87 = { path = "../octant-vsop87", version = "0.1.0", default-features = false }
 octant-elp2000 = { path = "../octant-elp2000", version = "0.1.0", default-features = false, optional = true }
+octant-planetary = { path = "../octant-planetary", version = "0.1.0", default-features = false, optional = true }
 
 [features]
 default = [
@@ -25,16 +26,18 @@ default = [
     "vsop87d",
     "vsop87e",
     "elp2000",
+    "planetary",
 ]
-std = ["octant-data/std", "octant-vsop87/std", "octant-elp2000?/std"]
-mmap = ["std", "octant-vsop87/mmap", "octant-elp2000?/mmap"]
-copy-fallback = ["std", "octant-vsop87/copy-fallback", "octant-elp2000?/copy-fallback"]
-libm = ["octant-vsop87/libm", "octant-elp2000?/libm"]
-simd = ["std", "octant-vsop87/simd", "octant-elp2000?/simd"]
-force-scalar = ["octant-vsop87/force-scalar", "octant-elp2000?/force-scalar"]
-parallel = ["std", "octant-vsop87/parallel", "octant-elp2000?/parallel"]
-bench-kernels = ["octant-vsop87/bench-kernels", "octant-elp2000?/bench-kernels"]
+std = ["octant-data/std", "octant-vsop87/std", "octant-elp2000?/std", "octant-planetary?/std"]
+mmap = ["std", "octant-vsop87/mmap", "octant-elp2000?/mmap", "octant-planetary?/mmap"]
+copy-fallback = ["std", "octant-vsop87/copy-fallback", "octant-elp2000?/copy-fallback", "octant-planetary?/copy-fallback"]
+libm = ["octant-vsop87/libm", "octant-elp2000?/libm", "octant-planetary?/libm"]
+simd = ["std", "octant-vsop87/simd", "octant-elp2000?/simd", "octant-planetary?/simd"]
+force-scalar = ["octant-vsop87/force-scalar", "octant-elp2000?/force-scalar", "octant-planetary?/force-scalar"]
+parallel = ["std", "octant-vsop87/parallel", "octant-elp2000?/parallel", "octant-planetary?/parallel"]
+bench-kernels = ["octant-vsop87/bench-kernels", "octant-elp2000?/bench-kernels", "octant-planetary?/bench-kernels"]
 elp2000 = ["dep:octant-elp2000", "octant-elp2000/linear-phase"]
+planetary = ["dep:octant-planetary"]
 vsop87a = ["octant-vsop87/vsop87a"]
 vsop87b = ["octant-vsop87/vsop87b"]
 vsop87c = ["octant-vsop87/vsop87c"]

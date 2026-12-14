@@ -82,6 +82,48 @@ Risk acceptance:
 - The data are provided "as is"; the project makes no representation about
   fitness for any purpose.
 
+## VSOP2013 / VSOP2010 / TOP2013 / TOP2010 data (fetch-only)
+
+The planetary series of Simon, Francou, Fienga & Manche are **not** part of
+this repository, not part of any published crate and not part of any release
+archive of the library. They are downloaded at the user's request into a
+scratch directory by `scripts/fetch-planetary-data.sh` and converted locally by
+`cargo xtask planetary convert`.
+
+Attribution:
+
+- Simon J.-L., Francou G., Fienga A., Manche H., 2013, *New analytical
+  planetary theories VSOP2013 and TOP2013*, Astronomy & Astrophysics **557**,
+  A49.
+- Francou G., Simon J.-L., 2013, Notes scientifiques et techniques de l'IMCCE
+  S103 and S111 (construction of the VSOP and TOP theories).
+- VSOP2010 is fitted to DE405 (Jet Propulsion Laboratory); VSOP2013 and TOP2013
+  are fitted to INPOP10a (IMCCE).
+- Distributed by IMCCE -- Observatoire de Paris.
+  <https://ftp.imcce.fr/pub/ephem/planets/>
+
+Data license status:
+
+- The IMCCE FTP tree states explicitly: **"THE USE OF THESE DATA IS SUBJECTED
+  TO CONDITIONS"**, pointing at <https://www.imcce.fr/mentions-legales>. That
+  page requires explicit authorisation to reproduce the data and restricts
+  commercial or professional use.
+- This project therefore does **not** redistribute the raw files or any derived
+  `.octant` container. The fetch script only populates a local directory; the
+  converter refuses to write inside a repository.
+- Publishing a data archive of planetary containers requires written permission
+  from IMCCE. Until such permission exists, the data stay fetch-only.
+- The MIT and Apache-2.0 licenses in this repository apply to the **software
+  only**. They do not relicense the IMCCE data, and no new license is asserted
+  over the data.
+
+Risk acceptance:
+
+- Users fetch the data themselves and are responsible for their own legal
+  assessment. The project makes no representation about fitness for any
+  purpose and provides the software "as is".
+- This NOTICE is not legal advice.
+
 ## Generated data containers
 
 `data/vsop87/octant/*.octant` are byte-for-byte reproducible conversions of

@@ -110,6 +110,35 @@ The date batch runs four epochs per pass: it loads each `A`, `B`, `C` once and
 keeps the four epochs in the four lanes, so it needs no 3×4 transpose. It reaches
 138 Mterm/s versus 113 Mterm/s for the single-epoch kernel.
 
+### Planetary series (VSOP2013, schema 5)
+
+`cargo bench -p octant-planetary` with the containers in
+`OCTANT_PLANETARY_DIR` (default `/tmp/opencode/planetary-out`). All nine bodies
+at one date, 11 dates of the `.ctl` grid, 2 607 947 terms, 327 677 distinct
+arguments (7.96× reuse):
+
+| Path | ns/term | µs per date | Speed-up |
+|---|---:|---:|---:|
+| platform `sin`/`cos` per term (`Dense` + libm) | 52.7 | 137 500 | 1× |
+| `Dense`, AVX2 four-term lanes | 17.2 | 44 800 | 3.1× |
+| **`Shared`, AVX2 four-argument lanes** | **5.2** | **13 600** | **10.1×** |
+| `states_batch` (all bodies × dates) | 5.2 | 13 600 | 10.1× |
+| `state_batch`, 512 dates, `parallel` (8 threads) | 2.3 | 637 | 21.6× |
+| one body (Mercury, 272 360 terms) | 5.4 | 1 460 | — |
+
+TOP2013 reaches 4.1 ns/term (1 370 µs per date, 9.74× reuse). The argument
+sharing matters more than the four-lane kernel here: the vector `sin`/`cos`
+alone is worth ~2×, while evaluating one phase per 8–12 terms removes most of
+the transcendental work. The `parallel` feature spreads `state_batch` dates over
+a rayon pool; on this 8-thread container the batch is memory-bound and reaches
+about 2.4× (2.3 ns/term for VSOP2013; TOP2013 reaches 0.9 ns/term because the
+336 k-term container stays in cache).
+
+Load time for the 83 MB VSOP2013 container is ≈230 ms: 84 ms of payload
+SHA-256, 16 ms of structural validation and ≈128 ms building the shared argument
+table (`BTreeMap` of 327 k entries). The table can be built lazily if that cost
+ever matters.
+
 ## Performance gate
 
 `crates/octant-tests/tests/perf.rs` compares the portable kernel with the

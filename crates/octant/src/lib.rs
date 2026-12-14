@@ -6,7 +6,10 @@
 //!   [`State`], [`Frame`] and [`TimeError`].
 //! * [`octant_data`] — the `.octant` [`Container`], [`DataStore`], `DataRoot`
 //!   and `MmapStore`, plus [`DataError`] and `LoadError`.
-//! * [`octant_vsop87`] — the evaluator, re-exported as [`vsop87`].
+//! * [`octant_vsop87`] — the VSOP87 evaluator, re-exported as [`vsop87`];
+//! * [`octant_elp2000`] — the Moon, re-exported as [`elp2000`];
+//! * [`octant_planetary`] — VSOP2013/2010 and TOP2013/2010, re-exported as
+//!   [`planetary`].
 //!
 //! # Quick start
 //!
@@ -84,6 +87,9 @@ pub use octant_vsop87::vsop87;
 #[cfg(feature = "elp2000")]
 pub use octant_elp2000 as elp2000;
 
+#[cfg(feature = "planetary")]
+pub use octant_planetary as planetary;
+
 #[cfg(feature = "std")]
 use std::path::Path;
 
@@ -149,6 +155,18 @@ mod tests {
         assert_eq!(elp2000::THEORY_ID, 10);
         assert_eq!(elp2000::BODY_ID, 12);
         assert_eq!(elp2000::FRAME, Frame::GeocentricEclipticJ2000);
+    }
+
+    #[cfg(feature = "planetary")]
+    #[test]
+    fn planetary_is_reexported() {
+        assert_eq!(planetary::Theory::Vsop2013.id(), 7);
+        assert_eq!(planetary::Body::Pluto.id(), 11);
+        assert_eq!(
+            planetary::Theory::Top2013.bodies().len(),
+            5,
+            "TOP holds Jupiter..Pluto only"
+        );
     }
 
     #[cfg(feature = "std")]

@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `octant-planetary`: VSOP2013, VSOP2010, TOP2013 and TOP2010 from the schema-5
+  `LinearPhaseBank`, 9 bodies (VSOP) and 5 (TOP), 5 745 234 terms over the four
+  containers. Heliocentric ecliptic-J2000 states (au, au/day) and elliptic
+  elements, ICRF rotation, `state`, `state_xyz`, `state_batch` (date-major,
+  rayon with `parallel`), `with_extrapolation`, `validity` **from the container
+  sections** with the documented calendar-year window as a debug cross-check.
+  Errors: `OutOfBody`, `OutOfRange`, `LengthMismatch`, `Degenerate`.
+- Planetary evaluation strategies: `Shared` (one `sin`/`cos` per distinct
+  argument, 7.96x reuse on VSOP2013, 12.36x on TOP2010, 5.2 ns/term) and
+  `Dense` (four consecutive terms per call, the reference path, 17.2 ns/term).
+  Both are bit-identical because `sin_cos(x)` is lane 0 of `sin_cos4`.
+- Planetary kernels: AVX2+FMA four-argument `sin`/`cos` (fourth audited
+  `unsafe` site, `crates/octant-planetary/src/x86.rs`, temporary until
+  `octant-series`), 1-ULP portable polynomial with `force-scalar`, platform
+  fallback when an argument can exceed `1e8` rad.
+- Planetary accuracy: official `.ctl` grids worst `5.198e-11` over 308 records
+  (ten-decimal print precision); `VSOP2013_ctl.txt` long range worst
+  `1.280e-9 au` (Neptune), `4.814e-9 au` for Pluto.
+- `octant` facade: `planetary` feature (default) re-exporting
+  `octant_planetary`.
+
 - `octant-elp2000`: the ELP2000-82B lunar theory, evaluated from the v2
   `elp82b.octant` container (36 sections, 37 872 terms) through the existing
   `octant-data` reader. Geocentric spherical (`LunarState`, arcseconds/km) and

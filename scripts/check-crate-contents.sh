@@ -8,7 +8,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-crates=(octant-core octant-data octant-vsop87 octant-elp2000 octant)
+crates=(octant-core octant-data octant-vsop87 octant-elp2000 octant-planetary octant)
 temporary="$(mktemp -d)"
 trap 'rm -rf "$temporary"' EXIT
 

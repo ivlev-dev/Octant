@@ -278,6 +278,7 @@ dependencies = [
  "octant-core",
  "octant-data",
  "octant-elp2000",
+ "octant-planetary",
  "octant-vsop87",
 ]
 
@@ -297,6 +298,16 @@ dependencies = [
 
 [[package]]
 name = "octant-elp2000"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "octant-core",
+ "octant-data",
+ "rayon",
+]
+
+[[package]]
+name = "octant-planetary"
 version = "0.1.0"
 dependencies = [
  "libm",

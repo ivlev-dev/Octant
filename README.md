@@ -20,8 +20,14 @@ The data pipeline is reproducible and the integration suite covers the official
 v0.2 adds `octant-elp2000`: the ELP2000-82B lunar theory from the official 36
 files (37 872 terms) in the same container format, with calibration against
 DE200/LE200, the notice's Table H oracle, an AVX2+FMA kernel, a portable
-`no_std` path and an optional rayon batch. See
-[`docs/elp2000.md`](docs/elp2000.md) for units, accuracy and provenance, and
+`no_std` path and an optional rayon batch.
+
+v0.3 adds `octant-planetary`: the VSOP2013/VSOP2010 and TOP2013/TOP2010
+analytical theories of Mercury..Pluto in the schema-5 linear-phase container,
+with shared-argument evaluation (7.96x reuse on VSOP2013), an AVX2+FMA
+`sin`/`cos` kernel, `no_std` + `libm` support and an optional rayon batch. The
+data are **fetch-only** (IMCCE conditions of use); see
+[`docs/planetary.md`](docs/planetary.md) for units, accuracy and provenance, and
 [`docs/architecture.md`](docs/architecture.md) for the design and
 [`docs/container.md`](docs/container.md) for the binary format.
 
@@ -33,6 +39,7 @@ DE200/LE200, the notice's Table H oracle, an AVX2+FMA kernel, a portable
 | `octant-data` | `.octant` container, `DataStore`/`DataRoot`/`MmapStore`, SHA-256, path security. |
 | `octant-vsop87` | VSOP87 semantics and evaluator, per-variant features. |
 | `octant-elp2000` | ELP2000-82B lunar theory evaluator (geocentric J2000). |
+| `octant-planetary` | VSOP2013/2010 and TOP2013/2010 planetary theories (heliocentric J2000). |
 | `octant` | Facade that re-exports the stable API. |
 | `octant-tests` | Cross-crate integration tests. |
 | `xtask` | Standalone data converter/checker/packager (not published). |
@@ -57,6 +64,16 @@ In a checkout the generated containers are already present:
 cargo xtask check            # VSOP87 containers
 cargo xtask elp82b check     # ELP2000-82B container
 export OCTANT_DATA_DIR="$PWD/data/vsop87/octant"
+```
+
+The planetary data are not vendored (IMCCE conditions of use). Fetch and
+convert them into a scratch directory:
+
+```bash
+scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
+cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant-planetary-out
+cargo xtask planetary check   --raw /tmp/octant-planetary-data --out /tmp/octant-planetary-out
+export OCTANT_DATA_DIR=/tmp/octant-planetary-out
 ```
 
 The Moon is read from `data/elp82b/octant/elp82b.octant`; point

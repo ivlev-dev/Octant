@@ -10,10 +10,10 @@
 - **B1:** по умолчанию `position/state -> Result`, вне validity — `EvalError::OutOfRange`; экстраполяция только явным `extrapolate()`; clamp отсутствует.
 - **B2:** EMB (A) и Sun (E) — first-class тела; feature-флаги по вариантам.
 - **B6/B7:** mmap **везде** (bundled и пользовательские пути); core `forbid(unsafe_code)`; loader `deny(unsafe_code)` + ровно один `#[allow(unsafe_code)]`; checksum, fstat/TOCTOU, read-only, path allowlist, документированный SIGBUS. Copy fallback — опционально, не по умолчанию.
-- **B10 (v0.2, SIMD):** ровно **три** unsafe-сайта в workspace: `octant-data/src/mmap.rs` (mmap), `octant-vsop87/src/eval/x86.rs` (AVX2/SSE4.1 intrinsics) и `octant-elp2000/src/kernel/x86.rs` (AVX2+FMA intrinsics ELP). Каждый — один `#[allow(unsafe_code)]` + SAFETY-комментарии; всё остальное `deny(unsafe_code)`. SIMD включается feature `simd` (default), отключается `force-scalar`, параллелизм — `parallel`. См. §6.3.
+- **B10 (v0.2/v0.3, SIMD):** ровно **четыре** unsafe-сайта в workspace: `octant-data/src/mmap.rs` (mmap), `octant-vsop87/src/eval/x86.rs` (AVX2/SSE4.1 intrinsics), `octant-elp2000/src/kernel/x86.rs` (AVX2+FMA intrinsics ELP) и `octant-planetary/src/x86.rs` (AVX2+FMA `sin`/`cos`, **временно**). Каждый — один `#[allow(unsafe_code)]` + SAFETY-комментарии; всё остальное `deny(unsafe_code)`. SIMD включается feature `simd` (default), отключается `force-scalar`, параллелизм — `parallel`. После выноса ядер в `octant-series` сайтов останется два (mmap + общий kernel). См. §6.3 и §9.1.
 - **B5:** **VSOP87**-данные считаются public domain по решению пользователя; явной лицензии нет; `NOTICE` + атрибуция Bretagnon & Francou (1988); код MIT/Apache; данные не перелицензируются; риск зафиксирован. Для ELP82B/MPP02 статус отдельный (не предполагать public domain автоматически).
 - **B8:** отдельный data-архив `tar.zst` + manifest + `SHA256SUMS`; явный путь/`OCTANT_DATA_DIR`; данные не входят в `.crate`.
-- **Roadmap:** v0.1 VSOP87 A–E → v0.2 **ELP2000-82B** → v0.3 VSOP2013+TOP2013 → v0.4 VSOP2010+TOP2010 → v0.5 ELP/MPP02 (official-only) → v0.6 JPL DE.
+- **Roadmap:** v0.1 VSOP87 A–E → v0.2 **ELP2000-82B** → v0.3 **VSOP2013+TOP2013+VSOP2010+TOP2010** (все четыре в одном крейте `octant-planetary`) → v0.4 `octant-series` (общие ядра) → v0.5 ELP/MPP02 (official-only) → v0.6 JPL DE.
 - **B9:** спецификация `.dat` VSOP2013/TOP2013 — v0.3, VSOP2010/TOP2010 — v0.4; в v0.1 не проектируется.
 
 ---
@@ -115,6 +115,20 @@ Octant/
 │   │   │   └── file.rs                  # std mmap/copy loader
 │   │   ├── benches/elp82b.rs
 │   │   └── tests/{structural,table_h,fortran_grid,kernels,batch,boundaries,libm_smoke}.rs
+│   ├── octant-planetary/
+│   │   ├── Cargo.toml
+│   │   ├── src/
+│   │   │   ├── lib.rs                   # Planetary, Strategy, Workspace, features, bench hooks
+│   │   │   ├── dataset.rs               # container validation, state/state_batch
+│   │   │   ├── series.rs                # shared/dense accumulation over a schema-5 bank
+│   │   │   ├── theory.rs                # GM sets, validity windows, Body/Theory
+│   │   │   ├── eval.rs                  # ELLXYZ, normalise, ICRF rotation
+│   │   │   ├── kernel.rs                # scalar/AVX2/libm dispatch
+│   │   │   ├── sincos.rs                # portable 1-ULP sin/cos
+│   │   │   ├── x86.rs                   # unsafe-сайт №4 (AVX2+FMA sin/cos, временно)
+│   │   │   └── file.rs                  # std mmap/copy loader
+│   │   ├── benches/planetary.rs
+│   │   └── tests/{structural,kernels,batch,boundaries,libm_smoke,reference}.rs
 │   ├── octant-tests/
 │   │   └── benches/eval.rs
 │   └── octant/
@@ -1074,9 +1088,10 @@ term_offset = 128+...
 - `octant-vsop87`: `#![deny(unsafe_code)]`; **ровно один** `#[allow(unsafe_code)]` — модуль `src/eval/x86.rs` (AVX2/SSE4.1 kernels). Внутри модуля каждая `#[target_feature]`-функция несёт SAFETY-комментарий, а сам модуль достижим только через `is_x86_feature_detected!` (`detect`/`for_kind`), поэтому безопасный API не может выполнить неподдерживаемую инструкцию.
 - `octant-data`: `#![deny(unsafe_code)]`; **ровно один** `#[allow(unsafe_code)]` — на функцию создания read-only mmap в `src/mmap.rs`; внутри один `unsafe`-блок вокруг `MmapOptions::map`/аналога.
 - `octant-elp2000`: `#![deny(unsafe_code)]`; **ровно один** `#[allow(unsafe_code)]` — модуль `src/kernel/x86.rs` (AVX2+FMA kernels ELP). Внутри — `#[target_feature]`-функции с SAFETY-комментариями и `#![allow(unsafe_op_in_unsafe_fn)]` (MSRV 1.85 vs 1.86+); модуль достижим только через `is_x86_feature_detected!` (`kernel::x86::available`/`KernelKind::select`), поэтому безопасный API не может выполнить неподдерживаемую инструкцию.
+- `octant-planetary`: `#![deny(unsafe_code)]`; **ровно один** `#[allow(unsafe_code)]` — модуль `src/x86.rs` (AVX2+FMA `sin`/`cos`). **Временно**: после выноса ядер в `octant-series` этот сайт исчезает, а VSOP87/ELP переходят на общий модуль. Внутри — `#[target_feature]`-функции с SAFETY-комментариями и `#![allow(unsafe_op_in_unsafe_fn)]` (MSRV 1.85 vs 1.86+); модуль достижим только через `is_x86_feature_detected!` (`x86::available`/`KernelKind::select`), поэтому безопасный API не может выполнить неподдерживаемую инструкцию.
 - `MmapStore` — только read-only mapping; никаких `map_mut`, `flush`, записи.
 - `CopyStore` (optional feature) не использует unsafe.
-- CI `unsafe-audit`: `unsafe` только в `octant-data/src/mmap.rs`, `octant-vsop87/src/eval/x86.rs` и `octant-elp2000/src/kernel/x86.rs`, по одному allow в каждом.
+- CI `unsafe-audit`: `unsafe` только в `octant-data/src/mmap.rs`, `octant-vsop87/src/eval/x86.rs`, `octant-elp2000/src/kernel/x86.rs` и `octant-planetary/src/x86.rs`, по одному allow в каждом.
 
 ### 9.2. MMAP и trust boundary (B6/B7)
 
