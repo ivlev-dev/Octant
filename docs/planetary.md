@@ -155,6 +155,40 @@ element. That is not cosmetic: at `|t| = 6.5` the mean longitude reaches
 1.5×10⁵ rad (one ULP is 3×10⁻¹¹ rad), and adding every term into the large
 accumulator instead costs ~7×10⁻¹⁰ rad and ~2×10⁻¹⁰ au in position.
 
+### Multi-date blocking
+
+The batch entry points `state_batch`, `states_for_bodies_batch` and
+`states_batch` process dates in blocks of four. With the default
+`Strategy::Shared`, each complete block is one four-lane pass: the `S`, `C` and
+`index` term planes are read once per four dates, the phase planes are read
+once to fill a `4 × arguments` phase buffer, and the shared kernel fills one
+`FourDateTrig` row `[sin(d0..d3), cos(d0..d3)]` per distinct argument. A single
+term pass (`KernelSet::sum_terms_4dates`) then accumulates the four dates with
+the same per-date four-lane grouping and fold order
+`(lane0 + lane1) + (lane2 + lane3)` as the single-date path.
+
+`Strategy::Dense` and a trailing group of fewer than four dates use the
+single-date path. `states_for_bodies_at`/`_with` are always sequential and
+single-date. Results are bit-identical to per-date `state()` calls for the same
+strategy and kernel (tests cover blocks with tails, repeated bodies and the
+parallel matrix), so accuracy is unchanged.
+
+The public safe primitives live in `octant-series`: `FourDateTrig` (a
+64-byte-aligned row exposing `sin()`/`cos()`), `KernelSet::sin_cos_4dates`
+(four phase values per argument; every lane matches `KernelSet::sin_cos` for
+the same kernel bit-for-bit) and `KernelSet::sum_terms_4dates` (sweeps the
+`sine`/`cosine`/`index` planes once for four dates; panics on mismatched plane
+lengths or an out-of-range index).
+
+With `--features parallel` and at least `PARALLEL_MIN_DATES` (128) dates, the
+`Shared` path builds one four-date `trig4` table in the calling thread's
+`Workspace` (phase generation and the four-date kernel are spread over
+argument chunks) and parallelises the per-section sums around that shared
+read-only table, folding sections in container order afterwards.
+`Strategy::Dense` spreads the four-date blocks over the rayon pool directly,
+each with its own thread-local workspace. Both parallel paths remain
+bit-identical to sequential evaluation.
+
 ## Validity
 
 The window comes **from the container sections**; `Theory::validity_jd` keeps the
@@ -193,8 +227,9 @@ with worst difference 5.026×10⁻¹¹ (5.03×10⁻¹¹ rounded; test tolerance
 decimals), i.e. indistinguishable from exact.
 Against the 245 Chebyshev state vectors of
 `VSOP2013_ctl.txt` (−4500…+4500) the worst position difference is
-**1.280×10⁻⁹ au** (Neptune) and 4.814×10⁻⁹ au for Pluto, which is the
-Chebyshev fit itself; the series evaluation is far more accurate.
+**1.280×10⁻⁹ au** (Neptune), 4.813×10⁻⁹ au overall (Pluto, tolerance
+10⁻⁸ au), which is the Chebyshev fit itself; the series evaluation is far more
+accurate.
 
 This comparison needs the official IMCCE files, so it is **not** part of
 pull-request CI. It runs in the weekly/manual `planetary-reference` workflow;
@@ -215,30 +250,50 @@ Measured on 2026-12-14 on AMD Ryzen 5 3500U (Zen+, 4C/8T), release profile,
 containers and AVX2 + FMA; the full VSOP2013/TOP2013 table is in
 [`benchmarks.md`](benchmarks.md).
 
+Single-date paths (`state` hot path is unchanged by P1/P2):
+
 | path | ns/term | µs per date |
 |---|---:|---:|
 | VSOP2013, one body (Mercury) | 3.50 | 952.8 |
 | **VSOP2013, all bodies (`Shared`)** | **3.69** | **9 620** |
 | VSOP2013, all bodies (`Dense`) | 17.24 | 44 974 |
-| VSOP2013 `state_batch`, 512 dates (sequential) | 3.28 | 893.1 |
 | **TOP2013, all bodies (`Shared`)** | **2.50** | **840.2** |
 | TOP2013, all bodies (`Dense`) | 15.03 | 5 057.9 |
 
-With `--features parallel` and 8 threads, a 512-date `state_batch` reaches
-1.45 ns/term (~423 µs per date) for VSOP2013 and 0.89 ns/term (~35 µs per
-date) for TOP2013. With the `parallel` feature and 128+ dates the batch runs on
-a rayon pool; the earlier pre-rev2 baseline measured 5.2 ns/term (`Shared`) for
-VSOP2013 and 4.0 ns/term for TOP2013.
+### Multi-date blocking (P1)
 
-The benchmark's own `Planetary::from_bytes` parse (no payload digest) takes
-100.46 ms for the 57.64 MB VSOP2013 container and 11.64 ms for the 7.43 MB
-TOP2013 container. Revision 2 reads the shared argument table zero-copy from
-the container; the earlier schema-5 load baseline (138.6 ms default
-`Verify::Payload`, 69.6 ms `HeaderOnly`, 66.7 ms deferred `verify_payload()`)
-included rebuilding the 327 k-entry argument table and is not comparable.
-`Verify::HeaderOnly` still removes the payload digest and `verify_payload()`
-still moves it off the start-up path; the rev2 `HeaderOnly`/deferred split has
-not been re-measured separately. Reproduce the load measurement with:
+VSOP2013 schema-6 revision-2, release, thin LTO, Ryzen 5 3500U, 2026-12-14;
+before/after adding four-date blocking:
+
+| case | before | after | speed-up |
+|---|---:|---:|---:|
+| Mercury `state_batch[4]` | 3.12 ms | 1.49 ms | 2.09× |
+| Mercury `state_batch[11]` | 7.51 ms | 5.04 ms | 1.49× |
+| Mercury `state_batch[64]` | 44.3 ms | 23.4 ms | 1.90× |
+| all bodies `states_batch[64]` | 411.7 ms | 210.9 ms | 1.95× |
+| `parallel` Mercury `state_batch[512]` | 194.0 ms | 116.3 ms | 1.67× |
+| `parallel` all bodies `states_batch[512]` | 2.243 s | 1.060 s | 2.12× |
+
+Accuracy is unchanged: worst `.ctl` difference 5.026×10⁻¹¹ (tolerance
+5.198×10⁻¹¹) and long-range Chebyshev worst 4.813×10⁻⁹ au (tolerance 10⁻⁸ au).
+
+### Load time and verification (P2)
+
+Release, `taskset`, medians, 2026-12, VSOP2013 57.64 MB container:
+
+| path | before | after | speed-up |
+|---|---:|---:|---:|
+| `Container::parse`, `Verify::Payload` | 85.5 ms | 53.0 ms | 1.61× |
+| `Container::parse`, `Verify::HeaderOnly` | 51.0 ms | 18.1 ms | 2.82× |
+| `open_path_with_verify(Payload)` + `dataset()` | 150.0 ms | 80.2 ms | 1.87× |
+| `open_path_with_verify(HeaderOnly)` + `dataset()` | 63.0 ms | 26.9 ms | 2.34× |
+
+The gain comes from vectorised finite/index validation in `octant-data` (the
+semantics are unchanged); `sha2` already uses runtime SHA-NI on x86/x86-64
+(1.02 GB/s vs 0.15 GB/s with the software fallback, no `asm` feature enabled).
+`HeaderOnly` skips only the payload SHA-256, as described in
+[Load and verification](#load-and-verification). The hot `state()` path is
+unchanged. Reproduce the load measurement with:
 
 ```bash
 cargo test -p octant-planetary --release --test file_verify -- --ignored --nocapture

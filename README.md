@@ -202,6 +202,15 @@ println!(
 );
 ```
 
+By default `File::dataset()` verifies the payload SHA-256 once per handle in
+all three loaders (`octant-vsop87`, `octant-elp2000`, `octant-planetary`). For
+a trusted, immutable data directory the `File::*_with_verify(..., Verify::HeaderOnly)`
+constructors are an explicit opt-in fast start-up path: they still run the full
+structural parser, path confinement and mmap/`stat` checks, but **skip the
+payload checksum** (`File::payload_verified()` stays `false`; call
+`File::verify_payload()` later to hash and cache the result). The default stays
+`Verify::Payload`.
+
 VSOP2013/VSOP2010/TOP2013/TOP2010 use `octant-planetary` with
 `OCTANT_PLANETARY_FILE` inside `OCTANT_DATA_DIR` (fetch-only, see above), or
 the bundled-name path through `OCTANT_DATA_DIR`.

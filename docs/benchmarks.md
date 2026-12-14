@@ -59,9 +59,13 @@ during the runs 1.1–1.5 GHz. The schema-6 revision-2 measurements in the
 Planetary series and Composite system sections (and the current-vs-previous
 figures in the README) were recorded on 2026-12-14 with
 `scaling_governor = performance`, frequency ~2.3–3.4 GHz and loadavg 3–5 on
-8 logical CPUs. Absolute numbers from the two frequency regimes are not
-directly comparable; compare ratios and same-run A/B tables. The machine is
-noisy, so read the ratios rather than small absolute differences.
+8 logical CPUs. The P1 multi-date blocking table was measured on 2026-12-14 in
+release with thin LTO, and the P2 load-time table on 2026-12-14 in release,
+pinned with `taskset`, reporting medians; both contrast the previous tree
+(`HEAD` `fff53fe`) with the current tree. Absolute numbers from the two
+frequency regimes are not directly comparable; compare ratios and same-run A/B
+tables. The machine is noisy, so read the ratios rather than small absolute
+differences.
 
 Absolute numbers on this laptop are roughly half of what a desktop Zen 2+ gives;
 the ratios are what the design was tuned against. Re-record the data archive
@@ -161,7 +165,11 @@ distinct arguments (7.96× reuse).
 Measured on 2026-12-14 with AMD Ryzen 5 3500U (Zen+, 4C/8T), release,
 `scaling_governor = performance`, ~2.3–3.4 GHz, loadavg 3–5 on 8 logical CPUs
 (noisy laptop — read the ratios). All rows use the schema-6 revision-2
-containers, AVX2 + FMA, default `Shared` strategy unless noted:
+containers, AVX2 + FMA, default `Shared` strategy unless noted. The
+single-date `state`/per-date `Shared`/`Dense` rows are unaffected by P1/P2; the
+batch rows in this table are pre-P1 baselines — see
+[Multi-date blocking (P1)](#multi-date-blocking-p1-2026-12) for the current
+before/after figures:
 
 | Path | ns/term | µs per date |
 |---|---:|---:|
@@ -186,19 +194,72 @@ removes most of the transcendental work. The earlier pre-rev2 baseline measured
 52.7 ns/term for platform `sin`/`cos` per term, 17.2 for `Dense` and 5.2 for
 `Shared`; the table above supersedes those hot-path figures.
 
-With `--features parallel` and 8 threads (`RAYON_NUM_THREADS=8`), a 512-date
-`state_batch` reaches 1.45 ns/term (~423 µs per date) for VSOP2013 and
+Before P1, with `--features parallel` and 8 threads (`RAYON_NUM_THREADS=8`), a
+512-date `state_batch` reached 1.45 ns/term (~423 µs per date) for VSOP2013 and
 0.89 ns/term (~35 µs per date) for TOP2013, roughly 2.0× over the 1-thread
 batch for VSOP2013 (1 thread: 3.12 ns/term, ~862 µs per date) while the small
-TOP2013 container stays cache-bound. `state_batch` uses a rayon pool only for
-at least `PARALLEL_MIN_DATES = 128` dates.
+TOP2013 container stays cache-bound. `state_batch`, `states_batch` and
+`states_for_bodies_batch` use a rayon pool only for at least
+`PARALLEL_MIN_DATES = 128` dates.
 
-The benchmark's own `Planetary::from_bytes` parse (no payload digest) takes
-100.46 ms for the 57.64 MB VSOP2013 container and 11.64 ms for the 7.43 MB
-TOP2013 container. Revision 2 reads the shared argument table zero-copy from
-the container and is 57.64 MB instead of ≈83 MB; the pre-rev2 loader rebuilt
-that table in a `BTreeMap` of 327 k entries. Loading through `File::dataset`
-adds the payload SHA-256 pass.
+Revision 2 reads the shared argument table zero-copy from the container and is
+57.64 MB instead of ≈83 MB; the pre-rev2 loader rebuilt that table in a
+`BTreeMap` of 327 k entries. The benchmark's own `Planetary::from_bytes` parse
+(which uses `Verify::Payload`) was historically 100.46 ms for VSOP2013 and
+11.64 ms for TOP2013; the current P2 load-time A/B measurements are below.
+Loading through `File::dataset` adds the payload SHA-256 pass in the default
+`Verify::Payload` mode.
+
+### Multi-date blocking (P1, 2026-12)
+
+VSOP2013 schema-6 revision-2, AMD Ryzen 5 3500U, release, thin LTO, measured on
+2026-12-14 with the current tree against `HEAD` `fff53fe`. Complete groups of
+four dates in `state_batch`/`states_batch`/`states_for_bodies_batch` use four
+lanes under `Strategy::Shared`; `Strategy::Dense` and tails of fewer than four
+dates keep the single-date path. Results remain bit-identical to per-date
+calls, so accuracy is unchanged (worst `.ctl` difference 5.026×10⁻¹¹ against
+the 5.198×10⁻¹¹ tolerance; long-range Chebyshev worst 4.813×10⁻⁹ au against
+10⁻⁸ au). The single-date `state()` hot path is unchanged.
+
+| Case | Before | After | Speed-up |
+|---|---:|---:|---:|
+| Mercury `state_batch[4]` | 3.12 ms | 1.49 ms | 2.09× |
+| Mercury `state_batch[11]` | 7.51 ms | 5.04 ms | 1.49× |
+| Mercury `state_batch[64]` | 44.3 ms | 23.4 ms | 1.90× |
+| all bodies `states_batch[64]` | 411.7 ms | 210.9 ms | 1.95× |
+| `parallel` Mercury `state_batch[512]` | 194.0 ms | 116.3 ms | 1.67× |
+| `parallel` all bodies `states_batch[512]` | 2.243 s | 1.060 s | 2.12× |
+
+The public safe primitives used by the blocked path are
+`FourDateTrig`, `KernelSet::sin_cos_4dates` and
+`KernelSet::sum_terms_4dates` in `octant-series`; see
+[`planetary.md`](planetary.md#multi-date-blocking).
+
+### Load-time verification (P2, 2026-12)
+
+AMD Ryzen 5 3500U, release, pinned with `taskset`, medians, 2026-12-14, current
+tree against `HEAD` `fff53fe`, schema-6 revision-2 containers. The P2 changes
+vectorise the finite/index validation in `octant-data` (same semantics) and
+leave the default `Verify::Payload` unchanged; hot `state()` is unchanged.
+`sha2` already selects SHA-NI at run time on x86/x86-64 (1.02 GB/s versus
+0.15 GB/s with the software fallback); the `asm` feature is not enabled.
+
+| Path | Before | After | Speed-up |
+|---|---:|---:|---:|
+| VSOP2013 `Container::parse`, `Verify::Payload` | 85.5 ms | 53.0 ms | 1.61× |
+| VSOP2013 `Container::parse`, `Verify::HeaderOnly` | 51.0 ms | 18.1 ms | 2.82× |
+| VSOP2013 `open_path_with_verify(Payload)` + `dataset()` | 150.0 ms | 80.2 ms | 1.87× |
+| VSOP2013 `open_path_with_verify(HeaderOnly)` + `dataset()` | 63.0 ms | 26.9 ms | 2.34× |
+| VSOP87 `File::dataset()`, `Verify::Payload` | 1.83 ms | 1.59 ms | −13 % |
+| VSOP87 `File::dataset()`, `Verify::HeaderOnly` | — | 0.62 ms | — |
+| ELP2000-82B `File::dataset()`, `Verify::Payload` | 1.57 ms | 1.31 ms | −16 % |
+| ELP2000-82B `File::dataset()`, `Verify::HeaderOnly` | — | 0.35 ms | — |
+
+`HeaderOnly` is the explicit opt-in `*_with_verify` path: it skips only the
+payload SHA-256 (structural validation, path confinement and mmap/`stat`
+checks still run), keeps `payload_verified() == false`, and leaves the digest
+to a later `File::verify_payload()`. The default constructors remain
+`Verify::Payload` in all three theory crates.
 
 ### Composite system (VSOP2013 + TOP2013 + ELP2000-82B)
 

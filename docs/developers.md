@@ -263,20 +263,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   (`DataError::ChecksumMismatch` при несовпадении);
 - `Verify::HeaderOnly` — только структурная проверка, **без checksum**.
 
-Поведение загрузчиков:
+Поведение загрузчиков (одинаково для `octant-vsop87`, `octant-elp2000` и
+`octant-planetary`):
 
-- `File::dataset()` в `octant-vsop87` и `octant-elp2000` всегда проверяет
-  payload SHA-256 один раз на handle (результат кэшируется в `OnceLock`);
-  повторные вызовы `dataset()` переиспользуют результат, но заново проходят
-  структурную/теоретическую валидацию. Держите `Dataset`/`Elp82b` один раз, а
-  не вызывайте `dataset()` в горячем цикле.
-- `octant-planetary::File::open*` по умолчанию использует `Verify::Payload`.
-  `*_with_verify(..., Verify::HeaderOnly)` — явный быстрый старт для
-  доверенного immutable-каталога: структура и path confinement проверяются,
-  checksum — нет. `File::payload_verified()` сообщает наблюдаемое состояние,
-  `File::verify_mode()` — запрошенный режим, `File::verify_payload()` запускает
-  (и кэширует) SHA-256 позже. Для ручного разбора байтов используйте
+- Все три теории по умолчанию используют `Verify::Payload`: `File::open`,
+  `open_path`, `open_copy`, `open_path_copy`, `open_from_env` (в
+  `octant-planetary` методы `open`, `open_copy`, `open_from_env` дополнительно
+  принимают `Theory`), а также `from_bytes`/`from_store`. При вызове
+  `File::dataset()` на таком handle payload SHA-256 проверяется один раз и
+  результат кэшируется в `OnceLock`; повторные вызовы `dataset()`
+  переиспользуют проверенный digest, но заново проходят
+  структурную/теоретическую валидацию. Держите `Dataset`/`Elp82b`/`Planetary`
+  один раз, а не вызывайте `dataset()` в горячем цикле.
+- Для явного выбора режима у всех трёх теорий есть конструкторы
+  `open_with_verify`, `open_path_with_verify`, `open_copy_with_verify`,
+  `open_path_copy_with_verify`, `open_from_env_with_verify` (в
+  `octant-planetary` `open_with_verify`, `open_copy_with_verify` и
+  `open_from_env_with_verify` дополнительно принимают `Theory`).
+  `Verify::HeaderOnly` — opt-in быстрый старт
+  для доверенного immutable-каталога: он пропускает **только** payload
+  SHA-256; структурный парсер (включая проверки конечности коэффициентов и
+  индексов), `DataRoot` path allowlist/confinement и mmap/`stat` TOCTOU-проверки
+  выполняются как обычно.
+- В режиме `HeaderOnly` `File::dataset()` не проверяет checksum, поэтому
+  `File::payload_verified()` остаётся `false`. `File::verify_mode()` сообщает
+  **запрошенный** при открытии режим (это не признак успешной проверки), а
+  `File::verify_payload()` запускает `Container::parse(..., Verify::Payload)`
+  один раз на handle, кэширует результат и возвращает
+  `DataError::ChecksumMismatch` при порче payload (неудачный результат тоже
+  кэшируется, `payload_verified()` остаётся `false`).
+- Рекомендуемый паттерн: по умолчанию оставляйте `Verify::Payload`. Переходите
+  на `HeaderOnly` только для доверенного read-only каталога (или если файл уже
+  сверен внешним `SHA256SUMS`); если важна задержка старта, вызовите
+  `verify_payload()` сразу после начала первой оценки (например, на рабочем
+  потоке) и обработайте ошибку. Для ручного разбора байтов используйте
   `Container::parse(bytes, Verify::Payload)`.
+
+```rust
+use octant_data::{DataRoot, Verify};
+use octant_vsop87::vsop87::a::File;
+
+fn open_fast(root: &DataRoot, path: &std::path::Path)
+    -> Result<(), Box<dyn std::error::Error>>
+{
+    // Явный opt-in: структура проверяется, payload SHA-256 — нет.
+    let file = File::open_path_with_verify(root, path, Verify::HeaderOnly)?;
+    let dataset = file.dataset()?; // structural validation only
+    assert!(!file.payload_verified());
+    // ... первая оценка / горячий старт ...
+    file.verify_payload()?; // SHA-256 один раз, результат кэшируется в handle
+    assert!(file.payload_verified());
+    let _ = dataset;
+    Ok(())
+}
+```
+
 - Внешний `SHA256SUMS` покрывает целые файлы (`.octant`, raw, архив);
   `octant::sha256` и `octant::verify_sha256` реэкспортированы для собственных
   проверок. `./scripts/verify-data.sh` проверяет релизный архив без распаковки,
@@ -433,7 +474,15 @@ fn sample(system: &System<'_>, targets: &[Target]) -> Result<(), SystemError> {
   обнаруживается только во время вычисления и может оставить частично
   заполненный `out`. Для матриц раскладка **date-major**:
   `out[date * width + target]`; у `states_batch` `width = dataset.bodies().len()`
-  и порядок — `dataset.bodies()`.
+  и порядок — `dataset.bodies()`. `state_batch`, `states_batch` и
+  `states_for_bodies_batch` при `Strategy::Shared` обрабатывают даты блоками
+  по 4 (четыре даты — четыре lane одного прохода по `S`/`C`/`index` и общей
+  таблице аргументов; хвост <4 и `Strategy::Dense` идут одиночным путём).
+  При `parallel` и `>= 128` датах `Shared` раскладывает по пулу суммы секций
+  каждого 4-датного блока вокруг одной таблицы `trig4` в workspace
+  вызывающего потока, а `Dense` — сами 4-датные блоки. Результаты
+  бит-идентичны одиночным вызовам; подробности — в
+  [`planetary.md`](planetary.md).
 - **System**: `states_batch` и `states` возвращают `SystemError`; ошибки
   запроса атомарны (буфер не тронут), ошибки вычисления — нет. `states_batch_vec`
   и `states_vec` аллоцируют `Vec` и возвращают `SystemBatch`/`Vec`. В
@@ -548,6 +597,13 @@ fn sample(system: &System<'_>, targets: &[Target]) -> Result<(), SystemError> {
   на уникальный `(φ0, φ1)` (переиспользование 7.96× на VSOP2013 и 12.36× на
   TOP2010); `Strategy::Dense` — эталонный путь по 4 терма, медленнее, но
   бит-идентичен.
+- Планетарные batch-пути (`state_batch`, `states_batch`,
+  `states_for_bodies_batch`) при `Shared` объединяют по 4 даты в один проход
+  (`FourDateTrig`, `KernelSet::sin_cos_4dates`, `KernelSet::sum_terms_4dates`
+  из `octant-series`): плоскости `S`/`C`/`index` читаются один раз на группу,
+  хвост <4 дат и `Dense` используют одиночный путь; точность и побитовая
+  эквивалентность одиночным вызовам сохранены. Замеры P1 (до/после) — в
+  [`benchmarks.md`](benchmarks.md).
 - Внутренний `KernelKind::sin_cos` определён как lane 0 `sin_cos4`, поэтому
   `Shared`/`Dense` и одиночный/четырёхlane пути согласованы.
 
@@ -561,6 +617,11 @@ SHA-256 архива/контейнеров и версию данных. Ори
 VSOP87A Earth `state` ≈ 15 µs, ELP2000 `state` ≈ 143 µs (AVX2, 37 872 терма,
 ≈ 3.8 нс/терм), планетарный Mercury `state_with` ≈ 726 µs, `System` 1000 дат
 `Auto` ≈ 1.13 s; полные таблицы — в [`benchmarks.md`](benchmarks.md).
+P1 (multi-date blocking) и P2 (load-time `Verify::HeaderOnly`/векторизованная
+валидация `octant-data`) замерены отдельно на той же машине: Mercury
+`state_batch[4]` 3.12 → 1.49 ms, все тела `states_batch[64]` 411.7 → 210.9 ms;
+`VSOP2013 Container::parse` `Payload` 85.5 → 53.0 ms, `HeaderOnly` 51.0 →
+18.1 ms; горячий `state()` не изменился.
 Точность между ядрами не обязана быть бит-идентичной (FMA, порядок
 суммирования, собственные полиномы `sin`/`cos`, 1 ULP); тесты сравнивают с
 допусками, а данные воспроизводятся байт-в-байт.

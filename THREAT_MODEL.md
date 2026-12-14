@@ -175,8 +175,21 @@ files.
 container can recompute it. A modification between the checksum pass and later
 reads is covered by T-05/T-01.
 
+All default file loaders (`octant-planetary`, `octant-vsop87`,
+`octant-elp2000`: `File::open*`, `File::open_from_env`) use `Verify::Payload`
+and reject a corrupted payload before `dataset()` returns. The only way to skip
+the digest is an explicit `Verify::HeaderOnly` opt-in through `*_with_verify`
+(or `Container::parse(bytes, Verify::HeaderOnly)`), intended for a trusted,
+immutable data directory or when the caller hashes the file by other means. In
+that mode the structural parser, path confinement and mmap/`stat` snapshot
+checks still run, `File::payload_verified()` stays `false`, and
+`File::verify_payload()` can check and cache the digest later. `HeaderOnly`
+does not change the default and does not accept structurally malformed or
+non-finite containers.
+
 **Evidence.** `Container::parse`, `Verify::Payload`, `checksum.rs`,
-`scripts/verify-data.sh`, `scripts/package-data.sh`.
+`crates/octant-{planetary,vsop87,elp2000}/src/file.rs` (or `variant.rs` for the
+VSOP87 variants), `scripts/verify-data.sh`, `scripts/package-data.sh`.
 
 ### T-05 — Parser bounds, overflow and panics
 

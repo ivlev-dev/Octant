@@ -285,9 +285,25 @@ The archive is **not** embedded in any `.crate`;
   `LoadError::SymlinkNotAllowed`.
 - Files are opened read-only and mapped read-only. Device/inode/size/mtime are
   compared before opening, after opening and after mapping. The payload SHA-256
-  is verified by `Container::parse(Verify::Payload)`. A mapping failure keeps
-  the OS cause in `LoadError::MmapFailed { path, source }`, exposed by
-  `std::error::Error::source()`.
+  is verified by `Container::parse(Verify::Payload)`. On x86/x86-64 the pinned
+  `sha2` crate selects SHA-NI at run time when available and falls back to its
+  software implementation otherwise; the `asm` feature is not enabled. A
+  mapping failure keeps the OS cause in `LoadError::MmapFailed { path, source }`,
+  exposed by `std::error::Error::source()`.
+- All three theory loaders (`octant-vsop87`, `octant-elp2000`,
+  `octant-planetary`) default to `Verify::Payload`: `File::open*` /
+  `File::open_from_env` verify the payload SHA-256 once per handle (cached in a
+  `OnceLock`) before `File::dataset()` returns; repeated `dataset()` calls
+  reuse the digest but re-run structural/theory validation. Keep the returned
+  `Dataset`/`Elp82b`/`Planetary` rather than calling `dataset()` in a hot loop.
+  The `File::*_with_verify(..., Verify::HeaderOnly)` constructors are an
+  explicit opt-in fast start-up path for a trusted, immutable data directory:
+  they skip **only** the payload SHA-256 (the structural parser, path
+  confinement and mmap/`stat` checks still run). In `HeaderOnly` mode
+  `File::dataset()` does not check the checksum and `File::payload_verified()`
+  stays `false`; call `File::verify_payload()` later to check and cache the
+  digest. `File::verify_mode()` reports the requested mode. For manual parsing
+  use `Container::parse(bytes, Verify::Payload)`.
 - The per-file limit is 128 MiB. This is a resource limit, not a security
   boundary: it bounds `mmap` address space and parser work, while the trust
   boundary is the path allowlist plus the checksum. The largest containers
