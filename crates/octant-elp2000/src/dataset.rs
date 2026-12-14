@@ -15,10 +15,11 @@ use octant_data::ids::{
 use octant_data::{Container, DataError, DataStore, Verify};
 
 use crate::EvalError;
-use crate::eval::{self, PhaseMode};
+use crate::eval::{self, Evaluation, PhaseMode};
 use crate::kernel::KernelKind;
 use crate::model::ARG_COUNT;
 use crate::series::{KIND_COSINE, KIND_SINE, LinearCache, SeriesAudit, SeriesView};
+use octant_series::KernelSet;
 
 /// `theory_id` of ELP2000-82B.
 pub const THEORY_ID: u16 = theory_id::ELP2000_82B;
@@ -42,7 +43,15 @@ pub struct Elp82b<'a> {
     /// Per-series effective amplitudes, derived once per dataset.
     amplitudes: Vec<Vec<f64>>,
     linear: Option<LinearCache>,
+    /// Which loop shape to use (`scalar`, portable lanes, AVX2 lanes).
     kernels: KernelKind,
+    /// The resolved `sin`/`cos` kernel, chosen once at load.
+    ///
+    /// The 256-bit AVX2+FMA kernel is the primary path; resolving it here keeps
+    /// the run-time CPU probe and the strategy match out of the per-series hot
+    /// path, and guarantees that the main problem and the perturbation cache
+    /// evaluate with the same kernel.
+    kernel: KernelSet,
     validity: (f64, f64),
 }
 
@@ -121,12 +130,14 @@ impl<'a> Elp82b<'a> {
         #[cfg(not(feature = "linear-phase"))]
         let linear = None;
 
+        let kernels = KernelKind::select();
         Ok(Self {
             container,
             series,
             amplitudes,
             linear,
-            kernels: KernelKind::select(),
+            kernels,
+            kernel: kernels.kernel(),
             validity,
         })
     }
@@ -155,10 +166,23 @@ impl<'a> Elp82b<'a> {
         self.series.iter().map(|series| series.count).sum()
     }
 
-    /// Returns the name of the kernel selected for this dataset.
+    /// Returns the name of the `sin`/`cos` kernel selected for this dataset.
+    ///
+    /// `"avx2"` is the 256-bit AVX2+FMA kernel, `"sse4.1"` the 128-bit SSE4.1
+    /// one, `"scalar"` the portable fallback. The dataset resolves this once, so
+    /// every series of one dataset evaluates with the same kernel.
     #[must_use]
     pub fn kernel_name(&self) -> &'static str {
-        self.kernels.name()
+        self.kernel.strategy().name()
+    }
+
+    /// Returns how many arguments the selected kernel evaluates per call.
+    ///
+    /// `4` for the 256-bit AVX2 kernel, `2` for SSE4.1 and `1` for the portable
+    /// and platform kernels.
+    #[must_use]
+    pub fn kernel_width(&self) -> usize {
+        self.kernel.strategy().width()
     }
 
     /// Evaluates the geocentric spherical state in the J2000 ecliptic frame.
@@ -258,7 +282,13 @@ impl<'a> Elp82b<'a> {
             crate::bench::Phases::Auto => PhaseMode::Auto,
             crate::bench::Phases::Direct => PhaseMode::Direct,
         };
-        let century = eval::state_at_century(self, time.julian_centuries(), mode, kind);
+        let evaluation = Evaluation {
+            dataset: self,
+            phase_mode: mode,
+            kind,
+            kernel: kind.kernel(),
+        };
+        let century = eval::state_at_century(&evaluation, time.julian_centuries());
         Ok(eval::cartesian_from_century(&century))
     }
 
@@ -292,23 +322,30 @@ impl<'a> Elp82b<'a> {
         Ok(())
     }
 
+    /// The evaluation context for the automatic phase mode.
+    #[inline]
+    fn evaluation(&self) -> Evaluation<'_, 'a> {
+        Evaluation {
+            dataset: self,
+            phase_mode: PhaseMode::Auto,
+            kind: self.kernels,
+            kernel: self.kernel,
+        }
+    }
+
     #[inline]
     fn state_unchecked(&self, time: JulianDate<Tdb>) -> crate::LunarState {
         eval::spherical_from_cartesian(&eval::state_at_century(
-            self,
+            &self.evaluation(),
             time.julian_centuries(),
-            PhaseMode::Auto,
-            self.kernels,
         ))
     }
 
     #[inline]
     fn state_cartesian_unchecked(&self, time: JulianDate<Tdb>) -> crate::LunarCartesianState {
         eval::cartesian_from_century(&eval::state_at_century(
-            self,
+            &self.evaluation(),
             time.julian_centuries(),
-            PhaseMode::Auto,
-            self.kernels,
         ))
     }
 
@@ -342,6 +379,7 @@ impl Clone for Elp82b<'_> {
             amplitudes: self.amplitudes.clone(),
             linear: self.linear.clone(),
             kernels: self.kernels,
+            kernel: self.kernel,
             validity: self.validity,
         }
     }

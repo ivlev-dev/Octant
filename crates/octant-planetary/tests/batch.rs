@@ -123,6 +123,31 @@ fn parallel_batch_matches_the_sequential_one() {
     }
 }
 
+#[cfg(feature = "parallel")]
+#[test]
+fn parallel_matrix_matches_the_sequential_one() {
+    let dataset = dataset();
+    let bodies = dataset.bodies();
+    let count = PARALLEL_MIN_DATES + 5;
+    let times: Vec<JulianDate<Tdb>> = (0..count)
+        .map(|index| jd(2_411_545.0 + index as f64 * 40.0))
+        .collect();
+
+    let mut expected = vec![zero(); count * bodies.len()];
+    for (date, &time) in times.iter().enumerate() {
+        for (index, &body) in bodies.iter().enumerate() {
+            expected[date * bodies.len() + index] = dataset.state(body, time).expect("state");
+        }
+    }
+
+    let mut batch = vec![zero(); count * bodies.len()];
+    dataset.states_batch(&times, &mut batch).expect("matrix");
+    for (left, right) in expected.iter().zip(batch.iter()) {
+        assert_eq!(left.position.x.to_bits(), right.position.x.to_bits());
+        assert_eq!(left.velocity.z.to_bits(), right.velocity.z.to_bits());
+    }
+}
+
 #[test]
 fn unsupported_body_is_reported() {
     let bytes = support::all_bodies(9, &[5, 6, 7, 8, 11]);

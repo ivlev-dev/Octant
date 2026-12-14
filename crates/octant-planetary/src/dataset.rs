@@ -10,17 +10,18 @@
 //! reads the validity window **from the sections**; [`crate::Theory`] keeps the
 //! documented calendar-year window and is used as a cross-check.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use octant_core::{Cartesian, JulianDate, State, Tdb};
 use octant_data::ids::{CoordinateSystem, TimeScale, Units, arg_set, param_set};
 use octant_data::{Container, DataError, DataStore, TermView, Verify};
+use octant_series::KernelSet;
 
 use crate::error::EvalError;
 use crate::eval::{self, Elements};
 use crate::kernel::KernelKind;
 use crate::series::{BodyData, LANES, SectionData};
+use crate::slots::ArgumentSlots;
 use crate::theory::{Body, Theory};
 
 /// Container file names, one per theory.
@@ -68,9 +69,14 @@ pub struct Workspace {
 
 impl Workspace {
     /// Creates an empty workspace.
+    ///
+    /// Allocation-free; the buffer is sized on the first evaluation.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            sin: Vec::new(),
+            cos: Vec::new(),
+        }
     }
 
     /// Creates a workspace with room for `arguments` distinct arguments.
@@ -96,12 +102,27 @@ impl Workspace {
     }
 }
 
+// Per-thread scratch buffer for the allocation-free convenience calls.
+//
+// `state()` and `elements()` reuse it, so a single-state call allocates nothing
+// after the first call on that thread. The batch methods do not touch it: they
+// keep one workspace per rayon worker (or one for the whole sequential loop),
+// which is also allocation-free after the first item.
+#[cfg(feature = "std")]
+std::thread_local! {
+    static SCRATCH: core::cell::RefCell<Workspace> =
+        const { core::cell::RefCell::new(Workspace::new()) };
+}
+
 /// A validated planetary dataset.
 pub struct Planetary<'a> {
     container: Container<'a>,
     theory: Theory,
     bodies: Vec<BodyData<'a>>,
     kernel: KernelKind,
+    /// The resolved kernel: dispatching once per dataset instead of per call is
+    /// what keeps the hot loop free of `is_x86_feature_detected!` checks.
+    kernels: KernelSet,
     strategy: Strategy,
     extrapolate: bool,
 }
@@ -147,7 +168,9 @@ impl<'a> Planetary<'a> {
             })?;
 
         let mut bodies: Vec<BodyData<'a>> = Vec::new();
-        let mut slots: BTreeMap<(u64, u64), u32> = BTreeMap::new();
+        // One open-addressed table, cleared per body: `O(1)` lookups instead of
+        // the `O(log n)` tree map that dominated the load time.
+        let mut slots = ArgumentSlots::new();
         let mut max_argument = 0.0_f64;
 
         for section in container.sections() {
@@ -182,16 +205,22 @@ impl<'a> Planetary<'a> {
                     found: section.term_schema,
                 });
             };
+            // Walk the four planes in lockstep: four little-endian `f64` reads
+            // per term, no `LinearPhaseTerm` construction.
             let mut table = Vec::with_capacity(bank.len());
-            for term in bank.iter() {
-                max_argument = max_argument.max(term.phase0.abs() + term.phase1.abs() * MAX_ABS_T);
-                let key = (term.phase0.to_bits(), term.phase1.to_bits());
-                let slot = match slots.get(&key) {
-                    Some(&slot) => slot,
+            let mut phase0 = bank.phase0_plane().as_bytes().chunks_exact(8);
+            let mut phase1 = bank.phase1_plane().as_bytes().chunks_exact(8);
+            for (p0, p1) in (&mut phase0).zip(&mut phase1) {
+                let p0 = read_f64(p0);
+                let p1 = read_f64(p1);
+                max_argument = max_argument.max(p0.abs() + p1.abs() * MAX_ABS_T);
+                let key = (p0.to_bits(), p1.to_bits());
+                let slot = match slots.get(key) {
+                    Some(slot) => slot,
                     None => {
                         let slot = u32::try_from(data.arguments.len())
                             .map_err(|_| DataError::InvalidSection)?;
-                        data.arguments.push((term.phase0, term.phase1));
+                        data.arguments.push((p0, p1));
                         slots.insert(key, slot);
                         slot
                     }
@@ -223,11 +252,13 @@ impl<'a> Planetary<'a> {
         }
 
         let kernel = KernelKind::select(max_argument);
+        let kernels = kernel.kernels();
         Ok(Self {
             container,
             theory,
             bodies,
             kernel,
+            kernels,
             strategy: Strategy::Shared,
             extrapolate: false,
         })
@@ -277,6 +308,7 @@ impl<'a> Planetary<'a> {
             theory: self.theory,
             bodies: self.bodies.clone(),
             kernel: self.kernel,
+            kernels: self.kernels,
             strategy: self.strategy,
             extrapolate: true,
         }
@@ -293,10 +325,26 @@ impl<'a> Planetary<'a> {
         self.strategy = strategy;
     }
 
-    /// The sine/cosine kernel in use.
+    /// The sine/cosine kernel tier in use.
     #[must_use]
     pub const fn kernel(&self) -> KernelKind {
         self.kernel
+    }
+
+    /// Name of the **resolved** kernel (`avx2`, `sse4.1`, `scalar`, `reference`).
+    ///
+    /// Unlike [`Planetary::kernel`], which names the tier, this reports what the
+    /// CPU actually runs, so a diagnostic cannot claim 256-bit code on a machine
+    /// that only has SSE4.1.
+    #[must_use]
+    pub fn kernel_name(&self) -> &'static str {
+        self.kernels.name()
+    }
+
+    /// Number of arguments one `sin_cos4` call evaluates (4 for AVX2).
+    #[must_use]
+    pub fn kernel_width(&self) -> usize {
+        self.kernels.strategy().width()
     }
 
     /// Total number of stored terms.
@@ -319,13 +367,15 @@ impl<'a> Planetary<'a> {
 
     /// Elliptic elements of `body` at `time`.
     ///
+    /// Allocation-free after the first call on the calling thread: the scratch
+    /// buffer is cached per thread, so concurrent callers never share it.
+    ///
     /// # Errors
     ///
     /// [`EvalError::UnsupportedBody`], [`EvalError::OutOfRange`], or
     /// [`EvalError::Degenerate`].
     pub fn elements(&self, body: Body, time: JulianDate<Tdb>) -> Result<Elements, EvalError> {
-        let mut workspace = Workspace::new();
-        self.elements_with(body, time, &mut workspace)
+        self.with_scratch(|workspace| self.elements_with(body, time, workspace))
     }
 
     /// Elliptic elements using a caller-owned workspace.
@@ -345,12 +395,32 @@ impl<'a> Planetary<'a> {
 
     /// Heliocentric ecliptic-J2000 state in au and au/day.
     ///
+    /// Allocation-free after the first call on the calling thread (see
+    /// [`Planetary::elements`]); use [`Planetary::state_with`] to supply the
+    /// buffer explicitly.
+    ///
     /// # Errors
     ///
     /// See [`Planetary::elements`].
     pub fn state(&self, body: Body, time: JulianDate<Tdb>) -> Result<State<Cartesian>, EvalError> {
-        let mut workspace = Workspace::new();
-        self.state_with(body, time, &mut workspace)
+        self.with_scratch(|workspace| self.state_with(body, time, workspace))
+    }
+
+    /// Runs `f` with the calling thread's scratch workspace.
+    ///
+    /// With `std` the buffer is thread-local and reused across calls; without
+    /// `std` there is no thread-local storage, so the call allocates (use
+    /// [`Planetary::state_with`] on such targets).
+    fn with_scratch<R>(&self, f: impl FnOnce(&mut Workspace) -> R) -> R {
+        #[cfg(feature = "std")]
+        {
+            SCRATCH.with(|cell| f(&mut cell.borrow_mut()))
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let mut workspace = Workspace::new();
+            f(&mut workspace)
+        }
     }
 
     /// State using a caller-owned workspace.
@@ -463,7 +533,9 @@ impl<'a> Planetary<'a> {
     ///
     /// `out` must hold `times.len() * bodies().len()` states; the block for
     /// date `i` starts at `i * bodies().len()` and follows [`Planetary::bodies`]
-    /// order.
+    /// order. With the `parallel` feature and at least [`PARALLEL_MIN_DATES`]
+    /// dates the date blocks are spread over a rayon pool, one workspace per
+    /// worker.
     ///
     /// # Errors
     ///
@@ -473,7 +545,8 @@ impl<'a> Planetary<'a> {
         times: &[JulianDate<Tdb>],
         out: &mut [State<Cartesian>],
     ) -> Result<(), EvalError> {
-        let expected = times.len().saturating_mul(self.bodies.len());
+        let bodies = self.bodies.len();
+        let expected = times.len().saturating_mul(bodies);
         if out.len() != expected {
             return Err(EvalError::LengthMismatch {
                 expected,
@@ -485,9 +558,26 @@ impl<'a> Planetary<'a> {
                 self.check_range(data.body, data, time.to_jd())?;
             }
         }
+
+        #[cfg(feature = "parallel")]
+        if times.len() >= PARALLEL_MIN_DATES {
+            use rayon::prelude::*;
+            // A date's block is contiguous, so the chunks are disjoint and the
+            // workers never contend.
+            out.par_chunks_mut(bodies)
+                .zip(times.par_iter())
+                .try_for_each_init(Workspace::new, |workspace, (chunk, &time)| {
+                    for (slot, data) in chunk.iter_mut().zip(&self.bodies) {
+                        *slot = self.state_unchecked(data, time, workspace)?;
+                    }
+                    Ok::<(), EvalError>(())
+                })?;
+            return Ok(());
+        }
+
         let mut workspace = Workspace::new();
         for (date, &time) in times.iter().enumerate() {
-            let start = date * self.bodies.len();
+            let start = date * bodies;
             for (index, data) in self.bodies.iter().enumerate() {
                 out[start + index] = self.state_unchecked(data, time, &mut workspace)?;
             }
@@ -525,7 +615,7 @@ impl<'a> Planetary<'a> {
 
     fn elements_at(&self, data: &BodyData<'a>, t: f64, workspace: &mut Workspace) -> Elements {
         match self.strategy {
-            Strategy::Dense => data.elements_dense(t, self.kernel),
+            Strategy::Dense => data.elements_dense(t, self.kernels),
             Strategy::Shared => {
                 let count = data.arguments.len();
                 workspace.ensure(count);
@@ -536,14 +626,14 @@ impl<'a> Planetary<'a> {
                         let (phase0, phase1) = data.arguments[index + lane];
                         phases[lane] = phase0 + phase1 * t;
                     }
-                    let (sin, cos) = self.kernel.sin_cos4(phases);
+                    let (sin, cos) = self.kernels.sin_cos4(phases);
                     workspace.sin[index..index + LANES].copy_from_slice(&sin);
                     workspace.cos[index..index + LANES].copy_from_slice(&cos);
                     index += LANES;
                 }
                 while index < count {
                     let (phase0, phase1) = data.arguments[index];
-                    let (sin, cos) = self.kernel.sin_cos(phase0 + phase1 * t);
+                    let (sin, cos) = self.kernels.sin_cos(phase0 + phase1 * t);
                     workspace.sin[index] = sin;
                     workspace.cos[index] = cos;
                     index += 1;
@@ -590,10 +680,17 @@ impl Clone for Planetary<'_> {
             theory: self.theory,
             bodies: self.bodies.clone(),
             kernel: self.kernel,
+            kernels: self.kernels,
             strategy: self.strategy,
             extrapolate: self.extrapolate,
         }
     }
+}
+
+/// Reads one little-endian `f64` from a plane chunk.
+#[inline]
+fn read_f64(chunk: &[u8]) -> f64 {
+    f64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]))
 }
 
 /// Rejects sections that do not belong to a planetary schema-5 container.

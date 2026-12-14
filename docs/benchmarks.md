@@ -31,7 +31,7 @@ outside the timed region, then:
 | `<variant>/j2000/position/<body>` | `Dataset::position` at J2000 |
 | `<variant>/j2000/state/<body>` | `Dataset::state` at J2000 |
 | `<variant>/earth/epochs/state` | Earth `state` at J2000, +1000 and −2000 years |
-| `<variant>/kernels/state/<kernel>` | Earth `state` through `Auto`, `Scalar`, `Reference`, `Sse41`, `Avx2` |
+| `<variant>/kernels/state/<kernel>` | Earth `state` through `Auto`, `Scalar`, `Reference`, `Sse41`, `Avx2` (`Sse41` is the fallback measurement; `Avx2` is the primary path) |
 | `<variant>/batch/bodies/all` | `states_for_bodies_into` for every body of the variant |
 | `<variant>/batch/bodies/one` | the same call with a single body (call overhead) |
 | `<variant>/batch/dates/12` | `states_into` for 12 epochs of Earth |
@@ -73,24 +73,31 @@ Throughput goes from ~18–19 Mterm/s to ~115 Mterm/s.
 
 ### Kernels (Earth, variant A, J2000)
 
-| Kernel | Time | Throughput | vs `reference` |
-|---|---|---|---|
-| `reference` (libm, fused `mul_add`) | 201 µs | 17.6 Mterm/s | 1.0× |
-| `scalar` (own `sin`/`cos`, no SIMD) | 87.9 µs | 40.2 Mterm/s | 2.3× |
-| `sse4.1` (2 lanes) | 32.5 µs | 109 Mterm/s | 6.2× |
-| `avx2` (4 lanes) | 31.7 µs | 112 Mterm/s | 6.3× |
-| `Auto` (what users get) | 30.4 µs | 116 Mterm/s | 6.6× |
+Dispatch order is fixed: `Strategy::Reference` only for a non-finite or
+`> 1e8` rad argument bound; otherwise `Strategy::Avx2` is tried first, then
+`Strategy::Sse41`, then `Strategy::Scalar`. AVX2 256-bit (4×`f64`) is the
+primary SIMD path; SSE4.1 is a fallback for CPUs without AVX2, not an
+alternative default.
+
+| Kernel | Role | Time | Throughput | vs `reference` |
+|---|---|---|---:|---:|
+| **`avx2` (4 lanes, 256-bit)** | **primary** | **31.7 µs** | **112 Mterm/s** | **6.3×** |
+| `sse4.1` (2 lanes, 128-bit) | fallback | 32.5 µs | 109 Mterm/s | 6.2× |
+| `scalar` (own `sin`/`cos`, no SIMD) | fallback | 87.9 µs | 40.2 Mterm/s | 2.3× |
+| `reference` (libm, fused `mul_add`) | oracle / out-of-range | 201 µs | 17.6 Mterm/s | 1.0× |
+| `Auto` (what users get) | `Strategy::select` | 30.4 µs | 116 Mterm/s | 6.6× |
 
 `reference` is the pre-SIMD algorithm (platform `sin`/`cos`); it is 203 µs here
 versus 195 µs for v0.1 because v0.1 also paid for three software `f64::mul_add`
 calls per term, while `reference` issues the same calls but is measured through
 an indirect call. The portable kernel is 2.2× faster than v0.1 without any
-`unsafe`, and the SIMD kernels add another 2.8× on top.
+`unsafe`, and the AVX2 path adds another 2.8× on top.
 
 On Zen+ the 256-bit path is split into two 128-bit micro-ops, so AVX2 and SSE4.1
-land within 2 % of each other; AVX2 still wins on instruction count and is the
-default wherever it is available. On Zen 4/5 and Intel AVX2 parts the gap
-between the two is expected to widen in AVX2's favour.
+land within 2 % of each other in this particular microbenchmark. That does not
+make them interchangeable: AVX2 is the selected path whenever it is available,
+SSE4.1 is reached only as a fallback, and on Zen 4/5 and Intel AVX2 parts the gap
+is expected to widen in AVX2's favour.
 
 ### Batch (variant A)
 
@@ -194,6 +201,11 @@ dispatch moved out of the three theory crates into `octant-series`. The theory
 crates keep their own term loops and call `KernelSet::sin_cos_batch` once per
 32-term chunk; the workspace `unsafe` count dropped from four to two.
 
+AVX2 256-bit remains the primary path after the move: `Strategy::select` still
+returns `Strategy::Avx2` first when AVX2+FMA is present, with SSE4.1 and scalar
+as fallbacks. The regression below is in the theory-side phase accumulation, not
+in the dispatch choice.
+
 Measured before/after on the same machine and data (minimum of several bursts;
 run-to-run spread on this laptop is ±5 %):
 
@@ -214,9 +226,11 @@ Why ELP2000 regresses: its phase accumulation multiplies 13 fundamental
 arguments into both the phase and the rate for every term — about 26 multiply-add
 pairs per term. The old kernel kept that in AVX2 registers four lanes wide; with
 the loop back in the theory crate (compiled for the baseline ISA) the same code
-runs two lanes wide at best and spills its phases through a buffer. The `sin`/`cos`
-part is unchanged (5.9 ns/term, measured in isolation); swapping the kernel for
-the portable one moves the state from 533 µs to 750 µs, which is what the
+runs two lanes wide at best and spills its phases through a buffer. This is the
+theory-side phase loop, not the `sin`/`cos` dispatch: the shared AVX2 kernel is
+still selected and still evaluates four arguments per call. The `sin`/`cos` part
+is unchanged (5.9 ns/term, measured in isolation); swapping the kernel for the
+portable one moves the state from 533 µs to 750 µs, which is what the
 out-of-line AVX2 batch buys back.
 
 The batch-by-date kernel (`states_into`) pays for three scratch buffers per

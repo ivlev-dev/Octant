@@ -29,8 +29,8 @@ use alloc::vec::Vec;
 use octant_data::F64Array;
 
 use crate::eval::{Elements, normalise};
-use crate::kernel::KernelKind;
 use crate::theory::Body;
+use octant_series::KernelSet;
 
 /// Number of terms evaluated per sine/cosine call.
 pub(crate) const LANES: usize = 4;
@@ -135,7 +135,7 @@ impl BodyData<'_> {
     }
 
     /// Elements at `t` with four consecutive terms per kernel call.
-    pub(crate) fn elements_dense(&self, t: f64, kernel: KernelKind) -> Elements {
+    pub(crate) fn elements_dense(&self, t: f64, kernel: KernelSet) -> Elements {
         let mut powers = [1.0_f64; 21];
         for index in 1..21 {
             powers[index] = t * powers[index - 1];

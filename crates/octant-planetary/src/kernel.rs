@@ -41,21 +41,37 @@ impl KernelKind {
         }
     }
 
-    /// Stable name, for diagnostics and benchmark output.
+    /// Stable name of the **resolved** kernel, for diagnostics.
+    ///
+    /// `KernelKind::Avx2` is the SIMD tier, not a promise of 256-bit code: on a
+    /// CPU without AVX2 the tier resolves to the 2-lane SSE4.1 kernel and this
+    /// returns `"sse4.1"`. Use [`KernelKind::strategy`] for the exact answer.
     #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Scalar => "scalar",
-            Self::Avx2 => "avx2",
-            Self::Libm => "libm",
-        }
+    pub fn name(self) -> &'static str {
+        self.kernels().name()
+    }
+
+    /// The shared kernel this tier resolves to.
+    ///
+    /// [`octant_series::Strategy::Avx2`] (4 × `f64`, `__m256d`) is the primary
+    /// path; SSE4.1 (2 lanes) is the fallback when the CPU lacks AVX2+FMA, and
+    /// the portable polynomial is the last resort.
+    #[must_use]
+    pub fn strategy(self) -> Strategy {
+        self.kernels().strategy()
+    }
+
+    /// Number of arguments one `sin_cos4` call evaluates (4 for AVX2).
+    #[must_use]
+    pub fn width(self) -> usize {
+        self.strategy().width()
     }
 
     /// The shared kernel set this tier resolves to.
     ///
     /// Falls back to the widest kernel the CPU really supports, then to the
     /// portable one, so the enum can never name a kernel that would fault.
-    fn kernels(self) -> KernelSet {
+    pub(crate) fn kernels(self) -> KernelSet {
         let resolved = match self {
             Self::Scalar => KernelSet::of(Strategy::Scalar),
             Self::Avx2 => KernelSet::of(Strategy::Avx2).or_else(|| KernelSet::of(Strategy::Sse41)),
@@ -126,6 +142,43 @@ mod tests {
                 assert!((cos4[index] - cos).abs() <= 1e-15, "cos {x}");
             }
         }
+    }
+
+    #[test]
+    fn avx2_is_the_primary_simd_tier() {
+        if cfg!(feature = "force-scalar") || !Strategy::Avx2.available() {
+            // 256-bit code is unavailable in this build or on this CPU; the
+            // fallback assertions below cover that case.
+            assert_ne!(KernelKind::select(0.0), KernelKind::Libm);
+            return;
+        }
+        let tier = KernelKind::select(0.0);
+        assert_eq!(tier, KernelKind::Avx2, "AVX2 must be the SIMD tier");
+        assert_eq!(
+            tier.strategy(),
+            Strategy::Avx2,
+            "256-bit must win over SSE4.1"
+        );
+        assert_eq!(tier.width(), 4);
+        assert_eq!(tier.name(), "avx2");
+    }
+
+    #[test]
+    fn sse41_is_only_a_fallback() {
+        if !Strategy::Avx2.available() {
+            return;
+        }
+        // With AVX2 present the tier must never resolve to the 2-lane kernel.
+        assert_ne!(KernelKind::Avx2.strategy(), Strategy::Sse41);
+        assert_ne!(KernelKind::select(0.0).strategy(), Strategy::Sse41);
+    }
+
+    #[test]
+    fn scalar_tier_never_reports_simd() {
+        assert_eq!(KernelKind::Scalar.strategy(), Strategy::Scalar);
+        assert_eq!(KernelKind::Scalar.width(), 1);
+        assert_eq!(KernelKind::Scalar.name(), "scalar");
+        assert_eq!(KernelKind::Libm.strategy(), Strategy::Reference);
     }
 
     #[test]

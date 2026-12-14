@@ -76,10 +76,12 @@ fn main() {
             eprintln!("skipping {}: {path:?} is not readable", theory.name());
             continue;
         };
+        let load_start = Instant::now();
         let Ok(mut dataset) = Planetary::from_bytes(&bytes) else {
             eprintln!("skipping {}: the container failed to parse", theory.name());
             continue;
         };
+        let load = load_start.elapsed();
 
         let terms = dataset.term_count();
         let arguments = dataset.argument_count();
@@ -89,10 +91,11 @@ fn main() {
             })
             .collect();
         println!(
-            "\n== {}  terms {terms}  arguments {arguments}  sharing {:.2}x  kernel {}",
+            "\n== {}  terms {terms}  arguments {arguments}  sharing {:.2}x  kernel {} ({}-wide)  load {load:?}",
             theory.name(),
             terms as f64 / arguments.max(1) as f64,
-            dataset.kernel().name(),
+            dataset.kernel_name(),
+            dataset.kernel_width(),
         );
 
         // One body, one date.
@@ -200,6 +203,28 @@ fn main() {
         report(
             "all bodies x dates",
             matrix_ns / DATES as f64,
+            terms,
+            "us/date",
+        );
+
+        // The same matrix over enough dates to cross `PARALLEL_MIN_DATES`.
+        let mut many_matrix = vec![zero_state(); many.len() * bodies.len()];
+        let matrix_many_ns = best(|| {
+            dataset
+                .states_batch(&many, &mut many_matrix)
+                .expect("states_batch");
+            many_matrix[0].position.x
+        });
+        report(
+            &format!(
+                "all bodies x 512 dates{}",
+                if cfg!(feature = "parallel") {
+                    " (rayon)"
+                } else {
+                    ""
+                }
+            ),
+            matrix_many_ns / many.len() as f64,
             terms,
             "us/date",
         );

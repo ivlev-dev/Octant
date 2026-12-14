@@ -24,9 +24,11 @@ responsible for their own assessment.
 | VSOP87 Fortran sources | upstream archive only | unclear | **No** |
 | Third-party crates | `Cargo.lock` | their own licenses (all permissive today) | via crates.io, not vendored |
 
-The archive produced by `scripts/package-data.sh` contains VSOP87 and ELP2000-82B
-containers plus attribution and checksums. It never contains planetary
-VSOP2013/VSOP2010/TOP2013/TOP2010 data.
+The archive produced by `scripts/package-data.sh`
+(`octant-data-v2.tar.zst`) contains six containers (VSOP87 and ELP2000-82B),
+three manifests (`manifest-vsop87.toml`, `manifest-elp82b.toml` and the merged
+`manifest.toml` index), both provenance files, `NOTICE` and `SHA256SUMS`. It
+never contains planetary VSOP2013/VSOP2010/TOP2013/TOP2010 data.
 
 ## 1. Software
 
@@ -135,8 +137,9 @@ byte-for-byte reproducible conversions of the raw series (see
 source data and therefore carry the **same attribution and the same risk
 acceptance** as the raw files. They are not relicensed under MIT/Apache-2.0.
 
-`manifest.toml` and `SHA256SUMS` are generated metadata about those files and
-are distributed under the same terms as the data they describe.
+The per-theory `manifest.toml` files, the archive's merged `manifest.toml`
+index and `SHA256SUMS` are generated metadata about those files and are
+distributed under the same terms as the data they describe.
 
 ## 6. Third-party software
 

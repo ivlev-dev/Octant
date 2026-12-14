@@ -41,11 +41,23 @@ pub(crate) enum KernelKind {
 
 impl KernelKind {
     /// Picks the fastest kernel this build and CPU support.
+    ///
+    /// The 256-bit AVX2+FMA kernel is the primary path: it is chosen whenever
+    /// `octant-series` compiled it and the CPU has `avx2` + `fma`. The
+    /// `force-scalar` feature overrides that so CI (and users) can exercise the
+    /// portable path even on an AVX2 machine.
     pub(crate) fn select() -> Self {
-        if avx2_available() {
-            Self::Avx2
-        } else {
+        #[cfg(feature = "force-scalar")]
+        {
             Self::Lanes4
+        }
+        #[cfg(not(feature = "force-scalar"))]
+        {
+            if avx2_available() {
+                Self::Avx2
+            } else {
+                Self::Lanes4
+            }
         }
     }
 
@@ -95,6 +107,10 @@ pub(crate) fn avx2_available() -> bool {
 ///
 /// `amplitudes` are the effective (calibrated) amplitudes of the series, one per
 /// term; they do not depend on the date, so the dataset derives them once.
+/// `kernel` is the dataset's resolved `sin`/`cos` implementation: resolving it
+/// once per dataset instead of once per series keeps the run-time CPU probe out
+/// of the hot path and guarantees that every series uses the same 256-bit
+/// kernel.
 #[must_use]
 pub(crate) fn accumulate(
     series: &SeriesView<'_>,
@@ -102,8 +118,8 @@ pub(crate) fn accumulate(
     args: &[f64; ARG_COUNT],
     rates: &[f64; ARG_COUNT],
     kind: KernelKind,
+    kernel: KernelSet,
 ) -> (f64, f64) {
-    let kernel = kind.kernel();
     if kind == KernelKind::Scalar {
         scalar::accumulate(kernel, series, args, rates)
     } else {
@@ -113,8 +129,12 @@ pub(crate) fn accumulate(
 
 /// Accumulates one linear-phase series with `kind`.
 #[must_use]
-pub(crate) fn accumulate_linear(series: &LinearSeries, t: f64, kind: KernelKind) -> (f64, f64) {
-    let kernel = kind.kernel();
+pub(crate) fn accumulate_linear(
+    series: &LinearSeries,
+    t: f64,
+    kind: KernelKind,
+    kernel: KernelSet,
+) -> (f64, f64) {
     if kind == KernelKind::Scalar {
         scalar::accumulate_linear(kernel, series, t)
     } else {

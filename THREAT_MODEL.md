@@ -239,11 +239,12 @@ serves a modified archive and a matching `SHA256SUMS`.
 containers.
 
 **Mitigation.** The archive is deterministic and its contents are allowlisted:
-`scripts/verify-data.sh` rejects any member outside the expected twelve, checks
+`scripts/verify-data.sh` rejects any member outside the expected thirteen, checks
 metadata (mode 0644, uid/gid 0, mtime 0), verifies `SHA256SUMS` inside the
-archive and validates every container header and payload digest. The packaging
-script refuses to include planetary data. The archive bit pattern is
-reproducible, so independent rebuilds can be compared out of band.
+archive, validates every container header and payload digest, and checks the
+merged `manifest.toml` index against the archived bytes. The packaging script
+refuses to include planetary data. The archive bit pattern is reproducible, so
+independent rebuilds can be compared out of band.
 
 **Residual.** There is no signature or transparency log. A mirror that controls
 both files defeats the checksum. Downstreams should pin the archive SHA-256 in
@@ -305,8 +306,8 @@ preconditions.
 library.
 
 **Mitigation.** `unsafe_code = "deny"` workspace-wide; only explicitly annotated
-sites are exempt, each with a SAFETY comment. The target inventory is **two**
-sites after the `octant-series` extraction is complete:
+sites are exempt, each with a SAFETY comment. The inventory is exactly **two**
+sites:
 
 1. `crates/octant-data/src/mmap.rs` — one read-only `MmapOptions::map` call.
    The `File` stays open, the map is never writable, and the checked metadata
@@ -314,10 +315,10 @@ sites after the `octant-series` extraction is complete:
 2. `crates/octant-series/src/sincos/x86.rs` — the shared AVX2/FMA `sin`/`cos`
    kernel behind runtime feature detection, with scalar and libm fallbacks.
 
-During the current refactor there are **four** sites: the two above plus
-`crates/octant-elp2000/src/kernel/x86.rs` (not yet switched to the shared kernel)
-and `crates/octant-planetary/src/x86.rs` (temporary). The extra two must
-disappear with the move, not be copied into `octant-series`.
+The `octant-series` extraction is complete: `octant-vsop87`, `octant-elp2000`
+and `octant-planetary` contain no `unsafe` and call the shared kernels. A
+regression that reintroduces a per-theory SIMD site must fail review; the
+`unsafe-audit` CI step checks the allowlist.
 
 The parser and every data-decoding path are `unsafe`-free. SIMD kernels operate
 on already-validated coefficient arrays and use masked or remainder-handled
@@ -394,7 +395,8 @@ These must remain true; a change that breaks one needs a threat-model update:
 
 1. The parser never panics on arbitrary bytes and never reads outside the
    supplied slice.
-2. No `unsafe` outside the two inventoried sites (four during the refactor).
+2. No `unsafe` outside the two inventoried sites (mmap and the shared SIMD
+   kernel).
 3. `DataRoot::open` accepts only the six bundled names; `open_path` stays inside
    the canonical root and rejects symlinks.
 4. Every accepted container has a verified `payload_sha256` when the caller uses
@@ -426,7 +428,7 @@ Revisit this document when any of the following changes:
 - the container format, a term schema or a bank layout;
 - the loader's path resolution, mmap or copy-fallback logic;
 - the data archive contents or packaging script;
-- the `unsafe` inventory (including completing the `octant-series` move);
+- the `unsafe` inventory (mmap and `octant-series`);
 - a new data source, especially one with redistribution restrictions;
 - the supported-version policy in `SECURITY.md`;
 - an incident, fuzz finding or CVE affecting the parser or loader.

@@ -36,7 +36,7 @@ use crate::dataset::Elp82b;
 use crate::kernel::KernelKind;
 use crate::model::{A_0, A_TH, ARCSEC_PER_RAD, DAYS_PER_JULIAN_CENTURY, W1_POLY};
 use crate::precession::Precession;
-use crate::series::{LinearCache, SeriesView};
+use octant_series::KernelSet;
 
 /// Value and first derivative of one spherical component.
 ///
@@ -75,6 +75,23 @@ pub(crate) enum PhaseMode {
     Direct,
 }
 
+/// Everything a state evaluation needs from the dataset, resolved once.
+///
+/// Grouping the dataset and the kernel choice keeps [`spherical`] and
+/// [`state_at_century`] readable (and below the argument-count lint) while the
+/// date-dependent inputs (`args`, `t`) stay explicit.
+#[derive(Clone, Copy)]
+pub(crate) struct Evaluation<'a, 'd> {
+    /// The validated dataset.
+    pub(crate) dataset: &'a Elp82b<'d>,
+    /// Whether the derived linear-phase cache is used.
+    pub(crate) phase_mode: PhaseMode,
+    /// Which loop shape to run.
+    pub(crate) kind: KernelKind,
+    /// The resolved `sin`/`cos` kernel (256-bit AVX2 on supported x86-64).
+    pub(crate) kernel: KernelSet,
+}
+
 /// `t^p` and `d/dt t^p` for `p = 0..=2`.
 #[inline]
 fn powers(t: f64) -> [(f64, f64); 3] {
@@ -92,15 +109,16 @@ fn mean_longitude(t: f64) -> (f64, f64) {
 }
 
 /// Evaluates all series at one date and returns the date-frame spherical sums.
-fn spherical(
-    series: &[SeriesView<'_>],
-    amplitudes: &[Vec<f64>],
-    linear: Option<&LinearCache>,
-    phase_mode: PhaseMode,
-    args: &Args,
-    t: f64,
-    kernel: KernelKind,
-) -> [Component; 3] {
+fn spherical(evaluation: &Evaluation<'_, '_>, args: &Args, t: f64) -> [Component; 3] {
+    let Evaluation {
+        dataset,
+        phase_mode,
+        kind,
+        kernel,
+    } = *evaluation;
+    let series = dataset.views();
+    let amplitudes = dataset.amplitude_columns();
+    let linear = dataset.linear();
     let powers = powers(t);
     let mut components = [Component::default(); 3];
     let use_linear = linear.is_some() && phase_mode == PhaseMode::Auto;
@@ -115,6 +133,7 @@ fn spherical(
             &amplitudes[section],
             argument_values,
             argument_rates,
+            kind,
             kernel,
         );
         let (power, power_rate) = powers[usize::from(view.t_power)];
@@ -125,7 +144,7 @@ fn spherical(
     if use_linear {
         if let Some(cache) = linear {
             for view in &cache.series {
-                let (sum, rate) = crate::kernel::accumulate_linear(view, t, kernel);
+                let (sum, rate) = crate::kernel::accumulate_linear(view, t, kind, kernel);
                 let (power, power_rate) = powers[usize::from(view.t_power)];
                 components[view.coordinate].add(sum * power, rate * power + sum * power_rate);
             }
@@ -136,22 +155,9 @@ fn spherical(
 }
 
 /// Assembles the J2000 Cartesian state for one date.
-pub(crate) fn state_at_century(
-    dataset: &Elp82b<'_>,
-    t: f64,
-    phase_mode: PhaseMode,
-    kernel: KernelKind,
-) -> CenturyState {
+pub(crate) fn state_at_century(evaluation: &Evaluation<'_, '_>, t: f64) -> CenturyState {
     let args = Args::new(t);
-    let components = spherical(
-        dataset.views(),
-        dataset.amplitude_columns(),
-        dataset.linear(),
-        phase_mode,
-        &args,
-        t,
-        kernel,
-    );
+    let components = spherical(evaluation, &args, t);
     assemble(components, t)
 }
 

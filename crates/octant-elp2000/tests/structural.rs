@@ -127,6 +127,49 @@ fn corrupt_payload_fails_the_checksum() {
     ));
 }
 
+/// Whether this build and CPU must select the 256-bit AVX2 kernel.
+#[cfg(target_arch = "x86_64")]
+fn avx2_is_primary() -> bool {
+    cfg!(all(feature = "simd", not(feature = "force-scalar")))
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn avx2_is_primary() -> bool {
+    false
+}
+
+#[test]
+fn selects_the_256_bit_avx2_kernel_when_available() {
+    let Some(bytes) = load() else {
+        return;
+    };
+    let dataset = Elp82b::from_bytes(&bytes).expect("valid container");
+    if avx2_is_primary() {
+        // AVX2+FMA is the primary path: 4 arguments per call, i.e. `__m256d`.
+        assert_eq!(dataset.kernel_name(), "avx2");
+        assert_eq!(dataset.kernel_width(), 4, "AVX2 must be four-wide");
+    } else {
+        // Portable or SSE fallback: never the AVX2 name, never 4 lanes.
+        assert_ne!(dataset.kernel_name(), "avx2");
+        assert!(dataset.kernel_width() <= 2);
+    }
+}
+
+#[cfg(feature = "force-scalar")]
+#[test]
+fn force_scalar_selects_the_portable_kernel() {
+    let Some(bytes) = load() else {
+        return;
+    };
+    let dataset = Elp82b::from_bytes(&bytes).expect("valid container");
+    // `force-scalar` must win even on an AVX2 machine; otherwise the feature is
+    // silently ignored and CI never exercises the portable path.
+    assert_eq!(dataset.kernel_name(), "scalar");
+    assert_eq!(dataset.kernel_width(), 1);
+}
+
 #[cfg(all(feature = "std", feature = "mmap"))]
 #[test]
 fn file_loader_reads_the_bundled_name() {

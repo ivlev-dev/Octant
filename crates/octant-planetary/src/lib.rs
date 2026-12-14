@@ -119,8 +119,8 @@ mod file;
 mod kernel;
 mod math;
 mod series;
+mod slots;
 mod theory;
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub use dataset::{FILE_ENV, FILE_NAMES, PARALLEL_MIN_DATES, Planetary, Strategy, Workspace};
 pub use error::EvalError;
 pub use eval::{Elements, TAU, normalise};

@@ -1,19 +1,22 @@
-# Octant v0.1 — архитектура (final)
+# Octant — архитектура
 
-Статус: архитектурный документ, код не писался.
-Дата: 2026-12-13.
-Область v0.1: VSOP87 A–E, положения и аналитические скорости.
-Формат данных: единый self-describing контейнер `.octant`; v0.1 содержит только VSOP87 payload.
+Статус: архитектурный документ; отражает состояние после `9109b42`
+(`octant-series`, v2-архив, ELP2000-82B, VSOP/TOP fetch-only).
+Дата: 2026-12-14.
+Область: VSOP87 A–E (v0.1), ELP2000-82B (v0.2), VSOP2013/VSOP2010 и
+TOP2013/TOP2010 (v0.3, fetch-only), общие ядра `octant-series` (v0.4).
+Формат данных: единый self-describing контейнер `.octant` v1/v2; release-архив
+`octant-data-v2.tar.zst` (VSOP87 + ELP2000-82B).
 
 Финальные решения, учтённые в документе:
 
 - **B1:** по умолчанию `position/state -> Result`, вне validity — `EvalError::OutOfRange`; экстраполяция только явным `extrapolate()`; clamp отсутствует.
 - **B2:** EMB (A) и Sun (E) — first-class тела; feature-флаги по вариантам.
 - **B6/B7:** mmap **везде** (bundled и пользовательские пути); core `forbid(unsafe_code)`; loader `deny(unsafe_code)` + ровно один `#[allow(unsafe_code)]`; checksum, fstat/TOCTOU, read-only, path allowlist, документированный SIGBUS. Copy fallback — опционально, не по умолчанию.
-- **B10 (v0.4, общие ядра):** ровно **два** unsafe-сайта в workspace: `octant-data/src/mmap.rs` (mmap) и `octant-series/src/sincos/x86.rs` (AVX2/SSE4.1 intrinsics). Каждый — один `#[allow(unsafe_code)]` + SAFETY-комментарии; всё остальное `forbid(unsafe_code)`, включая все теоретические крейты (`octant-vsop87`, `octant-elp2000`, `octant-planetary`). `sin`/`cos`, коэффициенты, редукция и dispatch живут в `octant-series`; в теориях остаются только их термовые циклы. SIMD включается feature `simd` (default), отключается `force-scalar`, параллелизм — `parallel`. См. §6.3 и §9.1.
+- **B10 (v0.4, общие ядра, реализовано):** ровно **два** unsafe-сайта в workspace: `octant-data/src/mmap.rs` (mmap) и `octant-series/src/sincos/x86.rs` (AVX2 256-bit primary + SSE4.1 fallback intrinsics). Каждый — один `#[allow(unsafe_code)]` + SAFETY-комментарии; всё остальное `forbid(unsafe_code)`, включая все теоретические крейты (`octant-vsop87`, `octant-elp2000`, `octant-planetary`). `sin`/`cos`, коэффициенты, редукция и dispatch живут в `octant-series`; в теориях остаются только их термовые циклы. SIMD включается feature `simd` (default), отключается `force-scalar`, параллелизм — `parallel`. См. §6.3 и §9.1.
 - **B5:** **VSOP87**-данные считаются public domain по решению пользователя; явной лицензии нет; `NOTICE` + атрибуция Bretagnon & Francou (1988); код MIT/Apache; данные не перелицензируются; риск зафиксирован. Для ELP82B/MPP02 статус отдельный (не предполагать public domain автоматически).
 - **B8:** отдельный data-архив `tar.zst` + manifest + `SHA256SUMS`; явный путь/`OCTANT_DATA_DIR`; данные не входят в `.crate`.
-- **Roadmap:** v0.1 VSOP87 A–E → v0.2 **ELP2000-82B** → v0.3 **VSOP2013+TOP2013+VSOP2010+TOP2010** (все четыре в одном крейте `octant-planetary`) → v0.4 `octant-series` (общие ядра) → v0.5 ELP/MPP02 (official-only) → v0.6 JPL DE.
+- **Roadmap:** v0.1 VSOP87 A–E → v0.2 **ELP2000-82B** → v0.3 **VSOP2013+TOP2013+VSOP2010+TOP2010** (все четыре в одном крейте `octant-planetary`, fetch-only) → v0.4 `octant-series` (общие ядра, **реализовано**) → v0.5 ELP/MPP02 (official-only) → v0.6 JPL DE.
 - **B9:** спецификация `.dat` VSOP2013/TOP2013 — v0.3, VSOP2010/TOP2010 — v0.4; в v0.1 не проектируется.
 
 ---
@@ -54,29 +57,31 @@ Octant/
 ├── CHANGELOG.md
 ├── .github/workflows/ci.yml
 ├── data/
-│   ├── README.md
-│   └── vsop87/
-│       ├── raw/                         # официальные 42 текста, 26.6 MiB
-│       │   ├── VSOP87A.mer … VSOP87E.sun
-│       │   ├── vsop87.chk
-│       │   ├── vsop87.doc
-│       │   ├── README
-│       │   └── NOTICE
-│       ├── vsop87a.octant               # контейнеры, ~1 MB каждый
-│       ├── vsop87b.octant
-│       ├── vsop87c.octant
-│       ├── vsop87d.octant
-│       ├── vsop87e.octant
-│       ├── manifest.toml                # человекочитаемый
-│       ├── SHA256SUMS                   # raw + .octant + manifest
-│       └── PROVENANCE.md
+│   ├── vsop87/                          # VSOP87, вендорено byte-for-byte
+│   │   ├── README, vsop87.doc, vsop87.chk
+│   │   ├── VSOP87A.mer … VSOP87E.sun    # 42 raw-файла
+│   │   ├── PROVENANCE.md, SHA256SUMS
+│   │   └── octant/
+│   │       ├── vsop87a.octant … vsop87e.octant   # container v1
+│   │       ├── manifest.toml
+│   │       └── SHA256SUMS
+│   └── elp82b/                          # ELP2000-82B, вендорено byte-for-byte
+│       ├── ELP1 … ELP36, README, elp82b.ps
+│       ├── PROVENANCE.md, SHA256SUMS
+│       └── octant/
+│           ├── elp82b.octant            # container v2, 36 sections
+│           ├── manifest.toml
+│           └── SHA256SUMS
+├── dist/                                # gitignored release output
+│   ├── octant-data-v2.tar.zst
+│   └── SHA256SUMS
 ├── crates/
 │   ├── octant-core/
 │   │   ├── Cargo.toml
 │   │   └── src/{lib.rs,time.rs,coords.rs,frame.rs,error.rs}
-│   ├── octant-series/                   # общие sin/cos-ядра + SIMD dispatch
+│   ├── octant-series/                   # sin/cos: AVX2 primary, SSE4.1/scalar fallback
 │   │   ├── Cargo.toml
-│   │   └── src/{lib.rs,sincos/{mod,coeffs,portable,reference,x86,tests}.rs}
+│   │   └── src/{lib.rs,sincos/{mod,coeffs,portable,reference,x86,bank,tests}.rs}
 │   ├── octant-data/
 │   │   ├── Cargo.toml
 │   │   └── src/
@@ -93,42 +98,36 @@ Octant/
 │   │   ├── src/
 │   │   │   ├── lib.rs
 │   │   │   ├── error.rs                 # EvalError
-│   │   │   ├── eval/                    # kernels
-│   │   │   │   ├── mod.rs               # dispatch, T^alpha, derivative
-│   │   │   │   ├── coeffs.rs            # GENERATED sin/cos coefficients
-│   │   │   │   ├── sincos.rs            # portable sin/cos + reduction
-│   │   │   │   ├── scalar.rs            # portable kernels
-│   │   │   │   ├── reference.rs         # libm kernels (fallback + oracle)
-│   │   │   │   ├── x86.rs               # unsafe-сайт №2 (AVX2/SSE4.1)
-│   │   │   │   └── tests.rs
+│   │   │   ├── eval/{mod.rs,tests.rs}   # термовой цикл; ядра — в octant-series
 │   │   │   ├── dataset.rs               # generic VSOP87 dataset over container
+│   │   │   ├── file.rs                  # std mmap/copy loader
+│   │   │   ├── variant.rs               # macro для A–E
 │   │   │   └── vsop87/{mod.rs,a.rs,b.rs,c.rs,d.rs,e.rs}
 │   │   └── tests/{format.rs,oracle.rs,consistency.rs,derivative.rs,security.rs}
 │   ├── octant-elp2000/
 │   │   ├── Cargo.toml
 │   │   ├── src/
-│   │   │   ├── lib.rs                   # Elp82b, LunarState, features, bench hooks
-│   │   │   ├── dataset.rs               # v2 validation, state/state_batch, Extrapolating
+│   │   │   ├── lib.rs                   # Elp82b, LunarState, features
+│   │   │   ├── dataset.rs               # v2 validation, state/state_batch
 │   │   │   ├── series.rs                # SeriesView, SeriesAudit, linear-phase cache
 │   │   │   ├── model.rs / args.rs       # constants, argument polynomials, calibration
 │   │   │   ├── precession.rs            # P/Q matrix and its derivative
 │   │   │   ├── eval.rs                  # spherical sums, assembly, conversions
-│   │   │   ├── sincos.rs                # portable sin/cos (Cody–Waite + fdlibm)
-│   │   │   ├── kernel/{mod.rs,x86.rs}   # lanes/scalar dispatch; unsafe-сайт №3 (AVX2+FMA)
+│   │   │   ├── math.rs / bytes.rs       # portable math, byte views
+│   │   │   ├── kernel/mod.rs            # lanes/scalar dispatch (ядра в octant-series)
 │   │   │   └── file.rs                  # std mmap/copy loader
 │   │   ├── benches/elp82b.rs
 │   │   └── tests/{structural,table_h,fortran_grid,kernels,batch,boundaries,libm_smoke}.rs
 │   ├── octant-planetary/
 │   │   ├── Cargo.toml
 │   │   ├── src/
-│   │   │   ├── lib.rs                   # Planetary, Strategy, Workspace, features, bench hooks
+│   │   │   ├── lib.rs                   # Planetary, Strategy, Workspace, features
 │   │   │   ├── dataset.rs               # container validation, state/state_batch
-│   │   │   ├── series.rs                # shared/dense accumulation over a schema-5 bank
+│   │   │   ├── series.rs                # shared/dense accumulation over schema-5 bank
 │   │   │   ├── theory.rs                # GM sets, validity windows, Body/Theory
 │   │   │   ├── eval.rs                  # ELLXYZ, normalise, ICRF rotation
-│   │   │   ├── kernel.rs                # scalar/AVX2/libm dispatch
-│   │   │   ├── sincos.rs                # portable 1-ULP sin/cos
-│   │   │   ├── x86.rs                   # unsafe-сайт №4 (AVX2+FMA sin/cos, временно)
+│   │   │   ├── kernel.rs                # scalar/shared/libm dispatch
+│   │   │   ├── math.rs                  # portable math helpers
 │   │   │   └── file.rs                  # std mmap/copy loader
 │   │   ├── benches/planetary.rs
 │   │   └── tests/{structural,kernels,batch,boundaries,libm_smoke,reference}.rs
@@ -139,11 +138,20 @@ Octant/
 │       └── src/lib.rs
 ├── xtask/
 │   ├── Cargo.toml                       # publish = false
-│   └── src/{main.rs,manifest.rs,parse.rs,convert.rs,manifest_out.rs,check.rs,package.rs}
+│   └── src/
+│       ├── main.rs, config.rs, container.rs, convert.rs, dump.rs
+│       ├── inputs.rs, manifest_out.rs, package.rs, parse.rs
+│       ├── sha256.rs, spec.rs, sums.rs, validate.rs
+│       ├── elp82b/{mod,calibration,check,container,convert,dump,inputs,manifest_out,parse,reference,spec}.rs
+│       └── planetary/{mod,check,convert,dump,eval,inputs,manifest_out,parse,theory,writer}.rs
+├── fuzz/                                # cargo-fuzz targets + fuzz_like fallback
 └── docs/
     ├── architecture.md
     ├── container.md                     # спецификация контейнера
     ├── data.md
+    ├── licenses.md
+    ├── planetary.md
+    ├── elp2000.md
     └── benchmarks.md
 ```
 
@@ -674,7 +682,8 @@ Extension 64..112:
 
 ## 6. `octant-vsop87`
 
-`#![no_std]` при выключенном `std`, `#![deny(unsafe_code)]` (+ один `#[allow(unsafe_code)]` в `eval/x86.rs`, unsafe-сайт №2), `#![deny(missing_docs)]`.
+`#![no_std]` при выключенном `std`, `#![deny(unsafe_code)]` (без собственных
+`unsafe`-сайтов: SIMD-ядра вынесены в `octant-series`), `#![deny(missing_docs)]`.
 
 ### 6.1. Семантика версий
 
@@ -813,12 +822,16 @@ pub(crate) fn state_terms4(k: &Kernels, terms: &[u8], ts: [f64; 4], alpha: u8)
 
 #### 6.3.1. Ядра и dispatch
 
-| ядро | ширина | когда |
-|---|---|---|
-| `avx2` | 4 аргумента (256 бит) | x86-64 c `avx2`+`fma` (runtime) |
-| `sse4.1` | 2 аргумента (128 бит) | x86-64 c `sse4.1`+`fma` |
-| `scalar` | 1 | no_std, не-x86, `force-scalar` |
-| `reference` | 1 (libm) | аргументы вне безопасного диапазона; оракул в тестах |
+**AVX2 256-bit (4×`f64`) — основной SIMD-путь.** `Strategy::Avx2` выбирается
+первым при наличии AVX2+FMA; SSE4.1 и scalar — fallback, а не равнозначная
+замена.
+
+| ядро | ширина | роль | когда |
+|---|---|---|---|
+| `avx2` | 4 аргумента (256 бит) | **основной SIMD-путь** | x86-64 с `avx2`+`fma` (runtime, выбирается первым) |
+| `sse4.1` | 2 аргумента (128 бит) | fallback | x86-64 с `sse4.1`+`fma`, но без AVX2 |
+| `scalar` | 1 | fallback | no_std, не-x86, `force-scalar` |
+| `reference` | 1 (libm) | оракул / вне диапазона | аргумент > `LIMIT` (1e8 рад) или NaN; оракул в тестах |
 
 Теории не вызывают `sin_cos` по одному значению: они собирают аргументы чанком
 (32–64 значения) и делают один `KernelSet::sin_cos_batch` — иначе накладные
@@ -827,7 +840,10 @@ pub(crate) fn state_terms4(k: &Kernels, terms: &[u8], ts: [f64; 4], alpha: u8)
 - Выбор делается **один раз** в `Dataset::from_bytes` (`KernelSet::select(max_argument)`),
   результат — `KernelSet` (три указателя на функции) в `Dataset`. В горячем цикле —
   предсказуемый непрямой вызов на чанк.
-- Диспетчеризация: `Strategy::select` внутри `octant-series` через `is_x86_feature_detected!`;
+- Диспетчеризация: `Strategy::select` в `octant-series` через
+  `is_x86_feature_detected!`; порядок фиксирован: при конечном аргументе
+  `≤ LIMIT` — `Strategy::Avx2` → `Strategy::Sse41` → `Strategy::Scalar`.
+  `Strategy::Reference` выбирается только при `NaN`/`> LIMIT`.
   `OnceLock` не нужен, потому что `KernelSet` — `Copy` и живёт в `Dataset`.
 - `force-scalar` — runtime-переключатель (SIMD-код всё равно компилируется и линтуется);
   `simd = ["std"]`, потому что детекция требует `std`.
@@ -881,7 +897,7 @@ std = ["octant-data/std"]
 mmap = ["std", "octant-data/mmap"]
 copy-fallback = ["std", "octant-data/copy-fallback"]
 libm = ["dep:libm"]
-simd = ["std"]              # AVX2/SSE4.1 kernels + runtime dispatch
+simd = ["std"]              # AVX2 primary + SSE4.1/scalar fallback, runtime dispatch
 force-scalar = []           # never select SIMD (code stays compiled and linted)
 parallel = ["std", "dep:rayon"]
 bench-kernels = []          # measurement hooks for benches/tests, not stable API
@@ -913,7 +929,7 @@ vsop87e = ["octant-vsop87/vsop87e"]
 ```
 
 - `std` → intrinsic `sin_cos`; no_std → `libm` (compile_error, если варианты включены, а `std`/`libm` нет).
-- `simd` (default) — runtime dispatch AVX2/SSE4.1; `force-scalar` — принудительно портируемое ядро
+- `simd` (default) — runtime dispatch: `Strategy::Avx2` first, then `Sse41`, then scalar; `force-scalar` — принудительно портируемое ядро
   (для CI-матрицы и отладки). Оба флага можно включить одновременно: `force-scalar` выигрывает
   в runtime-выборе, поэтому `--all-features` остаётся валидной конфигурацией.
 - `parallel` — `rayon` для `states_for_bodies_into`; результат бит-идентичен
@@ -927,17 +943,22 @@ vsop87e = ["octant-vsop87/vsop87e"]
 
 ## 7. `xtask`: конвертер VSOP87 → `.octant`
 
-`xtask` — std-only, без сети; зависимости: `anyhow`, `sha2`, `hex`, `toml` (manifest), `tar`, `zstd` (package), `octant-data` (валидация контейнера). `publish = false`.
+`xtask` — std-only, без сети и без внешних зависимостей (собственные SHA-256,
+fixed-width parser и ustar writer); `publish = false`.
 
 ### 7.1. Команды
 
 ```bash
-cargo xtask convert   # raw -> vsop87{a..e}.octant + manifest.toml
-cargo xtask check     # raw hashes + byte-for-byte воспроизводимость + container validation
-cargo xtask package   # octant-data-v1.tar.zst + SHA256SUMS
+cargo xtask convert          # VSOP87 raw -> vsop87{a..e}.octant + manifest.toml
+cargo xtask check            # VSOP87: raw hashes + воспроизводимость + validation
+cargo xtask elp82b convert   # ELP2000-82B -> elp82b.octant + manifest.toml
+cargo xtask elp82b check     # ELP2000-82B: hashes + воспроизводимость
+cargo xtask planetary ...    # VSOP/TOP, только вне репозитория (fetch-only)
+cargo xtask package          # legacy octant-data-v1.tar.zst
 ```
 
-`check` — CI; `package` — release.
+`check` — CI; release-архив v2 собирает `scripts/package-data.sh` (два
+контейнерных семейства, merged `manifest.toml`, повторная сборка + `cmp`).
 
 ### 7.2. Manifest (вход)
 
@@ -1031,9 +1052,16 @@ term_offset = 128+...
 ```
 
 - 726 секций; файл большой, но человекочитаемый.
-- `SHA256SUMS` — raw, `.octant`, `manifest.toml`.
+- `SHA256SUMS` — raw, `.octant`, theory manifests и merged `manifest.toml`.
 - `PROVENANCE.md` — URL, дата, citation, версия формата, NOTICE.
 - `NOTICE` — атрибуция и статус public domain (B5).
+- ELP2000-82B имеет собственный `manifest.toml` (`format_version = 2`, 36
+  секций, calibration); в архиве оба файла переименованы в
+  `manifest-vsop87.toml` и `manifest-elp82b.toml`.
+- Архив дополнительно содержит merged `manifest.toml` — индекс шести
+  датасетов (theory id, container format, bytes, SHA-256, ссылка на
+  theory-manifest). Его генерирует `scripts/package-data.sh` из staged bytes,
+  без timestamp; он детерминирован и входит в `SHA256SUMS`.
 
 ### 7.7. `check`
 
@@ -1047,16 +1075,23 @@ term_offset = 128+...
 
 ### 7.8. `package`
 
-- Создать `octant-data-v1.tar.zst`:
+- Release-архив v2 собирает `scripts/package-data.sh` (не `cargo xtask
+  package`): `dist/octant-data-v2.tar.zst`, 13 файлов:
   ```
-  manifest.toml
-  SHA256SUMS
-  PROVENANCE.md
   NOTICE
+  PROVENANCE-vsop87.md
+  PROVENANCE-elp82b.md
+  SHA256SUMS
+  manifest.toml            # merged index
+  manifest-vsop87.toml
+  manifest-elp82b.toml
   vsop87a.octant … vsop87e.octant
+  elp82b.octant
   ```
-- Добавить SHA256 архива в release notes/`SHA256SUMS`.
-- v0.1 только VSOP87.
+- Детерминизм: ustar (mode 0644, uid/gid 0, mtime 0), `zstd -19 -T1`, две
+  сборки + `cmp`; SHA архива пишется в `dist/SHA256SUMS`.
+- `cargo xtask package` остаётся legacy-сборщиком v1-архива.
+- VSOP2013/VSOP2010/TOP2013/TOP2010 в архив не входят: fetch-only (IMCCE).
 
 ---
 
@@ -1065,7 +1100,13 @@ term_offset = 128+...
 ### 8.1. Поставка (B8, финально)
 
 - **Репозиторий:** raw + `.octant` + manifest + hashes (полный набор для разработки/CI).
-- **Release asset:** `octant-data-v1.tar.zst` + `SHA256SUMS` + `PROVENANCE.md` + `NOTICE`; прикладывается к тегу. v0.2 добавляет `elp82b.octant` в архив/manifest; v0.5 — `elpmpp02.octant` (official-only).
+- **Release asset:** `octant-data-v2.tar.zst` + `SHA256SUMS` + оба
+  `PROVENANCE` + `NOTICE` + два theory-manifest + merged `manifest.toml`;
+  прикладывается к тегу. v2 содержит VSOP87 v1 и ELP2000-82B v2; v0.5 добавит
+  `elpmpp02.octant` (official-only).
+- **Fetch-only:** VSOP2013/VSOP2010/TOP2013/TOP2010 никогда не входят в
+  репозиторий, `.crate` или архив; `scripts/fetch-planetary-data.sh` пишет
+  только во внешний scratch-каталог, конвертер отказывается писать в репозиторий.
 - **crates.io:** только кодовые крейты; raw (26.6 MiB) и `.octant` (~5 MB) **не входят** в `.crate`. `cargo package --list`/size-check в CI.
 - **Установка:** пользователь распаковывает архив в каталог и задаёт `OCTANT_DATA_DIR` или явный путь; библиотека не ходит в сеть.
 - **Пути:** `OCTANT_DATA_DIR`/явный путь → `DataRoot`; path allowlist; mmap read-only.
@@ -1092,13 +1133,12 @@ term_offset = 128+...
 ### 9.1. Unsafe
 
 - `octant-core`: `#![forbid(unsafe_code)]`.
-- `octant-vsop87`: `#![deny(unsafe_code)]`; **ровно один** `#[allow(unsafe_code)]` — модуль `src/eval/x86.rs` (AVX2/SSE4.1 kernels). Внутри модуля каждая `#[target_feature]`-функция несёт SAFETY-комментарий, а сам модуль достижим только через `is_x86_feature_detected!` (`detect`/`for_kind`), поэтому безопасный API не может выполнить неподдерживаемую инструкцию.
-- `octant-data`: `#![deny(unsafe_code)]`; **ровно один** `#[allow(unsafe_code)]` — на функцию создания read-only mmap в `src/mmap.rs`; внутри один `unsafe`-блок вокруг `MmapOptions::map`/аналога.
-- `octant-elp2000`: `#![deny(unsafe_code)]`; **ровно один** `#[allow(unsafe_code)]` — модуль `src/kernel/x86.rs` (AVX2+FMA kernels ELP). Внутри — `#[target_feature]`-функции с SAFETY-комментариями и `#![allow(unsafe_op_in_unsafe_fn)]` (MSRV 1.85 vs 1.86+); модуль достижим только через `is_x86_feature_detected!` (`kernel::x86::available`/`KernelKind::select`), поэтому безопасный API не может выполнить неподдерживаемую инструкцию.
-- `octant-planetary`: `#![deny(unsafe_code)]`; **ровно один** `#[allow(unsafe_code)]` — модуль `src/x86.rs` (AVX2+FMA `sin`/`cos`). **Временно**: после выноса ядер в `octant-series` этот сайт исчезает, а VSOP87/ELP переходят на общий модуль. Внутри — `#[target_feature]`-функции с SAFETY-комментариями и `#![allow(unsafe_op_in_unsafe_fn)]` (MSRV 1.85 vs 1.86+); модуль достижим только через `is_x86_feature_detected!` (`x86::available`/`KernelKind::select`), поэтому безопасный API не может выполнить неподдерживаемую инструкцию.
+- `octant-data`: `#![deny(unsafe_code)]`; **ровно один** `#[allow(unsafe_code)]` — на функцию создания read-only mmap в `src/mmap.rs`; внутри один `unsafe`-блок вокруг `MmapOptions::map`. Это unsafe-сайт №1.
+- `octant-series`: `#![deny(unsafe_code)]`; **ровно один** `#![allow(unsafe_code)]` — модуль `src/sincos/x86.rs` (AVX2 256-bit primary `sin`/`cos`, SSE4.1 fallback). Внутри — `#[target_feature]`-функции с SAFETY-комментариями; модуль достижим только через `is_x86_feature_detected!`, поэтому безопасный API не может выполнить неподдерживаемую инструкцию. Это unsafe-сайт №2.
+- `octant-vsop87`, `octant-elp2000`, `octant-planetary`: `#![deny(unsafe_code)]`, **без собственных `unsafe`-сайтов**; все SIMD-ядра берутся из `octant-series`. `octant-planetary` сохраняет `kernel.rs` только как dispatch/скалярный слой.
 - `MmapStore` — только read-only mapping; никаких `map_mut`, `flush`, записи.
 - `CopyStore` (optional feature) не использует unsafe.
-- CI `unsafe-audit`: `unsafe` только в `octant-data/src/mmap.rs`, `octant-vsop87/src/eval/x86.rs`, `octant-elp2000/src/kernel/x86.rs` и `octant-planetary/src/x86.rs`, по одному allow в каждом.
+- CI `unsafe-audit`: `unsafe` только в `octant-data/src/mmap.rs` и `octant-series/src/sincos/x86.rs`, по одному allow в каждом. Любой третий сайт — ошибка.
 
 ### 9.2. MMAP и trust boundary (B6/B7)
 
@@ -1180,7 +1220,7 @@ term_offset = 128+...
 - `File::open` (mmap) и `File::open_copy` (optional copy-fallback) дают одинаковые результаты.
 - Copy fallback (feature) — те же результаты; off by default.
 - `OutOfRange` на границах и вне; `extrapolate()` явно.
-- `unsafe` audit: ровно три allow — mmap.rs, eval/x86.rs и elp2000/kernel/x86.rs.
+- `unsafe` audit: ровно два allow — `octant-data/src/mmap.rs` и `octant-series/src/sincos/x86.rs`.
 - SIGBUS не тестируется разрушающе; документирован.
 
 ### 10.7. Feature matrix / no_std
@@ -1235,7 +1275,7 @@ CI: `cargo bench --no-run`.
 9. `docs` — rustdoc `-D warnings`.
 10. `bench-build` — `cargo bench --no-run`.
 11. `package-size` — `cargo package --list`/размер; raw/`.octant` не в `.crate`.
-12. `unsafe-audit` — `unsafe` только в `octant-data/src/mmap.rs`, `octant-vsop87/src/eval/x86.rs` и `octant-elp2000/src/kernel/x86.rs`, по одному `#[allow(unsafe_code)]`.
+12. `unsafe-audit` — `unsafe` только в `octant-data/src/mmap.rs` и `octant-series/src/sincos/x86.rs`, по одному `#[allow(unsafe_code)]`.
 
 ---
 
@@ -1243,10 +1283,10 @@ CI: `cargo bench --no-run`.
 
 ### 13.1. Зафиксированный порядок roadmap
 
-1. **v0.1 — VSOP87 A–E.** Текущий документ; контейнер v1; self-contained; no_std/`&[u8]`; mmap.
-2. **v0.2 — ELP2000-82B.** Сразу после VSOP87, раньше VSOP2013/TOP2013 и VSOP2010/TOP2010. IMCCE, 36 официальных файлов, 37 872 терма; v2 container + `term_schema=2`; Moon; arcsec/km; аргументы D,l′,l,F + планетные; main args до t^4, возмущения t^0..t^1, амплитуда t^0..t^2.
-3. **v0.3 — VSOP2013 + TOP2013.** Спецификация официальных `.dat` и реализация; контейнер v1/v2 по потребности; внешние данные.
-4. **v0.4 — VSOP2010 + TOP2010.** После 2013-х; та же схема; отдельные крейты.
+1. **v0.1 — VSOP87 A–E.** Контейнер v1; self-contained; no_std/`&[u8]`; mmap.
+2. **v0.2 — ELP2000-82B.** IMCCE, 36 официальных файлов, 37 872 терма; v2 container; Moon; arcsec/km; аргументы D,l′,l,F + планетные; main args до t^4, возмущения t^0..t^1, амплитуда t^0..t^2.
+3. **v0.3 — VSOP2013 + VSOP2010 + TOP2013 + TOP2010.** Один крейт `octant-planetary`, schema-5 linear-phase; официальные `.dat` — **fetch-only**, в репозиторий/архив не входят.
+4. **v0.4 — `octant-series`.** Общие `sin`/`cos`-ядра и SIMD dispatch; теории без собственного `unsafe` (реализовано в `9109b42`).
 5. **v0.5 — ELP/MPP02.** Позже; **только официальный SYRTE/IMCCE источник**; 6 файлов; параметры LLR/DE405/DE406; GitHub-зеркало — только сверка.
 6. **v0.6 — JPL DE.** SPK/бинарные ядра; отдельный loader; не смешивать с ELP/VSOP.
 
@@ -1319,7 +1359,10 @@ CI: `cargo bench --no-run`.
 
 - Официальные `.dat` — текст (см. §1.9); mmap текста + parser; опционально compact cache в `.octant`.
 - Объёмы: VSOP2010 ~280 МБ, VSOP2013 solution ~290 МБ (+ ephemerides ~392 МБ/файл — не для библиотеки), TOP2010 ~58 МБ, TOP2013 ~68 МБ.
-- Data-архив `octant-data-v1.tar.zst` расширяется; `manifest.toml`/`SHA256SUMS`/`PROVENANCE`.
+- `octant-data-v2.tar.zst` содержит только VSOP87 и ELP2000-82B. VSOP/TOP
+  остаются **fetch-only** и в архив не входят: `scripts/fetch-planetary-data.sh`
+  + `cargo xtask planetary convert` пишут во внешний каталог; конвертер
+  отказывается писать в репозиторий.
 - Не встраивать в `.crate`/бинарник; `octant-data` только loader.
 - API future:
   ```rust
@@ -1362,7 +1405,7 @@ CI: `cargo bench --no-run`.
 | mmap на экзотических платформах | нет `MmapStore` | `mmap` feature; optional `copy-fallback`; no_std slice |
 | mmap SIGBUS/изменение файла | падение/мусор | read-only, fstat/TOCTOU, checksum, immutable data dir; риск документирован |
 | Path traversal/symlink | чтение чужого файла | `DataRoot`, path allowlist, `O_NOFOLLOW`/reparse check |
-| Три unsafe-блока | аудит | `deny(unsafe_code)`, по одному allow в mmap.rs, eval/x86.rs и elp2000/kernel/x86.rs |
+| Два unsafe-блока | аудит | `deny(unsafe_code)`, по одному allow в `octant-data/src/mmap.rs` и `octant-series/src/sincos/x86.rs` |
 | SHA256 больших файлов | startup cost | v0.1 full; future header/per-section checks |
 | Неверный `theory_id`/`body_id` | чужие данные | numeric registry + semantic checks |
 | `OutOfRange` строг | нельзя считать вне | `extrapolate()`; validity в manifest; no clamp |
@@ -1393,7 +1436,7 @@ CI: `cargo bench --no-run`.
 
 1. Workspace, лицензии/NOTICE, `octant-core`, тесты времени/координат.
 2. `octant-data`: `DataStore`/`DataRoot`/`MmapStore` (один unsafe), optional `CopyStore`, `DataError`/`LoadError`, SHA256, container parser, IDs, path allowlist/fstat.
-2a. `octant-vsop87`: SIMD-ядра (один unsafe-модуль), runtime dispatch, batch API, `parallel`.
+2a. `octant-series`: общие SIMD `sin`/`cos`-ядра (один unsafe-модуль), runtime dispatch; `octant-vsop87`/`octant-elp2000`/`octant-planetary` используют их и не содержат `unsafe`.
 3. `xtask`: manifest, parser, `A=hypot(S,K)`/B/C validation, converter, `manifest.toml`, `check`, `package`; synthetic format tests.
 4. `octant-vsop87`: semantic dataset, eval `&[u8]`, модуль A; oracle A.
 5. B–E, feature matrix, oracle 420/420 (EMB/Sun), consistency/derivative, OutOfRange/extrapolate.
@@ -1413,7 +1456,7 @@ DoD v0.1:
 - [ ] `cargo xtask check` + `git diff --exit-code`: raw→`.octant`/manifest байт-в-байт; SHA256/структура сходятся.
 - [ ] `cargo doc` без warnings.
 - [ ] package-size: raw/`.octant` не в `.crate`.
-- [ ] unsafe audit: ровно три allow — `octant-data/src/mmap.rs`, `octant-vsop87/src/eval/x86.rs` и `octant-elp2000/src/kernel/x86.rs`.
+- [ ] unsafe audit: ровно два allow — `octant-data/src/mmap.rs` и `octant-series/src/sincos/x86.rs`.
 - [ ] `NOTICE`/`PROVENANCE` с атрибуцией; данные не перелицензированы.
 - [ ] Нет `TODO`/заглушек/отладочных принтов.
 - [ ] Коммиты Conventional Commits на русском.

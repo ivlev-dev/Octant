@@ -183,7 +183,8 @@ compiled and linted while CI exercises the portable path.
 ## `unsafe`
 
 The crate is `forbid(unsafe_code)`. The `sin`/`cos` kernels and their
-AVX2/SSE4.1 dispatch moved to `octant-series`, which owns the workspace's only
-SIMD `unsafe` module; the workspace now has exactly two `unsafe` sites
-(`octant-data/src/mmap.rs` and `octant-series/src/sincos/x86.rs`). `KernelKind`
-remains the public vocabulary and maps onto a shared `KernelSet`.
+AVX2 256-bit primary (SSE4.1 fallback) dispatch moved to `octant-series`, which
+owns the workspace's only SIMD `unsafe` module; the workspace now has exactly two
+`unsafe` sites (`octant-data/src/mmap.rs` and
+`octant-series/src/sincos/x86.rs`). `KernelKind` remains the public vocabulary
+and maps onto a shared `KernelSet`.

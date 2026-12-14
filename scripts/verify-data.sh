@@ -9,16 +9,19 @@
 #
 #   1. the tar stream is well formed and decompresses cleanly;
 #   2. the member set is exactly the expected one: five VSOP87 v1 containers,
-#      elp82b.octant (v2), NOTICE, both PROVENANCE files, both manifests and
-#      SHA256SUMS; no fetch-only VSOP2013/VSOP2010/TOP2013/TOP2010 data;
+#      elp82b.octant (v2), NOTICE, both PROVENANCE files, the two theory
+#      manifests, the merged `manifest.toml` index and SHA256SUMS; no
+#      fetch-only VSOP2013/VSOP2010/TOP2013/TOP2010 data;
 #   3. every member is a regular file named without path separators, with mode
 #      0644, uid/gid 0, mtime 0 and empty owner names (deterministic archive);
 #   4. every digest in SHA256SUMS matches the archived bytes, and SHA256SUMS
-#      lists exactly the seven payload files;
+#      lists exactly the ten payload files (seven containers, three manifests);
 #   5. every `.octant` file has a valid header: magic, format version, header
 #      length, endianness marker, 8-byte alignment, section-table bounds,
 #      theory identifier and the payload SHA-256;
-#   6. the archive file itself is reported with its SHA-256.
+#   6. the merged `manifest.toml` agrees with the archived files (names, sizes,
+#      digests, theory ids, container formats) when Python has `tomllib`;
+#   7. the archive file itself is reported with its SHA-256.
 #
 # Only zstd, python3 and sha256sum are required. Nothing is written to disk.
 set -euo pipefail
@@ -74,10 +77,16 @@ done
 
 python3 - "$archive" "$quiet" <<'PY'
 import hashlib
+import os
 import struct
 import subprocess
 import sys
 import tarfile
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11: fall back to structural checks
+    tomllib = None
 
 archive_path = sys.argv[1]
 quiet = sys.argv[2] == "1"
@@ -85,10 +94,19 @@ quiet = sys.argv[2] == "1"
 NOTICE = "NOTICE"
 PROVENANCE = {"PROVENANCE-vsop87.md", "PROVENANCE-elp82b.md"}
 MANIFESTS = {"manifest-vsop87.toml", "manifest-elp82b.toml"}
+MERGED = "manifest.toml"
 SUMS = "SHA256SUMS"
 VSOP = [f"vsop87{letter}.octant" for letter in "abcde"]
 CONTAINERS = set(VSOP) | {"elp82b.octant"}
-EXPECTED = {NOTICE, SUMS} | PROVENANCE | MANIFESTS | CONTAINERS
+DATASETS = {
+    "vsop87a.octant": ("VSOP87A", 1, 1),
+    "vsop87b.octant": ("VSOP87B", 2, 1),
+    "vsop87c.octant": ("VSOP87C", 3, 1),
+    "vsop87d.octant": ("VSOP87D", 4, 1),
+    "vsop87e.octant": ("VSOP87E", 5, 1),
+    "elp82b.octant": ("ELP2000-82B", 10, 2),
+}
+EXPECTED = {NOTICE, SUMS, MERGED} | PROVENANCE | MANIFESTS | CONTAINERS
 FORBIDDEN = ("vsop2013", "vsop2010", "top2013", "top2010")
 
 HEADER_LEN = 128
@@ -241,7 +259,7 @@ for line in sums_text.splitlines():
     if name in listed:
         fail(f"{SUMS}: duplicate entry {name}")
     listed[name] = digest
-expected_payload = CONTAINERS | MANIFESTS
+expected_payload = CONTAINERS | MANIFESTS | {MERGED}
 if set(listed) != expected_payload:
     fail(f"{SUMS}: entries {sorted(listed)} do not match the payload set")
 for name, digest in listed.items():
@@ -258,6 +276,61 @@ for manifest in sorted(MANIFESTS):
         fail(f"{manifest}: does not look like a generated manifest")
     if not text.startswith("#"):
         fail(f"{manifest}: missing generated header")
+
+merged_text = members[MERGED].decode("utf-8", "replace")
+if not merged_text.startswith("#"):
+    fail(f"{MERGED}: missing generated header")
+if "do not edit by hand" not in merged_text:
+    fail(f"{MERGED}: does not look like a generated manifest")
+
+if tomllib is None:
+    # Structural fallback for Python 3.9/3.10: names and digests are already
+    # covered by SHA256SUMS, so only require the index header here.
+    if f"dataset_count = {len(CONTAINERS)}" not in merged_text:
+        fail(f"{MERGED}: missing dataset_count = {len(CONTAINERS)}")
+else:
+    try:
+        index = tomllib.loads(merged_text)
+    except tomllib.TOMLDecodeError as error:
+        fail(f"{MERGED}: invalid TOML: {error}")
+    if index.get("format_version") != 2:
+        fail(f"{MERGED}: format_version is not 2")
+    if index.get("archive") != os.path.basename(archive_path):
+        fail(f"{MERGED}: archive name {index.get('archive')!r} does not match the file")
+    if index.get("generator") != "xtask":
+        fail(f"{MERGED}: generator is not xtask")
+    if index.get("container_format_versions") != [1, 2]:
+        fail(f"{MERGED}: container_format_versions is not [1, 2]")
+    if index.get("dataset_count") != len(CONTAINERS):
+        fail(f"{MERGED}: dataset_count does not match {len(CONTAINERS)}")
+    if set(index.get("manifests", [])) != MANIFESTS:
+        fail(f"{MERGED}: manifests list does not match the archive")
+    datasets = index.get("dataset")
+    if not isinstance(datasets, list) or len(datasets) != len(CONTAINERS):
+        fail(f"{MERGED}: dataset table is missing or incomplete")
+    seen = set()
+    for dataset in datasets:
+        name = dataset.get("file")
+        if name not in CONTAINERS:
+            fail(f"{MERGED}: unexpected dataset file {name!r}")
+        if name in seen:
+            fail(f"{MERGED}: duplicate dataset file {name!r}")
+        seen.add(name)
+        theory, theory_id, container_format = DATASETS[name]
+        if dataset.get("theory") != theory:
+            fail(f"{MERGED}: {name}: theory is not {theory}")
+        if dataset.get("theory_id") != theory_id:
+            fail(f"{MERGED}: {name}: theory_id is not {theory_id}")
+        if dataset.get("container_format") != container_format:
+            fail(f"{MERGED}: {name}: container_format is not {container_format}")
+        if dataset.get("bytes") != sizes[name]:
+            fail(f"{MERGED}: {name}: bytes do not match the archived file")
+        if dataset.get("sha256") != sha256(members[name]):
+            fail(f"{MERGED}: {name}: sha256 does not match the archived file")
+        if dataset.get("manifest") not in MANIFESTS:
+            fail(f"{MERGED}: {name}: manifest is not one of the theory manifests")
+    if seen != CONTAINERS:
+        fail(f"{MERGED}: dataset set does not match the container set")
 
 archive_size = len(open(archive_path, "rb").read())
 if not quiet:

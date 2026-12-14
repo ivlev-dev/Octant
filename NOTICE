@@ -134,10 +134,11 @@ public-domain risk statement above. They are not relicensed under
 MIT/Apache-2.0.
 
 The release archive `octant-data-v2.tar.zst` contains those six containers, both
-generated manifests, both `PROVENANCE` files and this NOTICE. It does **not**
-contain VSOP2013/VSOP2010/TOP2013/TOP2010 data, the fetch-only IMCCE series, any
-Fortran reference code or any executable. See `docs/data.md` for the exact file
-list and `docs/licenses.md` for the redistribution checklist.
+theory manifests, the merged `manifest.toml` index, both `PROVENANCE` files,
+`SHA256SUMS` and this NOTICE. It does **not** contain
+VSOP2013/VSOP2010/TOP2013/TOP2010 data, the fetch-only IMCCE series, any Fortran
+reference code or any executable. See `docs/data.md` for the exact file list and
+`docs/licenses.md` for the redistribution checklist.
 
 ## Generated numerical constants
 

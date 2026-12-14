@@ -18,7 +18,7 @@ use octant_elp2000::{Elp82b, LunarState};
 
 /// Bursts per measurement (the minimum is reported).
 const ROUNDS: usize = 15;
-/// States per burst.
+/// Single-state calls per burst.
 const BURST: usize = 64;
 
 const DATA: &str = concat!(
@@ -30,12 +30,19 @@ fn jd(value: f64) -> JulianDate<Tdb> {
     JulianDate::from_jd(value).expect("finite date")
 }
 
-/// Returns the best (minimum) nanoseconds per call over [`ROUNDS`] bursts.
-fn best(mut run: impl FnMut() -> f64) -> f64 {
+/// Returns the best (minimum) nanoseconds per call over [`ROUNDS`] bursts of
+/// `burst` calls.
+///
+/// The burst size bounds the wall time of one measurement: a `state_batch` of
+/// 1 024 dates costs about 150 µs per call, so measuring it with the 64-call
+/// single-state burst would take minutes. Each metric therefore picks a burst
+/// that keeps one round well below a second.
+fn best_with_burst(mut run: impl FnMut() -> f64, burst: usize) -> f64 {
+    debug_assert!(burst > 0);
     let mut best = Duration::from_secs(3600);
     for _ in 0..ROUNDS {
         let start = Instant::now();
-        for _ in 0..BURST {
+        for _ in 0..burst {
             black_box(run());
         }
         let elapsed = start.elapsed();
@@ -43,7 +50,25 @@ fn best(mut run: impl FnMut() -> f64) -> f64 {
             best = elapsed;
         }
     }
-    best.as_secs_f64() * 1e9 / BURST as f64
+    best.as_secs_f64() * 1e9 / burst as f64
+}
+
+/// [`best_with_burst`] with the single-state burst size.
+fn best(run: impl FnMut() -> f64) -> f64 {
+    best_with_burst(run, BURST)
+}
+
+/// Burst size for a `state_batch` of `size` dates.
+///
+/// `size * burst` stays roughly constant, so every batch metric costs the same
+/// wall time as one single-state metric.
+fn batch_burst(size: usize) -> usize {
+    match size {
+        0..=1 => 64,
+        2..=4 => 32,
+        5..=64 => 4,
+        _ => 1,
+    }
 }
 
 fn main() {
@@ -56,10 +81,11 @@ fn main() {
     };
     let dataset = Elp82b::from_bytes(&bytes).expect("parse elp82b.octant");
     println!(
-        "series {}  terms {}  kernel {}  linear-phase terms {}",
+        "series {}  terms {}  kernel {} (width {}, 256-bit if 4)  linear-phase terms {}",
         dataset.series_count(),
         dataset.term_count(),
         dataset.kernel_name(),
+        dataset.kernel_width(),
         dataset.linear_terms()
     );
 
@@ -96,10 +122,13 @@ fn main() {
             .map(|&value| jd(value))
             .collect();
         let mut out = vec![empty_state(); times.len()];
-        let per_batch = best(|| {
-            dataset.state_batch(&times, &mut out).expect("batch");
-            out[0].distance_km
-        });
+        let per_batch = best_with_burst(
+            || {
+                dataset.state_batch(&times, &mut out).expect("batch");
+                out[0].distance_km
+            },
+            batch_burst(size),
+        );
         let per_state = per_batch / times.len() as f64;
         println!(
             "state_batch[{size:4}]   {per_state:9.1} ns/state  {:8.1} us/batch",
