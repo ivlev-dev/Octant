@@ -3,7 +3,20 @@
 mod support;
 
 use octant_core::{JulianDate, Tdb};
+use octant_data::DataError;
 use octant_planetary::{Body, EvalError, Planetary, Theory};
+
+const WINDOW_TOLERANCE_DAYS: f64 = 400.0;
+
+fn container_with_window(body: Body, start: f64, end: f64) -> Vec<u8> {
+    let (theory_id, arg_set_id, param_set_id) = support::vsop2013();
+    support::build(
+        theory_id,
+        arg_set_id,
+        param_set_id,
+        &support::orbit(body.id(), start, end),
+    )
+}
 
 fn jd(value: f64) -> JulianDate<Tdb> {
     JulianDate::from_jd(value).expect("finite date")
@@ -91,4 +104,71 @@ fn the_documented_windows_are_calendar_years() {
     assert!((octant_planetary::calendar_year_to_jd(-4000.0) - 260_045.0).abs() < 1e-6);
     assert!((octant_planetary::calendar_year_to_jd(1500.0) - 2_268_920.0).abs() < 1e-6);
     assert!((octant_planetary::calendar_year_to_jd(3000.0) - 2_816_795.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_valid_stored_window_loads() {
+    let (start, end) = Theory::Vsop2013.validity_jd(Body::Mercury);
+    let bytes = container_with_window(Body::Mercury, start, end);
+    let dataset = Planetary::from_bytes(&bytes).expect("valid window loads");
+    let stored = dataset.validity(Body::Mercury).expect("window");
+    assert_eq!(stored, (start, end));
+}
+
+#[test]
+fn the_window_tolerance_boundary_is_inclusive() {
+    let (start, end) = Theory::Vsop2013.validity_jd(Body::Mercury);
+    for (stored_start, stored_end) in [
+        (start + WINDOW_TOLERANCE_DAYS, end),
+        (start, end - WINDOW_TOLERANCE_DAYS),
+        (start + WINDOW_TOLERANCE_DAYS, end - WINDOW_TOLERANCE_DAYS),
+    ] {
+        let bytes = container_with_window(Body::Mercury, stored_start, stored_end);
+        Planetary::from_bytes(&bytes)
+            .unwrap_or_else(|error| panic!("exactly on the tolerance must load: {error}"));
+    }
+}
+
+#[test]
+fn a_window_outside_the_tolerance_is_rejected() {
+    let (start, end) = Theory::Vsop2013.validity_jd(Body::Mercury);
+    let over = WINDOW_TOLERANCE_DAYS + 0.001;
+    for (stored_start, stored_end) in [(start + over, end), (start, end - over)] {
+        let bytes = container_with_window(Body::Mercury, stored_start, stored_end);
+        match Planetary::from_bytes(&bytes) {
+            Err(DataError::TheoryWindowMismatch { body_id }) => {
+                assert_eq!(body_id, Body::Mercury.id());
+            }
+            other => panic!("expected TheoryWindowMismatch, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_far_window_is_rejected_in_normal_builds() {
+    let (start, end) = Theory::Vsop2013.validity_jd(Body::Mercury);
+    let bytes = container_with_window(Body::Mercury, start + 5_000.0, end + 5_000.0);
+    match Planetary::from_bytes(&bytes) {
+        Err(DataError::TheoryWindowMismatch { body_id }) => {
+            assert_eq!(body_id, Body::Mercury.id());
+        }
+        other => panic!("expected TheoryWindowMismatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn non_finite_and_inverted_stored_windows_are_rejected() {
+    for (start, end) in [(f64::NAN, 4_643_045.0), (4_643_045.0, 260_045.0)] {
+        let (theory_id, arg_set_id, param_set_id) = support::vsop2013();
+        let bytes = support::build(
+            theory_id,
+            arg_set_id,
+            param_set_id,
+            &support::orbit(Body::Mercury.id(), start, end),
+        );
+        assert!(
+            Planetary::from_bytes(&bytes).is_err(),
+            "invalid stored window {start}..{end} must be rejected"
+        );
+    }
 }

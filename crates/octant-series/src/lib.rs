@@ -14,7 +14,7 @@
 //! | [`Strategy::Avx2`] | 4 | x86-64 with `avx2` + `fma` |
 //! | [`Strategy::Sse41`] | 2 | x86-64 with `sse4.1` + `fma` |
 //! | [`Strategy::Scalar`] | 1 | any target, `no_std` compatible |
-//! | [`Strategy::Reference`] | 1 | platform `sin`/`cos` (or `libm`) |
+//! | [`Strategy::Reference`] | 1 | platform `sin`/`cos`, `libm`, or portable up to `LIMIT` |
 //!
 //! [`Strategy::Auto`] is not a kernel: it asks [`Strategy::select`] to pick one
 //! from the CPU and the largest argument the caller can produce.
@@ -27,7 +27,8 @@
 //! and without hardware FMA. Arguments beyond [`LIMIT`] are not representable by
 //! the reduction, so [`KernelSet::select`] returns [`Strategy::Reference`] for a
 //! dataset whose arguments can exceed it, and [`Strategy::Reference`] accepts any
-//! finite argument.
+//! finite argument with `std` or `libm` (without either it uses the portable
+//! kernel and is limited to [`LIMIT`]).
 //!
 //! The scalar [`sin_cos`] kernel is branch-free: the quadrant is selected with
 //! arithmetic on the sign bits, never with a jump, so its cost does not depend on
@@ -55,7 +56,7 @@
 //! | `std` | yes | `std` support; required by `simd` |
 //! | `simd` | yes | compile the SSE4.1/AVX2 kernels and dispatch at run time |
 //! | `force-scalar` | no | never select a SIMD kernel, even when `simd` is on |
-//! | `libm` | no | `sin`/`cos` for `no_std` builds |
+//! | `libm` | no | platform-quality `sin`/`cos` for `no_std` builds beyond `LIMIT` |
 //!
 //! # Example
 //!
@@ -78,6 +79,9 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
+
+#[cfg(all(test, not(feature = "std")))]
+extern crate std;
 
 // Mark the optional dependency as used even when `std` makes the `libm` branch
 // of the reference kernel compile out; otherwise `--all-features` reports an

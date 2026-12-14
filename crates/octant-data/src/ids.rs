@@ -408,10 +408,9 @@ pub const fn frame_from_id(id: u8) -> Option<octant_core::Frame> {
 /// Container frame identifier for geocentric ecliptic coordinates referred to
 /// the J2000.0 equinox (ELP82B and later lunar theories).
 ///
-/// The identifier is part of the v2 container format. `octant-core` does not
-/// expose a matching [`octant_core::Frame`] variant yet, so this constant is
-/// defined next to the wire identifiers it belongs to.
-pub const FRAME_GEOCENTRIC_ECLIPTIC_J2000: u8 = 4;
+/// Matches [`octant_core::Frame::GeocentricEclipticJ2000`] in the v2 container
+/// format.
+pub const FRAME_GEOCENTRIC_ECLIPTIC_J2000: u8 = octant_core::Frame::GeocentricEclipticJ2000.id();
 
 /// Returns whether `id` is a frame identifier known to the container format.
 #[must_use]

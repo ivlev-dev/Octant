@@ -45,13 +45,31 @@ pub const FILE_ENV: &str = "OCTANT_PLANETARY_FILE";
 /// Minimum batch length for the `parallel` feature to use a rayon pool.
 pub const PARALLEL_MIN_DATES: usize = 128;
 
+/// Sizes the global rayon pool to physical cores on the first library use.
+///
+/// Respects `RAYON_NUM_THREADS` and an already-initialized application pool.
+#[cfg(feature = "parallel")]
+fn ensure_parallel_pool() {
+    use std::sync::Once;
+
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        if let Some(threads) = octant_data::parallel::rayon_thread_limit() {
+            let _ = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build_global();
+        }
+    });
+}
+
 /// Largest `|t|` of any documented validity window, in Julian millennia.
 ///
 /// VSOP2013/TOP2013 are documented for the calendar years -4000..+8000, i.e.
 /// `|t| <= 6.0`; the bound is used to prove that the polynomial reduction never
 /// sees an argument beyond its documented range.
 const MAX_ABS_T: f64 = 6.0;
-/// Tolerance when comparing the stored window with the documented interval.
+/// Tolerance when comparing the stored window with the documented interval,
+/// allowing for published theory window rounding/mismatch.
 const WINDOW_TOLERANCE_DAYS: f64 = 400.0;
 
 /// How a dataset evaluates its series.
@@ -72,6 +90,11 @@ pub enum Strategy {
 pub struct Workspace {
     sin: Vec<f64>,
     cos: Vec<f64>,
+    /// Interleaved `(sin, cos)` pairs of the shared argument table, so the
+    /// gather in the term loop touches one plane and one bounds check.
+    trig: Vec<[f64; 2]>,
+    /// Phase buffer fed to the batch `sin`/`cos` kernel.
+    phases: Vec<f64>,
 }
 
 impl Workspace {
@@ -83,16 +106,22 @@ impl Workspace {
         Self {
             sin: Vec::new(),
             cos: Vec::new(),
+            trig: Vec::new(),
+            phases: Vec::new(),
         }
     }
 
     /// Creates a workspace with room for `arguments` distinct arguments.
     #[must_use]
     pub fn with_capacity(arguments: usize) -> Self {
-        Self {
+        let mut workspace = Self {
             sin: Vec::with_capacity(arguments),
             cos: Vec::with_capacity(arguments),
-        }
+            trig: Vec::with_capacity(arguments),
+            phases: Vec::with_capacity(arguments),
+        };
+        workspace.ensure(arguments);
+        workspace
     }
 
     /// Number of argument slots currently allocated.
@@ -105,16 +134,18 @@ impl Workspace {
         if self.sin.len() < arguments {
             self.sin.resize(arguments, 0.0);
             self.cos.resize(arguments, 0.0);
+            self.trig.resize(arguments, [0.0; 2]);
+            self.phases.resize(arguments, 0.0);
         }
     }
 }
 
-// Per-thread scratch buffer for the allocation-free convenience calls.
+// Per-thread scratch buffer for the allocation-free calls.
 //
-// `state()` and `elements()` reuse it, so a single-state call allocates nothing
-// after the first call on that thread. The batch methods do not touch it: they
-// keep one workspace per rayon worker (or one for the whole sequential loop),
-// which is also allocation-free after the first item.
+// `state()`, `elements()` and the batch methods reuse it, so a call allocates
+// nothing after the first call on that thread. In the `parallel` path every
+// rayon worker has its own thread-local workspace, likewise reused across
+// calls.
 #[cfg(feature = "std")]
 std::thread_local! {
     static SCRATCH: core::cell::RefCell<Workspace> =
@@ -144,8 +175,10 @@ impl<'a> Planetary<'a> {
     /// Returns [`DataError`] for a malformed container, a theory outside
     /// VSOP2013/VSOP2010/TOP2013/TOP2010, a section layout other than the
     /// schema-6 revision-2 linear-phase bank, a mismatched frame/coordinate
-    /// system/units/argument set/parameter set, a missing or unknown body, or
-    /// sections of one body that disagree on their validity window.
+    /// system/units/argument set/parameter set, a missing or unknown body, a
+    /// non-finite or inverted validity window, sections of one body that
+    /// disagree on their validity window, or a stored window outside the
+    /// tolerance of the documented theory window.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
         Self::build(Container::parse(bytes, Verify::Payload)?)
     }
@@ -272,16 +305,21 @@ impl<'a> Planetary<'a> {
         let time_unit = time_unit.ok_or(DataError::InvalidSection)?;
 
         for data in &bodies {
-            let (start, end) = theory.validity_jd(data.body);
             let (stored_start, stored_end) = data.validity;
-            debug_assert!(
-                (stored_start - start).abs() <= WINDOW_TOLERANCE_DAYS
-                    && (stored_end - end).abs() <= WINDOW_TOLERANCE_DAYS,
-                "{} {}: container stores [{stored_start}, {stored_end}], \
-                 documented [{start}, {end}]",
-                theory.name(),
-                data.body.name()
-            );
+            if !stored_start.is_finite() || !stored_end.is_finite() || stored_start > stored_end {
+                return Err(DataError::InvalidValidity {
+                    body_id: data.body.id(),
+                });
+            }
+            let (start, end) = theory.validity_jd(data.body);
+            // Tolerance for published theory window rounding/mismatch.
+            if (stored_start - start).abs() > WINDOW_TOLERANCE_DAYS
+                || (stored_end - end).abs() > WINDOW_TOLERANCE_DAYS
+            {
+                return Err(DataError::TheoryWindowMismatch {
+                    body_id: data.body.id(),
+                });
+            }
         }
 
         let kernel = KernelKind::select(max_argument);
@@ -556,21 +594,23 @@ impl<'a> Planetary<'a> {
         #[cfg(feature = "parallel")]
         if times.len() >= PARALLEL_MIN_DATES {
             use rayon::prelude::*;
-            out.par_iter_mut().zip(times.par_iter()).try_for_each_init(
-                Workspace::new,
-                |workspace, (slot, &time)| {
-                    *slot = self.state_unchecked(data, time, workspace)?;
+            ensure_parallel_pool();
+            out.par_iter_mut()
+                .zip(times.par_iter())
+                .try_for_each(|(slot, &time)| {
+                    *slot =
+                        self.with_scratch(|workspace| self.state_unchecked(data, time, workspace))?;
                     Ok::<(), EvalError>(())
-                },
-            )?;
+                })?;
             return Ok(());
         }
 
-        let mut workspace = Workspace::new();
-        for (slot, &time) in out.iter_mut().zip(times) {
-            *slot = self.state_unchecked(data, time, &mut workspace)?;
-        }
-        Ok(())
+        self.with_scratch(|workspace| {
+            for (slot, &time) in out.iter_mut().zip(times) {
+                *slot = self.state_unchecked(data, time, workspace)?;
+            }
+            Ok(())
+        })
     }
 
     /// States of a chosen set of bodies at one date.
@@ -592,8 +632,7 @@ impl<'a> Planetary<'a> {
         time: JulianDate<Tdb>,
         out: &mut [State<Cartesian>],
     ) -> Result<(), EvalError> {
-        let mut workspace = Workspace::new();
-        self.states_for_bodies_at_with(bodies, time, out, &mut workspace)
+        self.with_scratch(|workspace| self.states_for_bodies_at_with(bodies, time, out, workspace))
     }
 
     /// [`Planetary::states_for_bodies_at`] with a caller-owned workspace.
@@ -710,21 +749,23 @@ impl<'a> Planetary<'a> {
         #[cfg(feature = "parallel")]
         if times.len() >= PARALLEL_MIN_DATES {
             use rayon::prelude::*;
+            ensure_parallel_pool();
             // A date's block is contiguous, so the chunks are disjoint and the
             // workers never contend.
             out.par_chunks_mut(width)
                 .zip(times.par_iter())
-                .try_for_each_init(Workspace::new, |workspace, (chunk, &time)| {
-                    self.eval_block(&body_at, time, chunk, workspace)
+                .try_for_each(|(chunk, &time)| {
+                    self.with_scratch(|workspace| self.eval_block(&body_at, time, chunk, workspace))
                 })?;
             return Ok(());
         }
 
-        let mut workspace = Workspace::new();
-        for (chunk, &time) in out.chunks_mut(width).zip(times) {
-            self.eval_block(&body_at, time, chunk, &mut workspace)?;
-        }
-        Ok(())
+        self.with_scratch(|workspace| {
+            for (chunk, &time) in out.chunks_mut(width).zip(times) {
+                self.eval_block(&body_at, time, chunk, workspace)?;
+            }
+            Ok(())
+        })
     }
 
     /// Evaluates one date block; the caller validated lengths and dates.
@@ -789,7 +830,7 @@ impl<'a> Planetary<'a> {
                     count,
                     workspace,
                 );
-                data.elements_shared(t, &workspace.sin, &workspace.cos)
+                data.elements_shared(t, &workspace.trig)
             }
         }
     }
@@ -869,30 +910,37 @@ fn fill_trig_planes(
     count: usize,
     workspace: &mut Workspace,
 ) {
-    let mut pairs = phase0
+    // Phase plane first, then one batch kernel call over the whole prefix.
+    // Keeping the batch prefix a multiple of `LANES` leaves at most three
+    // arguments, which the scalar kernel evaluates bit-identically to lane 0
+    // of `sin_cos4`; this is what preserves exact agreement with the dense
+    // strategy.
+    let mut phases = phase0
         .as_bytes()
         .chunks_exact(8)
         .zip(phase1.as_bytes().chunks_exact(8));
-    let mut index = 0;
-    while index + LANES <= count {
-        let mut phases = [0.0_f64; LANES];
-        for phase in &mut phases {
-            if let Some((left, right)) = pairs.next() {
-                *phase = read_f64(left) + read_f64(right) * t;
-            }
+    for slot in &mut workspace.phases[..count] {
+        if let Some((left, right)) = phases.next() {
+            *slot = read_f64(left) + read_f64(right) * t;
+        } else {
+            *slot = 0.0;
         }
-        let (sin, cos) = kernels.sin_cos4(phases);
-        workspace.sin[index..index + LANES].copy_from_slice(&sin);
-        workspace.cos[index..index + LANES].copy_from_slice(&cos);
-        index += LANES;
     }
-    while index < count {
-        if let Some((left, right)) = pairs.next() {
-            let (sin, cos) = kernels.sin_cos(read_f64(left) + read_f64(right) * t);
-            workspace.sin[index] = sin;
-            workspace.cos[index] = cos;
-        }
-        index += 1;
+    let batch_len = count - count % LANES;
+    if batch_len > 0 {
+        kernels.sin_cos_batch(
+            &workspace.phases[..batch_len],
+            &mut workspace.sin[..batch_len],
+            &mut workspace.cos[..batch_len],
+        );
+    }
+    for index in batch_len..count {
+        let (sin, cos) = kernels.sin_cos(workspace.phases[index]);
+        workspace.sin[index] = sin;
+        workspace.cos[index] = cos;
+    }
+    for index in 0..count {
+        workspace.trig[index] = [workspace.sin[index], workspace.cos[index]];
     }
 }
 

@@ -67,14 +67,21 @@ impl FileData {
     }
 
     /// Resolves `OCTANT_VSOP87*_FILE` or `OCTANT_DATA_DIR` and opens the file.
+    ///
+    /// An explicit `OCTANT_VSOP87*_FILE` path is confined to the canonical
+    /// `OCTANT_DATA_DIR` root: the variable is read through [`DataRoot::from_env`]
+    /// and the path is opened with [`DataRoot::open_path`]. If the explicit
+    /// variable is set while `OCTANT_DATA_DIR` is missing, this returns
+    /// [`LoadError::DataDirRequiredForExplicitPath`].
     pub(crate) fn open_from_env(file_name: &str, env_name: &str) -> Result<Self, LoadError> {
         if let Some(value) = std::env::var_os(env_name) {
             let path = std::path::PathBuf::from(value);
-            let parent = match path.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => parent,
-                _ => Path::new("."),
-            };
-            let root = DataRoot::new(parent)?;
+            let root = DataRoot::from_env().map_err(|error| match error {
+                LoadError::DataDirNotSet => {
+                    LoadError::DataDirRequiredForExplicitPath { path: path.clone() }
+                }
+                other => other,
+            })?;
             return Self::open_explicit(&root, &path);
         }
 

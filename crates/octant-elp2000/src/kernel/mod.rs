@@ -17,9 +17,10 @@
 //!   reference of the tests and is never selected automatically.
 //!
 //! Arguments that could exceed [`octant_series::LIMIT`] (extrapolation can, in
-//! principle) fall back to the platform `sin`/`cos` for the affected batch.
+//! principle) select [`KernelKind::Reference`], which uses the platform
+//! `sin`/`cos` for every term instead of the range-limited polynomial kernels.
 
-use octant_series::{KernelSet, MultiArgBank, Strategy};
+use octant_series::{KernelSet, LIMIT, MultiArgBank, Strategy};
 
 use crate::model::ARG_COUNT;
 use crate::series::{LinearSeries, MainSeries};
@@ -35,16 +36,25 @@ pub(crate) enum KernelKind {
     /// AVX2 + FMA four-term lanes.
     #[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), allow(dead_code))]
     Avx2,
+    /// Platform (or `libm`) `sin`/`cos`, for arguments beyond [`LIMIT`].
+    #[cfg_attr(not(feature = "bench-kernels"), allow(dead_code))]
+    Reference,
 }
 
 impl KernelKind {
-    /// Picks the fastest kernel this build and CPU support.
+    /// Picks the fastest kernel for the largest argument a dataset can produce.
     ///
     /// The 256-bit AVX2+FMA kernel is the primary path: it is chosen whenever
     /// `octant-series` compiled it and the CPU has `avx2` + `fma`. The
     /// `force-scalar` feature overrides that so CI (and users) can exercise the
-    /// portable path even on an AVX2 machine.
-    pub(crate) fn select() -> Self {
+    /// portable path even on an AVX2 machine. A bound beyond
+    /// [`octant_series::LIMIT`] (or a NaN bound) always selects
+    /// [`Self::Reference`], whose platform `sin`/`cos` accepts any finite
+    /// argument.
+    pub(crate) fn select(max_argument: f64) -> Self {
+        if max_argument.is_nan() || max_argument > LIMIT {
+            return Self::Reference;
+        }
         #[cfg(feature = "force-scalar")]
         {
             Self::Lanes4
@@ -66,6 +76,7 @@ impl KernelKind {
             Self::Scalar => "scalar",
             Self::Lanes4 => "lanes4",
             Self::Avx2 => "avx2",
+            Self::Reference => "reference",
         }
     }
 
@@ -77,6 +88,7 @@ impl KernelKind {
         let strategy = match self {
             Self::Scalar | Self::Lanes4 => Strategy::Scalar,
             Self::Avx2 => Strategy::Avx2,
+            Self::Reference => Strategy::Reference,
         };
         KernelSet::of(strategy).unwrap_or_else(|| {
             KernelSet::of(Strategy::Scalar).expect("the scalar kernel is always available")
@@ -113,7 +125,7 @@ pub(crate) fn accumulate_main(
     kind: KernelKind,
     kernel: KernelSet,
 ) -> (f64, f64) {
-    if kind == KernelKind::Scalar {
+    if matches!(kind, KernelKind::Scalar | KernelKind::Reference) {
         scalar::accumulate_main(kernel, series, values, rates)
     } else {
         lanes::accumulate_main(kernel, series, values, rates)
@@ -128,7 +140,7 @@ pub(crate) fn accumulate_linear(
     kind: KernelKind,
     kernel: KernelSet,
 ) -> (f64, f64) {
-    if kind == KernelKind::Scalar {
+    if matches!(kind, KernelKind::Scalar | KernelKind::Reference) {
         scalar::accumulate_linear(kernel, series, t)
     } else {
         lanes::accumulate_linear(kernel, series, t)
@@ -264,6 +276,18 @@ mod tests {
             "/../../data/elp82b/octant/elp82b.octant"
         ))
         .ok()
+    }
+
+    #[test]
+    fn selection_is_driven_by_the_argument_bound() {
+        assert_eq!(KernelKind::select(f64::NAN), KernelKind::Reference);
+        assert_eq!(KernelKind::select(2.0 * LIMIT), KernelKind::Reference);
+        assert_ne!(KernelKind::select(1.0), KernelKind::Reference);
+        assert_eq!(KernelKind::Reference.name(), "reference");
+        assert_eq!(
+            KernelKind::Reference.kernel().strategy(),
+            Strategy::Reference
+        );
     }
 
     #[test]

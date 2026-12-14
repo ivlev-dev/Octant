@@ -14,7 +14,7 @@
 
 use alloc::vec::Vec;
 
-use octant_core::{Frame, JulianDate, Tdb};
+use octant_core::{Frame, JD_J2000, JulianDate, Tdb};
 use octant_data::ids::{
     BankMode, CoordinateSystem, SeriesKind, TermSchema, TimeScale, TimeUnit, Units, arg_set,
     body_id, param_set, theory_id,
@@ -22,12 +22,12 @@ use octant_data::ids::{
 use octant_data::{
     Container, DataError, DataStore, FORMAT_VERSION_V2, SCHEMA6_BANK_VERSION, Schema6View, Verify,
 };
-use octant_series::KernelSet;
+use octant_series::{KernelSet, LIMIT};
 
 use crate::EvalError;
 use crate::eval::{self, Evaluation};
 use crate::kernel::KernelKind;
-use crate::model::ARG_COUNT;
+use crate::model::{ARG_COUNT, ARG_POLY, DAYS_PER_JULIAN_CENTURY};
 use crate::series::{LinearSeries, MainSeries, SeriesAudit, SeriesMeta, SeriesRef};
 
 /// `theory_id` of ELP2000-82B.
@@ -65,7 +65,102 @@ pub struct Elp82b<'a> {
     /// path, and guarantees that the main problem and the perturbations
     /// evaluate with the same kernel.
     kernel: KernelSet,
+    /// Coefficients that bound the largest phase any term can produce.
+    bound: ArgumentBound,
     validity: (f64, f64),
+}
+
+/// Conservative bound on `|phase|` over every term of a dataset.
+///
+/// For the main problem the bound is
+/// `max|B| + Σ_j max|m_ij| · bound(arg_j(t))`; for the perturbations it is
+/// `max|phi0| + max|phi1| · |t|`. `bound(arg_j)` uses the triangle inequality
+/// over the stored argument polynomial, so the result is an upper bound for
+/// every term at once and costs two passes at load and a few operations per
+/// evaluation.
+#[derive(Clone, Copy, Debug)]
+struct ArgumentBound {
+    /// Largest `|B|` of any multi-argument term.
+    main_phase: f64,
+    /// Largest `|m_ij|` of any multi-argument term, per argument.
+    multipliers: [f64; ARG_COUNT],
+    /// Largest `|phi0|` of any linear term.
+    phase0: f64,
+    /// Largest `|phi1|` of any linear term.
+    phase1: f64,
+}
+
+impl ArgumentBound {
+    fn from_series(main: &[MainSeries<'_>], linear: &[LinearSeries<'_>]) -> Self {
+        let mut bound = Self {
+            main_phase: 0.0,
+            multipliers: [0.0; ARG_COUNT],
+            phase0: 0.0,
+            phase1: 0.0,
+        };
+
+        for series in main {
+            let view = series.view();
+            let ids = &series.arg_ids[..series.arg_count];
+            for index in 0..series.len() {
+                bound.main_phase =
+                    max_magnitude(bound.main_phase, view.phase(index).unwrap_or(f64::NAN));
+                for (position, &argument) in ids.iter().enumerate() {
+                    let multiplier = f64::from(view.multiplier(index, position).unwrap_or(0)).abs();
+                    let slot = &mut bound.multipliers[usize::from(argument)];
+                    *slot = slot.max(multiplier);
+                }
+            }
+        }
+
+        for series in linear {
+            for &value in series.phase0() {
+                bound.phase0 = max_magnitude(bound.phase0, value);
+            }
+            for &value in series.phase1() {
+                bound.phase1 = max_magnitude(bound.phase1, value);
+            }
+        }
+
+        bound
+    }
+
+    /// Returns the bound for `|t| <= |t|` (the argument is absolute-valued).
+    fn at(&self, t: f64) -> f64 {
+        let t = t.abs();
+        if t.is_nan() || self.main_phase.is_nan() || self.phase0.is_nan() || self.phase1.is_nan() {
+            return f64::NAN;
+        }
+
+        let mut main = self.main_phase;
+        for (argument, &multiplier) in self.multipliers.iter().enumerate() {
+            if multiplier == 0.0 {
+                continue;
+            }
+            let [c0, c1, c2, c3, c4] = ARG_POLY[argument];
+            let argument_bound =
+                c0.abs() + t * (c1.abs() + t * (c2.abs() + t * (c3.abs() + t * c4.abs())));
+            main += multiplier * argument_bound;
+        }
+
+        main.max(self.phase0 + self.phase1 * t)
+    }
+}
+
+/// `max(|a|, |b|)`, propagating an unknown (NaN) input instead of hiding it.
+fn max_magnitude(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b.abs())
+    }
+}
+
+/// Largest `|t|` of a validity window, in Julian centuries.
+fn max_abs_centuries((start, end): (f64, f64)) -> f64 {
+    let start = (start - JD_J2000) / DAYS_PER_JULIAN_CENTURY;
+    let end = (end - JD_J2000) / DAYS_PER_JULIAN_CENTURY;
+    start.abs().max(end.abs())
 }
 
 impl<'a> Elp82b<'a> {
@@ -171,13 +266,15 @@ impl<'a> Elp82b<'a> {
             return Err(DataError::InvalidSection);
         }
 
-        let kernels = KernelKind::select();
+        let bound = ArgumentBound::from_series(&main, &linear);
+        let kernels = KernelKind::select(bound.at(max_abs_centuries(validity)));
         Ok(Self {
             container,
             main,
             linear,
             kernels,
             kernel: kernels.kernel(),
+            bound,
             validity,
         })
     }
@@ -327,13 +424,18 @@ impl<'a> Elp82b<'a> {
         kernel: crate::bench::Kernel,
     ) -> Result<crate::LunarCartesianState, EvalError> {
         self.check(time)?;
-        let kind = KernelKind::from_bench(kernel).unwrap_or(self.kernels);
-        let evaluation = Evaluation {
-            dataset: self,
-            kind,
-            kernel: kind.kernel(),
+        let t = time.julian_centuries();
+        let evaluation = if kernel == crate::bench::Kernel::Auto {
+            self.evaluation(t)
+        } else {
+            let kind = KernelKind::from_bench(kernel).unwrap_or(self.kernels);
+            Evaluation {
+                dataset: self,
+                kind,
+                kernel: kind.kernel(),
+            }
         };
-        let century = eval::state_at_century(&evaluation, time.julian_centuries());
+        let century = eval::state_at_century(&evaluation, t);
         Ok(eval::cartesian_from_century(&century))
     }
 
@@ -362,30 +464,40 @@ impl<'a> Elp82b<'a> {
         Ok(())
     }
 
-    /// The evaluation context for the selected kernel.
+    /// The evaluation context for the selected kernel at `t`.
+    ///
+    /// The dataset picks a kernel from the validity window once, but
+    /// [`Elp82b::extrapolate`] can move `t` outside that window. Re-evaluating
+    /// the stored bound here is a few operations per state and switches to the
+    /// platform `sin`/`cos` before the polynomial reduction saturates.
     #[inline]
-    fn evaluation(&self) -> Evaluation<'_, 'a> {
+    fn evaluation(&self, t: f64) -> Evaluation<'_, 'a> {
+        let max_argument = self.bound.at(t);
+        let (kind, kernel) = if self.kernels == KernelKind::Reference
+            || max_argument.is_nan()
+            || max_argument > LIMIT
+        {
+            (KernelKind::Reference, KernelKind::Reference.kernel())
+        } else {
+            (self.kernels, self.kernel)
+        };
         Evaluation {
             dataset: self,
-            kind: self.kernels,
-            kernel: self.kernel,
+            kind,
+            kernel,
         }
     }
 
     #[inline]
     fn state_unchecked(&self, time: JulianDate<Tdb>) -> crate::LunarState {
-        eval::spherical_from_cartesian(&eval::state_at_century(
-            &self.evaluation(),
-            time.julian_centuries(),
-        ))
+        let t = time.julian_centuries();
+        eval::spherical_from_cartesian(&eval::state_at_century(&self.evaluation(t), t))
     }
 
     #[inline]
     fn state_cartesian_unchecked(&self, time: JulianDate<Tdb>) -> crate::LunarCartesianState {
-        eval::cartesian_from_century(&eval::state_at_century(
-            &self.evaluation(),
-            time.julian_centuries(),
-        ))
+        let t = time.julian_centuries();
+        eval::cartesian_from_century(&eval::state_at_century(&self.evaluation(t), t))
     }
 
     fn state_batch_validated(&self, times: &[JulianDate<Tdb>], out: &mut [crate::LunarState]) {
@@ -418,6 +530,7 @@ impl Clone for Elp82b<'_> {
             linear: self.linear.clone(),
             kernels: self.kernels,
             kernel: self.kernel,
+            bound: self.bound,
             validity: self.validity,
         }
     }
@@ -682,7 +795,9 @@ mod tests {
         assert_eq!(elp10.arg_ids().len(), 11);
         assert!(elp10.is_linear());
         assert!(elp10.find_term(&[0, 0, 0, 0]).is_none());
-        assert_eq!(dataset.kernel_name(), dataset.kernel_name());
+        // The shipped window keeps every phase far below `octant_series::LIMIT`,
+        // so the platform fallback must not be selected for the official data.
+        assert_ne!(dataset.kernel_name(), "reference");
     }
 
     #[test]

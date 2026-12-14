@@ -84,7 +84,7 @@
 //! | `simd` | yes | compile the AVX2/SSE4.1 kernels and dispatch at run time |
 //! | `force-scalar` | no | never select a SIMD kernel, even when `simd` is on |
 //! | `parallel` | no | evaluate batches of bodies with `rayon` |
-//! | `libm` | no | `sin`/`cos` for `no_std` builds |
+//! | `libm` | no | platform-quality `sin`/`cos` beyond `LIMIT` in `no_std` builds |
 //! | `vsop87a` … `vsop87e` | yes | the variants listed above |
 //!
 //! `force-scalar` only changes run-time selection: it lets CI exercise the
@@ -92,20 +92,27 @@
 //!
 //! # `no_std`
 //!
-//! Outside `std`, enable the `libm` feature for `sin`/`cos` and evaluate from a
-//! byte slice:
+//! Outside `std`, evaluate from a byte slice. The `octant-series` portable
+//! kernel is used by default; enable `libm` for platform-quality `sin`/`cos`
+//! when arguments can exceed `octant_series::LIMIT`:
 //!
 //! ```toml
-//! octant-vsop87 = { version = "0.1", default-features = false, features = ["libm", "vsop87a"] }
+//! octant-vsop87 = { version = "0.1", default-features = false, features = ["vsop87a"] }
+//! # or, for arguments beyond LIMIT:
+//! # features = ["libm", "vsop87a"]
 //! ```
 //!
 //! # `unsafe`
 //!
-//! This crate is `#![forbid(unsafe_code)]`. The workspace has exactly two
-//! `unsafe` sites, both outside the theory crates:
+//! This crate is `#![forbid(unsafe_code)]`. The workspace allowlist is three
+//! files with five `#[allow(unsafe_code)]` attributes, all outside the theory
+//! crates:
 //!
-//! * `octant-data/src/mmap.rs` — creating the read-only map;
-//! * `octant-series/src/sincos/x86.rs` — the AVX2/SSE4.1 intrinsics.
+//! * `octant-data/src/mmap.rs` — creating the read-only map (one allow);
+//! * `octant-data/src/container.rs` — the checked zero-copy
+//!   `F64Array`/`I16Array`/`U32Array::as_slice` helpers (three allows);
+//! * `octant-series/src/sincos/x86.rs` — the AVX2/SSE4.1 intrinsics (one
+//!   allow).
 //!
 //! The intrinsic module is only reachable through `is_x86_feature_detected!`, so
 //! no caller can execute an unsupported instruction through the safe API.
@@ -148,19 +155,6 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-#[cfg(all(
-    not(feature = "std"),
-    not(feature = "libm"),
-    any(
-        feature = "vsop87a",
-        feature = "vsop87b",
-        feature = "vsop87c",
-        feature = "vsop87d",
-        feature = "vsop87e"
-    )
-))]
-compile_error!("VSOP87 evaluation without `std` requires the `libm` feature for sin/cos");
-
 #[cfg(all(feature = "parallel", not(feature = "std")))]
 compile_error!("the `parallel` feature requires `std`");
 
@@ -172,6 +166,13 @@ pub use error::EvalError;
 #[cfg(feature = "libm")]
 const _: fn(f64) -> f64 = libm::sin;
 
+#[cfg(any(
+    feature = "vsop87a",
+    feature = "vsop87b",
+    feature = "vsop87c",
+    feature = "vsop87d",
+    feature = "vsop87e"
+))]
 #[macro_use]
 mod variant;
 

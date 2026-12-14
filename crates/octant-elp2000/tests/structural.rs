@@ -145,9 +145,18 @@ fn corrupt_payload_fails_the_checksum() {
     let Some(mut bytes) = load() else {
         return;
     };
-    // Flip a bit inside the term payload; the header checksum must catch it.
-    let last = bytes.len() - 16;
-    bytes[last] ^= 0x01;
+    // Flip the least significant bit of an amplitude value. The term stays
+    // finite, so structural validation (including zero trailing padding)
+    // passes and only the payload checksum can reject it.
+    let container = octant_data::Container::parse(&bytes, octant_data::Verify::HeaderOnly)
+        .expect("valid container");
+    let term_offset = container.section(0).expect("section").term_offset as usize;
+    let a_offset = u64::from_le_bytes(
+        bytes[term_offset + 80..term_offset + 88]
+            .try_into()
+            .expect("a_off bytes"),
+    ) as usize;
+    bytes[term_offset + a_offset] ^= 0x01;
     assert!(matches!(
         Elp82b::from_bytes(&bytes),
         Err(DataError::ChecksumMismatch { .. })

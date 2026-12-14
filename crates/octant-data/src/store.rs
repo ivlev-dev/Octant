@@ -198,8 +198,9 @@ impl DataRoot {
         }
         let size = opened.len();
 
-        let mmap = map_read_only(&file).map_err(|_| LoadError::MmapFailed {
+        let mmap = map_read_only(&file).map_err(|source| LoadError::MmapFailed {
             path: path.to_path_buf(),
+            source,
         })?;
 
         let after = file.metadata().map_err(|error| io_error(path, error))?;

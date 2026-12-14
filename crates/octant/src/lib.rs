@@ -86,11 +86,17 @@
 //!
 //! # `no_std`
 //!
-//! Disable default features and enable `libm` plus the variants you need; then
-//! parse a container from a byte slice with `Dataset::from_bytes`:
+//! Disable default features and enable the variants you need; then parse a
+//! container from a byte slice with `Dataset::from_bytes`. The portable
+//! `octant-series` kernel and `octant-vsop87` build without `libm`; enable it
+//! for platform-quality `sin`/`cos` when arguments exceed
+//! `octant_series::LIMIT`. The `elp2000` and `planetary` features (and thus
+//! `system`) require `libm` in `no_std` builds:
 //!
 //! ```toml
-//! octant = { version = "0.1", default-features = false, features = ["libm", "vsop87a"] }
+//! octant = { version = "0.1", default-features = false, features = ["vsop87a"] }
+//! # Lunar or planetary theories additionally need "libm":
+//! # features = ["libm", "vsop87a", "planetary"]
 //! ```
 
 #![cfg_attr(not(feature = "std"), no_std)]

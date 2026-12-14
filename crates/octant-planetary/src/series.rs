@@ -136,8 +136,8 @@ impl BodyData<'_> {
 
     /// Elements at `t` (in the section time unit) with the shared table.
     ///
-    /// `sin`/`cos` must hold `self.arguments.len()` values.
-    pub(crate) fn elements_shared(&self, t: f64, sin: &[f64], cos: &[f64]) -> Elements {
+    /// `trig` must hold `self.arguments.len()` interleaved `(sin, cos)` pairs.
+    pub(crate) fn elements_shared(&self, t: f64, trig: &[[f64; 2]]) -> Elements {
         let mut powers = [1.0_f64; 21];
         for index in 1..21 {
             powers[index] = t * powers[index - 1];
@@ -146,13 +146,20 @@ impl BodyData<'_> {
         for section in &self.sections {
             let scale = powers[usize::from(section.alpha)];
             let coordinate = usize::from(section.coordinate) - 1;
-            let index = section
-                .index
-                .as_bytes()
-                .chunks_exact(4)
-                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap_or([0; 4])));
-            let sum = sum_terms(section.sine, section.cosine, index, sin, cos, scale);
-            out[coordinate] += sum;
+            let count = section
+                .len()
+                .min(section.sine.len())
+                .min(section.cosine.len());
+            let sum = if let (Some(sine), Some(cosine), Some(index)) = (
+                section.sine.as_slice(),
+                section.cosine.as_slice(),
+                section.index.as_slice(),
+            ) {
+                sum_terms_slices(&sine[..count], &cosine[..count], &index[..count], trig)
+            } else {
+                sum_terms_planes(section.sine, section.cosine, section.index, count, trig)
+            };
+            out[coordinate] += scale * sum;
         }
         out[1] = normalise(out[1]);
         out
@@ -169,9 +176,10 @@ impl BodyData<'_> {
             let scale = powers[usize::from(section.alpha)];
             let coordinate = usize::from(section.coordinate) - 1;
             let count = section.len();
-            // One accumulator in term order, exactly like the shared path, so
-            // the two strategies are bit-identical.
-            let mut sum = 0.0_f64;
+            // Four independent lane accumulators in term order, grouped
+            // exactly like the shared path, so the two strategies are
+            // bit-identical.
+            let mut acc = [0.0_f64; LANES];
 
             let mut sine = section.sine.as_bytes().chunks_exact(8);
             let mut cosine = section.cosine.as_bytes().chunks_exact(8);
@@ -188,43 +196,96 @@ impl BodyData<'_> {
                 }
                 let (sin, cos) = kernel.sin_cos4(phases);
                 for lane in 0..LANES {
-                    sum += scale * (s[lane] * sin[lane] + c[lane] * cos[lane]);
+                    acc[lane] += s[lane] * sin[lane] + c[lane] * cos[lane];
                 }
                 done += LANES;
             }
-            for index in done..count {
+            for (offset, index) in (done..count).enumerate() {
                 let (phase0, phase1) = section.phase_of(index, &self.arguments);
                 let phase = phase0 + phase1 * t;
                 let (s, c) = (next(&mut sine), next(&mut cosine));
                 let (sin, cos) = kernel.sin_cos(phase);
-                sum += scale * (s * sin + c * cos);
+                acc[offset] += s * sin + c * cos;
             }
-            out[coordinate] += sum;
+            let sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+            out[coordinate] += scale * sum;
         }
         out[1] = normalise(out[1]);
         out
     }
 }
 
-/// Gathers `Σ scale·(S·sin[arg] + C·cos[arg])` in term order.
-fn sum_terms(
+/// Folds the four lane accumulators in a fixed order.
+#[inline(always)]
+fn fold_acc(acc: [f64; LANES]) -> f64 {
+    (acc[0] + acc[1]) + (acc[2] + acc[3])
+}
+
+/// Gathers `Σ (S·sin[arg] + C·cos[arg])` from native slices, four terms per
+/// iteration with independent accumulators.
+#[inline]
+fn sum_terms_slices(sine: &[f64], cosine: &[f64], index: &[u32], trig: &[[f64; 2]]) -> f64 {
+    let mut acc = [0.0_f64; LANES];
+    let mut s_chunks = sine.chunks_exact(LANES);
+    let mut c_chunks = cosine.chunks_exact(LANES);
+    let mut i_chunks = index.chunks_exact(LANES);
+
+    for ((s, c), indices) in s_chunks
+        .by_ref()
+        .zip(c_chunks.by_ref())
+        .zip(i_chunks.by_ref())
+    {
+        let sc0 = trig[indices[0] as usize];
+        let sc1 = trig[indices[1] as usize];
+        let sc2 = trig[indices[2] as usize];
+        let sc3 = trig[indices[3] as usize];
+        acc[0] += s[0] * sc0[0] + c[0] * sc0[1];
+        acc[1] += s[1] * sc1[0] + c[1] * sc1[1];
+        acc[2] += s[2] * sc2[0] + c[2] * sc2[1];
+        acc[3] += s[3] * sc3[0] + c[3] * sc3[1];
+    }
+
+    let s_tail = s_chunks.remainder();
+    let c_tail = c_chunks.remainder();
+    let i_tail = i_chunks.remainder();
+    for lane in 0..s_tail.len().min(c_tail.len()).min(i_tail.len()) {
+        let sc = trig[i_tail[lane] as usize];
+        acc[lane] += s_tail[lane] * sc[0] + c_tail[lane] * sc[1];
+    }
+    fold_acc(acc)
+}
+
+/// Byte-plane fallback for targets or buffers that are not zero-copy native
+/// slices (big-endian or unaligned planes). Same grouping and fold order as
+/// [`sum_terms_slices`].
+#[inline]
+fn sum_terms_planes(
     sine: F64Array<'_>,
     cosine: F64Array<'_>,
-    index: impl Iterator<Item = u32>,
-    sin: &[f64],
-    cos: &[f64],
-    scale: f64,
+    index: U32Array<'_>,
+    count: usize,
+    trig: &[[f64; 2]],
 ) -> f64 {
-    let mut sum = 0.0_f64;
-    let sines = sine.as_bytes().chunks_exact(8);
-    let cosines = cosine.as_bytes().chunks_exact(8);
-    for ((s_bytes, c_bytes), argument) in sines.zip(cosines).zip(index) {
-        let s = f64::from_le_bytes(s_bytes.try_into().unwrap_or([0; 8]));
-        let c = f64::from_le_bytes(c_bytes.try_into().unwrap_or([0; 8]));
-        let argument = argument as usize;
-        sum += scale * (s * sin[argument] + c * cos[argument]);
+    let mut acc = [0.0_f64; LANES];
+    let mut base = 0;
+    while base + LANES <= count {
+        for (lane, lane_acc) in acc.iter_mut().enumerate() {
+            let i = base + lane;
+            let sc = trig[index.get(i).unwrap_or(0) as usize];
+            let s = sine.get(i).unwrap_or(0.0);
+            let c = cosine.get(i).unwrap_or(0.0);
+            *lane_acc += s * sc[0] + c * sc[1];
+        }
+        base += LANES;
     }
-    sum
+    for (offset, lane_acc) in acc.iter_mut().take(count - base).enumerate() {
+        let i = base + offset;
+        let sc = trig[index.get(i).unwrap_or(0) as usize];
+        let s = sine.get(i).unwrap_or(0.0);
+        let c = cosine.get(i).unwrap_or(0.0);
+        *lane_acc += s * sc[0] + c * sc[1];
+    }
+    fold_acc(acc)
 }
 
 /// Reads the next little-endian `f64` from a chunk iterator.

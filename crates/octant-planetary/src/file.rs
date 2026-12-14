@@ -175,10 +175,16 @@ impl File {
 
     /// Opens `OCTANT_PLANETARY_FILE` or `OCTANT_DATA_DIR/<theory>.octant`.
     ///
+    /// An explicit `OCTANT_PLANETARY_FILE` path is confined to the canonical
+    /// `OCTANT_DATA_DIR` root: the directory is read through
+    /// [`DataRoot::from_env`] and the path is opened with [`DataRoot::open_path`].
+    ///
     /// # Errors
     ///
-    /// Returns [`LoadError::DataDirNotSet`] when neither variable is present and
-    /// forwards the loader errors otherwise.
+    /// Returns [`LoadError::DataDirNotSet`] when neither variable is present,
+    /// [`LoadError::DataDirRequiredForExplicitPath`] when `OCTANT_PLANETARY_FILE`
+    /// is set but `OCTANT_DATA_DIR` is missing, and forwards the loader errors
+    /// otherwise.
     pub fn open_from_env(theory: Theory) -> Result<Self, LoadError> {
         Self::open_from_env_with_verify(theory, Verify::Payload)
     }
@@ -192,11 +198,12 @@ impl File {
     pub fn open_from_env_with_verify(theory: Theory, verify: Verify) -> Result<Self, LoadError> {
         if let Some(value) = std::env::var_os(Self::ENV) {
             let path = std::path::PathBuf::from(value);
-            let parent = match path.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => parent,
-                _ => Path::new("."),
-            };
-            let root = DataRoot::new(parent)?;
+            let root = DataRoot::from_env().map_err(|error| match error {
+                LoadError::DataDirNotSet => {
+                    LoadError::DataDirRequiredForExplicitPath { path: path.clone() }
+                }
+                other => other,
+            })?;
             return Self::open_explicit(&root, &path, verify);
         }
         let root = DataRoot::from_env()?;

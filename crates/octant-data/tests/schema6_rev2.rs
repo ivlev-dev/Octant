@@ -766,6 +766,24 @@ fn revision_two_tail_stays_reserved() {
     );
 }
 
+#[test]
+fn revision_two_reserved_fields_stay_zero() {
+    let base = build(&[
+        SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
+            .with_payload(linear_per_term_bank(&VSOP_TERMS)),
+    ]);
+    for offset in [14_usize, 15, 56, 57, 58, 59, 60, 61, 62, 63] {
+        let mut bytes = base.clone();
+        bytes[HEADER_LEN + offset] = 1;
+        repatch_digest(&mut bytes);
+        assert_eq!(
+            Container::parse(&bytes, Verify::Payload).unwrap_err(),
+            DataError::CorruptSection,
+            "reserved section byte at offset {offset} must be rejected"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Corrupt banks
 // ---------------------------------------------------------------------------
@@ -942,6 +960,23 @@ fn rejects_plane_outside_the_bank() {
 }
 
 #[test]
+fn rejects_non_zero_bank_trailing_padding() {
+    let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
+        .with_payload(linear_per_term_bank(&VSOP_TERMS));
+    let mut bytes = build(&[section]);
+    let term_offset = parse(&bytes).section(0).expect("section").term_offset as usize;
+    let term_len = read_u64(&bytes, HEADER_LEN + 40) as usize;
+    let padding_start = term_offset + term_len - 1;
+    assert_eq!(bytes[padding_start], 0, "fixture needs trailing padding");
+    bytes[padding_start] = 1;
+    repatch_digest(&mut bytes);
+    assert_eq!(
+        Container::parse(&bytes, Verify::Payload).unwrap_err(),
+        DataError::CorruptSection
+    );
+}
+
+#[test]
 fn rejects_shared_table_outside_the_owner_bank() {
     let arguments = [(0.0, 0.0)];
     let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, false)
@@ -954,6 +989,29 @@ fn rejects_shared_table_outside_the_owner_bank() {
         Container::parse(&bytes, Verify::Payload).unwrap_err(),
         DataError::CorruptSection
     );
+}
+
+#[test]
+fn rejects_shared_table_overlapping_s_c_or_index_planes() {
+    let arguments = [(0.0, 0.0)];
+    let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, false)
+        .with_payload(linear_shared_bank(&arguments, &[(0, 1.0, 2.0)], true));
+    let source = build(&[section]);
+    let term_offset = parse(&source).section(0).expect("section").term_offset as usize;
+
+    // The table starts at `bank + 192`; point every plane at that same
+    // relative offset. The table bytes are zero, so each aliased plane would
+    // decode to finite values (and index 0) without the overlap check.
+    for plane_offset in [40_usize, 48, 56] {
+        let mut bytes = source.clone();
+        write_u64(&mut bytes, term_offset + plane_offset, BANK_HEADER as u64);
+        repatch_digest(&mut bytes);
+        assert_eq!(
+            Container::parse(&bytes, Verify::Payload).unwrap_err(),
+            DataError::CorruptSection,
+            "plane at header offset {plane_offset} must not overlap the table"
+        );
+    }
 }
 
 #[test]

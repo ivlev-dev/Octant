@@ -171,15 +171,116 @@ fn validate(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataErro
     Ok(())
 }
 
+/// Maximum number of sections one VSOP87 body can have.
+///
+/// The validator restricts `coordinate` to 1..=3 and `alpha` to 0..=5 and the
+/// container requires strictly increasing section keys, so at most 3*6 sections
+/// fit in one body.
+const MAX_SECTIONS_PER_BODY: usize = 18;
+
+/// One section decoded once at load time: coordinate slot, power and planes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CachedSection<'a> {
+    slot: u8,
+    alpha: u8,
+    planes: eval::Planes<'a>,
+}
+
+impl<'a> CachedSection<'a> {
+    const EMPTY: Self = Self {
+        slot: 0,
+        alpha: 0,
+        planes: eval::Planes::EMPTY,
+    };
+}
+
+/// Cached sections and validity window of one body.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BodyCache<'a> {
+    validity: (f64, f64),
+    sections: [CachedSection<'a>; MAX_SECTIONS_PER_BODY],
+    len: usize,
+}
+
+impl<'a> BodyCache<'a> {
+    const EMPTY: Self = Self {
+        validity: (f64::NAN, f64::NAN),
+        sections: [CachedSection::EMPTY; MAX_SECTIONS_PER_BODY],
+        len: 0,
+    };
+
+    /// Returns the body validity interval cached from its first section.
+    pub(crate) const fn validity(&self) -> (f64, f64) {
+        self.validity
+    }
+
+    /// Returns the cached sections of this body in container order.
+    pub(crate) fn sections(&self) -> &[CachedSection<'a>] {
+        &self.sections[..self.len]
+    }
+}
+
+/// Decodes every section once into per-body caches and returns the argument
+/// bound used to select the kernel.
+pub(crate) fn build_cache<'a, const N: usize>(
+    container: &Container<'a>,
+    spec: &TheorySpec,
+) -> Result<([BodyCache<'a>; N], f64), DataError> {
+    let mut bodies = [BodyCache::EMPTY; N];
+    let mut max_phase0 = 0.0_f64;
+    let mut max_phase1 = 0.0_f64;
+    let mut max_t = 0.0_f64;
+
+    for section in container.sections() {
+        max_t = max_t
+            .max(eval::millennia(section.validity_start))
+            .max(eval::millennia(section.validity_end));
+        let body_index = spec
+            .bodies
+            .iter()
+            .position(|id| *id == section.body_id)
+            .ok_or(DataError::UnsupportedBody {
+                found: section.body_id,
+            })?;
+        let view = eval::linear_view(&section).ok_or(DataError::InvalidSection)?;
+        for value in view.phase0_plane().iter() {
+            max_phase0 = max_phase0.max(value.abs());
+        }
+        for value in view.phase1_plane().iter() {
+            max_phase1 = max_phase1.max(value.abs());
+        }
+        let slot = coordinate_slot(section.coordinate).ok_or(DataError::BadCoordinate {
+            found: section.coordinate,
+        })?;
+        let cached = CachedSection {
+            slot: u8::try_from(slot).map_err(|_| DataError::InvalidSection)?,
+            alpha: section.alpha,
+            planes: eval::Planes::from_view(&view),
+        };
+        let body = bodies
+            .get_mut(body_index)
+            .ok_or(DataError::InvalidSection)?;
+        if body.len == 0 {
+            body.validity = (section.validity_start, section.validity_end);
+        }
+        let target = body
+            .sections
+            .get_mut(body.len)
+            .ok_or(DataError::InvalidSection)?;
+        *target = cached;
+        body.len += 1;
+    }
+
+    Ok((bodies, max_phase0 + max_phase1 * max_t))
+}
+
 /// Returns an error unless `jd` lies inside the body's validity interval.
 pub(crate) fn ensure_in_range(
-    container: &Container<'_>,
+    body: &BodyCache<'_>,
     body_id: u16,
     jd: f64,
 ) -> Result<(), EvalError> {
-    let (start_jd, end_jd) = container
-        .body_validity(body_id)
-        .unwrap_or((f64::NAN, f64::NAN));
+    let (start_jd, end_jd) = body.validity();
     if start_jd <= jd && jd <= end_jd {
         Ok(())
     } else {
@@ -193,40 +294,24 @@ pub(crate) fn ensure_in_range(
 }
 
 /// Evaluates the three position components of a body.
-pub(crate) fn position(
-    kernel: KernelSet,
-    container: &Container<'_>,
-    body_id: u16,
-    t: f64,
-) -> [f64; 3] {
+pub(crate) fn position(kernel: KernelSet, body: &BodyCache<'_>, t: f64) -> [f64; 3] {
     let mut position = [0.0; 3];
-    for section in container.sections_for_body(body_id) {
-        if let Some(slot) = coordinate_slot(section.coordinate) {
-            if let Some(view) = eval::linear_view(&section) {
-                position[slot] += eval::position_terms(kernel, &view, t, section.alpha);
-            }
-        }
+    for section in body.sections() {
+        let slot = usize::from(section.slot);
+        position[slot] += eval::position_terms_planes(kernel, &section.planes, t, section.alpha);
     }
     position
 }
 
 /// Evaluates the three position and velocity components of a body.
-pub(crate) fn state(
-    kernel: KernelSet,
-    container: &Container<'_>,
-    body_id: u16,
-    t: f64,
-) -> ([f64; 3], [f64; 3]) {
+pub(crate) fn state(kernel: KernelSet, body: &BodyCache<'_>, t: f64) -> ([f64; 3], [f64; 3]) {
     let mut position = [0.0; 3];
     let mut velocity = [0.0; 3];
-    for section in container.sections_for_body(body_id) {
-        if let Some(slot) = coordinate_slot(section.coordinate) {
-            if let Some(view) = eval::linear_view(&section) {
-                let (p, v) = eval::state_terms(kernel, &view, t, section.alpha);
-                position[slot] += p;
-                velocity[slot] += v;
-            }
-        }
+    for section in body.sections() {
+        let slot = usize::from(section.slot);
+        let (p, v) = eval::state_terms_planes(kernel, &section.planes, t, section.alpha);
+        position[slot] += p;
+        velocity[slot] += v;
     }
     (position, velocity)
 }
@@ -234,21 +319,17 @@ pub(crate) fn state(
 /// Evaluates [`state`] for four time arguments at once.
 pub(crate) fn state4(
     kernel: KernelSet,
-    container: &Container<'_>,
-    body_id: u16,
+    body: &BodyCache<'_>,
     ts: [f64; 4],
 ) -> [([f64; 3], [f64; 3]); 4] {
     let mut position = [[0.0; 3]; 4];
     let mut velocity = [[0.0; 3]; 4];
-    for section in container.sections_for_body(body_id) {
-        if let Some(slot) = coordinate_slot(section.coordinate) {
-            if let Some(view) = eval::linear_view(&section) {
-                let (p, v) = eval::state_terms4(kernel, &view, ts, section.alpha);
-                for lane in 0..4 {
-                    position[lane][slot] += p[lane];
-                    velocity[lane][slot] += v[lane];
-                }
-            }
+    for section in body.sections() {
+        let slot = usize::from(section.slot);
+        let (p, v) = eval::state_terms4_planes(kernel, &section.planes, ts, section.alpha);
+        for lane in 0..4 {
+            position[lane][slot] += p[lane];
+            velocity[lane][slot] += v[lane];
         }
     }
     core::array::from_fn(|lane| (position[lane], velocity[lane]))

@@ -80,14 +80,44 @@ macro_rules! define_vsop87_variant {
             }
 
             /// A validated VSOP87 dataset.
-            #[derive(Clone, Copy, Debug)]
+            #[derive(Clone, Copy)]
             pub struct Dataset<'a> {
                 container: Container<'a>,
                 /// Kernel picked once at load time; see `docs/architecture.md`.
                 kernel: octant_series::KernelSet,
+                /// Parsed section metadata and planes, built once at load time.
+                bodies: [crate::dataset::BodyCache<'a>; $body_count],
+            }
+
+            impl core::fmt::Debug for Dataset<'_> {
+                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    f.debug_struct("Dataset")
+                        .field("container", &self.container)
+                        .field("kernel", &self.kernel)
+                        .finish_non_exhaustive()
+                }
             }
 
             impl<'a> Dataset<'a> {
+                fn build(container: Container<'a>) -> Result<Self, DataError> {
+                    let (bodies, max_argument) =
+                        crate::dataset::build_cache::<$body_count>(&container, &SPEC)?;
+                    let kernel = octant_series::KernelSet::select(max_argument);
+                    Ok(Self {
+                        container,
+                        kernel,
+                        bodies,
+                    })
+                }
+
+                fn body_cache(&self, body_id: u16) -> &crate::dataset::BodyCache<'a> {
+                    let index = BODY_IDS
+                        .iter()
+                        .position(|id| *id == body_id)
+                        .unwrap_or(0);
+                    &self.bodies[index]
+                }
+
                 /// Parses and validates a container from a byte slice.
                 ///
                 /// # Errors
@@ -96,10 +126,7 @@ macro_rules! define_vsop87_variant {
                 /// does not belong to this VSOP87 variant.
                 pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
                     let container = crate::dataset::parse(bytes, &SPEC)?;
-                    let kernel = octant_series::KernelSet::select(crate::eval::max_argument(
-                        &container,
-                    ));
-                    Ok(Self { container, kernel })
+                    Self::build(container)
                 }
 
                 /// Parses a container whose payload checksum has already been
@@ -114,10 +141,7 @@ macro_rules! define_vsop87_variant {
                     bytes: &'a [u8],
                 ) -> Result<Self, DataError> {
                     let container = crate::dataset::parse_verified(bytes, &SPEC)?;
-                    let kernel = octant_series::KernelSet::select(crate::eval::max_argument(
-                        &container,
-                    ));
-                    Ok(Self { container, kernel })
+                    Self::build(container)
                 }
 
                 /// Parses and validates a container from any data store.
@@ -130,10 +154,7 @@ macro_rules! define_vsop87_variant {
                     S: DataStore + ?Sized,
                 {
                     let container = crate::dataset::parse_store(store, &SPEC)?;
-                    let kernel = octant_series::KernelSet::select(crate::eval::max_argument(
-                        &container,
-                    ));
-                    Ok(Self { container, kernel })
+                    Self::build(container)
                 }
 
                 /// Returns the underlying container view.
@@ -154,11 +175,11 @@ macro_rules! define_vsop87_variant {
                     time: JulianDate<Tdb>,
                 ) -> Result<$position, crate::EvalError> {
                     let body_id = body.body_id();
-                    crate::dataset::ensure_in_range(&self.container, body_id, time.to_jd())?;
+                    let cache = self.body_cache(body_id);
+                    crate::dataset::ensure_in_range(cache, body_id, time.to_jd())?;
                     let position = crate::dataset::position(
                         self.kernel,
-                        &self.container,
-                        body_id,
+                        cache,
                         crate::dataset::time_argument(time),
                     );
                     Ok(<$position>::new(position[0], position[1], position[2]))
@@ -176,11 +197,11 @@ macro_rules! define_vsop87_variant {
                     time: JulianDate<Tdb>,
                 ) -> Result<State<$position>, crate::EvalError> {
                     let body_id = body.body_id();
-                    crate::dataset::ensure_in_range(&self.container, body_id, time.to_jd())?;
+                    let cache = self.body_cache(body_id);
+                    crate::dataset::ensure_in_range(cache, body_id, time.to_jd())?;
                     let (position, velocity) = crate::dataset::state(
                         self.kernel,
-                        &self.container,
-                        body_id,
+                        cache,
                         crate::dataset::time_argument(time),
                     );
                     Ok(State::new(
@@ -218,12 +239,9 @@ macro_rules! define_vsop87_variant {
                         });
                     }
                     let body_id = body.body_id();
+                    let cache = self.body_cache(body_id);
                     for time in times {
-                        crate::dataset::ensure_in_range(
-                            &self.container,
-                            body_id,
-                            time.to_jd(),
-                        )?;
+                        crate::dataset::ensure_in_range(cache, body_id, time.to_jd())?;
                     }
 
                     let mut index = 0;
@@ -236,8 +254,7 @@ macro_rules! define_vsop87_variant {
                         ];
                         let states = crate::dataset::state4(
                             self.kernel,
-                            &self.container,
-                            body_id,
+                            cache,
                             ts,
                         );
                         for (lane, (position, velocity)) in states.iter().enumerate() {
@@ -251,8 +268,7 @@ macro_rules! define_vsop87_variant {
                     while index < times.len() {
                         let (position, velocity) = crate::dataset::state(
                             self.kernel,
-                            &self.container,
-                            body_id,
+                            cache,
                             crate::dataset::time_argument(times[index]),
                         );
                         out[index] = State::new(
@@ -291,7 +307,9 @@ macro_rules! define_vsop87_variant {
                     }
                     let jd = time.to_jd();
                     for body in bodies {
-                        crate::dataset::ensure_in_range(&self.container, body.body_id(), jd)?;
+                        let body_id = body.body_id();
+                        let cache = self.body_cache(body_id);
+                        crate::dataset::ensure_in_range(cache, body_id, jd)?;
                     }
                     let t = crate::dataset::time_argument(time);
 
@@ -301,10 +319,11 @@ macro_rules! define_vsop87_variant {
                         out.par_iter_mut()
                             .zip(bodies.par_iter())
                             .for_each(|(slot, body)| {
+                                let body_id = body.body_id();
+                                let cache = self.body_cache(body_id);
                                 let (position, velocity) = crate::dataset::state(
                                     self.kernel,
-                                    &self.container,
-                                    body.body_id(),
+                                    cache,
                                     t,
                                 );
                                 *slot = State::new(
@@ -315,10 +334,11 @@ macro_rules! define_vsop87_variant {
                     }
                     #[cfg(not(feature = "parallel"))]
                     for (slot, body) in out.iter_mut().zip(bodies) {
+                        let body_id = body.body_id();
+                        let cache = self.body_cache(body_id);
                         let (position, velocity) = crate::dataset::state(
                             self.kernel,
-                            &self.container,
-                            body.body_id(),
+                            cache,
                             t,
                         );
                         *slot = State::new(
@@ -354,11 +374,11 @@ macro_rules! define_vsop87_variant {
                 ) -> Result<State<$position>, crate::EvalError> {
                     let kernel = kernel.resolve().unwrap_or(self.kernel);
                     let body_id = body.body_id();
-                    crate::dataset::ensure_in_range(&self.container, body_id, time.to_jd())?;
+                    let cache = self.body_cache(body_id);
+                    crate::dataset::ensure_in_range(cache, body_id, time.to_jd())?;
                     let (position, velocity) = crate::dataset::state(
                         kernel,
-                        &self.container,
-                        body_id,
+                        cache,
                         crate::dataset::time_argument(time),
                     );
                     Ok(State::new(
@@ -398,8 +418,7 @@ macro_rules! define_vsop87_variant {
                 pub fn position(&self, body: Body, time: JulianDate<Tdb>) -> $position {
                     let position = crate::dataset::position(
                         self.dataset.kernel,
-                        &self.dataset.container,
-                        body.body_id(),
+                        self.dataset.body_cache(body.body_id()),
                         crate::dataset::time_argument(time),
                     );
                     <$position>::new(position[0], position[1], position[2])
@@ -410,8 +429,7 @@ macro_rules! define_vsop87_variant {
                 pub fn state(&self, body: Body, time: JulianDate<Tdb>) -> State<$position> {
                     let (position, velocity) = crate::dataset::state(
                         self.dataset.kernel,
-                        &self.dataset.container,
-                        body.body_id(),
+                        self.dataset.body_cache(body.body_id()),
                         crate::dataset::time_argument(time),
                     );
                     State::new(
@@ -564,6 +582,25 @@ macro_rules! define_vsop87_variant {
                         assert_eq!(state.velocity.to_array(), [0.0, 0.0, 0.0]);
                         assert!(body.body_id() > 0);
                         assert!(!body.name().is_empty());
+                    }
+                }
+
+                #[test]
+                fn unaligned_container_uses_the_cached_planes() {
+                    let bytes = basic_bytes();
+                    let mut storage = vec![0_u8; bytes.len() + 1];
+                    storage[1..].copy_from_slice(&bytes);
+                    let aligned = Dataset::from_bytes(&bytes).expect("aligned");
+                    let unaligned = Dataset::from_bytes(&storage[1..]).expect("unaligned");
+                    for body in Body::ALL {
+                        let expected = aligned
+                            .state(body, JulianDate::J2000)
+                            .expect("aligned state");
+                        let found = unaligned
+                            .state(body, JulianDate::J2000)
+                            .expect("unaligned state");
+                        assert_eq!(found.position.to_array(), expected.position.to_array());
+                        assert_eq!(found.velocity.to_array(), expected.velocity.to_array());
                     }
                 }
 

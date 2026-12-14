@@ -1,4 +1,6 @@
-//! The single `unsafe` site of the workspace: creation of a read-only map.
+//! One of the workspace's three `unsafe` files (five `#[allow(unsafe_code)]`
+//! attributes in total, alongside `octant-data/src/container.rs` and
+//! `octant-series/src/sincos/x86.rs`): creation of a read-only map.
 
 use std::fs::File;
 use std::io;

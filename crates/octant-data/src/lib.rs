@@ -17,10 +17,11 @@
 //! * `MmapStore` (feature `mmap`, default) maps a file read-only with
 //!   `memmap2`.
 //!
-//! The crate has two `unsafe` sites: the read-only map and
-//! [`F64Array::as_slice`], which reinterprets an aligned little-endian byte
-//! column as native `f64` values for the shared kernels. See the workspace
-//! architecture document for the full list.
+//! The crate has four `unsafe` sites: the read-only map in `src/mmap.rs` and
+//! three zero-copy helpers in `src/container.rs` ([`F64Array::as_slice`],
+//! `I16Array::as_slice` and `U32Array::as_slice`), which reinterpret aligned
+//! little-endian byte columns as native `f64`/`i16`/`u32` values for the
+//! shared kernels. See the workspace architecture document for the full list.
 //! * `CopyStore` (feature `copy-fallback`, off by default) reads a file into a
 //!   `Vec<u8>` for platforms without usable memory maps.
 //!
@@ -68,6 +69,8 @@ pub mod ids;
 
 #[cfg(all(feature = "std", feature = "mmap"))]
 mod mmap;
+#[cfg(feature = "std")]
+pub mod parallel;
 #[cfg(all(feature = "std", any(feature = "mmap", feature = "copy-fallback")))]
 mod path;
 #[cfg(feature = "std")]

@@ -183,6 +183,16 @@ pub enum DataError {
         /// Global body identifier.
         body_id: u16,
     },
+    /// A section stores a non-finite or inverted validity window.
+    InvalidValidity {
+        /// Global body identifier.
+        body_id: u16,
+    },
+    /// A section's validity window disagrees with the documented theory window.
+    TheoryWindowMismatch {
+        /// Global body identifier.
+        body_id: u16,
+    },
     /// A term coefficient is `NaN` or infinite.
     NonFiniteTerm {
         /// Global body identifier of the section.
@@ -306,6 +316,13 @@ impl fmt::Display for DataError {
             Self::InconsistentValidity { body_id } => {
                 write!(f, "inconsistent sections for body {body_id}")
             }
+            Self::InvalidValidity { body_id } => {
+                write!(f, "invalid validity window for body {body_id}")
+            }
+            Self::TheoryWindowMismatch { body_id } => write!(
+                f,
+                "validity window of body {body_id} does not match the documented theory window"
+            ),
             Self::NonFiniteTerm {
                 body_id,
                 coordinate,
@@ -333,6 +350,14 @@ pub enum LoadError {
     Data(DataError),
     /// `OCTANT_DATA_DIR` was not set.
     DataDirNotSet,
+    /// An explicit `OCTANT_*_FILE` path was given without `OCTANT_DATA_DIR`.
+    ///
+    /// Explicit paths are confined to the data root, so they require
+    /// `OCTANT_DATA_DIR` to be set.
+    DataDirRequiredForExplicitPath {
+        /// Explicit path from the environment variable.
+        path: std::path::PathBuf,
+    },
     /// The file or directory does not exist.
     FileNotFound {
         /// Requested path.
@@ -389,6 +414,8 @@ pub enum LoadError {
     MmapFailed {
         /// Requested path.
         path: std::path::PathBuf,
+        /// Underlying operating-system error.
+        source: std::io::Error,
     },
 }
 
@@ -401,6 +428,11 @@ impl fmt::Display for LoadError {
             Self::DataDirNotSet => {
                 f.write_str("OCTANT_DATA_DIR is not set and no explicit path was given")
             }
+            Self::DataDirRequiredForExplicitPath { path } => write!(
+                f,
+                "OCTANT_DATA_DIR must be set when an explicit data file path is given: {}",
+                path.display()
+            ),
             Self::FileNotFound { path } => write!(f, "file not found: {}", path.display()),
             Self::NotAFile { path } => write!(f, "not a regular file: {}", path.display()),
             Self::InvalidFileName { name } => write!(f, "invalid data file name: {name}"),
@@ -427,7 +459,9 @@ impl fmt::Display for LoadError {
                 "file {} is too large: {size} bytes (limit {limit})",
                 path.display()
             ),
-            Self::MmapFailed { path } => write!(f, "mmap failed for {}", path.display()),
+            Self::MmapFailed { path, source } => {
+                write!(f, "mmap failed for {}: {source}", path.display())
+            }
         }
     }
 }
@@ -438,6 +472,7 @@ impl std::error::Error for LoadError {
         match self {
             Self::Io(error) => Some(error),
             Self::Data(error) => Some(error),
+            Self::MmapFailed { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -486,5 +521,26 @@ mod tests {
     fn load_error_from_data() {
         let error: LoadError = DataError::InvalidMagic.into();
         assert!(matches!(error, LoadError::Data(DataError::InvalidMagic)));
+    }
+
+    #[test]
+    fn validity_errors_have_clear_display() {
+        let invalid = DataError::InvalidValidity { body_id: 1 }.to_string();
+        assert!(invalid.contains("invalid validity window") && invalid.contains('1'));
+        let mismatch = DataError::TheoryWindowMismatch { body_id: 1 }.to_string();
+        assert!(mismatch.contains("documented theory window") && mismatch.contains('1'));
+    }
+
+    #[test]
+    fn mmap_failed_preserves_source() {
+        let error = LoadError::MmapFailed {
+            path: std::path::PathBuf::from("data.octant"),
+            source: std::io::Error::new(std::io::ErrorKind::OutOfMemory, "mapping refused"),
+        };
+        let text = error.to_string();
+        assert!(text.contains("data.octant"), "{text}");
+        assert!(text.contains("mapping refused"), "{text}");
+        let source = std::error::Error::source(&error).expect("mmap source is exposed");
+        assert!(source.to_string().contains("mapping refused"));
     }
 }

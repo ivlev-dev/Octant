@@ -1,8 +1,10 @@
-//! Reference kernels: the platform `sin`/`cos` (or `libm` outside `std`).
+//! Reference kernels: the platform `sin`/`cos`, `libm` outside `std`, or the
+//! portable kernel when neither is available.
 //!
 //! Used for datasets whose arguments can exceed [`LIMIT`](super::LIMIT) and as
-//! the numerical oracle of the tests. This is the only path that accepts any
-//! finite argument.
+//! the numerical oracle of the tests. With `std` or `libm` this is the only path
+//! that accepts any finite argument; without either it falls back to the
+//! portable polynomial, which is accurate up to [`LIMIT`](super::LIMIT).
 
 use super::{KernelSet, Strategy};
 
@@ -20,17 +22,23 @@ pub(crate) fn batch(arguments: &[f64], sin: &mut [f64], cos: &mut [f64]) {
 }
 
 /// Platform sine and cosine.
-#[cfg(feature = "std")]
+///
+/// Uses `std` when available, `libm` in `no_std` builds with that feature, and
+/// the portable polynomial when neither is enabled.
 #[inline]
 pub(crate) fn sin_cos(x: f64) -> (f64, f64) {
-    x.sin_cos()
-}
-
-/// Platform sine and cosine.
-#[cfg(all(not(feature = "std"), feature = "libm"))]
-#[inline]
-pub(crate) fn sin_cos(x: f64) -> (f64, f64) {
-    libm::sincos(x)
+    #[cfg(feature = "std")]
+    {
+        x.sin_cos()
+    }
+    #[cfg(all(not(feature = "std"), feature = "libm"))]
+    {
+        libm::sincos(x)
+    }
+    #[cfg(not(any(feature = "std", feature = "libm")))]
+    {
+        super::portable::sin_cos(x)
+    }
 }
 
 /// Two arguments, two platform calls.

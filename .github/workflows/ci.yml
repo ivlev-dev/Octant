@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -152,6 +155,9 @@ jobs:
           targets: thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p octant-data --no-default-features --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant-series --no-default-features --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant-vsop87 --no-default-features --features vsop87a --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant --no-default-features --features vsop87a --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features libm,vsop87a --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant-elp2000 --no-default-features --features libm --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant-planetary --no-default-features --features libm --target thumbv7em-none-eabihf --locked
@@ -203,31 +209,31 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: unsafe is confined to the two documented sites
+      - name: unsafe is confined to the three documented files
         run: |
           set -euo pipefail
-          expected=$'crates/octant-data/src/mmap.rs\ncrates/octant-series/src/sincos/x86.rs'
+          expected=$'crates/octant-data/src/container.rs\ncrates/octant-data/src/mmap.rs\ncrates/octant-series/src/sincos/x86.rs'
           actual="$(grep -rl 'allow(unsafe_code)' crates --include='*.rs' | sort)"
-          printf 'unsafe sites:\n%s\n' "$actual"
+          printf 'unsafe allowlist:\n%s\n' "$actual"
           if [ "$actual" != "$expected" ]; then
-            echo "error: the set of allow(unsafe_code) sites changed." >&2
+            echo "error: the set of allow(unsafe_code) files changed." >&2
             echo "Update docs/architecture.md (B10), this allowlist and the SAFETY notes." >&2
             exit 1
           fi
-          for file in crates/octant-data/src/mmap.rs crates/octant-series/src/sincos/x86.rs; do
-            test "$(grep -c 'allow(unsafe_code)' "$file")" -eq 1
-          done
-      - name: no unsafe blocks outside the two sites
+          test "$(grep -c 'allow(unsafe_code)' crates/octant-data/src/mmap.rs)" -eq 1
+          test "$(grep -c 'allow(unsafe_code)' crates/octant-data/src/container.rs)" -eq 3
+          test "$(grep -c 'allow(unsafe_code)' crates/octant-series/src/sincos/x86.rs)" -eq 1
+      - name: no unsafe blocks outside the three sites
         run: |
           set -euo pipefail
           matches="$(grep -rnE '\bunsafe[[:space:]]*\{' crates --include='*.rs' \
-            | grep -vE '^crates/(octant-data/src/mmap.rs|octant-series/src/sincos/x86.rs):' || true)"
+            | grep -vE '^crates/(octant-data/src/container.rs|octant-data/src/mmap.rs|octant-series/src/sincos/x86.rs):' || true)"
           if [ -n "$matches" ]; then
             echo "$matches"
-            echo "error: unsafe blocks must not appear outside the two documented sites" >&2
+            echo "error: unsafe blocks must not appear outside the three documented files" >&2
             exit 1
           fi
-      - name: every theory crate forbids unsafe
+      - name: crates forbid unsafe or keep a deny with the audited allowlist
         run: |
           set -euo pipefail
           grep -q 'forbid(unsafe_code)' crates/octant-core/src/lib.rs
@@ -236,6 +242,9 @@ jobs:
           grep -q 'forbid(unsafe_code)' crates/octant-vsop87/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-elp2000/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-planetary/src/lib.rs
+          grep -q 'deny(unsafe_code)' crates/octant-data/src/lib.rs
+          grep -q 'deny(unsafe_code)' crates/octant-series/src/lib.rs
+          ! grep -q 'forbid(unsafe_code)' crates/octant-data/src/lib.rs
           ! grep -q 'forbid(unsafe_code)' crates/octant-series/src/lib.rs
 
   generated-constants:

@@ -45,8 +45,12 @@ impl MultiArgBank<'_> {
     /// Checks that the columns describe exactly `count` terms.
     #[must_use]
     pub fn is_consistent(&self) -> bool {
-        self.phases.len() == self.count * 8
-            && self.multipliers.len() == self.count * self.arg_count * 2
+        let phases_len = self.count.checked_mul(8);
+        let multipliers_len = self
+            .count
+            .checked_mul(self.arg_count)
+            .and_then(|terms| terms.checked_mul(2));
+        phases_len == Some(self.phases.len()) && multipliers_len == Some(self.multipliers.len())
     }
 }
 
@@ -142,4 +146,44 @@ pub(crate) fn portable(
         }
     }
     (sum, rate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MultiArgBank;
+
+    #[test]
+    fn is_consistent_accepts_an_exact_bank() {
+        let phases = [0_u8; 16];
+        let multipliers = [0_u8; 8];
+        let bank = MultiArgBank {
+            phases: &phases,
+            multipliers: &multipliers,
+            count: 2,
+            arg_count: 2,
+            cosine: false,
+        };
+        assert!(bank.is_consistent());
+    }
+
+    #[test]
+    fn is_consistent_rejects_overflowing_lengths() {
+        let bank = MultiArgBank {
+            phases: &[],
+            multipliers: &[],
+            count: usize::MAX,
+            arg_count: 2,
+            cosine: false,
+        };
+        assert!(!bank.is_consistent());
+
+        let bank = MultiArgBank {
+            phases: &[],
+            multipliers: &[],
+            count: usize::MAX,
+            arg_count: usize::MAX,
+            cosine: false,
+        };
+        assert!(!bank.is_consistent());
+    }
 }

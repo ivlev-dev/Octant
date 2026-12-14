@@ -45,8 +45,8 @@ fn worst_error(kernel: KernelSet, from: f64, to: f64, samples: usize) -> (f64, f
 }
 
 /// Every kernel this machine can run, plus the reference.
-fn kernels() -> Vec<KernelSet> {
-    let mut set = vec![portable::KERNELS, reference::KERNELS];
+fn kernels() -> std::vec::Vec<KernelSet> {
+    let mut set = std::vec![portable::KERNELS, reference::KERNELS];
     for strategy in [Strategy::Sse41, Strategy::Avx2] {
         if let Some(kernel) = strategy.kernels() {
             set.push(kernel);
@@ -149,6 +149,29 @@ fn portable_free_functions_agree_with_the_kernel_set() {
         assert_eq!(sin_cos2([x, x]), portable::KERNELS.sin_cos2([x, x]));
         assert_eq!(sin_cos4([x; 4]), portable::KERNELS.sin_cos4([x; 4]));
         assert_eq!(reference_sin_cos(x), reference::KERNELS.sin_cos(x));
+    }
+}
+
+#[test]
+fn reference_fallback_is_accurate_without_std_and_libm() {
+    for &x in &[0.0_f64, 0.5, -1.25, 3.0, 1.0e3, -2.8e6] {
+        let (sin, cos) = reference::sin_cos(x);
+        #[cfg(not(any(feature = "std", feature = "libm")))]
+        {
+            let (portable_sin, portable_cos) = portable::sin_cos(x);
+            assert_eq!(sin.to_bits(), portable_sin.to_bits(), "sin fallback at {x}");
+            assert_eq!(cos.to_bits(), portable_cos.to_bits(), "cos fallback at {x}");
+        }
+        let (want_sin, want_cos) = x.sin_cos();
+        let tolerance = 4.0 * ulp(1.0);
+        assert!(
+            (sin - want_sin).abs() <= tolerance,
+            "reference sin at {x}: {sin} vs {want_sin}"
+        );
+        assert!(
+            (cos - want_cos).abs() <= tolerance,
+            "reference cos at {x}: {cos} vs {want_cos}"
+        );
     }
 }
 
@@ -267,7 +290,7 @@ fn reduction_constants_describe_half_pi() {
 }
 
 /// Deterministic pseudo-random slice, `[-scale, scale)`.
-fn samples(count: usize, scale: f64, seed: u64) -> Vec<f64> {
+fn samples(count: usize, scale: f64, seed: u64) -> std::vec::Vec<f64> {
     let mut state = seed | 1;
     (0..count)
         .map(|_| {

@@ -253,8 +253,20 @@ fn v2_metadata_roundtrips() {
 #[test]
 fn v2_checksum_is_enforced() {
     let mut bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
-    let last = bytes.len() - 8;
-    bytes[last] ^= 0x01;
+    // Mutate the least significant bit of the first `S` value: the term stays
+    // finite, so structural validation passes and only the digest fails.
+    // (Trailing padding is now rejected structurally.)
+    let term_offset = Container::parse(&bytes, Verify::HeaderOnly)
+        .expect("v2 container")
+        .section(0)
+        .expect("section")
+        .term_offset as usize;
+    let s_offset = u64::from_le_bytes(
+        bytes[term_offset + 40..term_offset + 48]
+            .try_into()
+            .expect("s_off bytes"),
+    ) as usize;
+    bytes[term_offset + s_offset] ^= 0x01;
     let error = Container::parse(&bytes, Verify::Payload).expect_err("checksum");
     assert!(matches!(error, DataError::ChecksumMismatch { .. }));
 }

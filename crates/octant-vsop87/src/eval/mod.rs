@@ -22,7 +22,7 @@
 //! argument its terms can produce.
 
 use octant_core::{DAYS_PER_JULIAN_MILLENNIUM, JD_J2000};
-use octant_data::{Container, LinearView, Schema6View};
+use octant_data::{F64Array, LinearView, Schema6View};
 use octant_series::KernelSet;
 
 /// Number of terms decoded into the stack buffers per kernel call.
@@ -45,12 +45,65 @@ pub(crate) fn linear_view<'a>(section: &octant_data::Section<'a>) -> Option<Line
     }
 }
 
+/// Pre-resolved phase and amplitude planes of one cached section.
+///
+/// The fast variant borrows the container bytes as native `f64` slices once at
+/// load time. The encoded variant keeps the byte planes for unaligned or
+/// foreign-endian containers and decodes them in chunks during evaluation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Planes<'a> {
+    /// Zero-copy native slices.
+    Native {
+        phase0: &'a [f64],
+        phase1: &'a [f64],
+        cosine: &'a [f64],
+    },
+    /// Little-endian byte planes that cannot be viewed as native slices.
+    Encoded {
+        phase0: F64Array<'a>,
+        phase1: F64Array<'a>,
+        cosine: F64Array<'a>,
+    },
+}
+
+impl<'a> Planes<'a> {
+    /// Empty placeholder used to initialise the fixed-size dataset cache.
+    pub(crate) const EMPTY: Self = Self::Native {
+        phase0: &[],
+        phase1: &[],
+        cosine: &[],
+    };
+
+    /// Resolves a validated linear view into cached planes.
+    pub(crate) fn from_view(view: &LinearView<'a>) -> Self {
+        let phase0 = view.phase0_plane();
+        let phase1 = view.phase1_plane();
+        let cosine = view.cosine_plane();
+        if let (Some(phase0), Some(phase1), Some(cosine)) =
+            (phase0.as_slice(), phase1.as_slice(), cosine.as_slice())
+        {
+            Self::Native {
+                phase0,
+                phase1,
+                cosine,
+            }
+        } else {
+            Self::Encoded {
+                phase0,
+                phase1,
+                cosine,
+            }
+        }
+    }
+}
+
 /// Upper bound on `|phi0 + phi1*T|` over every term of `container`.
 ///
 /// The bound is `max|phi0| + max|phi1| * max|T|`: conservative, but it costs
 /// one pass over the phase planes, the same order as the structural validation
 /// that already reads every term.
-pub(crate) fn max_argument(container: &Container<'_>) -> f64 {
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn max_argument(container: &octant_data::Container<'_>) -> f64 {
     let mut max_phase0 = 0.0_f64;
     let mut max_phase1 = 0.0_f64;
     let mut max_t = 0.0_f64;
@@ -71,7 +124,7 @@ pub(crate) fn max_argument(container: &Container<'_>) -> f64 {
 }
 
 /// `|T|` in Julian millennia for a Julian date.
-fn millennia(jd: f64) -> f64 {
+pub(crate) fn millennia(jd: f64) -> f64 {
     ((jd - JD_J2000) / DAYS_PER_JULIAN_MILLENNIUM).abs()
 }
 
@@ -89,117 +142,133 @@ fn fma(a: f64, b: f64, c: f64) -> f64 {
 }
 
 /// Evaluates `(sum C*cos(phi0 + phi1*T), -sum C*phi1*sin(phi0 + phi1*T))`.
-pub(crate) fn linear_sums(kernel: KernelSet, view: &LinearView<'_>, t: f64) -> (f64, f64) {
-    let phase0 = view.phase0_plane();
-    let phase1 = view.phase1_plane();
-    let cosine = view.cosine_plane();
-    let count = view.len();
+pub(crate) fn linear_sums_planes(kernel: KernelSet, planes: &Planes<'_>, t: f64) -> (f64, f64) {
+    match *planes {
+        // The shipped containers are 64-byte aligned little-endian data, so the
+        // shared kernel reads the planes in place. Unaligned or big-endian input
+        // (for example a container embedded in a larger buffer) takes the stack
+        // decode below.
+        Planes::Native {
+            phase0,
+            phase1,
+            cosine,
+        } => kernel.linear_phase(phase0, phase1, cosine, true, t),
+        Planes::Encoded {
+            phase0,
+            phase1,
+            cosine,
+        } => {
+            let count = phase0.len();
+            let mut p0 = [0.0_f64; TERM_CHUNK];
+            let mut p1 = [0.0_f64; TERM_CHUNK];
+            let mut c = [0.0_f64; TERM_CHUNK];
+            let mut value = 0.0;
+            let mut rate = 0.0;
 
-    // The shipped containers are 64-byte aligned little-endian data, so the
-    // shared kernel reads the planes in place. Unaligned or big-endian input
-    // (for example a container embedded in a larger buffer) takes the stack
-    // decode below.
-    if let (Some(p0), Some(p1), Some(c)) = (phase0.as_slice(), phase1.as_slice(), cosine.as_slice())
-    {
-        return kernel.linear_phase(p0, p1, c, true, t);
-    }
-
-    let mut p0 = [0.0_f64; TERM_CHUNK];
-    let mut p1 = [0.0_f64; TERM_CHUNK];
-    let mut c = [0.0_f64; TERM_CHUNK];
-    let mut value = 0.0;
-    let mut rate = 0.0;
-
-    let mut base = 0;
-    while base < count {
-        let len = TERM_CHUNK.min(count - base);
-        for index in 0..len {
-            let slot = base + index;
-            p0[index] = phase0.get(slot).unwrap_or(0.0);
-            p1[index] = phase1.get(slot).unwrap_or(0.0);
-            c[index] = cosine.get(slot).unwrap_or(0.0);
+            let mut base = 0;
+            while base < count {
+                let len = TERM_CHUNK.min(count - base);
+                for index in 0..len {
+                    let slot = base + index;
+                    p0[index] = phase0.get(slot).unwrap_or(0.0);
+                    p1[index] = phase1.get(slot).unwrap_or(0.0);
+                    c[index] = cosine.get(slot).unwrap_or(0.0);
+                }
+                let (chunk_value, chunk_rate) =
+                    kernel.linear_phase(&p0[..len], &p1[..len], &c[..len], true, t);
+                value += chunk_value;
+                rate += chunk_rate;
+                base += len;
+            }
+            (value, rate)
         }
-        let (chunk_value, chunk_rate) =
-            kernel.linear_phase(&p0[..len], &p1[..len], &c[..len], true, t);
-        value += chunk_value;
-        rate += chunk_rate;
-        base += len;
     }
-    (value, rate)
 }
 
-/// Evaluates [`linear_sums`] for four time arguments.
+/// Evaluates [`linear_sums_planes`] for four time arguments.
 ///
 /// The planes are decoded once per chunk and reused by the four kernel calls.
-pub(crate) fn linear_sums4(
+pub(crate) fn linear_sums4_planes(
     kernel: KernelSet,
-    view: &LinearView<'_>,
+    planes: &Planes<'_>,
     ts: [f64; 4],
 ) -> [(f64, f64); 4] {
-    let phase0 = view.phase0_plane();
-    let phase1 = view.phase1_plane();
-    let cosine = view.cosine_plane();
-    let count = view.len();
-
-    if let (Some(p0), Some(p1), Some(c)) = (phase0.as_slice(), phase1.as_slice(), cosine.as_slice())
-    {
-        let mut sums = [(0.0, 0.0); 4];
-        for (lane, t) in ts.iter().enumerate() {
-            sums[lane] = kernel.linear_phase(p0, p1, c, true, *t);
+    match *planes {
+        Planes::Native {
+            phase0,
+            phase1,
+            cosine,
+        } => {
+            let mut sums = [(0.0, 0.0); 4];
+            for (lane, t) in ts.iter().enumerate() {
+                sums[lane] = kernel.linear_phase(phase0, phase1, cosine, true, *t);
+            }
+            sums
         }
-        return sums;
+        Planes::Encoded {
+            phase0,
+            phase1,
+            cosine,
+        } => {
+            let count = phase0.len();
+            let mut p0 = [0.0_f64; TERM_CHUNK];
+            let mut p1 = [0.0_f64; TERM_CHUNK];
+            let mut c = [0.0_f64; TERM_CHUNK];
+            let mut sums = [(0.0, 0.0); 4];
+
+            let mut base = 0;
+            while base < count {
+                let len = TERM_CHUNK.min(count - base);
+                for index in 0..len {
+                    let slot = base + index;
+                    p0[index] = phase0.get(slot).unwrap_or(0.0);
+                    p1[index] = phase1.get(slot).unwrap_or(0.0);
+                    c[index] = cosine.get(slot).unwrap_or(0.0);
+                }
+                for (lane, t) in ts.iter().enumerate() {
+                    let (value, rate) =
+                        kernel.linear_phase(&p0[..len], &p1[..len], &c[..len], true, *t);
+                    sums[lane].0 += value;
+                    sums[lane].1 += rate;
+                }
+                base += len;
+            }
+            sums
+        }
     }
-
-    let mut p0 = [0.0_f64; TERM_CHUNK];
-    let mut p1 = [0.0_f64; TERM_CHUNK];
-    let mut c = [0.0_f64; TERM_CHUNK];
-    let mut sums = [(0.0, 0.0); 4];
-
-    let mut base = 0;
-    while base < count {
-        let len = TERM_CHUNK.min(count - base);
-        for index in 0..len {
-            let slot = base + index;
-            p0[index] = phase0.get(slot).unwrap_or(0.0);
-            p1[index] = phase1.get(slot).unwrap_or(0.0);
-            c[index] = cosine.get(slot).unwrap_or(0.0);
-        }
-        for (lane, t) in ts.iter().enumerate() {
-            let (value, rate) = kernel.linear_phase(&p0[..len], &p1[..len], &c[..len], true, *t);
-            sums[lane].0 += value;
-            sums[lane].1 += rate;
-        }
-        base += len;
-    }
-    sums
 }
 
 /// Evaluates `sum(C*cos(phi0 + phi1*T)) * T^alpha`.
-pub(crate) fn position_terms(kernel: KernelSet, view: &LinearView<'_>, t: f64, alpha: u8) -> f64 {
-    linear_sums(kernel, view, t).0 * integer_power(t, u32::from(alpha))
+pub(crate) fn position_terms_planes(
+    kernel: KernelSet,
+    planes: &Planes<'_>,
+    t: f64,
+    alpha: u8,
+) -> f64 {
+    linear_sums_planes(kernel, planes, t).0 * integer_power(t, u32::from(alpha))
 }
 
 /// Evaluates the position and its time derivative in AU/day.
 ///
 /// `alpha == 0` is handled without dividing by `T`, so `T = 0` is safe.
-pub(crate) fn state_terms(
+pub(crate) fn state_terms_planes(
     kernel: KernelSet,
-    view: &LinearView<'_>,
+    planes: &Planes<'_>,
     t: f64,
     alpha: u8,
 ) -> (f64, f64) {
-    let (cosine, sine) = linear_sums(kernel, view, t);
+    let (cosine, sine) = linear_sums_planes(kernel, planes, t);
     apply_alpha(cosine, sine, alpha, t)
 }
 
 /// Evaluates the position and derivative for four time arguments at once.
-pub(crate) fn state_terms4(
+pub(crate) fn state_terms4_planes(
     kernel: KernelSet,
-    view: &LinearView<'_>,
+    planes: &Planes<'_>,
     ts: [f64; 4],
     alpha: u8,
 ) -> ([f64; 4], [f64; 4]) {
-    let sums = linear_sums4(kernel, view, ts);
+    let sums = linear_sums4_planes(kernel, planes, ts);
     let mut position = [0.0; 4];
     let mut velocity = [0.0; 4];
     for lane in 0..4 {
@@ -208,6 +277,40 @@ pub(crate) fn state_terms4(
         velocity[lane] = v;
     }
     (position, velocity)
+}
+
+/// Evaluates `sum(C*cos(phi0 + phi1*T))` for a zero-copy view.
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn linear_sums(kernel: KernelSet, view: &LinearView<'_>, t: f64) -> (f64, f64) {
+    linear_sums_planes(kernel, &Planes::from_view(view), t)
+}
+
+/// Evaluates `sum(C*cos(phi0 + phi1*T)) * T^alpha` for a zero-copy view.
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn position_terms(kernel: KernelSet, view: &LinearView<'_>, t: f64, alpha: u8) -> f64 {
+    position_terms_planes(kernel, &Planes::from_view(view), t, alpha)
+}
+
+/// Evaluates the position and derivative for a zero-copy view.
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn state_terms(
+    kernel: KernelSet,
+    view: &LinearView<'_>,
+    t: f64,
+    alpha: u8,
+) -> (f64, f64) {
+    state_terms_planes(kernel, &Planes::from_view(view), t, alpha)
+}
+
+/// Evaluates the position and derivative for four times for a zero-copy view.
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn state_terms4(
+    kernel: KernelSet,
+    view: &LinearView<'_>,
+    ts: [f64; 4],
+    alpha: u8,
+) -> ([f64; 4], [f64; 4]) {
+    state_terms4_planes(kernel, &Planes::from_view(view), ts, alpha)
 }
 
 /// Applies `T^alpha` to the raw cosine/sine sums and converts to AU/day.

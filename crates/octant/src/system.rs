@@ -32,7 +32,9 @@
 //! ([`Parallelism::Sequential`]) or a heuristic ([`Parallelism::Auto`]). Work
 //! is spread over a rayon pool only with the `parallel` feature and at least
 //! [`PARALLEL_MIN_TASKS`] items on the chosen axis; otherwise the same code
-//! runs sequentially. The modes never nest: [`Parallelism::Dates`] calls the
+//! runs sequentially. When the library initializes the global rayon pool it
+//! sizes it to physical CPU cores (honouring `RAYON_NUM_THREADS` and an
+//! already-initialized application pool). The modes never nest: [`Parallelism::Dates`] calls the
 //! sequential `Planetary::states_for_bodies_at_with` and `Elp82b::state`, and
 //! the per-target modes call `Planetary::state` and `Elp82b::state`. A single
 //! call therefore never joins a rayon pool from inside another.
@@ -891,6 +893,7 @@ impl<'a> System<'a> {
     fn plan(&self, targets: &[Target]) -> Result<Plan<'a>, SystemError> {
         let mut groups: [Option<Group<'a>>; 4] = [None, None, None, None];
         let mut moon_slots = Vec::new();
+        let mut max_arguments = 0_usize;
         for (slot, target) in targets.iter().enumerate() {
             match target {
                 Target::Planet { theory, body } => {
@@ -902,14 +905,23 @@ impl<'a> System<'a> {
                     });
                     group.bodies.push(*body);
                     group.slots.push(slot);
+                    max_arguments = max_arguments.max(body_argument_count(dataset, *body));
                 }
                 Target::Moon => moon_slots.push(slot),
             }
         }
+        let max_bodies = groups
+            .iter()
+            .flatten()
+            .map(|group| group.bodies.len())
+            .max()
+            .unwrap_or(0);
         Ok(Plan {
             width: targets.len(),
             groups: groups.into_iter().flatten().collect(),
             moon_slots,
+            max_arguments,
+            max_bodies,
         })
     }
 
@@ -928,11 +940,15 @@ impl<'a> System<'a> {
         if times.len() >= PARALLEL_MIN_TASKS {
             use rayon::prelude::*;
 
+            ensure_parallel_pool();
             let width = plan.width;
             out.par_chunks_mut(width)
                 .zip(times.par_iter())
-                .try_for_each_init(WorkerScratch::new, |scratch, (block, &time)| {
-                    self.eval_date(plan, time, block, scratch)
+                .try_for_each(|(block, &time)| {
+                    WorkerScratch::with(|scratch| {
+                        scratch.prepare(plan.max_arguments, plan.max_bodies);
+                        self.eval_date(plan, time, block, scratch)
+                    })
                 })?;
             return Ok(());
         }
@@ -950,11 +966,13 @@ impl<'a> System<'a> {
         times: &[JulianDate<Tdb>],
         out: &mut [SystemState],
     ) -> Result<(), SystemError> {
-        let mut scratch = WorkerScratch::new();
-        for (block, &time) in out.chunks_mut(plan.width).zip(times) {
-            self.eval_date(plan, time, block, &mut scratch)?;
-        }
-        Ok(())
+        WorkerScratch::with(|scratch| {
+            scratch.prepare(plan.max_arguments, plan.max_bodies);
+            for (block, &time) in out.chunks_mut(plan.width).zip(times) {
+                self.eval_date(plan, time, block, scratch)?;
+            }
+            Ok(())
+        })
     }
 
     /// One date of [`Mode::Dates`]: groups by theory, Moon afterwards.
@@ -1002,6 +1020,7 @@ impl<'a> System<'a> {
             if width >= PARALLEL_MIN_TASKS {
                 use rayon::prelude::*;
 
+                ensure_parallel_pool();
                 block.par_iter_mut().zip(targets.par_iter()).try_for_each(
                     |(slot, &target)| -> Result<(), SystemError> {
                         *slot = self.eval_target(target, time)?;
@@ -1031,6 +1050,7 @@ impl<'a> System<'a> {
         if out.len() >= PARALLEL_MIN_TASKS {
             use rayon::prelude::*;
 
+            ensure_parallel_pool();
             out.par_iter_mut().enumerate().try_for_each(
                 |(index, slot)| -> Result<(), SystemError> {
                     *slot = self.eval_target(targets[index % width], times[index / width])?;
@@ -1099,26 +1119,87 @@ struct Plan<'a> {
     width: usize,
     groups: Vec<Group<'a>>,
     moon_slots: Vec<usize>,
+    /// Largest distinct-argument table among the requested bodies.
+    max_arguments: usize,
+    /// Largest number of bodies in one theory group.
+    max_bodies: usize,
+}
+
+/// Number of distinct arguments stored for `body` in `dataset`.
+///
+/// The container's first section for a body carries its shared argument table;
+/// returning zero simply leaves the workspace to grow lazily.
+fn body_argument_count(dataset: &Planetary<'_>, body: Body) -> usize {
+    let Some(section) = dataset.container().sections_for_body(body.id()).next() else {
+        return 0;
+    };
+    let Ok(bank) = section.schema6_bank() else {
+        return 0;
+    };
+    match bank.view() {
+        octant_data::Schema6View::Linear(view) => view.argument_count(),
+        octant_data::Schema6View::MultiArg(_) => 0,
+    }
 }
 
 /// Per-worker reusable buffers for [`Mode::Dates`].
 ///
 /// The planetary workspace keeps every body's `sin`/`cos` argument table
 /// allocated; `states` is the per-group output staging area. One of these is
-/// created per rayon worker (or per sequential call), never per date.
+/// cached per thread, so neither dates nor calls allocate after warm-up.
 struct WorkerScratch {
     workspace: Workspace,
     states: Vec<State<Cartesian>>,
 }
 
+std::thread_local! {
+    static SCRATCH: core::cell::RefCell<WorkerScratch> =
+        const { core::cell::RefCell::new(WorkerScratch::new()) };
+}
+
 impl WorkerScratch {
     /// Empty buffers; the workspace and the state vector grow on first use.
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             workspace: Workspace::new(),
             states: Vec::new(),
         }
     }
+
+    /// Runs `f` with the calling thread's cached scratch buffers.
+    fn with<R>(f: impl FnOnce(&mut Self) -> R) -> R {
+        SCRATCH.with(|cell| f(&mut cell.borrow_mut()))
+    }
+
+    /// Sizes the buffers for the largest body table and theory group up front.
+    fn prepare(&mut self, arguments: usize, bodies: usize) {
+        if self.workspace.capacity() < arguments {
+            self.workspace = Workspace::with_capacity(arguments);
+        }
+        if self.states.capacity() < bodies {
+            self.states
+                .reserve_exact(bodies.saturating_sub(self.states.len()));
+        }
+    }
+}
+
+/// Sizes the global rayon pool to physical cores on the first library use.
+///
+/// An explicit `RAYON_NUM_THREADS` (or legacy `RAYON_RS_NUM_CPUS`) is left to
+/// rayon, and an application that already initialized the global pool or runs
+/// inside its own pool keeps its configuration.
+#[cfg(feature = "parallel")]
+fn ensure_parallel_pool() {
+    use std::sync::Once;
+
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        if let Some(threads) = octant_data::parallel::rayon_thread_limit() {
+            let _ = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build_global();
+        }
+    });
 }
 
 #[cfg(test)]

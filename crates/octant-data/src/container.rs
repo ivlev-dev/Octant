@@ -670,12 +670,7 @@ impl<'a> Container<'a> {
 
             if section.term_schema == TermSchema::Schema6.id() {
                 if let Some((offset, count)) = schema6_table_ref(&section)? {
-                    let table_end = offset
-                        .checked_add(
-                            u64::try_from(count).map_err(|_| DataError::CorruptSection)?
-                                * SHARED_ARGUMENT_LEN as u64,
-                        )
-                        .ok_or(DataError::CorruptSection)?;
+                    let table_end = schema6_table_end(offset, count)?;
                     let header_end = section
                         .term_offset
                         .checked_add(SCHEMA6_BANK_HEADER_LEN as u64)
@@ -868,6 +863,18 @@ fn schema6_table_ref(section: &Section<'_>) -> Result<Option<(u64, usize)>, Data
     Ok(Some((offset, count)))
 }
 
+/// Returns the exclusive end of a shared argument table, checking both the
+/// `count * 16` length and the absolute end offset for overflow.
+fn schema6_table_end(offset: u64, count: usize) -> Result<u64, DataError> {
+    let table_len = u64::try_from(count)
+        .map_err(|_| DataError::CorruptSection)?
+        .checked_mul(SHARED_ARGUMENT_LEN as u64)
+        .ok_or(DataError::CorruptSection)?;
+    offset
+        .checked_add(table_len)
+        .ok_or(DataError::CorruptSection)
+}
+
 /// Validates the v2 section extension at offsets 64..112.
 fn validate_v2_extension(section: &Section<'_>) -> Result<(), DataError> {
     if section.arg_count as usize > MAX_ARGUMENTS {
@@ -933,6 +940,17 @@ fn validate_v2_extension(section: &Section<'_>) -> Result<(), DataError> {
     if raw.get(88).is_some_and(|byte| *byte > 1) {
         return Err(DataError::CorruptSection);
     }
+    // Offsets 14..16 and 56..64 are reserved in the section record (see
+    // docs/container.md §3) and must stay zero.
+    if raw
+        .get(14..16)
+        .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
+        || raw
+            .get(56..64)
+            .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
+    {
+        return Err(DataError::CorruptSection);
+    }
 
     TimeUnit::from_id(section.time_unit).ok_or(DataError::BadTimeUnit {
         found: section.time_unit,
@@ -988,16 +1006,16 @@ impl<'a> F64Array<'a> {
     #[allow(unsafe_code)]
     #[must_use]
     pub fn as_slice(&self) -> Option<&'a [f64]> {
-        if cfg!(target_endian = "big")
+        if cfg!(not(target_endian = "little"))
             || self.bytes.len() % core::mem::size_of::<f64>() != 0
             || self.bytes.as_ptr() as usize % core::mem::align_of::<f64>() != 0
         {
             return None;
         }
-        // SAFETY: the length is a multiple of 8, the pointer is aligned for
-        // `f64`, the container is little-endian like the target, and every bit
-        // pattern is a valid `f64`. The slice borrows the same buffer with the
-        // same lifetime.
+        // SAFETY: the length is a multiple of `size_of::<f64>()`, the pointer
+        // is aligned for `f64`, the container is little-endian like the target,
+        // and every bit pattern is a valid `f64`. The slice borrows the same
+        // buffer with the same lifetime.
         Some(unsafe {
             core::slice::from_raw_parts(
                 self.bytes.as_ptr().cast::<f64>(),
@@ -1086,28 +1104,28 @@ impl<'a> I16Array<'a> {
         self.bytes
     }
 
-    /// Returns the column as native `f64` values when that is zero-copy safe.
+    /// Returns the column as native `i16` values when that is zero-copy safe.
     ///
     /// A `Some` slice requires little-endian native encoding, a length that is
-    /// a whole number of `f64`s and `f64` alignment. Otherwise the caller must
-    /// decode with [`F64Array::get`] or [`F64Array::iter`].
+    /// a whole number of `i16`s and `i16` alignment. Otherwise the caller must
+    /// decode with [`I16Array::get`] or [`I16Array::iter`].
     #[allow(unsafe_code)]
     #[must_use]
-    pub fn as_slice(&self) -> Option<&'a [f64]> {
-        if cfg!(target_endian = "big")
-            || self.bytes.len() % core::mem::size_of::<f64>() != 0
-            || self.bytes.as_ptr() as usize % core::mem::align_of::<f64>() != 0
+    pub fn as_slice(&self) -> Option<&'a [i16]> {
+        if cfg!(not(target_endian = "little"))
+            || self.bytes.len() % core::mem::size_of::<i16>() != 0
+            || self.bytes.as_ptr() as usize % core::mem::align_of::<i16>() != 0
         {
             return None;
         }
-        // SAFETY: the length is a multiple of 8, the pointer is aligned for
-        // `f64`, the container is little-endian like the target, and every bit
-        // pattern is a valid `f64`. The slice borrows the same buffer with the
-        // same lifetime.
+        // SAFETY: the length is a multiple of `size_of::<i16>()`, the pointer
+        // is aligned for `i16`, the container is little-endian like the target,
+        // and every bit pattern is a valid `i16`. The slice borrows the same
+        // buffer with the same lifetime.
         Some(unsafe {
             core::slice::from_raw_parts(
-                self.bytes.as_ptr().cast::<f64>(),
-                self.bytes.len() / core::mem::size_of::<f64>(),
+                self.bytes.as_ptr().cast::<i16>(),
+                self.bytes.len() / core::mem::size_of::<i16>(),
             )
         })
     }
@@ -1203,28 +1221,28 @@ impl<'a> U32Array<'a> {
         self.bytes
     }
 
-    /// Returns the column as native `f64` values when that is zero-copy safe.
+    /// Returns the column as native `u32` values when that is zero-copy safe.
     ///
     /// A `Some` slice requires little-endian native encoding, a length that is
-    /// a whole number of `f64`s and `f64` alignment. Otherwise the caller must
-    /// decode with [`F64Array::get`] or [`F64Array::iter`].
+    /// a whole number of `u32`s and `u32` alignment. Otherwise the caller must
+    /// decode with [`U32Array::get`] or [`U32Array::iter`].
     #[allow(unsafe_code)]
     #[must_use]
-    pub fn as_slice(&self) -> Option<&'a [f64]> {
-        if cfg!(target_endian = "big")
-            || self.bytes.len() % core::mem::size_of::<f64>() != 0
-            || self.bytes.as_ptr() as usize % core::mem::align_of::<f64>() != 0
+    pub fn as_slice(&self) -> Option<&'a [u32]> {
+        if cfg!(not(target_endian = "little"))
+            || self.bytes.len() % core::mem::size_of::<u32>() != 0
+            || self.bytes.as_ptr() as usize % core::mem::align_of::<u32>() != 0
         {
             return None;
         }
-        // SAFETY: the length is a multiple of 8, the pointer is aligned for
-        // `f64`, the container is little-endian like the target, and every bit
-        // pattern is a valid `f64`. The slice borrows the same buffer with the
-        // same lifetime.
+        // SAFETY: the length is a multiple of `size_of::<u32>()`, the pointer
+        // is aligned for `u32`, the container is little-endian like the target,
+        // and every bit pattern is a valid `u32`. The slice borrows the same
+        // buffer with the same lifetime.
         Some(unsafe {
             core::slice::from_raw_parts(
-                self.bytes.as_ptr().cast::<f64>(),
-                self.bytes.len() / core::mem::size_of::<f64>(),
+                self.bytes.as_ptr().cast::<u32>(),
+                self.bytes.len() / core::mem::size_of::<u32>(),
             )
         })
     }
@@ -1420,6 +1438,11 @@ impl<'a> Schema6Bank<'a> {
         if bytes.len() < end || bytes.len() - end >= 64 {
             return Err(DataError::CorruptSection);
         }
+        // The bank is padded to 64 bytes; the specification requires that
+        // trailing padding to be zero, not merely short.
+        if bytes[end..].iter().any(|byte| *byte != 0) {
+            return Err(DataError::CorruptSection);
+        }
 
         Ok(Self { bank_len, kind })
     }
@@ -1569,8 +1592,27 @@ impl<'a> LinearView<'a> {
             let table_len = argument_count
                 .checked_mul(SHARED_ARGUMENT_LEN)
                 .ok_or(DataError::CorruptSection)?;
-            if section.shared_args.len() != table_len {
+            if args_offset % 8 != 0 || section.shared_args.len() != table_len {
                 return Err(DataError::CorruptSection);
+            }
+            // The owning bank carries the body-level table. Later sections of
+            // the same body repeat its absolute offset, so only the bank that
+            // actually contains it records the range; the table must not
+            // overlap the header or any `S`/`C`/`idx` plane.
+            if args_offset >= section.term_offset {
+                let start = usize::try_from(
+                    args_offset
+                        .checked_sub(section.term_offset)
+                        .ok_or(DataError::CorruptSection)?,
+                )
+                .map_err(|_| DataError::CorruptSection)?;
+                let end = start
+                    .checked_add(table_len)
+                    .ok_or(DataError::CorruptSection)?;
+                if start < SCHEMA6_BANK_HEADER_LEN || end > bytes.len() {
+                    return Err(DataError::CorruptSection);
+                }
+                ranges.push((start, end))?;
             }
             let indices = U32Array::new(plane_at(
                 bytes,
@@ -2668,8 +2710,17 @@ mod tests {
     #[test]
     fn detects_checksum_mismatch() {
         let mut bytes = build(1, &[one_section()]);
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0x01;
+        // Flip the least significant bit of the first `S` value. The result is
+        // still a finite term, so structural validation passes and only the
+        // payload digest can catch the change. (Flipping trailing padding
+        // would now be rejected structurally.)
+        let term_offset = Container::parse(&bytes, Verify::HeaderOnly)
+            .expect("valid fixture")
+            .section(0)
+            .expect("section")
+            .term_offset as usize;
+        let s_offset = read_u64(&bytes, term_offset + 40).expect("s_off") as usize;
+        bytes[term_offset + s_offset] ^= 0x01;
         let error = Container::parse(&bytes, Verify::Payload).expect_err("checksum must fail");
         assert!(matches!(error, DataError::ChecksumMismatch { .. }));
     }
@@ -3032,5 +3083,117 @@ mod tests {
             }
             let _ = Container::parse(&bytes, Verify::Payload);
         }
+    }
+
+    #[test]
+    fn f64_array_as_slice_requires_alignment_and_whole_elements() {
+        #[repr(align(8))]
+        struct Aligned([u8; 24]);
+        #[repr(align(8))]
+        struct AlignedWide([u8; 32]);
+
+        let values = [1.5_f64, -2.25, 42.0];
+        let mut bytes = [0_u8; 24];
+        for (slot, value) in bytes.chunks_exact_mut(8).zip(values) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        let buffer = Aligned(bytes);
+        let array = F64Array::new(&buffer.0);
+
+        if cfg!(target_endian = "little") {
+            let slice = array.as_slice().expect("aligned little-endian buffer");
+            assert_eq!(slice.len(), values.len());
+            assert_eq!(slice, &values);
+            assert_eq!(
+                slice.to_vec(),
+                (0..values.len())
+                    .map(|index| array.get(index).expect("in bounds"))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(slice.to_vec(), array.iter().collect::<Vec<_>>());
+        }
+
+        assert!(F64Array::new(&buffer.0[..23]).as_slice().is_none());
+        let wide = AlignedWide([0_u8; 32]);
+        assert!(F64Array::new(&wide.0[1..25]).as_slice().is_none());
+    }
+
+    #[test]
+    fn i16_array_as_slice_returns_typed_values() {
+        #[repr(align(8))]
+        struct Aligned([u8; 12]);
+
+        let values = [i16::MIN, -1, 0, 1234, i16::MAX, -12345];
+        let mut bytes = [0_u8; 12];
+        for (slot, value) in bytes.chunks_exact_mut(2).zip(values) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        let buffer = Aligned(bytes);
+        let array = I16Array::new(&buffer.0);
+
+        if cfg!(target_endian = "little") {
+            let slice: &[i16] = array.as_slice().expect("aligned little-endian buffer");
+            assert_eq!(slice.len(), values.len());
+            assert_eq!(slice, &values);
+            assert_eq!(
+                slice.to_vec(),
+                (0..values.len())
+                    .map(|index| array.get(index).expect("in bounds"))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(slice.to_vec(), array.iter().collect::<Vec<_>>());
+        }
+
+        assert!(I16Array::new(&buffer.0[..11]).as_slice().is_none());
+        assert!(I16Array::new(&buffer.0[1..11]).as_slice().is_none());
+    }
+
+    #[test]
+    fn u32_array_as_slice_returns_typed_values() {
+        #[repr(align(8))]
+        struct Aligned([u8; 16]);
+
+        let values = [0_u32, 1, 0x1234_5678, u32::MAX];
+        let mut bytes = [0_u8; 16];
+        for (slot, value) in bytes.chunks_exact_mut(4).zip(values) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        let buffer = Aligned(bytes);
+        let array = U32Array::new(&buffer.0);
+
+        if cfg!(target_endian = "little") {
+            let slice: &[u32] = array.as_slice().expect("aligned little-endian buffer");
+            assert_eq!(slice.len(), values.len());
+            assert_eq!(slice, &values);
+            assert_eq!(
+                slice.to_vec(),
+                (0..values.len())
+                    .map(|index| array.get(index).expect("in bounds"))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(slice.to_vec(), array.iter().collect::<Vec<_>>());
+        }
+
+        assert!(U32Array::new(&buffer.0[..15]).as_slice().is_none());
+        assert!(U32Array::new(&buffer.0[1..13]).as_slice().is_none());
+        assert!(U32Array::new(&buffer.0[2..14]).as_slice().is_none());
+    }
+
+    #[test]
+    fn schema6_table_end_rejects_overflowing_lengths_and_offsets() {
+        // On 64-bit the `count * 16` multiplication overflows; on 32-bit the
+        // following absolute-offset addition does. Both paths must be checked.
+        assert_eq!(
+            schema6_table_end(u64::MAX, usize::MAX).unwrap_err(),
+            DataError::CorruptSection
+        );
+        assert_eq!(
+            schema6_table_end(u64::MAX, 1).unwrap_err(),
+            DataError::CorruptSection
+        );
+        assert_eq!(
+            schema6_table_end(192, 2).expect("valid table end"),
+            192 + 2 * SHARED_ARGUMENT_LEN as u64
+        );
     }
 }

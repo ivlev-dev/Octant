@@ -24,7 +24,8 @@ mod x86;
 ///
 /// Beyond `1e8` the quadrant itself becomes unreliable, so
 /// [`Strategy::select`] falls back to [`Strategy::Reference`], whose platform
-/// `sin`/`cos` accept any finite argument.
+/// or `libm` `sin`/`cos` accept any finite argument (the portable fallback used
+/// without `std` or `libm` shares this kernel's limit).
 pub const LIMIT: f64 = 1e8;
 
 /// Which `sin`/`cos` implementation to use.
@@ -32,7 +33,9 @@ pub const LIMIT: f64 = 1e8;
 pub enum Strategy {
     /// Ask [`Strategy::select`] to choose from the CPU and the argument range.
     Auto,
-    /// Platform (or `libm`) `sin`/`cos`; accepts any finite argument.
+    /// Platform (or `libm`) `sin`/`cos`; accepts any finite argument when
+    /// `std` or `libm` is enabled, otherwise falls back to the portable kernel
+    /// up to [`LIMIT`].
     Reference,
     /// Portable polynomial kernel, one argument at a time.
     Scalar,
@@ -337,7 +340,8 @@ pub fn sin_cos4(x: [f64; 4]) -> ([f64; 4], [f64; 4]) {
 /// Sine and cosine of `x` from the platform (or `libm`), for any finite `x`.
 ///
 /// This is the fallback a theory uses for arguments beyond [`LIMIT`] and the
-/// numerical oracle of the tests.
+/// numerical oracle of the tests. Without `std` or `libm` it uses the portable
+/// kernel and is accurate only up to [`LIMIT`].
 #[inline]
 #[must_use]
 pub fn reference_sin_cos(x: f64) -> (f64, f64) {

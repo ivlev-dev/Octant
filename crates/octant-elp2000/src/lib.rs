@@ -46,20 +46,32 @@
 //!
 //! # Kernels
 //!
-//! Series evaluation is the hot path, so the crate ships three implementations:
+//! Series evaluation is the hot path, so the crate ships four implementations:
 //!
 //! * AVX2 + FMA, four terms at a time, with a vectorised `sin_cos`
 //!   (x86-64 with `avx2` and `fma`);
 //! * portable four-term lanes — the compiler vectorises the arithmetic
 //!   (SSE2/SSE4.1 on x86-64, NEON on aarch64) but not the transcendental; this
 //!   is the `no_std`, non-x86 and `force-scalar` path;
-//! * a portable scalar loop, used as the correctness reference in tests.
+//! * a portable scalar loop, used as the correctness reference in tests;
+//! * the platform `sin`/`cos` reference kernel (or `libm` outside `std`), for
+//!   datasets whose stored coefficients and validity window can produce an
+//!   argument beyond [`octant_series::LIMIT`].
 //!
-//! The kernel is selected once, in [`Elp82b::from_bytes`]. The container
-//! already stores the perturbation series (93 % of the terms, whose phases are
-//! linear in `t`) as `S*sin(phi0 + phi1*t) + C*cos(phi0 + phi1*t)`, so the hot
-//! loop performs no `i16` multiplier work for them. Main-problem terms keep the
-//! degree-4 argument polynomials and the calibrated amplitudes.
+//! At load time [`Elp82b::from_bytes`] builds a conservative bound over the
+//! stored coefficients and selects the kernel from the largest argument the
+//! validity window can produce: `Reference` when the bound is `NaN` or exceeds
+//! `LIMIT`, otherwise AVX2 when available, or portable four-term lanes with
+//! `force-scalar` / no SIMD. The shipped container stays well below `LIMIT` and
+//! selects AVX2. [`Elp82b::extrapolate`] can move `t` outside the stored
+//! validity window, so evaluation re-checks the bound per state and switches to
+//! `Reference` at run time before the polynomial reduction saturates.
+//!
+//! The container already stores the perturbation series (93 % of the terms,
+//! whose phases are linear in `t`) as `S*sin(phi0 + phi1*t) + C*cos(phi0 +
+//! phi1*t)`, so the hot loop performs no `i16` multiplier work for them.
+//! Main-problem terms keep the degree-4 argument polynomials and the calibrated
+//! amplitudes.
 //!
 //! # Features
 //!
@@ -94,9 +106,12 @@
 //!
 //! The crate is `forbid(unsafe_code)`: the `sin`/`cos` kernels and their SIMD
 //! dispatch live in [`octant_series`], and this crate keeps only the ELP-specific
-//! term loop. The workspace has exactly two `unsafe` sites, both outside the
-//! theory crates: `octant-data/src/mmap.rs` (memory mapping) and
-//! `octant-series/src/sincos/x86.rs` (AVX2/SSE4.1 intrinsics, only reachable
+//! term loop. The workspace allowlist is three files with five
+//! `#[allow(unsafe_code)]` attributes, all outside the theory crates:
+//! `octant-data/src/mmap.rs` (1, memory mapping),
+//! `octant-data/src/container.rs` (3, checked zero-copy
+//! `F64Array`/`I16Array`/`U32Array::as_slice` helpers) and
+//! `octant-series/src/sincos/x86.rs` (1, AVX2/SSE4.1 intrinsics, only reachable
 //! through `is_x86_feature_detected!`).
 //!
 //! # Numerical reproducibility
@@ -142,7 +157,7 @@
 extern crate alloc;
 
 #[cfg(all(not(feature = "std"), not(feature = "libm")))]
-compile_error!("ELP2000-82B evaluation without `std` requires the `libm` feature for sin/cos");
+compile_error!("ELP2000-82B evaluation without `std` requires the `libm` feature for sqrt/atan2");
 
 #[cfg(all(feature = "parallel", not(feature = "std")))]
 compile_error!("the `parallel` feature requires `std`");
