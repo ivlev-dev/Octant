@@ -43,13 +43,6 @@ pub fn run(
         on_disk.push(bytes);
     }
     let layout = detect_layout(&on_disk, theories)?;
-    if layout.is_rev1() {
-        return Err(format!(
-            "legacy schema-6 revision 1 container in {}; rebuild it with \
-             `cargo xtask planetary convert`",
-            config.out_dir.display()
-        ));
-    }
 
     let output = convert::build_outputs(&config.raw_dir, theories)?;
     let mut report = String::new();
@@ -392,8 +385,8 @@ pub fn run(
 fn detect_layout(
     containers: &[Vec<u8>],
     theories: &[&'static Theory],
-) -> Result<writer::Layout, String> {
-    let mut detected: Option<writer::Layout> = None;
+) -> Result<writer::BankLayout, String> {
+    let mut detected: Option<writer::BankLayout> = None;
     for (bytes, theory) in containers.iter().zip(theories) {
         let layout =
             writer::detect_layout(bytes).map_err(|error| format!("{}: {error}", theory.name))?;

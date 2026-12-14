@@ -1,10 +1,10 @@
-//! Structural tests for the unified schema-6 revision-2 bank.
+//! Structural tests for the unified schema-6 bank.
 //!
-//! Fixtures are byte-built so that every layout of the revision-2 bank can be
-//! exercised: VSOP87-like linear per-term phases, planetary linear terms with a
-//! shared body table, and ELP82B multi-argument terms with coefficients,
-//! calibration and period planes. Revision 1 is covered by
-//! `tests/v2_container.rs`; both revisions share the same section schema id.
+//! Fixtures are byte-built so that every layout of the `bank_version = 2` bank
+//! can be exercised: VSOP87-like linear per-term phases, planetary linear terms
+//! with a shared body table, and ELP82B multi-argument terms with coefficients,
+//! calibration and period planes. Legacy schemas and the revision-1 layout are
+//! rejected and are covered by `tests/v2_container.rs`.
 
 use octant_data::ids::{
     BankMode, SeriesKind, TermSchema, TimeUnit, arg_set, argument_id, calibration_kind,
@@ -396,7 +396,7 @@ fn build(sections: &[SectionSpec]) -> Vec<u8> {
         write_u16(&mut bytes, base + 4, section.units);
         bytes[base + 6] = 1;
         bytes[base + 7] = section.kind;
-        write_u16(&mut bytes, base + 8, TermSchema::SharedLinearPhase.id());
+        write_u16(&mut bytes, base + 8, TermSchema::Schema6.id());
         bytes[base + 10] = section.alpha;
         bytes[base + 11] = section.coordinate;
         write_u16(&mut bytes, base + 12, 0);
@@ -457,9 +457,7 @@ fn repatch_digest(bytes: &mut [u8]) {
 }
 
 fn linear_view(section: Section<'_>) -> octant_data::LinearView<'_> {
-    let TermView::Schema6(bank) = section.terms_view().expect("schema-6 view") else {
-        panic!("expected a schema-6 view");
-    };
+    let TermView::Schema6(bank) = section.terms_view().expect("schema-6 view");
     assert_eq!(bank.revision(), SCHEMA6_BANK_VERSION);
     match bank.view() {
         octant_data::Schema6View::Linear(view) => view,
@@ -468,9 +466,7 @@ fn linear_view(section: Section<'_>) -> octant_data::LinearView<'_> {
 }
 
 fn multi_arg_view(section: Section<'_>) -> octant_data::MultiArgView<'_> {
-    let TermView::Schema6(bank) = section.terms_view().expect("schema-6 view") else {
-        panic!("expected a schema-6 view");
-    };
+    let TermView::Schema6(bank) = section.terms_view().expect("schema-6 view");
     assert_eq!(bank.revision(), SCHEMA6_BANK_VERSION);
     assert!(bank.is_multi_arg());
     match bank.view() {
@@ -500,7 +496,7 @@ fn parses_vsop87_like_per_term_bank() {
     let container = parse(&bytes);
     let parsed = container.section(0).expect("section");
 
-    assert_eq!(parsed.term_schema, TermSchema::SharedLinearPhase.id());
+    assert_eq!(parsed.term_schema, TermSchema::Schema6.id());
     assert_eq!(parsed.term_size, 0);
     assert_eq!(parsed.time_unit(), Some(TimeUnit::Millennium));
     assert_eq!(parsed.time_unit_id(), 1);
@@ -757,8 +753,11 @@ fn revision_two_requires_time_unit_and_bank_mode() {
 }
 
 #[test]
-fn revision_one_tail_stays_reserved() {
-    let mut bytes = include_v1_shared_fixture();
+fn revision_two_tail_stays_reserved() {
+    let mut bytes = build(&[
+        SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
+            .with_payload(linear_per_term_bank(&VSOP_TERMS)),
+    ]);
     bytes[HEADER_LEN + 101] = 1;
     repatch_digest(&mut bytes);
     assert_eq!(
@@ -1072,58 +1071,4 @@ fn prefixes_never_panic() {
     for end in 0..=bytes.len() {
         let _ = Container::parse(&bytes[..end], Verify::Payload);
     }
-}
-
-#[test]
-fn schema6_revisions_share_one_section_schema() {
-    // A revision-1 section is covered by tests/v2_container.rs; this asserts
-    // that the new accessors never invent metadata for legacy data.
-    let bytes = include_v1_shared_fixture();
-    let container = parse(&bytes);
-    let section = container.section(0).expect("section");
-    assert_eq!(section.term_schema, TermSchema::SharedLinearPhase.id());
-    assert_eq!(section.time_unit(), None);
-    assert_eq!(section.bank_mode(), None);
-    let bank = section.schema6_bank().expect("rev1 bank");
-    assert_eq!(bank.revision(), 0);
-    assert!(!bank.is_multi_arg());
-    assert_eq!(bank.len(), 1);
-}
-
-/// Revision-1 fixture: one `OCTBANK3` 128-byte bank with a single argument.
-fn include_v1_shared_fixture() -> Vec<u8> {
-    const REV1_HEADER: usize = octant_data::SHARED_BANK_HEADER_LEN;
-    let mut bank = vec![0_u8; REV1_HEADER];
-    bank[..8].copy_from_slice(b"OCTBANK3");
-    write_u64(&mut bank, 8, 1);
-    write_u32(&mut bank, 24, 1);
-    bank.resize(REV1_HEADER + 16, 0);
-    write_f64(&mut bank, REV1_HEADER, 0.5);
-    write_f64(&mut bank, REV1_HEADER + 8, 0.25);
-    bank.resize(448, 0);
-    write_f64(&mut bank, 256, 1.0);
-    write_f64(&mut bank, 320, -2.0);
-    write_u32(&mut bank, 384, 0);
-    write_u64(&mut bank, 32, 256);
-    write_u64(&mut bank, 40, 320);
-    write_u64(&mut bank, 48, 384);
-    write_u64(&mut bank, 64, 448);
-
-    let mut section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, false);
-    section.time_unit = 0;
-    section.bank_mode = 0;
-    section.term_count = 1;
-    section.payload = bank;
-
-    // The revision-1 argument table is addressed by an absolute offset that
-    // depends on the layout, so patch it once the bank is placed.
-    let mut bytes = build(&[section]);
-    let term_offset = align64(HEADER_LEN + SECTION_LEN_V2);
-    write_u64(
-        &mut bytes,
-        term_offset + 16,
-        (term_offset + REV1_HEADER) as u64,
-    );
-    repatch_digest(&mut bytes);
-    bytes
 }

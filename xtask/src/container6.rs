@@ -1,23 +1,22 @@
 //! Shared `.octant` v2 container machinery for `term_schema = 6`.
 //!
 //! The module owns the wire format of schema-6 containers so that every
-//! converter (VSOP87, VSOP/TOP, and later ELP) writes the same header, section
+//! converter (VSOP87, VSOP/TOP and ELP) writes the same header, section
 //! records, `OCTBANK3` banks and checksums. The layout is specified in
 //! `docs/container.md`:
 //!
 //! ```text
 //! header        128 B, format_version = 2
 //! section table 112 B * N
-//! banks         64-byte aligned; revision 2 is a 192-byte header with
-//!               `bank_version = 2`, revision 1 keeps the legacy 128-byte
-//!               header (read and written only for compatibility),
+//! banks         64-byte aligned; 192-byte header with `bank_version = 2`,
 //!               optional per-body shared phi0/phi1 table,
 //!               S, C, optional phi0/phi1 or u32 index planes, or the
 //!               multi-argument A/B/i16-m planes with optional coefs/cal/period
 //! metadata      optional UTF-8 JSON, 8-byte aligned, last
 //! ```
 //!
-//! The writer is deterministic: the same inputs always produce the same bytes.
+//! Only `bank_version = 2` is written and accepted. The writer is
+//! deterministic: the same inputs always produce the same bytes.
 
 use crate::sha256;
 
@@ -33,13 +32,11 @@ pub const SECTION_LEN: usize = 112;
 pub const ENDIANNESS_MARKER: u32 = 0x0102_0304;
 /// Schema-6 section `term_schema`.
 pub const TERM_SCHEMA: u16 = 6;
-/// Bank magic.
+/// Schema-6 bank magic.
 pub const SHARED_BANK_MAGIC: [u8; 8] = *b"OCTBANK3";
-/// Schema-6 revision-1 bank header length.
-pub const SHARED_BANK_HEADER_LEN: usize = 128;
-/// Schema-6 revision-2 bank header length.
+/// Schema-6 bank header length.
 pub const SCHEMA6_BANK_HEADER_LEN: usize = 192;
-/// Schema-6 revision-2 `bank_version`.
+/// Schema-6 `bank_version`.
 pub const SCHEMA6_BANK_VERSION: u16 = 2;
 /// Bank flag: linear `S`/`C` terms.
 pub const BANK_FLAG_LINEAR: u64 = 1 << 0;
@@ -66,85 +63,50 @@ pub const BANK_MODE_LINEAR_PER_TERM: u8 = 2;
 /// Section `bank_mode`: multi-argument terms.
 pub const BANK_MODE_MULTI_ARG: u8 = 3;
 
-/// Bank header revision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BankRevision {
-    /// Legacy 128-byte header (no `bank_version`, shared linear only).
-    Rev1,
-    /// Unified 192-byte header (`bank_version = 2`).
-    Rev2,
-}
-
-impl BankRevision {
-    /// Header length in bytes.
-    #[must_use]
-    pub const fn header_len(self) -> usize {
-        match self {
-            Self::Rev1 => SHARED_BANK_HEADER_LEN,
-            Self::Rev2 => SCHEMA6_BANK_HEADER_LEN,
-        }
-    }
-
-    /// True for the legacy revision.
-    #[must_use]
-    pub const fn is_rev1(self) -> bool {
-        matches!(self, Self::Rev1)
-    }
-}
-
 /// Resolved schema-6 bank layout of one section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BankLayout {
-    /// Revision 1: linear terms with a shared body table.
-    Rev1LinearShared,
-    /// Revision 2: linear terms with a shared body table.
-    Rev2LinearShared,
-    /// Revision 2: linear terms with per-term phases.
-    Rev2LinearPerTerm,
-    /// Revision 2: multi-argument terms.
-    Rev2MultiArg,
+    /// Linear terms with a shared body table.
+    LinearShared,
+    /// Linear terms with per-term phases.
+    LinearPerTerm,
+    /// Multi-argument terms.
+    MultiArg,
 }
 
 impl BankLayout {
+    /// Container `term_schema` identifier.
+    #[must_use]
+    pub const fn schema(self) -> u16 {
+        TERM_SCHEMA
+    }
+
+    /// CLI/`dump` name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::LinearShared => "schema6 rev2 linear-shared",
+            Self::LinearPerTerm => "schema6 rev2 linear-per-term",
+            Self::MultiArg => "schema6 rev2 multi-argument",
+        }
+    }
+
     /// Bank header length in bytes.
     #[must_use]
     pub const fn header_len(self) -> usize {
-        match self {
-            Self::Rev1LinearShared => SHARED_BANK_HEADER_LEN,
-            Self::Rev2LinearShared | Self::Rev2LinearPerTerm | Self::Rev2MultiArg => {
-                SCHEMA6_BANK_HEADER_LEN
-            }
-        }
-    }
-
-    /// Bank revision.
-    #[allow(dead_code)]
-    #[must_use]
-    pub const fn revision(self) -> BankRevision {
-        match self {
-            Self::Rev1LinearShared => BankRevision::Rev1,
-            Self::Rev2LinearShared | Self::Rev2LinearPerTerm | Self::Rev2MultiArg => {
-                BankRevision::Rev2
-            }
-        }
-    }
-
-    /// True for a revision-1 bank.
-    #[must_use]
-    pub const fn is_rev1(self) -> bool {
-        matches!(self, Self::Rev1LinearShared)
+        SCHEMA6_BANK_HEADER_LEN
     }
 
     /// True for a per-term phase bank.
     #[must_use]
     pub const fn is_per_term(self) -> bool {
-        matches!(self, Self::Rev2LinearPerTerm)
+        matches!(self, Self::LinearPerTerm)
     }
 
     /// True for a multi-argument bank.
     #[must_use]
     pub const fn is_multi_arg(self) -> bool {
-        matches!(self, Self::Rev2MultiArg)
+        matches!(self, Self::MultiArg)
     }
 }
 
@@ -259,9 +221,9 @@ pub struct SectionSpec {
     pub validity_end: f64,
     /// Independent series id.
     pub series_id: u16,
-    /// `time_unit` byte (0 for revision 1).
+    /// `time_unit` byte (`1` millennium, `2` century).
     pub time_unit: u8,
-    /// `bank_mode` byte (0 for revision 1).
+    /// `bank_mode` byte (`1` linear-shared, `2` linear per-term, `3` multi-arg).
     pub bank_mode: u8,
     /// Number of fundamental arguments in the section extension.
     pub arg_count: u8,
@@ -285,13 +247,11 @@ pub struct SectionSpec {
     pub has_period: bool,
 }
 
-/// One section to assemble: metadata, bank revision and payload.
+/// One section to assemble: metadata and payload.
 #[derive(Clone, Copy, Debug)]
 pub struct SectionInput<'a> {
     /// Section record.
     pub spec: &'a SectionSpec,
-    /// Bank revision.
-    pub revision: BankRevision,
     /// Bank payload.
     pub bank: BankData<'a>,
 }
@@ -472,20 +432,10 @@ pub fn build(
         }
 
         cursor = align(cursor, 64);
-        let mode_ok = match (&input.bank, input.revision) {
-            (BankData::LinearShared { .. }, BankRevision::Rev1) => {
-                input.spec.bank_mode == 0 && input.spec.time_unit == 0
-            }
-            (BankData::LinearShared { .. }, BankRevision::Rev2) => {
-                input.spec.bank_mode == BANK_MODE_LINEAR_SHARED
-            }
-            (BankData::LinearPerTerm { .. }, BankRevision::Rev2) => {
-                input.spec.bank_mode == BANK_MODE_LINEAR_PER_TERM
-            }
-            (BankData::MultiArg(_), BankRevision::Rev2) => {
-                input.spec.bank_mode == BANK_MODE_MULTI_ARG
-            }
-            _ => false,
+        let mode_ok = match &input.bank {
+            BankData::LinearShared { .. } => input.spec.bank_mode == BANK_MODE_LINEAR_SHARED,
+            BankData::LinearPerTerm { .. } => input.spec.bank_mode == BANK_MODE_LINEAR_PER_TERM,
+            BankData::MultiArg(_) => input.spec.bank_mode == BANK_MODE_MULTI_ARG,
         };
         if !mode_ok {
             return Err(format!(
@@ -493,15 +443,12 @@ pub fn build(
                 input.spec.bank_mode, input.spec.time_unit
             ));
         }
-        let (length, args) = match (&input.bank, input.revision) {
-            (
-                BankData::LinearShared {
-                    terms,
-                    index: indices,
-                    table,
-                },
-                revision,
-            ) => {
+        let (length, args) = match &input.bank {
+            BankData::LinearShared {
+                terms,
+                index: indices,
+                table,
+            } => {
                 if indices.len() != terms.len() {
                     return Err(format!(
                         "section {index}: {} terms but {} argument indices",
@@ -524,7 +471,7 @@ pub fn build(
                         }
                     }
                     let offset = cursor
-                        .checked_add(revision.header_len())
+                        .checked_add(SCHEMA6_BANK_HEADER_LEN)
                         .ok_or_else(|| "argument table offset overflow".to_string())?;
                     (
                         u64::try_from(offset).map_err(|_| "offset overflow")?,
@@ -556,26 +503,14 @@ pub fn build(
                 }
                 let owned_len = if owned { Some(args_count) } else { None };
                 (
-                    bank_len_linear(terms.len(), owned_len, revision),
+                    bank_len_linear(terms.len(), owned_len),
                     Some((args_offset, args_count)),
                 )
             }
-            (BankData::LinearPerTerm { terms }, BankRevision::Rev2) => {
-                (bank_len_per_term(terms.len()), None)
-            }
-            (BankData::LinearPerTerm { .. }, BankRevision::Rev1) => {
-                return Err(format!(
-                    "section {index}: revision 1 has no per-term phase layout"
-                ));
-            }
-            (BankData::MultiArg(bank), BankRevision::Rev2) => {
+            BankData::LinearPerTerm { terms } => (bank_len_per_term(terms.len()), None),
+            BankData::MultiArg(bank) => {
                 validate_multi_arg_bank(index, input.spec, bank)?;
                 (bank_len_multi_arg(bank), None)
-            }
-            (BankData::MultiArg(_), BankRevision::Rev1) => {
-                return Err(format!(
-                    "section {index}: revision 1 has no multi-argument layout"
-                ));
             }
         };
 
@@ -693,14 +628,14 @@ fn validate_spec(spec: &SectionSpec) -> Result<(), String> {
         return Err(format!("arg_count {} exceeds 17", spec.arg_count));
     }
     match (spec.time_unit, spec.bank_mode) {
-        (0, 0) => {}
         (
             TIME_UNIT_MILLENNIUM | TIME_UNIT_CENTURY,
             BANK_MODE_LINEAR_SHARED | BANK_MODE_LINEAR_PER_TERM | BANK_MODE_MULTI_ARG,
         ) => {}
         (time_unit, bank_mode) => {
             return Err(format!(
-                "unsupported time_unit {time_unit}/bank_mode {bank_mode}"
+                "unsupported time_unit {time_unit}/bank_mode {bank_mode}; \
+                 revision 1 and other layouts are rejected"
             ));
         }
     }
@@ -744,7 +679,7 @@ fn validate_spec(spec: &SectionSpec) -> Result<(), String> {
                 ));
             }
         }
-        BANK_MODE_LINEAR_SHARED | BANK_MODE_LINEAR_PER_TERM | 0 => {
+        BANK_MODE_LINEAR_SHARED | BANK_MODE_LINEAR_PER_TERM => {
             if spec.coef_count != 0 || spec.cal_kind != 0 || spec.cal_count != 0 || spec.has_period
             {
                 return Err(
@@ -842,9 +777,7 @@ fn write_section(
     write_u16(bytes, table + 97, spec.series_id);
     bytes[table + 99] = spec.time_unit;
     bytes[table + 100] = spec.bank_mode;
-    // Revision 1 keeps 99..112 zero; revision 2 keeps 101..112 zero. Both are
-    // already zero because the file starts zeroed and the two mode bytes are
-    // the only ones set.
+    // Bytes 101..112 stay zero.
     Ok(())
 }
 
@@ -905,8 +838,8 @@ fn write_header(
 /// `table_args` is `Some(n)` for the section that owns the shared table and
 /// `None` for every other section.
 #[must_use]
-pub fn bank_len_linear(count: usize, table_args: Option<usize>, revision: BankRevision) -> usize {
-    let mut length = revision.header_len();
+pub fn bank_len_linear(count: usize, table_args: Option<usize>) -> usize {
+    let mut length = SCHEMA6_BANK_HEADER_LEN;
     if let Some(args) = table_args {
         length += args * 16;
     }
@@ -1051,25 +984,12 @@ fn validate_multi_arg_bank(
 }
 
 fn write_bank(buffer: &mut [u8], input: &SectionInput<'_>, plan: &BankPlan) -> Result<(), String> {
-    let expected = match input.revision {
-        BankRevision::Rev1 => match &input.bank {
-            BankData::LinearShared { terms, table, .. } => {
-                bank_len_linear(terms.len(), table.map(<[(f64, f64)]>::len), input.revision)
-            }
-            BankData::LinearPerTerm { .. } => {
-                return Err("revision 1 cannot store per-term phases".to_string());
-            }
-            BankData::MultiArg(_) => {
-                return Err("revision 1 cannot store multi-argument terms".to_string());
-            }
-        },
-        BankRevision::Rev2 => match &input.bank {
-            BankData::LinearShared { terms, table, .. } => {
-                bank_len_linear(terms.len(), table.map(<[(f64, f64)]>::len), input.revision)
-            }
-            BankData::LinearPerTerm { terms } => bank_len_per_term(terms.len()),
-            BankData::MultiArg(bank) => bank_len_multi_arg(bank),
-        },
+    let expected = match &input.bank {
+        BankData::LinearShared { terms, table, .. } => {
+            bank_len_linear(terms.len(), table.map(<[(f64, f64)]>::len))
+        }
+        BankData::LinearPerTerm { terms } => bank_len_per_term(terms.len()),
+        BankData::MultiArg(bank) => bank_len_multi_arg(bank),
     };
     if buffer.len() != expected {
         return Err("bank buffer has the wrong length".to_string());
@@ -1078,8 +998,7 @@ fn write_bank(buffer: &mut [u8], input: &SectionInput<'_>, plan: &BankPlan) -> R
         return Err("bank plan length mismatch".to_string());
     }
 
-    let header_len = input.revision.header_len();
-    let mut cursor = header_len;
+    let mut cursor = SCHEMA6_BANK_HEADER_LEN;
 
     match &input.bank {
         BankData::LinearShared {
@@ -1123,7 +1042,6 @@ fn write_bank(buffer: &mut [u8], input: &SectionInput<'_>, plan: &BankPlan) -> R
             }
             write_bank_header(
                 buffer,
-                input.revision,
                 BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE,
                 terms.len(),
                 Some((args_offset, args_count)),
@@ -1158,7 +1076,6 @@ fn write_bank(buffer: &mut [u8], input: &SectionInput<'_>, plan: &BankPlan) -> R
             }
             write_bank_header(
                 buffer,
-                input.revision,
                 BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI,
                 terms.len(),
                 None,
@@ -1264,7 +1181,6 @@ fn write_bank(buffer: &mut [u8], input: &SectionInput<'_>, plan: &BankPlan) -> R
             }
             write_bank_header(
                 buffer,
-                input.revision,
                 flags,
                 count,
                 None,
@@ -1287,13 +1203,8 @@ fn write_bank(buffer: &mut [u8], input: &SectionInput<'_>, plan: &BankPlan) -> R
         return Err("bank planes overflow the buffer".to_string());
     }
     let bank_len = buffer.len();
-    match input.revision {
-        BankRevision::Rev1 => write_u64(buffer, 64, bank_len as u64),
-        BankRevision::Rev2 => {
-            write_u64(buffer, 136, bank_len as u64);
-            write_u16(buffer, 144, SCHEMA6_BANK_VERSION);
-        }
-    }
+    write_u64(buffer, 136, bank_len as u64);
+    write_u16(buffer, 144, SCHEMA6_BANK_VERSION);
     Ok(())
 }
 
@@ -1312,7 +1223,6 @@ struct MultiOffsets {
 #[allow(clippy::too_many_arguments)]
 fn write_bank_header(
     buffer: &mut [u8],
-    revision: BankRevision,
     flags: u64,
     count: usize,
     args: Option<(u64, usize)>,
@@ -1322,44 +1232,31 @@ fn write_bank_header(
 ) {
     buffer[0..8].copy_from_slice(&SHARED_BANK_MAGIC);
     let count = u64::try_from(count).unwrap_or(0);
-    if revision.is_rev1() {
-        write_u64(buffer, 8, count);
-        if let Some((offset, args_count)) = args {
-            write_u64(buffer, 16, offset);
-            write_u32(buffer, 24, u32::try_from(args_count).unwrap_or(0));
+    write_u64(buffer, 8, flags);
+    write_u64(buffer, 16, count);
+    if let Some((offset, args_count)) = args {
+        write_u64(buffer, 24, offset);
+        write_u64(buffer, 32, args_count as u64);
+    }
+    if let Some((s, c, idx)) = linear {
+        write_u64(buffer, 40, s as u64);
+        write_u64(buffer, 48, c as u64);
+        if idx != 0 {
+            write_u64(buffer, 56, idx as u64);
         }
-        if let Some((s, c, idx)) = linear {
-            write_u64(buffer, 32, s as u64);
-            write_u64(buffer, 40, c as u64);
-            write_u64(buffer, 48, idx as u64);
-        }
-    } else {
-        write_u64(buffer, 8, flags);
-        write_u64(buffer, 16, count);
-        if let Some((offset, args_count)) = args {
-            write_u64(buffer, 24, offset);
-            write_u64(buffer, 32, args_count as u64);
-        }
-        if let Some((s, c, idx)) = linear {
-            write_u64(buffer, 40, s as u64);
-            write_u64(buffer, 48, c as u64);
-            if idx != 0 {
-                write_u64(buffer, 56, idx as u64);
-            }
-        }
-        if let Some((phi0, phi1)) = phases {
-            write_u64(buffer, 64, phi0 as u64);
-            write_u64(buffer, 72, phi1 as u64);
-        }
-        if let Some(multi) = multi {
-            write_u64(buffer, 80, multi.a as u64);
-            write_u64(buffer, 88, multi.b as u64);
-            write_u64(buffer, 96, multi.m as u64);
-            write_u64(buffer, 104, multi.coefs as u64);
-            write_u64(buffer, 112, multi.cal_b as u64);
-            write_u64(buffer, 120, multi.cal_partials as u64);
-            write_u64(buffer, 128, multi.period as u64);
-        }
+    }
+    if let Some((phi0, phi1)) = phases {
+        write_u64(buffer, 64, phi0 as u64);
+        write_u64(buffer, 72, phi1 as u64);
+    }
+    if let Some(multi) = multi {
+        write_u64(buffer, 80, multi.a as u64);
+        write_u64(buffer, 88, multi.b as u64);
+        write_u64(buffer, 96, multi.m as u64);
+        write_u64(buffer, 104, multi.coefs as u64);
+        write_u64(buffer, 112, multi.cal_b as u64);
+        write_u64(buffer, 120, multi.cal_partials as u64);
+        write_u64(buffer, 128, multi.period as u64);
     }
 }
 
@@ -1437,7 +1334,7 @@ pub struct BankView {
     pub s: u64,
     /// Offset of the cosine plane relative to the bank.
     pub c: u64,
-    /// Bank flags (zero for revision 1).
+    /// Bank flags.
     pub flags: u64,
     /// Offset of the argument-index plane relative to the bank.
     pub idx: u64,
@@ -1663,7 +1560,7 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
             series_id: read_u16(raw, 97).ok_or("truncated section")?,
             time_unit: raw[99],
             bank_mode: raw[100],
-            layout: BankLayout::Rev2LinearShared,
+            layout: BankLayout::LinearShared,
             bank: BankView {
                 count: 0,
                 s: 0,
@@ -1685,11 +1582,7 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
         };
         section.layout = resolve_layout(section.time_unit, section.bank_mode, section.kind)?;
         validate_section(&section)?;
-        let tail = match section.layout {
-            BankLayout::Rev1LinearShared => 99,
-            _ => 101,
-        };
-        if raw[tail..].iter().any(|&byte| byte != 0) {
+        if raw[101..].iter().any(|&byte| byte != 0) {
             return Err(format!("section {index}: reserved bytes are not zero"));
         }
 
@@ -1747,7 +1640,7 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
         let bank_view = parse_bank6(bank, &section)?;
         section.bank = bank_view;
         match section.layout {
-            BankLayout::Rev1LinearShared | BankLayout::Rev2LinearShared => {
+            BankLayout::LinearShared => {
                 let entry = (bank_view.args_offset, bank_view.arg_table_count);
                 match shared_table {
                     None => {
@@ -1779,8 +1672,8 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
                     Some(_) => {}
                 }
             }
-            BankLayout::Rev2LinearPerTerm => {}
-            BankLayout::Rev2MultiArg => {}
+            BankLayout::LinearPerTerm => {}
+            BankLayout::MultiArg => {}
         }
         sections.push(section);
     }
@@ -1812,18 +1705,16 @@ struct SectionWindow {
 
 fn resolve_layout(time_unit: u8, bank_mode: u8, kind: u8) -> Result<BankLayout, String> {
     match (time_unit, bank_mode) {
-        (0, 0) => Ok(BankLayout::Rev1LinearShared),
         (TIME_UNIT_MILLENNIUM | TIME_UNIT_CENTURY, BANK_MODE_LINEAR_SHARED) => {
-            Ok(BankLayout::Rev2LinearShared)
+            Ok(BankLayout::LinearShared)
         }
         (TIME_UNIT_MILLENNIUM | TIME_UNIT_CENTURY, BANK_MODE_LINEAR_PER_TERM) => {
-            Ok(BankLayout::Rev2LinearPerTerm)
+            Ok(BankLayout::LinearPerTerm)
         }
-        (TIME_UNIT_MILLENNIUM | TIME_UNIT_CENTURY, BANK_MODE_MULTI_ARG) => {
-            Ok(BankLayout::Rev2MultiArg)
-        }
+        (TIME_UNIT_MILLENNIUM | TIME_UNIT_CENTURY, BANK_MODE_MULTI_ARG) => Ok(BankLayout::MultiArg),
         (time_unit, bank_mode) => Err(format!(
-            "unsupported schema-6 time_unit {time_unit}/bank_mode {bank_mode} (kind {kind})"
+            "unsupported schema-6 time_unit {time_unit}/bank_mode {bank_mode} (kind {kind}); \
+             revision 1 and other layouts are rejected"
         )),
     }
 }
@@ -1956,54 +1847,6 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
         return Err("schema 6 bank length is not 8-aligned".to_string());
     }
     let count = usize::try_from(section.term_count).map_err(|_| "term count too large")?;
-
-    if section.layout.is_rev1() {
-        if read_u64(bank, 8) != Some(section.term_count) {
-            return Err("schema 6 bank count does not match the section".to_string());
-        }
-        if read_u64(bank, 56) != Some(0) {
-            return Err("schema 6 bank flags must be zero".to_string());
-        }
-        let len = read_u64(bank, 64).ok_or("truncated bank")?;
-        if usize::try_from(len).ok() != Some(bank.len()) {
-            return Err("schema 6 bank length does not match the section".to_string());
-        }
-        if bank[72..header_len].iter().any(|&byte| byte != 0) {
-            return Err("reserved schema 6 bank header bytes are not zero".to_string());
-        }
-        if read_u32(bank, 28) != Some(0) {
-            return Err("reserved schema 6 bank field is not zero".to_string());
-        }
-        let args_offset = read_u64(bank, 16).ok_or("truncated bank")?;
-        let arg_table_count = u64::from(read_u32(bank, 24).ok_or("truncated bank")?);
-        let s = read_u64(bank, 32).ok_or("truncated bank")?;
-        let c = read_u64(bank, 40).ok_or("truncated bank")?;
-        let idx = read_u64(bank, 48).ok_or("truncated bank")?;
-        validate_plane_ranges(
-            bank,
-            &section.layout,
-            &[(s, count, 8), (c, count, 8), (idx, count, 4)],
-        )?;
-        validate_shared_args(args_offset, arg_table_count)?;
-        return Ok(BankView {
-            count: section.term_count,
-            s,
-            c,
-            flags: 0,
-            idx,
-            phi0: 0,
-            phi1: 0,
-            a: 0,
-            b: 0,
-            m: 0,
-            coefs: 0,
-            cal_b: 0,
-            cal_partials: 0,
-            period: 0,
-            args_offset,
-            arg_table_count,
-        });
-    }
 
     if read_u16(bank, 144) != Some(SCHEMA6_BANK_VERSION) {
         return Err("bad schema 6 bank version".to_string());
@@ -2482,7 +2325,6 @@ mod tests {
             validity_end: 2_500_000.0,
             series_id: 0,
             time_unit: match bank_mode {
-                0 => 0,
                 BANK_MODE_MULTI_ARG => TIME_UNIT_CENTURY,
                 _ => TIME_UNIT_MILLENNIUM,
             },
@@ -2519,13 +2361,12 @@ mod tests {
         let spec = spec(1, 1, 0, BANK_MODE_LINEAR_PER_TERM);
         let input = SectionInput {
             spec: &spec,
-            revision: BankRevision::Rev2,
             bank: BankData::LinearPerTerm { terms: &terms },
         };
         let built = build(1, "", &[input]).expect("build");
         assert_eq!(built.sections.len(), 1);
         let view = parse(&built.bytes).expect("parse");
-        assert_eq!(view.sections[0].layout, BankLayout::Rev2LinearPerTerm);
+        assert_eq!(view.sections[0].layout, BankLayout::LinearPerTerm);
         let [phi0, phi1, s, c] = read_planes(&built.bytes, &view.sections[0]);
         for (index, term) in terms.iter().enumerate() {
             assert_eq!(phi0[index].to_bits(), term.phi0.to_bits());
@@ -2548,7 +2389,6 @@ mod tests {
         let spec = spec(1, 1, 0, BANK_MODE_LINEAR_PER_TERM);
         let input = SectionInput {
             spec: &spec,
-            revision: BankRevision::Rev2,
             bank: BankData::LinearPerTerm { terms: &terms },
         };
         let built = build(1, "", &[input]).expect("build");
@@ -2582,7 +2422,6 @@ mod tests {
         let sections = [
             SectionInput {
                 spec: &first,
-                revision: BankRevision::Rev2,
                 bank: BankData::LinearShared {
                     terms: &terms,
                     index: &index,
@@ -2591,7 +2430,6 @@ mod tests {
             },
             SectionInput {
                 spec: &second,
-                revision: BankRevision::Rev2,
                 bank: BankData::LinearShared {
                     terms: &terms,
                     index: &index,
@@ -2613,35 +2451,6 @@ mod tests {
         let [phi0, phi1, _, _] = read_planes(&built.bytes, &view.sections[0]);
         assert_eq!(phi0, vec![0.0, 2.0]);
         assert_eq!(phi1, vec![1.0, 3.0]);
-    }
-
-    #[test]
-    fn revision_1_round_trips() {
-        let table = [(0.0, 1.0)];
-        let terms = [LinearTerm {
-            s: 1.0,
-            c: 2.0,
-            phi0: 0.0,
-            phi1: 0.0,
-        }];
-        let index = [0_u32];
-        let spec = spec(1, 1, 0, 0);
-        let input = SectionInput {
-            spec: &spec,
-            revision: BankRevision::Rev1,
-            bank: BankData::LinearShared {
-                terms: &terms,
-                index: &index,
-                table: Some(&table),
-            },
-        };
-        let built = build(1, "", &[input]).expect("build");
-        let view = parse(&built.bytes).expect("parse");
-        assert_eq!(view.sections[0].layout, BankLayout::Rev1LinearShared);
-        assert_eq!(
-            detect_layout(&built.bytes).expect("layout"),
-            BankLayout::Rev1LinearShared
-        );
     }
 
     fn multi_spec(bank_mode: u8) -> SectionSpec {
@@ -2713,7 +2522,6 @@ mod tests {
         );
         let input = SectionInput {
             spec: &spec,
-            revision: BankRevision::Rev2,
             bank: BankData::MultiArg(bank),
         };
         let built = build(10, "", &[input]).expect("build");
@@ -2725,7 +2533,7 @@ mod tests {
 
         let view = parse(&built.bytes).expect("parse");
         let section = &view.sections[0];
-        assert_eq!(section.layout, BankLayout::Rev2MultiArg);
+        assert_eq!(section.layout, BankLayout::MultiArg);
         assert_eq!(section.time_unit, TIME_UNIT_CENTURY);
         assert_eq!(section.bank_mode, BANK_MODE_MULTI_ARG);
         assert_eq!(
@@ -2803,7 +2611,6 @@ mod tests {
         };
         let input = SectionInput {
             spec: &spec,
-            revision: BankRevision::Rev2,
             bank: BankData::MultiArg(bank),
         };
         let built = build(10, "", &[input]).expect("build");
@@ -2858,12 +2665,10 @@ mod tests {
         let inputs = [
             SectionInput {
                 spec: &spec,
-                revision: BankRevision::Rev2,
                 bank: BankData::MultiArg(bank),
             },
             SectionInput {
                 spec: &linear,
-                revision: BankRevision::Rev2,
                 bank: BankData::LinearPerTerm {
                     terms: &linear_terms,
                 },
@@ -2871,8 +2676,8 @@ mod tests {
         ];
         let built = build(10, "", &inputs).expect("build");
         let view = parse(&built.bytes).expect("parse mixed container");
-        assert_eq!(view.sections[0].layout, BankLayout::Rev2MultiArg);
-        assert_eq!(view.sections[1].layout, BankLayout::Rev2LinearPerTerm);
+        assert_eq!(view.sections[0].layout, BankLayout::MultiArg);
+        assert_eq!(view.sections[1].layout, BankLayout::LinearPerTerm);
         assert!(
             detect_layout(&built.bytes).is_err(),
             "detect_layout stays a uniform-layout helper"
@@ -2890,7 +2695,6 @@ mod tests {
         let spec = multi_spec(BANK_MODE_MULTI_ARG);
         let input = SectionInput {
             spec: &spec,
-            revision: BankRevision::Rev2,
             bank: BankData::LinearPerTerm { terms: &terms },
         };
         let error = build(10, "", &[input]).unwrap_err();
@@ -2926,7 +2730,6 @@ mod tests {
         };
         let input_missing_period = SectionInput {
             spec: &spec,
-            revision: BankRevision::Rev2,
             bank: BankData::MultiArg(missing_period),
         };
         assert!(
@@ -2942,7 +2745,6 @@ mod tests {
         };
         let input_short_coefs = SectionInput {
             spec: &spec,
-            revision: BankRevision::Rev2,
             bank: BankData::MultiArg(wrong_coefs),
         };
         assert!(

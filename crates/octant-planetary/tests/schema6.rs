@@ -133,7 +133,7 @@ fn every_section_is_revision_two_linear_shared() {
     let mut sections = 0_usize;
     for section in dataset.container().sections() {
         sections += 1;
-        assert_eq!(section.term_schema, TermSchema::SharedLinearPhase.id());
+        assert_eq!(section.term_schema, TermSchema::Schema6.id());
         assert_eq!(section.time_unit(), Some(TimeUnit::Millennium));
         assert_eq!(section.bank_mode(), Some(BankMode::LinearShared));
         let bank = section.schema6_bank().expect("revision-2 bank");

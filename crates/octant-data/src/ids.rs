@@ -206,14 +206,9 @@ impl SeriesKind {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TermSchema {
-    /// Version 1: three little-endian `f64` values `A`, `B`, `C` (24 bytes).
-    V1 = 1,
-    /// SoA term bank with an 80-byte header and column arrays.
-    Bank = 3,
-    /// Shared-argument linear-phase bank, revision 1 (128-byte header), or the
-    /// unified revision-2 bank (192-byte header) with linear shared, linear
-    /// per-term and multi-argument modes.
-    SharedLinearPhase = 6,
+    /// Unified schema-6 bank (`OCTBANK3`, `bank_version = 2`) with linear
+    /// shared, linear per-term and multi-argument layouts.
+    Schema6 = 6,
 }
 
 impl TermSchema {
@@ -227,9 +222,7 @@ impl TermSchema {
     #[must_use]
     pub const fn from_id(id: u16) -> Option<Self> {
         match id {
-            1 => Some(Self::V1),
-            3 => Some(Self::Bank),
-            6 => Some(Self::SharedLinearPhase),
+            6 => Some(Self::Schema6),
             _ => None,
         }
     }
@@ -450,10 +443,8 @@ mod tests {
             let units = Units::from_id(id).expect("known units");
             assert_eq!(units.id(), id);
         }
-        for id in [1_u16, 3, 6] {
-            let schema = TermSchema::from_id(id).expect("known term schema");
-            assert_eq!(schema.id(), id);
-        }
+        let schema = TermSchema::from_id(6).expect("known term schema");
+        assert_eq!(schema.id(), 6);
         for id in 1_u8..=2 {
             let unit = TimeUnit::from_id(id).expect("known time unit");
             assert_eq!(unit.id(), id);
@@ -473,7 +464,7 @@ mod tests {
         assert_eq!(TimeUnit::from_id(0), None);
         assert_eq!(BankMode::from_id(0), None);
         assert_eq!(BankMode::from_id(4), None);
-        assert_eq!(TermSchema::SharedLinearPhase.id(), 6);
+        assert_eq!(TermSchema::Schema6.id(), 6);
         assert_eq!(Units::from_id(4), Some(Units::ArcsecKm));
         assert_eq!(theory_id::ELP2000_82B, 10);
         assert_eq!(theory_id::ELP_MPP02, 11);

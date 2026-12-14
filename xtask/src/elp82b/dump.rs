@@ -127,9 +127,8 @@ fn kind_name(kind: u8) -> &'static str {
 
 fn layout_name(layout: BankLayout) -> &'static str {
     match layout {
-        BankLayout::Rev1LinearShared => "rev1-shared",
-        BankLayout::Rev2LinearShared => "rev2-shared",
-        BankLayout::Rev2LinearPerTerm => "rev2-linear",
-        BankLayout::Rev2MultiArg => "rev2-multi",
+        BankLayout::LinearShared => "rev2-shared",
+        BankLayout::LinearPerTerm => "rev2-linear",
+        BankLayout::MultiArg => "rev2-multi",
     }
 }

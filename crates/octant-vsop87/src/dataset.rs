@@ -103,7 +103,7 @@ fn validate(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataErro
                 found: section.kind,
             });
         }
-        if section.term_schema != TermSchema::SharedLinearPhase.id() {
+        if section.term_schema != TermSchema::Schema6.id() {
             return Err(DataError::UnsupportedTermSchema {
                 found: section.term_schema,
             });
@@ -444,7 +444,7 @@ pub(crate) mod fixture {
             write_u16(&mut bytes, base + 4, section.units);
             bytes[base + 6] = section.time_scale;
             bytes[base + 7] = 2; // SeriesKind::Sine for a schema-6 linear bank.
-            write_u16(&mut bytes, base + 8, 6); // TermSchema::SharedLinearPhase.
+            write_u16(&mut bytes, base + 8, 6); // TermSchema::Schema6.
             bytes[base + 10] = section.alpha;
             bytes[base + 11] = section.coordinate;
             write_u16(&mut bytes, base + 12, 0); // term_size: bank layout.

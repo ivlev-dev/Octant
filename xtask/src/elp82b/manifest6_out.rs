@@ -223,9 +223,8 @@ fn kind_name(kind: u8) -> &'static str {
 
 fn layout_name(section: &SectionView) -> &'static str {
     match section.layout {
-        container6::BankLayout::Rev2MultiArg => "multi-argument",
-        container6::BankLayout::Rev2LinearPerTerm => "linear-per-term",
-        container6::BankLayout::Rev2LinearShared => "linear-shared",
-        container6::BankLayout::Rev1LinearShared => "linear-shared-rev1",
+        container6::BankLayout::MultiArg => "multi-argument",
+        container6::BankLayout::LinearPerTerm => "linear-per-term",
+        container6::BankLayout::LinearShared => "linear-shared",
     }
 }

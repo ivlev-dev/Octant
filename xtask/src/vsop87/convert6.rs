@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::Path;
 
-use crate::container6::{self, BankData, BankRevision, LinearTerm, SectionInput, SectionSpec};
+use crate::container6::{self, BankData, LinearTerm, SectionInput, SectionSpec};
 use crate::inputs;
 use crate::parse::{self, VariantData};
 use crate::sha256;
@@ -176,7 +176,6 @@ fn build_variant(data: &VariantData) -> Result<container6::BuiltContainer, Strin
         .enumerate()
         .map(|(index, (_, _, _, _, terms))| SectionInput {
             spec: &specs[index],
-            revision: BankRevision::Rev2,
             bank: BankData::LinearPerTerm { terms },
         })
         .collect();

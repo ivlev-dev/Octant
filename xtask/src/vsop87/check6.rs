@@ -122,7 +122,7 @@ fn check_container(variant: &VariantOutput, bytes: &[u8]) -> Result<(), String> 
         ));
     }
     if container6::detect_layout(bytes).map_err(|error| format!("{}: {error}", variant.file))?
-        != BankLayout::Rev2LinearPerTerm
+        != BankLayout::LinearPerTerm
     {
         return Err(format!(
             "{}: container does not use the linear per-term layout",
@@ -150,7 +150,7 @@ fn check_section(section: &SectionView, bytes: &[u8], file: &str) -> Result<(), 
             section.time_unit, section.bank_mode
         ));
     }
-    if section.layout != BankLayout::Rev2LinearPerTerm {
+    if section.layout != BankLayout::LinearPerTerm {
         return Err(format!(
             "{file}: unexpected bank layout {:?}",
             section.layout

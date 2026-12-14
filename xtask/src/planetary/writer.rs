@@ -2,95 +2,16 @@
 //!
 //! The container machinery (header, section table, schema-6 banks, checksums)
 //! lives in [`crate::container6`]; this module maps the planetary theory data
-//! onto it and keeps the historical layout selector.
+//! onto it.
 
-use crate::container6::{self, BankData, BankRevision, LinearTerm, SectionInput, SectionSpec};
+use crate::container6::{self, BankData, LinearTerm, SectionInput, SectionSpec};
 use crate::planetary::parse::BodyData;
 use crate::planetary::theory::{self, Theory};
 
 pub use crate::container6::{
-    BANK_MODE_LINEAR_SHARED, BuiltContainer, ContainerView, HEADER_LEN, SCHEMA6_BANK_HEADER_LEN,
-    SHARED_BANK_HEADER_LEN, SectionView, TIME_UNIT_MILLENNIUM,
+    BANK_MODE_LINEAR_SHARED, BankLayout, BuiltContainer, ContainerView, HEADER_LEN, SectionView,
+    TIME_UNIT_MILLENNIUM,
 };
-
-/// Term layout of a container bank.
-///
-/// Schema 6 revision 2 is the only layout the converter writes; revision 1 is
-/// read so that a legacy container can still be inspected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Layout {
-    /// Schema 6 revision 2 (canonical): 192-byte `OCTBANK3` bank with
-    /// `bank_version = 2`, one shared `phi0`/`phi1` table per body plus
-    /// per-term `S`, `C` and a `u32` argument index (20 bytes per term plus
-    /// 16 bytes per distinct argument).
-    Schema6,
-    /// Schema 6 revision 1 (legacy): 128-byte `OCTBANK3` bank with no
-    /// `bank_version`; read only, `convert` never writes it.
-    Schema6Rev1,
-}
-
-impl Layout {
-    /// Container `term_schema` identifier.
-    #[must_use]
-    pub const fn schema(self) -> u16 {
-        theory::container::TERM_SCHEMA_SHARED
-    }
-
-    /// Resolves a `term_schema` identifier.
-    ///
-    /// Schema 6 resolves to the canonical revision 2; use [`detect_layout`] on
-    /// a container to tell revision 2 from the legacy revision 1.
-    #[allow(dead_code)]
-    #[must_use]
-    pub const fn from_schema(schema: u16) -> Option<Self> {
-        match schema {
-            value if value == theory::container::TERM_SCHEMA_SHARED => Some(Self::Schema6),
-            _ => None,
-        }
-    }
-
-    /// True for the legacy schema-6 revision 1.
-    #[must_use]
-    pub const fn is_rev1(self) -> bool {
-        matches!(self, Self::Schema6Rev1)
-    }
-
-    /// Schema-6 bank header length of this layout.
-    #[must_use]
-    pub const fn bank_header_len(self) -> usize {
-        if self.is_rev1() {
-            SHARED_BANK_HEADER_LEN
-        } else {
-            SCHEMA6_BANK_HEADER_LEN
-        }
-    }
-
-    /// CLI/`dump` name.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Schema6 => "schema6 rev2",
-            Self::Schema6Rev1 => "schema6 rev1",
-        }
-    }
-
-    const fn revision(self) -> BankRevision {
-        match self {
-            Self::Schema6 => BankRevision::Rev2,
-            Self::Schema6Rev1 => BankRevision::Rev1,
-        }
-    }
-}
-
-/// Builds the container for one theory with the canonical revision-2 layout.
-#[cfg(test)]
-pub fn build(
-    theory: &Theory,
-    bodies: &[BodyData],
-    metadata: &str,
-) -> Result<BuiltContainer, String> {
-    build_with(theory, bodies, metadata, Layout::Schema6)
-}
 
 /// Per-body argument tables of a schema-6 container.
 struct BodyTables {
@@ -129,12 +50,11 @@ fn build_body_tables(planned: &[(u16, &crate::planetary::parse::Series)]) -> Bod
     BodyTables { bodies, indices }
 }
 
-/// Builds the container for one theory with an explicit term layout.
-pub fn build_with(
+/// Builds the container for one theory with the canonical revision-2 layout.
+pub fn build(
     theory: &Theory,
     bodies: &[BodyData],
     metadata: &str,
-    layout: Layout,
 ) -> Result<BuiltContainer, String> {
     let mut planned: Vec<(u16, &crate::planetary::parse::Series)> = Vec::new();
     for body in bodies {
@@ -176,7 +96,6 @@ pub fn build_with(
         }
     }
 
-    let revision = layout.revision();
     let mut specs = Vec::with_capacity(planned.len());
     let mut terms: Vec<Vec<LinearTerm>> = Vec::with_capacity(planned.len());
     for (body_id, series) in &planned {
@@ -197,16 +116,8 @@ pub fn build_with(
             validity_start: start,
             validity_end: end,
             series_id: theory::container::SERIES_ID,
-            time_unit: if layout.is_rev1() {
-                0
-            } else {
-                TIME_UNIT_MILLENNIUM
-            },
-            bank_mode: if layout.is_rev1() {
-                0
-            } else {
-                BANK_MODE_LINEAR_SHARED
-            },
+            time_unit: TIME_UNIT_MILLENNIUM,
+            bank_mode: BANK_MODE_LINEAR_SHARED,
             arg_count: theory.arg_count,
             coef_count: 0,
             arg_set: theory.arg_set,
@@ -248,7 +159,6 @@ pub fn build_with(
             };
             SectionInput {
                 spec: &specs[index],
-                revision,
                 bank: BankData::LinearShared {
                     terms: &terms[index],
                     index: &tables.indices[index],
@@ -266,8 +176,8 @@ pub fn build_with(
 /// and `None` for every other section of that body.
 #[cfg(test)]
 #[must_use]
-pub fn bank_len6(count: usize, arguments: Option<usize>, layout: Layout) -> usize {
-    container6::bank_len_linear(count, arguments, layout.revision())
+pub fn bank_len6(count: usize, arguments: Option<usize>) -> usize {
+    container6::bank_len_linear(count, arguments)
 }
 
 /// Parses and structurally validates a container.
@@ -304,9 +214,6 @@ fn validate_section(section: &SectionView) -> Result<(), String> {
     if section.series_id != theory::container::SERIES_ID {
         return Err(format!("unexpected series_id {}", section.series_id));
     }
-    if section.layout.is_rev1() && (section.time_unit != 0 || section.bank_mode != 0) {
-        return Err("schema-6 revision 1 banks must not set time_unit/bank_mode".to_string());
-    }
     Ok(())
 }
 
@@ -318,22 +225,18 @@ pub fn read_planes(bytes: &[u8], section: &SectionView) -> [Vec<f64>; 4] {
 
 /// Resolves the term layout of an on-disk container.
 ///
-/// Every section must agree; a container that mixes schema-6 revisions or
-/// layouts is rejected instead of guessing which one it is.
-pub fn detect_layout(bytes: &[u8]) -> Result<Layout, String> {
-    let layout = container6::detect_layout(bytes)?;
-    Ok(if layout.is_rev1() {
-        Layout::Schema6Rev1
-    } else {
-        Layout::Schema6
-    })
+/// Every section must agree; a container that mixes layouts is rejected
+/// instead of guessing which one it is. Only the schema-6 revision-2 layouts
+/// are accepted.
+pub fn detect_layout(bytes: &[u8]) -> Result<BankLayout, String> {
+    container6::detect_layout(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::container6::{BANK_FLAG_LINEAR, BANK_FLAG_SHARED_TABLE, SCHEMA6_BANK_VERSION};
-    use crate::container6::{read_u16, read_u64};
+    use crate::container6::{SCHEMA6_BANK_HEADER_LEN, read_u16, read_u64};
     use crate::planetary::parse::{Series, Term};
     use crate::sha256;
 
@@ -466,20 +369,13 @@ mod tests {
 
     #[test]
     fn schema6_bank_lengths_are_stable() {
-        // Revision 1 (legacy): 128-byte header.
-        assert_eq!(bank_len6(0, None, Layout::Schema6Rev1), 128);
-        assert_eq!(bank_len6(1, None, Layout::Schema6Rev1), 320);
-        assert_eq!(bank_len6(1, Some(1), Layout::Schema6Rev1), 384);
         // Revision 2: 192-byte header, everything else identical.
+        assert_eq!(bank_len6(0, None), 192);
+        assert_eq!(bank_len6(1, None), 384);
+        assert_eq!(bank_len6(1, Some(1)), 448);
         for count in [0, 1, 7, 8, 9, 1000] {
-            for layout in [Layout::Schema6Rev1, Layout::Schema6] {
-                assert_eq!(bank_len6(count, None, layout) % 64, 0);
-                assert_eq!(bank_len6(count, Some(3), layout) % 64, 0);
-            }
-            assert_eq!(
-                bank_len6(count, None, Layout::Schema6),
-                bank_len6(count, None, Layout::Schema6Rev1) + 64
-            );
+            assert_eq!(bank_len6(count, None) % 64, 0);
+            assert_eq!(bank_len6(count, Some(3)) % 64, 0);
         }
     }
 
@@ -487,7 +383,7 @@ mod tests {
     fn schema6_revision_2_section_and_bank_header() {
         let theory = &crate::planetary::theory::VSOP2013;
         let bodies = vec![body(1, vec![shaped_series(1, 0)])];
-        let built = build_with(theory, &bodies, "{}", Layout::Schema6).expect("build");
+        let built = build(theory, &bodies, "{}").expect("build");
         let view = parse(&built.bytes).expect("parse");
         let section = &view.sections[0];
         assert_eq!(section.time_unit, TIME_UNIT_MILLENNIUM);
@@ -511,7 +407,7 @@ mod tests {
         );
         assert_eq!(
             detect_layout(&built.bytes).expect("layout"),
-            Layout::Schema6
+            BankLayout::LinearShared
         );
     }
 
@@ -522,45 +418,46 @@ mod tests {
             body(1, vec![shaped_series(1, 0), shaped_series(2, 0)]),
             body(4, vec![shaped_series(1, 0)]),
         ];
-        for layout in [Layout::Schema6, Layout::Schema6Rev1] {
-            let built = build_with(theory, &bodies, "{\"a\":1}\n", layout).expect("build");
-            let view = parse(&built.bytes).expect("parse");
-            assert_eq!(view.sections.len(), 3);
-            for section in &view.sections {
-                assert_eq!(section.term_schema, Layout::Schema6.schema());
-                assert_eq!(section.term_size, 0);
-                assert_eq!(section.bank.arg_table_count, 3, "four terms, three args");
-            }
-            // One table per body: the second section points at the first one.
-            assert_eq!(
-                view.sections[0].bank.args_offset,
-                view.sections[1].bank.args_offset
-            );
-            assert_ne!(
-                view.sections[0].bank.args_offset,
-                view.sections[2].bank.args_offset
-            );
-            // The expanded planes are exactly the input terms.
-            let [phi0, phi1, s, c] = read_planes(&built.bytes, &view.sections[0]);
-            let expected = shaped_series(1, 0).terms;
-            for (index, term) in expected.iter().enumerate() {
-                assert_eq!(phi0[index].to_bits(), term.phi0.to_bits());
-                assert_eq!(phi1[index].to_bits(), term.phi1.to_bits());
-                assert_eq!(s[index].to_bits(), term.s.to_bits());
-                assert_eq!(c[index].to_bits(), term.c.to_bits());
-            }
-            // Determinism.
-            let again = build_with(theory, &bodies, "{\"a\":1}\n", layout).expect("build");
-            assert_eq!(built.bytes, again.bytes);
-            assert_eq!(detect_layout(&built.bytes).expect("layout"), layout);
+        let built = build(theory, &bodies, "{\"a\":1}\n").expect("build");
+        let view = parse(&built.bytes).expect("parse");
+        assert_eq!(view.sections.len(), 3);
+        for section in &view.sections {
+            assert_eq!(section.term_schema, BankLayout::LinearShared.schema());
+            assert_eq!(section.term_size, 0);
+            assert_eq!(section.bank.arg_table_count, 3, "four terms, three args");
         }
+        // One table per body: the second section points at the first one.
+        assert_eq!(
+            view.sections[0].bank.args_offset,
+            view.sections[1].bank.args_offset
+        );
+        assert_ne!(
+            view.sections[0].bank.args_offset,
+            view.sections[2].bank.args_offset
+        );
+        // The expanded planes are exactly the input terms.
+        let [phi0, phi1, s, c] = read_planes(&built.bytes, &view.sections[0]);
+        let expected = shaped_series(1, 0).terms;
+        for (index, term) in expected.iter().enumerate() {
+            assert_eq!(phi0[index].to_bits(), term.phi0.to_bits());
+            assert_eq!(phi1[index].to_bits(), term.phi1.to_bits());
+            assert_eq!(s[index].to_bits(), term.s.to_bits());
+            assert_eq!(c[index].to_bits(), term.c.to_bits());
+        }
+        // Determinism.
+        let again = build(theory, &bodies, "{\"a\":1}\n").expect("build");
+        assert_eq!(built.bytes, again.bytes);
+        assert_eq!(
+            detect_layout(&built.bytes).expect("layout"),
+            BankLayout::LinearShared
+        );
     }
 
     #[test]
     fn schema6_rejects_an_out_of_range_index() {
         let theory = &crate::planetary::theory::VSOP2013;
         let bodies = vec![body(1, vec![shaped_series(1, 0)])];
-        let mut built = build_with(theory, &bodies, "{}", Layout::Schema6).expect("build");
+        let mut built = build(theory, &bodies, "{}").expect("build");
         let view = parse(&built.bytes).expect("parse");
         let section = &view.sections[0];
         let at = section.term_offset as usize + section.bank.idx as usize;

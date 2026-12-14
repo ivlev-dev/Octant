@@ -40,7 +40,7 @@ pub fn run(path: &Path, terms: Option<usize>) -> Result<String, String> {
     let bank = view.sections.first().map(|section| &section.bank);
     out.push_str(&format!(
         "bank_header    {} bytes, flags {:#x}, table {} entries\n",
-        layout.bank_header_len(),
+        layout.header_len(),
         bank.map_or(0, |bank| bank.flags),
         bank.map_or(0, |bank| bank.arg_table_count),
     ));

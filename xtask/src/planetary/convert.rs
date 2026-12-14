@@ -71,13 +71,12 @@ pub fn container_name(theory: &Theory) -> String {
 ///
 /// Every container is written in the canonical schema-6 revision-2 layout.
 pub fn build_outputs(raw_dir: &Path, theories: &[&'static Theory]) -> Result<Output, String> {
-    let layout = writer::Layout::Schema6;
     let inputs = inputs::verify(raw_dir)?;
     let mut outputs = Vec::with_capacity(theories.len());
     for &theory in theories {
         let dataset = parse::parse_dataset(raw_dir, theory)?;
         let metadata = manifest_out::metadata(&dataset, &inputs, theory);
-        let built = writer::build_with(theory, &dataset.bodies, &metadata, layout)?;
+        let built = writer::build(theory, &dataset.bodies, &metadata)?;
         outputs.push(TheoryOutput {
             theory,
             dataset,
@@ -122,7 +121,7 @@ pub fn run(
     let sums_path = config.out_dir.join("SHA256SUMS");
     write_atomic(&sums_path, output.checksums.as_bytes())?;
 
-    let layout = writer::Layout::Schema6;
+    let layout = writer::BankLayout::LinearShared;
     let mut report = String::new();
     report.push_str("planetary data: licensed by IMCCE; these files must not be committed\n");
     report.push_str(&format!(

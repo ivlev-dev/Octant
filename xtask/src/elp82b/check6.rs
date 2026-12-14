@@ -268,7 +268,7 @@ fn check_section_shape(section: &SectionView, series: &SeriesData) -> Result<(),
         ));
     }
     if main {
-        if section.layout != BankLayout::Rev2MultiArg
+        if section.layout != BankLayout::MultiArg
             || section.bank_mode != BANK_MODE_MULTI_ARG
             || section.coef_count != file.coef_count
             || section.cal_kind != 1
@@ -310,7 +310,7 @@ fn check_section_shape(section: &SectionView, series: &SeriesData) -> Result<(),
             return Err(format!("{name}: multi-argument bank carries linear planes"));
         }
     } else {
-        if section.layout != BankLayout::Rev2LinearPerTerm
+        if section.layout != BankLayout::LinearPerTerm
             || section.bank_mode != BANK_MODE_LINEAR_PER_TERM
             || section.coef_count != 0
             || section.cal_kind != 0

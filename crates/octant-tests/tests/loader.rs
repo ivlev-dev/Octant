@@ -111,11 +111,16 @@ fn bad_header_fields_are_rejected() {
     bytes[..8].copy_from_slice(b"BADMAGIC");
     assert!(matches!(expect_error(&bytes), DataError::InvalidMagic));
 
-    // Relabelling the v2 file as v1 makes the reader parse 64-byte section
-    // records, which is a structural error.
+    // v1 is no longer supported; the version check rejects it up front.
     let mut bytes = valid.clone();
     set_u16(&mut bytes, 8, 1);
-    assert!(matches!(expect_error(&bytes), DataError::InvalidHeader));
+    assert!(matches!(
+        expect_error(&bytes),
+        DataError::UnsupportedVersion {
+            found: 1,
+            supported: 2
+        }
+    ));
 
     let mut bytes = valid.clone();
     set_u16(&mut bytes, 8, 3);

@@ -1,24 +1,26 @@
-//! Structural tests for v2 containers and the v1 parity guarantee.
+//! Container-level tests for the unified `.octant` format.
 //!
-//! The fixtures are built byte by byte so that every invariant of the v2
-//! section extension, the SoA term bank and the linear-phase schema can be
-//! exercised, including deliberately corrupt inputs.
+//! The fixtures are built byte by byte and use only `format_version = 2` with
+//! `term_schema = 6` and the 192-byte `bank_version = 2` bank. Legacy
+//! container versions, term schemas and the 128-byte revision-1 bank must be
+//! rejected.
 
 use std::path::{Path, PathBuf};
 
-use octant_data::ids::{
-    SeriesKind, TermSchema, arg_set, argument_id, calibration_kind, calibration_param_id, param_set,
-};
+use octant_data::ids::{SeriesKind, TermSchema, TimeUnit};
 use octant_data::{
-    BANK_HEADER_LEN, BANK_MAGIC, Container, DataError, FORMAT_VERSION, FORMAT_VERSION_V2,
-    HEADER_LEN, SECTION_LEN, SECTION_LEN_V2, SHARED_ARGUMENT_LEN, SHARED_BANK_HEADER_LEN,
-    SHARED_BANK_MAGIC, Schema6View, TERM_SIZE, TermView, Verify,
+    BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, Container, DataError, FORMAT_VERSION_V2, HEADER_LEN,
+    SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2, SHARED_BANK_MAGIC, Schema6View,
+    TermView, Verify,
 };
 
-const BODY_MOON: u16 = 12;
-const FRAME_GEOCENTRIC: u8 = 4;
-const UNITS_ARCSEC_KM: u16 = 4;
+const BODY_MERCURY: u16 = 1;
 const VALIDITY: (f64, f64) = (2_400_000.0, 2_500_000.0);
+const TERMS: [(f64, f64, f64, f64); 2] = [
+    // (phi0, phi1, S, C)
+    (-1.5, 0.5, 0.0, -1.0),
+    (0.25, -0.125, 0.0, 0.5),
+];
 
 // ---------------------------------------------------------------------------
 // Byte helpers
@@ -40,18 +42,12 @@ fn write_f64(bytes: &mut [u8], offset: usize, value: f64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn align8(value: usize) -> usize {
-    (value + 7) & !7
-}
-
-fn read_u64(bytes: &[u8], offset: usize) -> u64 {
-    let mut raw = [0_u8; 8];
-    raw.copy_from_slice(&bytes[offset..offset + 8]);
-    u64::from_le_bytes(raw)
+fn align(value: usize, alignment: usize) -> usize {
+    value.div_ceil(alignment) * alignment
 }
 
 // ---------------------------------------------------------------------------
-// Synthetic v2 container builder
+// Synthetic container builder
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
@@ -64,60 +60,70 @@ struct SectionSpec {
     alpha: u8,
     kind: u8,
     term_schema: u16,
-    arg_set: u8,
-    param_set: u8,
-    arg_count: u8,
-    arg_max_power: u8,
-    arg_ids: [u8; 17],
-    coef_count: u8,
-    cal_kind: u8,
-    cal_count: u8,
-    cal_param_ids: [u8; 8],
-    has_period: bool,
     term_size: u16,
-    term_count: u64,
-    payload: Vec<u8>,
+    time_unit: u8,
+    bank_mode: u8,
+    terms: Vec<(f64, f64, f64, f64)>,
 }
 
 impl SectionSpec {
-    fn bank(schema_payload: BankPayload) -> Self {
+    fn linear(body_id: u16, coordinate: u8, alpha: u8) -> Self {
         Self {
-            body_id: BODY_MOON,
-            coordinate_system: 2,
-            units: UNITS_ARCSEC_KM,
-            coordinate: 1,
-            series_id: 1,
-            alpha: 0,
+            body_id,
+            coordinate_system: 1,
+            units: 1,
+            coordinate,
+            series_id: 0,
+            alpha,
             kind: SeriesKind::Sine.id(),
-            term_schema: TermSchema::Bank.id(),
-            arg_set: schema_payload.arg_set,
-            param_set: schema_payload.param_set,
-            arg_count: schema_payload.arg_count,
-            arg_max_power: schema_payload.arg_max_power,
-            arg_ids: schema_payload.arg_ids,
-            coef_count: schema_payload.coef_count,
-            cal_kind: schema_payload.cal_kind,
-            cal_count: schema_payload.cal_count,
-            cal_param_ids: schema_payload.cal_param_ids,
-            has_period: schema_payload.has_period,
+            term_schema: TermSchema::Schema6.id(),
             term_size: 0,
-            term_count: schema_payload.term_count,
-            payload: schema_payload.bytes,
+            time_unit: TimeUnit::Millennium.id(),
+            bank_mode: octant_data::ids::BankMode::LinearPerTerm.id(),
+            terms: TERMS.to_vec(),
         }
     }
 
-    fn with_coordinate(mut self, coordinate: u8, series_id: u16) -> Self {
-        self.coordinate = coordinate;
-        self.series_id = series_id;
-        self
+    fn bank(&self) -> Vec<u8> {
+        linear_per_term_bank(&self.terms)
     }
 }
 
-fn build_v2(sections: &[SectionSpec], metadata: &[u8]) -> Vec<u8> {
-    build_v2_with_order(sections, metadata, true)
+fn linear_per_term_bank(terms: &[(f64, f64, f64, f64)]) -> Vec<u8> {
+    let count = terms.len();
+    let mut bytes = vec![0_u8; SCHEMA6_BANK_HEADER_LEN];
+    let plane = |bytes: &mut Vec<u8>, values: &[f64]| -> usize {
+        let start = align(bytes.len(), 64);
+        bytes.resize(start, 0);
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        start
+    };
+    let s = plane(&mut bytes, &terms.iter().map(|t| t.2).collect::<Vec<_>>());
+    let c = plane(&mut bytes, &terms.iter().map(|t| t.3).collect::<Vec<_>>());
+    let phi0 = plane(&mut bytes, &terms.iter().map(|t| t.0).collect::<Vec<_>>());
+    let phi1 = plane(&mut bytes, &terms.iter().map(|t| t.1).collect::<Vec<_>>());
+    let bank_len = align(bytes.len(), 64);
+    bytes.resize(bank_len, 0);
+
+    bytes[..8].copy_from_slice(&SHARED_BANK_MAGIC);
+    write_u64(&mut bytes, 8, BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI);
+    write_u64(&mut bytes, 16, count as u64);
+    write_u64(&mut bytes, 40, s as u64);
+    write_u64(&mut bytes, 48, c as u64);
+    write_u64(&mut bytes, 64, phi0 as u64);
+    write_u64(&mut bytes, 72, phi1 as u64);
+    write_u64(&mut bytes, 136, bank_len as u64);
+    write_u16(&mut bytes, 144, SCHEMA6_BANK_VERSION);
+    bytes
 }
 
-fn build_v2_with_order(sections: &[SectionSpec], metadata: &[u8], sort: bool) -> Vec<u8> {
+fn build(sections: &[SectionSpec], metadata: &[u8]) -> Vec<u8> {
+    build_with_order(sections, metadata, true)
+}
+
+fn build_with_order(sections: &[SectionSpec], metadata: &[u8], sort: bool) -> Vec<u8> {
     let mut sorted = sections.to_vec();
     if sort {
         sorted.sort_by_key(|s| (s.body_id, s.coordinate, s.series_id, s.alpha));
@@ -127,15 +133,16 @@ fn build_v2_with_order(sections: &[SectionSpec], metadata: &[u8], sort: bool) ->
     let mut cursor = HEADER_LEN + table_len;
     let mut offsets = Vec::with_capacity(sorted.len());
     for section in &sorted {
+        cursor = align(cursor, 64);
         offsets.push(cursor);
-        cursor = align8(cursor + section.payload.len());
+        cursor += section.bank().len();
     }
     let terms_end = cursor;
     let (metadata_offset, metadata_len, total_len) = if metadata.is_empty() {
         (0, 0, terms_end)
     } else {
-        let offset = align8(terms_end);
-        (offset, metadata.len(), align8(offset + metadata.len()))
+        let offset = align(terms_end, 8);
+        (offset, metadata.len(), align(offset + metadata.len(), 8))
     };
 
     let mut bytes = vec![0_u8; total_len];
@@ -151,9 +158,10 @@ fn build_v2_with_order(sections: &[SectionSpec], metadata: &[u8], sort: bool) ->
     write_u32(&mut bytes, 48, sorted.len() as u32);
 
     for (index, section) in sorted.iter().enumerate() {
+        let bank = section.bank();
         let base = HEADER_LEN + index * SECTION_LEN_V2;
         write_u16(&mut bytes, base, section.body_id);
-        bytes[base + 2] = FRAME_GEOCENTRIC;
+        bytes[base + 2] = 1;
         bytes[base + 3] = section.coordinate_system;
         write_u16(&mut bytes, base + 4, section.units);
         bytes[base + 6] = 1;
@@ -165,42 +173,12 @@ fn build_v2_with_order(sections: &[SectionSpec], metadata: &[u8], sort: bool) ->
         write_f64(&mut bytes, base + 16, VALIDITY.0);
         write_f64(&mut bytes, base + 24, VALIDITY.1);
         write_u64(&mut bytes, base + 32, offsets[index] as u64);
-        write_u64(&mut bytes, base + 40, section.payload.len() as u64);
-        write_u64(&mut bytes, base + 48, section.term_count);
-
-        bytes[base + 64] = section.arg_count;
-        bytes[base + 65] = section.coef_count;
-        bytes[base + 66] = section.arg_set;
-        bytes[base + 67] = section.param_set;
-        bytes[base + 68..base + 85].copy_from_slice(&section.arg_ids);
-        bytes[base + 85] = section.arg_max_power;
-        bytes[base + 86] = section.cal_kind;
-        bytes[base + 87] = section.cal_count;
-        bytes[base + 88] = u8::from(section.has_period);
-        bytes[base + 89..base + 97].copy_from_slice(&section.cal_param_ids);
+        write_u64(&mut bytes, base + 40, bank.len() as u64);
+        write_u64(&mut bytes, base + 48, section.terms.len() as u64);
         write_u16(&mut bytes, base + 97, section.series_id);
-
-        bytes[offsets[index]..offsets[index] + section.payload.len()]
-            .copy_from_slice(&section.payload);
-    }
-
-    // A schema-6 argument table is addressed by absolute offset: the first
-    // such section of a body owns the table at `bank + 128`, and every other
-    // section of the body repeats that offset.
-    let mut owners: Vec<(u16, usize)> = Vec::new();
-    for (index, section) in sorted.iter().enumerate() {
-        if section.term_schema != TermSchema::SharedLinearPhase.id() {
-            continue;
-        }
-        let owner = match owners.iter().find(|(body, _)| *body == section.body_id) {
-            Some(&(_, offset)) => offset,
-            None => {
-                let offset = offsets[index] + SHARED_BANK_HEADER_LEN;
-                owners.push((section.body_id, offset));
-                offset
-            }
-        };
-        write_u64(&mut bytes, offsets[index] + 16, owner as u64);
+        bytes[base + 99] = section.time_unit;
+        bytes[base + 100] = section.bank_mode;
+        bytes[offsets[index]..offsets[index] + bank.len()].copy_from_slice(&bank);
     }
 
     if !metadata.is_empty() {
@@ -214,501 +192,57 @@ fn build_v2_with_order(sections: &[SectionSpec], metadata: &[u8], sort: bool) ->
     bytes
 }
 
-fn arg_ids<const N: usize>(ids: [u8; N]) -> [u8; 17] {
-    let mut out = [0_u8; 17];
-    out[..N].copy_from_slice(&ids);
-    out
-}
-
-fn cal_ids<const N: usize>(ids: [u8; N]) -> [u8; 8] {
-    let mut out = [0_u8; 8];
-    out[..N].copy_from_slice(&ids);
-    out
+fn repatch_digest(bytes: &mut [u8]) {
+    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
+    bytes[56..88].copy_from_slice(&digest);
 }
 
 // ---------------------------------------------------------------------------
-// SoA bank builder
-// ---------------------------------------------------------------------------
-
-struct BankPayload {
-    arg_set: u8,
-    param_set: u8,
-    arg_count: u8,
-    arg_max_power: u8,
-    arg_ids: [u8; 17],
-    coef_count: u8,
-    cal_kind: u8,
-    cal_count: u8,
-    cal_param_ids: [u8; 8],
-    has_period: bool,
-    term_count: u64,
-    bytes: Vec<u8>,
-}
-
-#[derive(Default)]
-struct BankParts<'a> {
-    amplitudes: &'a [f64],
-    phases: &'a [f64],
-    linear: &'a [f64],
-    multipliers: &'a [i16],
-    coefficients: &'a [f64],
-    calibration_biases: &'a [f64],
-    calibration_partials: &'a [f64],
-    periods: &'a [f64],
-}
-
-fn push_f64(out: &mut Vec<u8>, values: &[f64]) -> u64 {
-    if values.is_empty() {
-        return 0;
-    }
-    let offset = out.len();
-    for value in values {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    while out.len() % 8 != 0 {
-        out.push(0);
-    }
-    offset as u64
-}
-
-fn push_i16(out: &mut Vec<u8>, values: &[i16]) -> u64 {
-    if values.is_empty() {
-        return 0;
-    }
-    let offset = out.len();
-    for value in values {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    while out.len() % 8 != 0 {
-        out.push(0);
-    }
-    offset as u64
-}
-
-/// Builds an ELP-style bank: 4 arguments, 6 source coefficients, 5 calibration
-/// partials and an optional period.
-fn elp_bank(term_count: u64) -> BankPayload {
-    const A: [f64; 2] = [22_639.55, 7_693.0];
-    const B: [f64; 2] = [0.0, std::f64::consts::PI];
-    const M: [i16; 8] = [1, 2, 0, 0, -1, 0, 0, 1];
-    const COEF: [f64; 12] = [
-        10.0, 20.0, 11.0, 21.0, 12.0, 22.0, 13.0, 23.0, 14.0, 24.0, 15.0, 25.0,
-    ];
-    const BIAS: [f64; 2] = [0.0, 0.0];
-    const PARTIALS: [f64; 10] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
-    const PERIOD: [f64; 2] = [6_798.383, 3_399.191];
-
-    let count = term_count as usize;
-    let parts = BankParts {
-        amplitudes: &A[..count],
-        phases: &B[..count],
-        multipliers: &M[..4 * count],
-        coefficients: &COEF[..6 * count],
-        calibration_biases: &BIAS[..count],
-        calibration_partials: &PARTIALS[..5 * count],
-        periods: &PERIOD[..count],
-        ..BankParts::default()
-    };
-    let mut bytes = vec![0_u8; BANK_HEADER_LEN];
-    bytes[..8].copy_from_slice(&BANK_MAGIC);
-    let offsets = [
-        push_f64(&mut bytes, parts.amplitudes),
-        push_f64(&mut bytes, parts.phases),
-        push_f64(&mut bytes, parts.linear),
-        push_i16(&mut bytes, parts.multipliers),
-        push_f64(&mut bytes, parts.coefficients),
-        push_f64(&mut bytes, parts.calibration_biases),
-        push_f64(&mut bytes, parts.calibration_partials),
-        push_f64(&mut bytes, parts.periods),
-    ];
-    for (index, offset) in offsets.iter().enumerate() {
-        write_u64(&mut bytes, 8 + index * 8, *offset);
-    }
-
-    BankPayload {
-        arg_set: arg_set::ELP2000_82B,
-        param_set: param_set::ELP82B_DE200,
-        arg_count: 4,
-        arg_max_power: 4,
-        arg_ids: arg_ids([
-            argument_id::D,
-            argument_id::LP,
-            argument_id::L,
-            argument_id::F,
-        ]),
-        coef_count: 6,
-        cal_kind: calibration_kind::ELP82B_MAIN,
-        cal_count: 5,
-        cal_param_ids: cal_ids([
-            calibration_param_id::DELNU,
-            calibration_param_id::DELNP,
-            calibration_param_id::DELG,
-            calibration_param_id::DELE,
-            calibration_param_id::DELEP,
-        ]),
-        has_period: true,
-        term_count,
-        bytes,
-    }
-}
-
-/// Builds a VSOP-style bank: `A`, `B`, `C` only, no arguments or calibration.
-fn vsop_bank() -> BankPayload {
-    const A: [f64; 3] = [-1.0, 0.5, 0.25];
-    const B: [f64; 3] = [0.0, 1.0, 2.0];
-    const C: [f64; 3] = [0.1, 0.2, 0.3];
-
-    let mut bytes = vec![0_u8; BANK_HEADER_LEN];
-    bytes[..8].copy_from_slice(&BANK_MAGIC);
-    let a = push_f64(&mut bytes, &A);
-    let b = push_f64(&mut bytes, &B);
-    let c = push_f64(&mut bytes, &C);
-    write_u64(&mut bytes, 8, a);
-    write_u64(&mut bytes, 16, b);
-    write_u64(&mut bytes, 24, c);
-
-    BankPayload {
-        arg_set: arg_set::CUSTOM,
-        param_set: param_set::THEORY,
-        arg_count: 0,
-        arg_max_power: 0,
-        arg_ids: [0; 17],
-        coef_count: 0,
-        cal_kind: 0,
-        cal_count: 0,
-        cal_param_ids: [0; 8],
-        has_period: false,
-        term_count: 3,
-        bytes,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Shared-argument bank builder
-// ---------------------------------------------------------------------------
-
-fn align64(value: usize) -> usize {
-    (value + 63) & !63
-}
-
-/// Builds an `OCTBANK3` shared-argument bank.
-///
-/// `own_table` writes the `arguments` table at bank offset 128; the absolute
-/// `args_off` field is patched by [`build_v2_with_order`] once the bank
-/// offsets are known.
-fn shared_bank(arguments: &[(f64, f64)], terms: &[(usize, f64, f64)], own_table: bool) -> Vec<u8> {
-    let count = terms.len();
-    let mut cursor = SHARED_BANK_HEADER_LEN;
-    if own_table {
-        cursor += arguments.len() * SHARED_ARGUMENT_LEN;
-    }
-    let mut planes = [0_usize; 3];
-    for (offset, size) in planes.iter_mut().zip([8_usize, 8, 4]) {
-        cursor = align64(cursor);
-        *offset = cursor;
-        cursor += count * size;
-    }
-    let bank_len = align64(cursor);
-
-    let mut bytes = vec![0_u8; bank_len];
-    bytes[..8].copy_from_slice(&SHARED_BANK_MAGIC);
-    write_u64(&mut bytes, 8, count as u64);
-    write_u32(&mut bytes, 24, arguments.len() as u32);
-    for (index, offset) in planes.iter().enumerate() {
-        write_u64(&mut bytes, 32 + index * 8, *offset as u64);
-    }
-    write_u64(&mut bytes, 64, bank_len as u64);
-    if own_table {
-        for (slot, (phase0, phase1)) in arguments.iter().enumerate() {
-            write_f64(&mut bytes, SHARED_BANK_HEADER_LEN + slot * 8, *phase0);
-            write_f64(
-                &mut bytes,
-                SHARED_BANK_HEADER_LEN + arguments.len() * 8 + slot * 8,
-                *phase1,
-            );
-        }
-    }
-    for (slot, (argument, s, c)) in terms.iter().enumerate() {
-        write_f64(&mut bytes, planes[0] + slot * 8, *s);
-        write_f64(&mut bytes, planes[1] + slot * 8, *c);
-        let at = planes[2] + slot * 4;
-        bytes[at..at + 4].copy_from_slice(&(*argument as u32).to_le_bytes());
-    }
-    bytes
-}
-
-fn shared_section(
-    arguments: &[(f64, f64)],
-    terms: &[(usize, f64, f64)],
-    own_table: bool,
-    body_id: u16,
-    coordinate: u8,
-    alpha: u8,
-) -> SectionSpec {
-    SectionSpec {
-        body_id,
-        coordinate_system: 3,
-        units: 2,
-        coordinate,
-        series_id: 0,
-        alpha,
-        kind: SeriesKind::Sine.id(),
-        term_schema: TermSchema::SharedLinearPhase.id(),
-        arg_set: arg_set::VSOP2013,
-        param_set: param_set::INPOP10A,
-        arg_count: 2,
-        arg_max_power: 1,
-        arg_ids: arg_ids([argument_id::MERCURY, argument_id::MU]),
-        coef_count: 0,
-        cal_kind: 0,
-        cal_count: 0,
-        cal_param_ids: [0; 8],
-        has_period: false,
-        term_size: 0,
-        term_count: terms.len() as u64,
-        payload: shared_bank(arguments, terms, own_table),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// v2 parsing
+// Parsing
 // ---------------------------------------------------------------------------
 
 #[test]
 fn header_dispatches_on_version() {
-    let bytes = build_v2(&[SectionSpec::bank(elp_bank(2))], &[]);
+    let bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
     let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
     assert_eq!(container.header().format_version, FORMAT_VERSION_V2);
     assert_eq!(container.header().section_len, SECTION_LEN_V2);
-    assert_eq!(container.header().theory_id, 10);
-    assert!(container.find_series(12, 1, 1, 0).is_some());
+    assert_eq!(
+        container.header().theory_id,
+        octant_data::ids::theory_id::ELP2000_82B
+    );
+    assert!(container.find_series(BODY_MERCURY, 1, 0, 0).is_some());
 }
 
 #[test]
-fn parses_elp_style_term_bank() {
-    let bytes = build_v2(&[SectionSpec::bank(elp_bank(2))], &[]);
+fn parses_schema6_revision2_bank() {
+    let bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
     let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
     let section = container.section(0).expect("section");
 
-    assert_eq!(section.body_id, BODY_MOON);
-    assert_eq!(section.frame, FRAME_GEOCENTRIC);
-    assert_eq!(section.coordinate_system, 2);
-    assert_eq!(section.units, UNITS_ARCSEC_KM);
-    assert_eq!(section.series_id, 1);
-    assert_eq!(section.term_schema, TermSchema::Bank.id());
+    assert_eq!(section.body_id, BODY_MERCURY);
+    assert_eq!(section.term_schema, TermSchema::Schema6.id());
     assert_eq!(section.term_size, 0);
-    assert_eq!(section.term_count, 2);
-    assert_eq!(section.arg_set, arg_set::ELP2000_82B);
-    assert_eq!(section.param_set, param_set::ELP82B_DE200);
-    assert_eq!(section.arg_count, 4);
-    assert_eq!(section.arg_max_power, 4);
-    assert_eq!(
-        &section.arg_ids[..4],
-        [
-            argument_id::D,
-            argument_id::LP,
-            argument_id::L,
-            argument_id::F
-        ]
-    );
-    assert_eq!(section.arg_ids[4..], [0; 13]);
-    assert_eq!(section.coef_count, 6);
-    assert_eq!(section.cal.kind, calibration_kind::ELP82B_MAIN);
-    assert_eq!(section.cal.count, 5);
-    assert_eq!(section.cal.parameter_ids().len(), 5);
-    assert_eq!(section.cal.parameter_ids()[4], calibration_param_id::DELEP);
-    assert!(section.has_period);
-    assert_eq!(section.key(), (BODY_MOON, 1, 1, 0));
+    assert_eq!(section.term_count, TERMS.len() as u64);
+    assert_eq!(section.key(), (BODY_MERCURY, 1, 0, 0));
 
-    let bank = section.term_bank().expect("bank");
-    assert_eq!(bank.len(), 2);
-    assert_eq!(bank.arg_count(), 4);
-    assert_eq!(bank.coefficient_count(), 6);
-    assert_eq!(bank.calibration_count(), 5);
-    assert!(bank.has_period());
-    assert!(bank.linear_coefficients().is_none());
-
-    assert_eq!(bank.amplitude(0), Some(22_639.55));
-    assert_eq!(bank.amplitude(1), Some(7_693.0));
-    assert_eq!(bank.phase(1), Some(std::f64::consts::PI));
-    assert_eq!(bank.multiplier(0, 0), Some(1));
-    assert_eq!(bank.multiplier(1, 0), Some(2));
-    assert_eq!(bank.multiplier(0, 2), Some(-1));
-    assert_eq!(bank.multiplier(1, 3), Some(1));
-    assert_eq!(bank.multiplier(0, 4), None);
-    assert_eq!(bank.coefficient(0, 0), Some(10.0));
-    assert_eq!(bank.coefficient(0, 5), Some(15.0));
-    assert_eq!(bank.coefficient(1, 5), Some(25.0));
-    assert_eq!(bank.calibration_bias(0), Some(0.0));
-    assert_eq!(bank.calibration_partial(0, 4), Some(0.9));
-    assert_eq!(bank.calibration_partial(1, 4), Some(1.0));
-    assert_eq!(bank.calibration_partial(0, 5), None);
-    assert_eq!(bank.period(1), Some(3_399.191));
-
-    assert_eq!(bank.amplitudes().expect("a").len(), 2);
-    assert_eq!(bank.multipliers().expect("m").len(), 8);
-    assert_eq!(bank.periods().expect("period").len(), 2);
-    let amplitudes: Vec<f64> = bank.amplitudes().expect("a").iter().collect();
-    assert_eq!(amplitudes, vec![22_639.55, 7_693.0]);
-
-    assert!(matches!(
-        section.terms_view().expect("view"),
-        TermView::Bank(_)
-    ));
-}
-
-#[test]
-fn parses_vsop_style_term_bank() {
-    let bytes = build_v2(&[SectionSpec::bank(vsop_bank())], &[]);
-    let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
-    let section = container.section(0).expect("section");
-    assert_eq!(section.term_schema, TermSchema::Bank.id());
-    assert_eq!(section.term_size, 0);
-    assert_eq!(section.arg_count, 0);
-    assert_eq!(section.coef_count, 0);
-    assert_eq!(section.cal.count, 0);
-    assert!(!section.has_period);
-
-    let bank = section.term_bank().expect("bank");
-    assert_eq!(bank.len(), 3);
-    assert!(bank.multipliers().is_none());
-    assert!(bank.coefficients().is_none());
-    assert!(bank.calibration_biases().is_none());
-    assert!(bank.periods().is_none());
-    assert_eq!(bank.amplitude(0), Some(-1.0));
-    assert_eq!(bank.phase(1), Some(1.0));
-    assert_eq!(bank.linear_coefficient(2), Some(0.3));
-}
-
-#[test]
-fn parses_shared_linear_phase_bank() {
-    // Four terms over two distinct arguments; the table is stored once.
-    let arguments = [(0.0, 0.0), (0.5, 2.0)];
-    let first = [(0, 1.5, -0.25), (1, -2.0, 3.0)];
-    let second = [(1, 0.5, 0.75), (0, -1.0, 4.0)];
-    let sections = [
-        shared_section(&arguments, &first, true, 1, 1, 0),
-        shared_section(&arguments, &second, false, 1, 2, 0),
-    ];
-    let bytes = build_v2(&sections, &[]);
-    let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
-    let parsed = container.section(0).expect("section");
-    assert_eq!(parsed.term_schema, TermSchema::SharedLinearPhase.id());
-    assert_eq!(parsed.term_size, 0);
-    assert_eq!(
-        parsed.shared_args.len(),
-        arguments.len() * SHARED_ARGUMENT_LEN
-    );
-
-    let TermView::SharedLinearPhase(bank) = parsed.terms_view().expect("view") else {
-        panic!("expected shared linear-phase view");
+    let TermView::Schema6(bank) = section.terms_view().expect("schema-6 view");
+    assert_eq!(bank.revision(), SCHEMA6_BANK_VERSION);
+    let Schema6View::Linear(view) = bank.view() else {
+        panic!("expected a linear bank");
     };
-    assert_eq!(bank.len(), 2);
-    assert_eq!(bank.argument_count(), 2);
-    assert_eq!(bank.argument(0), Some((0.0, 0.0)));
-    assert_eq!(bank.argument(1), Some((0.5, 2.0)));
-    assert_eq!(bank.argument(2), None);
-    assert_eq!(bank.argument_index(0), Some(0));
-    assert_eq!(bank.argument_index(1), Some(1));
-    assert_eq!(bank.sine(0), Some(1.5));
-    assert_eq!(bank.cosine(1), Some(3.0));
-    assert_eq!(bank.sine_plane().len(), 2);
-    assert_eq!(bank.index_plane().get(1), Some(1));
-    assert_eq!(
-        bank.args_offset(),
-        parsed.term_offset + SHARED_BANK_HEADER_LEN as u64
-    );
-    let collected: Vec<_> = bank.iter().collect();
-    assert_eq!(collected.len(), 2);
-    assert_eq!(collected[1].argument, 1);
-
-    // The second section repeats the first section's table offset.
-    let second_section = container.section(1).expect("section");
-    assert_eq!(second_section.shared_args, parsed.shared_args);
-    let TermView::SharedLinearPhase(other) = second_section.terms_view().expect("view") else {
-        panic!("expected shared linear-phase view");
-    };
-    assert_eq!(other.args_offset(), bank.args_offset());
-    assert_eq!(other.argument_count(), 2);
-    assert_eq!(other.argument_index(0), Some(1));
-}
-
-#[test]
-fn shared_linear_phase_rejects_an_out_of_range_index() {
-    let arguments = [(0.0, 0.0)];
-    let terms = [(0, 1.0, 2.0)];
-    let section = shared_section(&arguments, &terms, true, 1, 1, 0);
-    let mut bytes = build_v2(&[section], &[]);
-    let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
-    let parsed = container.section(0).expect("section");
-    // The `idx_off` field of the bank header tells where the index plane is.
-    let idx = read_u64(&bytes, parsed.term_offset as usize + 48) as usize;
-    let at = parsed.term_offset as usize + idx;
-    bytes[at..at + 4].copy_from_slice(&9_u32.to_le_bytes());
-    // Repatch the payload digest so the structural error is the one reported.
-    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&digest);
-    assert_eq!(
-        Container::parse(&bytes, Verify::Payload).unwrap_err(),
-        DataError::CorruptSection
-    );
-}
-
-#[test]
-fn shared_linear_phase_rejects_a_different_table_per_section() {
-    let arguments = [(0.0, 0.0), (1.0, 2.0)];
-    let first = [(0, 1.0, 2.0)];
-    let second = [(1, 3.0, 4.0)];
-    let sections = [
-        shared_section(&arguments, &first, true, 1, 1, 0),
-        shared_section(&arguments, &second, false, 1, 2, 0),
-    ];
-    let mut bytes = build_v2(&sections, &[]);
-    let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
-    let second_offset = container.section(1).expect("section").term_offset as usize;
-    let stored = read_u64(&bytes, second_offset + 16);
-    write_u64(&mut bytes, second_offset + 16, stored + 8);
-    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&digest);
-    assert_eq!(
-        Container::parse(&bytes, Verify::Payload).unwrap_err(),
-        DataError::CorruptSection
-    );
-}
-
-#[test]
-fn shared_linear_phase_rejects_non_finite_arguments() {
-    let arguments = [(f64::NAN, 0.0)];
-    let terms = [(0, 1.0, 2.0)];
-    let section = shared_section(&arguments, &terms, true, 1, 1, 0);
-    let bytes = build_v2(&[section], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::Payload),
-        Err(DataError::NonFiniteTerm { .. })
-    ));
-}
-
-#[test]
-fn shared_linear_phase_rejects_a_table_outside_the_owner_bank() {
-    let arguments = [(0.0, 0.0)];
-    let terms = [(0, 1.0, 2.0)];
-    let sections = [
-        shared_section(&arguments, &terms, true, 1, 1, 0),
-        shared_section(&arguments, &terms, false, 1, 2, 0),
-    ];
-    let mut bytes = build_v2(&sections, &[]);
-    let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
-    let second_offset = container.section(1).expect("section").term_offset as usize;
-    // Point at a different location inside the first bank's header.
-    write_u64(&mut bytes, second_offset + 16, 0);
-    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&digest);
-    assert!(Container::parse(&bytes, Verify::Payload).is_err());
+    assert_eq!(view.len(), TERMS.len());
+    assert!(view.has_per_term_phases());
+    assert_eq!(view.phase0(0), Some(TERMS[0].0));
+    assert_eq!(view.phase1(1), Some(TERMS[1].1));
 }
 
 #[test]
 fn v2_metadata_roundtrips() {
-    let bytes = build_v2(&[SectionSpec::bank(vsop_bank())], b"{\"citation\":\"ELP\"}");
+    let bytes = build(
+        &[SectionSpec::linear(BODY_MERCURY, 1, 0)],
+        b"{\"citation\":\"ELP\"}",
+    );
     let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
     assert_eq!(
         container.metadata(),
@@ -718,7 +252,7 @@ fn v2_metadata_roundtrips() {
 
 #[test]
 fn v2_checksum_is_enforced() {
-    let mut bytes = build_v2(&[SectionSpec::bank(elp_bank(2))], &[]);
+    let mut bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
     let last = bytes.len() - 8;
     bytes[last] ^= 0x01;
     let error = Container::parse(&bytes, Verify::Payload).expect_err("checksum");
@@ -726,43 +260,81 @@ fn v2_checksum_is_enforced() {
 }
 
 #[test]
-fn v2_sections_of_one_body_may_use_different_schemas() {
-    let mut sine = SectionSpec::bank(elp_bank(2));
-    sine.coordinate = 1;
-    sine.series_id = 1;
-    sine.kind = SeriesKind::Sine.id();
-    let mut cosine = SectionSpec::bank(elp_bank(2));
-    cosine.coordinate = 3;
-    cosine.series_id = 1;
-    cosine.kind = SeriesKind::MultiArgCosine.id();
+fn unsupported_versions_are_rejected() {
+    for version in [1_u16, 3] {
+        let mut bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
+        write_u16(&mut bytes, 8, version);
+        assert!(matches!(
+            Container::parse(&bytes, Verify::HeaderOnly),
+            Err(DataError::UnsupportedVersion { found, .. }) if found == version
+        ));
+    }
+}
 
-    let bytes = build_v2(&[sine, cosine], &[]);
-    let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
-    assert_eq!(container.section_count(), 2);
-    assert_eq!(container.sections_for_body(BODY_MOON).count(), 2);
+#[test]
+fn rejects_removed_term_schemas() {
+    for schema in [1_u16, 2, 3, 5] {
+        let mut section = SectionSpec::linear(BODY_MERCURY, 1, 0);
+        section.term_schema = schema;
+        let bytes = build(&[section], &[]);
+        assert_eq!(
+            Container::parse(&bytes, Verify::HeaderOnly).unwrap_err(),
+            DataError::UnsupportedTermSchema { found: schema }
+        );
+    }
+}
+
+#[test]
+fn rejects_revision1_markers() {
+    for (time_unit, bank_mode) in [(0_u8, 0_u8), (0, 2), (1, 0)] {
+        let mut section = SectionSpec::linear(BODY_MERCURY, 1, 0);
+        section.time_unit = time_unit;
+        section.bank_mode = bank_mode;
+        let bytes = build(&[section], &[]);
+        assert!(matches!(
+            Container::parse(&bytes, Verify::HeaderOnly),
+            Err(DataError::BadTimeUnit { .. }) | Err(DataError::BadBankMode { .. })
+        ));
+    }
+}
+
+#[test]
+fn rejects_unknown_bank_version() {
+    let mut bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
+    let term_offset = Container::parse(&bytes, Verify::Payload)
+        .expect("v2 container")
+        .section(0)
+        .expect("section")
+        .term_offset as usize;
+    write_u16(&mut bytes, term_offset + 144, 3);
+    repatch_digest(&mut bytes);
     assert_eq!(
-        container
-            .find_series(BODY_MOON, 1, 1, 0)
-            .expect("L")
-            .coordinate,
-        1
-    );
-    assert_eq!(
-        container
-            .find_series(BODY_MOON, 3, 1, 0)
-            .expect("R")
-            .coordinate,
-        3
+        Container::parse(&bytes, Verify::Payload).unwrap_err(),
+        DataError::UnsupportedBankVersion { found: 3 }
     );
 }
 
 #[test]
+fn rejects_corrupt_bank_magic() {
+    let mut bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
+    let term_offset = Container::parse(&bytes, Verify::Payload)
+        .expect("v2 container")
+        .section(0)
+        .expect("section")
+        .term_offset as usize;
+    bytes[term_offset..term_offset + 8].copy_from_slice(b"BADBANK\0");
+    repatch_digest(&mut bytes);
+    assert!(matches!(
+        Container::parse(&bytes, Verify::Payload),
+        Err(DataError::CorruptSection)
+    ));
+}
+
+#[test]
 fn v2_rejects_duplicate_series_key() {
-    let first = SectionSpec::bank(elp_bank(2));
-    let mut second = SectionSpec::bank(elp_bank(2));
-    second.kind = SeriesKind::MultiArgCosine.id();
-    // Same (body, coordinate, series, alpha) key: different kind is not enough.
-    let bytes = build_v2(&[first, second], &[]);
+    let first = SectionSpec::linear(BODY_MERCURY, 1, 0);
+    let second = SectionSpec::linear(BODY_MERCURY, 1, 0);
+    let bytes = build(&[first, second], &[]);
     assert!(matches!(
         Container::parse(&bytes, Verify::HeaderOnly),
         Err(DataError::InvalidIndex)
@@ -771,9 +343,11 @@ fn v2_rejects_duplicate_series_key() {
 
 #[test]
 fn v2_rejects_unsorted_series() {
-    let first = SectionSpec::bank(elp_bank(2)).with_coordinate(1, 2);
-    let second = SectionSpec::bank(elp_bank(2)).with_coordinate(1, 1);
-    let bytes = build_v2_with_order(&[first, second], &[], false);
+    let mut first = SectionSpec::linear(BODY_MERCURY, 1, 0);
+    first.series_id = 2;
+    let mut second = SectionSpec::linear(BODY_MERCURY, 1, 0);
+    second.series_id = 1;
+    let bytes = build_with_order(&[first, second], &[], false);
     assert!(matches!(
         Container::parse(&bytes, Verify::HeaderOnly),
         Err(DataError::InvalidIndex)
@@ -782,9 +356,9 @@ fn v2_rejects_unsorted_series() {
 
 #[test]
 fn v2_rejects_inconsistent_body_validity() {
-    let first = SectionSpec::bank(elp_bank(2));
-    let second = SectionSpec::bank(elp_bank(2)).with_coordinate(2, 1);
-    let mut bytes = build_v2(&[first, second], &[]);
+    let first = SectionSpec::linear(BODY_MERCURY, 1, 0);
+    let second = SectionSpec::linear(BODY_MERCURY, 2, 0);
+    let mut bytes = build(&[first, second], &[]);
     let second_start = HEADER_LEN + SECTION_LEN_V2 + 16;
     write_f64(&mut bytes, second_start, VALIDITY.0 + 1.0);
     assert!(matches!(
@@ -794,155 +368,11 @@ fn v2_rejects_inconsistent_body_validity() {
 }
 
 #[test]
-fn v2_rejects_corrupt_bank_magic() {
-    let mut bank = elp_bank(2);
-    bank.bytes[..8].copy_from_slice(b"BADBANK\0");
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::CorruptSection)
-    ));
-}
-
-#[test]
-fn v2_rejects_missing_required_bank_arrays() {
-    let mut bank = elp_bank(2);
-    write_u64(&mut bank.bytes, 8, 0);
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::CorruptSection)
-    ));
-}
-
-#[test]
-fn v2_rejects_unaligned_bank_array() {
-    let mut bank = elp_bank(2);
-    let amplitudes = {
-        let mut raw = [0_u8; 8];
-        raw.copy_from_slice(&bank.bytes[8..16]);
-        u64::from_le_bytes(raw)
-    };
-    write_u64(&mut bank.bytes, 8, amplitudes + 4);
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::CorruptSection)
-    ));
-}
-
-#[test]
-fn v2_rejects_overlapping_bank_arrays() {
-    let mut bank = elp_bank(2);
-    let amplitudes = {
-        let mut raw = [0_u8; 8];
-        raw.copy_from_slice(&bank.bytes[8..16]);
-        u64::from_le_bytes(raw)
-    };
-    write_u64(&mut bank.bytes, 16, amplitudes);
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::CorruptSection)
-    ));
-}
-
-#[test]
-fn v2_rejects_out_of_bounds_bank_array() {
-    let mut bank = elp_bank(2);
-    let length = bank.bytes.len() as u64;
-    write_u64(&mut bank.bytes, 8, length);
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::CorruptSection)
-    ));
-}
-
-#[test]
-fn v2_rejects_bank_trailing_padding() {
-    let mut bank = elp_bank(2);
-    bank.bytes.extend_from_slice(&[0_u8; 8]);
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::CorruptSection)
-    ));
-}
-
-#[test]
-fn v2_accepts_small_bank_trailing_padding() {
-    let mut bank = elp_bank(2);
-    bank.bytes.extend_from_slice(&[0_u8; 7]);
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    let container = Container::parse(&bytes, Verify::Payload).expect("valid container");
-    assert_eq!(container.section(0).expect("section").term_count, 2);
-}
-
-#[test]
-fn v2_rejects_extension_fields_on_argument_free_schemas() {
-    // Schema 1 has no place for arguments, coefficients or periods; a v2
-    // section must not advertise them.
-    let mut section = SectionSpec {
-        body_id: BODY_MOON,
-        coordinate_system: 2,
-        units: UNITS_ARCSEC_KM,
-        coordinate: 1,
-        series_id: 1,
-        alpha: 0,
-        kind: SeriesKind::Cosine.id(),
-        term_schema: TermSchema::V1.id(),
-        arg_set: arg_set::CUSTOM,
-        param_set: param_set::THEORY,
-        arg_count: 0,
-        arg_max_power: 0,
-        arg_ids: [0; 17],
-        coef_count: 0,
-        cal_kind: 0,
-        cal_count: 0,
-        cal_param_ids: [0; 8],
-        has_period: false,
-        term_size: TERM_SIZE as u16,
-        term_count: 1,
-        payload: vec![0_u8; TERM_SIZE],
-    };
-    // A plain v1-shaped section inside a v2 container is accepted.
-    let bytes = build_v2(&[section.clone()], &[]);
-    assert!(Container::parse(&bytes, Verify::Payload).is_ok());
-
-    section.arg_count = 1;
-    section.arg_ids = arg_ids([argument_id::D]);
-    let bytes = build_v2(&[section], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::CorruptSection)
-    ));
-}
-
-#[test]
-fn v2_rejects_removed_term_schemas() {
-    // Schemas 2 (multi-argument AoS) and 5 (linear-phase bank) were removed;
-    // both are reported as unknown rather than parsed.
-    for schema in [2_u16, 5] {
-        let mut section = SectionSpec::bank(vsop_bank());
-        section.term_schema = schema;
-        let bytes = build_v2(&[section], &[]);
-        assert_eq!(
-            Container::parse(&bytes, Verify::HeaderOnly).unwrap_err(),
-            DataError::UnsupportedTermSchema { found: schema }
-        );
-    }
-}
-
-#[test]
 fn v2_rejects_coordinate_outside_elements() {
-    // A schema-3 bank in elliptic-element coordinates has six components.
-    let mut section = SectionSpec::bank(vsop_bank());
+    let mut section = SectionSpec::linear(BODY_MERCURY, 6, 0);
     section.coordinate_system = 3;
     section.units = 2;
-    section.coordinate = 6;
-    let mut bytes = build_v2(&[section], &[]);
-    // Elliptic elements have six components; seven is invalid.
+    let mut bytes = build(&[section], &[]);
     bytes[HEADER_LEN + 11] = 7;
     assert!(matches!(
         Container::parse(&bytes, Verify::HeaderOnly),
@@ -951,26 +381,10 @@ fn v2_rejects_coordinate_outside_elements() {
 }
 
 #[test]
-fn v2_rejects_nan_in_bank() {
-    let mut bank = elp_bank(2);
-    let amplitudes = {
-        let mut raw = [0_u8; 8];
-        raw.copy_from_slice(&bank.bytes[8..16]);
-        u64::from_le_bytes(raw) as usize
-    };
-    write_f64(&mut bank.bytes, amplitudes, f64::NAN);
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::NonFiniteTerm { .. })
-    ));
-}
-
-#[test]
 fn v2_rejects_bank_with_non_zero_term_size() {
-    let mut section = SectionSpec::bank(elp_bank(2));
+    let mut section = SectionSpec::linear(BODY_MERCURY, 1, 0);
     section.term_size = 24;
-    let bytes = build_v2(&[section], &[]);
+    let bytes = build(&[section], &[]);
     assert!(matches!(
         Container::parse(&bytes, Verify::HeaderOnly),
         Err(DataError::UnsupportedTermSize { .. })
@@ -978,138 +392,8 @@ fn v2_rejects_bank_with_non_zero_term_size() {
 }
 
 #[test]
-fn v2_rejects_duplicate_argument_ids() {
-    let mut bank = elp_bank(2);
-    bank.arg_ids[1] = argument_id::D;
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::DuplicateArgument { .. })
-    ));
-}
-
-#[test]
-fn v2_rejects_unknown_argument_id() {
-    let mut bank = elp_bank(2);
-    bank.arg_ids[0] = argument_id::COUNT as u8;
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::BadArgumentId { .. })
-    ));
-}
-
-#[test]
-fn v2_rejects_arguments_past_arg_count() {
-    let mut bank = elp_bank(2);
-    bank.arg_ids[4] = argument_id::ZETA;
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::CorruptSection)
-    ));
-}
-
-#[test]
-fn v2_rejects_bad_argument_count() {
-    let mut bank = elp_bank(2);
-    bank.arg_count = 18;
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::BadArgumentCount { found: 18 })
-    ));
-}
-
-#[test]
-fn v2_rejects_bad_argument_power() {
-    let mut bank = elp_bank(2);
-    bank.arg_max_power = 5;
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::BadArgumentPower { found: 5 })
-    ));
-}
-
-#[test]
-fn v2_rejects_calibration_without_kind() {
-    let mut bank = elp_bank(2);
-    bank.cal_kind = 0;
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::CorruptSection)
-    ));
-}
-
-#[test]
-fn v2_rejects_unknown_calibration_parameter() {
-    let mut bank = elp_bank(2);
-    bank.cal_param_ids[0] = calibration_param_id::COUNT as u8;
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::BadCalibrationParameter { .. })
-    ));
-}
-
-#[test]
-fn v2_rejects_bad_arg_set_and_param_set() {
-    let mut bank = elp_bank(2);
-    bank.arg_set = 7;
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::UnsupportedArgSet { found: 7 })
-    ));
-
-    let mut bank = elp_bank(2);
-    bank.param_set = 7;
-    let bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::UnsupportedParamSet { found: 7 })
-    ));
-}
-
-#[test]
-fn v2_rejects_bad_period_flag_and_reserved_tail() {
-    let mut bank = elp_bank(2);
-    bank.has_period = true;
-    let mut bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    bytes[HEADER_LEN + 88] = 2;
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::CorruptSection)
-    ));
-
-    let mut bank = elp_bank(2);
-    bank.has_period = true;
-    let mut bytes = build_v2(&[SectionSpec::bank(bank)], &[]);
-    bytes[HEADER_LEN + 99] = 1;
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::CorruptSection)
-    ));
-}
-
-#[test]
-fn v2_rejects_bad_frame_units_and_coordinate() {
-    let bytes = build_v2(&[SectionSpec::bank(elp_bank(2))], &[]);
-    for (offset, value) in [(2_usize, 9_u8), (3, 9), (7, 9), (11, 0)] {
-        let mut corrupt = bytes.clone();
-        corrupt[HEADER_LEN + offset] = value;
-        if offset == 11 {
-            corrupt[HEADER_LEN + 15] = 0;
-        }
-        assert!(Container::parse(&corrupt, Verify::HeaderOnly).is_err());
-    }
-}
-
-#[test]
 fn v2_rejects_misaligned_term_offset() {
-    let mut bytes = build_v2(&[SectionSpec::bank(elp_bank(2))], &[]);
+    let mut bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
     let term_offset = HEADER_LEN + SECTION_LEN_V2;
     write_u64(&mut bytes, HEADER_LEN + 32, term_offset as u64 - 4);
     assert!(matches!(
@@ -1119,95 +403,16 @@ fn v2_rejects_misaligned_term_offset() {
 }
 
 #[test]
-fn v2_rejects_truncated_bank() {
-    let bytes = build_v2(&[SectionSpec::bank(elp_bank(2))], &[]);
-    for end in [0_usize, 1, 127, 128, 200, bytes.len() - 1] {
-        let _ = Container::parse(&bytes[..end], Verify::Payload);
-    }
-    let mut truncated = bytes.clone();
-    truncated.truncate(bytes.len() - 8);
-    assert!(Container::parse(&truncated, Verify::HeaderOnly).is_err());
-}
-
-#[test]
 fn v2_prefixes_never_panic() {
-    let bytes = build_v2(&[SectionSpec::bank(elp_bank(2))], &[]);
+    let bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
     for end in 0..=bytes.len() {
         let _ = Container::parse(&bytes[..end], Verify::Payload);
     }
 }
 
-#[test]
-fn unsupported_versions_are_rejected() {
-    let mut bytes = build_v2(&[SectionSpec::bank(elp_bank(2))], &[]);
-    write_u16(&mut bytes, 8, 3);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::UnsupportedVersion { found: 3, .. })
-    ));
-
-    let v1 = build_minimal_v1();
-    write_u16(&mut bytes, 8, FORMAT_VERSION);
-    assert!(Container::parse(&bytes, Verify::HeaderOnly).is_err());
-    assert!(Container::parse(&v1, Verify::Payload).is_ok());
-}
-
 // ---------------------------------------------------------------------------
-// v1 parity and real data
+// Real containers
 // ---------------------------------------------------------------------------
-
-fn build_minimal_v1() -> Vec<u8> {
-    let table_len = SECTION_LEN;
-    let terms_start = HEADER_LEN + table_len;
-    let total_len = terms_start + TERM_SIZE;
-    let mut bytes = vec![0_u8; total_len];
-    bytes[..8].copy_from_slice(&octant_data::MAGIC);
-    write_u16(&mut bytes, 8, FORMAT_VERSION);
-    write_u16(&mut bytes, 10, HEADER_LEN as u16);
-    write_u32(&mut bytes, 12, octant_data::ENDIANNESS_MARKER);
-    write_u16(&mut bytes, 20, 1);
-    write_u64(&mut bytes, 24, total_len as u64);
-    write_u64(&mut bytes, 32, HEADER_LEN as u64);
-    write_u64(&mut bytes, 40, table_len as u64);
-    write_u32(&mut bytes, 48, 1);
-    write_u16(&mut bytes, HEADER_LEN, 1);
-    bytes[HEADER_LEN + 2] = 1;
-    bytes[HEADER_LEN + 3] = 1;
-    write_u16(&mut bytes, HEADER_LEN + 4, 1);
-    bytes[HEADER_LEN + 6] = 1;
-    bytes[HEADER_LEN + 7] = 1;
-    write_u16(&mut bytes, HEADER_LEN + 8, 1);
-    bytes[HEADER_LEN + 11] = 1;
-    write_u16(&mut bytes, HEADER_LEN + 12, TERM_SIZE as u16);
-    write_f64(&mut bytes, HEADER_LEN + 16, VALIDITY.0);
-    write_f64(&mut bytes, HEADER_LEN + 24, VALIDITY.1);
-    write_u64(&mut bytes, HEADER_LEN + 32, terms_start as u64);
-    write_u64(&mut bytes, HEADER_LEN + 40, TERM_SIZE as u64);
-    write_u64(&mut bytes, HEADER_LEN + 48, 1);
-    write_f64(&mut bytes, terms_start, 1.0);
-    write_f64(&mut bytes, terms_start + 8, 2.0);
-    write_f64(&mut bytes, terms_start + 16, 3.0);
-    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&digest);
-    bytes
-}
-
-#[test]
-fn v1_container_still_parses() {
-    let bytes = build_minimal_v1();
-    let container = Container::parse(&bytes, Verify::Payload).expect("v1 container");
-    assert_eq!(container.header().format_version, FORMAT_VERSION);
-    assert_eq!(container.header().section_len, SECTION_LEN);
-    let section = container.section(0).expect("section");
-    assert_eq!(section.series_id, 0);
-    assert_eq!(section.term_size as usize, TERM_SIZE);
-    assert_eq!(section.terms.len(), TERM_SIZE);
-    assert!(section.cal.is_empty());
-    assert!(matches!(
-        section.terms_view().expect("view"),
-        TermView::Aos(_)
-    ));
-}
 
 fn data_path(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1234,10 +439,10 @@ fn real_vsop87_schema6_containers_parse() {
         let container = Container::parse(&bytes, Verify::Payload).expect("valid container");
         assert_eq!(container.header().format_version, FORMAT_VERSION_V2);
         for section in container.sections() {
-            assert_eq!(section.term_schema, TermSchema::SharedLinearPhase.id());
+            assert_eq!(section.term_schema, TermSchema::Schema6.id());
             assert_eq!(section.term_size, 0);
             let bank = section.schema6_bank().expect("schema-6 bank");
-            assert_eq!(bank.revision(), 2);
+            assert_eq!(bank.revision(), SCHEMA6_BANK_VERSION);
             assert!(matches!(bank.view(), Schema6View::Linear(_)));
         }
         parsed += 1;
@@ -1268,10 +473,8 @@ fn real_elp_container_parses_when_present() {
     let mut multi = 0_usize;
     let mut linear = 0_usize;
     for section in container.sections() {
-        assert_eq!(section.body_id, BODY_MOON);
-        assert_eq!(section.frame, FRAME_GEOCENTRIC);
-        assert_eq!(section.units, UNITS_ARCSEC_KM);
-        assert_eq!(section.term_schema, TermSchema::SharedLinearPhase.id());
+        assert_eq!(section.body_id, 12);
+        assert_eq!(section.term_schema, TermSchema::Schema6.id());
         terms += section.term_count;
         let bank = section.schema6_bank().expect("schema-6 bank");
         assert_eq!(bank.revision(), 2, "ELP{}", section.series_id);

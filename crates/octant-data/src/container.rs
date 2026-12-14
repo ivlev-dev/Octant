@@ -4,18 +4,16 @@
 //! multi-byte fields are little-endian and decoded with `from_le_bytes` on
 //! unaligned slices, so no pointer casts are required.
 //!
-//! Two format versions are supported:
+//! Only the unified format is supported: `format_version = 2`, 112-byte section
+//! records, `term_schema = 6` and the 192-byte [`Schema6Bank`] header with
+//! `bank_version = 2`. Legacy container versions, term schemas and the
+//! 128-byte schema-6 revision-1 bank are rejected.
 //!
-//! * **v1** (`format_version = 1`, 64-byte section records) stores VSOP87-style
-//!   `A`, `B`, `C` cosine terms in 24-byte records.
-//! * **v2** (`format_version = 2`, 112-byte section records) adds `series_id`
-//!   and the multi-argument extension (`arg_set`, `arg_count`, `arg_ids`,
-//!   `coef_count`, calibration and period metadata). It carries term schemas
-//!   `1`, `3` and `6`; schema 6 has two bank revisions, the legacy 128-byte
-//!   shared bank and the unified 192-byte revision 2 (see [`Schema6Bank`]).
-//!   See the module-level item documentation.
-//!
-//! v1 files are read exactly as before; v2 is strictly additive.
+//! A schema-6 section adds `series_id`, `time_unit`, `bank_mode` and the
+//! multi-argument extension (`arg_set`, `arg_count`, `arg_ids`, `coef_count`,
+//! calibration and period metadata). See [`Container::parse`],
+//! [`Section::terms_view`] and [`Section::schema6_bank`] for the full invariant
+//! list.
 
 use crate::checksum::sha256;
 use crate::error::DataError;
@@ -24,47 +22,29 @@ use crate::ids::{BankMode, CoordinateSystem, SeriesKind, TermSchema, TimeScale, 
 /// Container magic bytes.
 pub const MAGIC: [u8; 8] = *b"OCTANT\0\0";
 
-/// Legacy container format version (VSOP87 A–E, 64-byte sections).
-pub const FORMAT_VERSION: u16 = 1;
-
-/// Multi-argument container format version (ELP82B and later, 112-byte sections).
+/// Multi-argument container format version (112-byte section records).
 pub const FORMAT_VERSION_V2: u16 = 2;
 
 /// Newest format version understood by this crate.
 pub const LATEST_FORMAT_VERSION: u16 = FORMAT_VERSION_V2;
 
-/// Size of the fixed header in bytes (both format versions).
+/// Size of the fixed header in bytes.
 pub const HEADER_LEN: usize = 128;
 
-/// Size of one section table record in a v1 container.
-pub const SECTION_LEN: usize = 64;
-
-/// Size of one section table record in a v2 container.
+/// Size of one section table record in bytes.
 pub const SECTION_LEN_V2: usize = 112;
 
-/// Size of one term record in bytes for schema v1 (`A`, `B`, `C`).
-pub const TERM_SIZE: usize = 24;
+/// Offset of the multi-argument extension inside a section record.
+const SECTION_EXTENSION_OFFSET: usize = 64;
 
-/// Size of the SoA term-bank header in bytes (schema 3).
-pub const BANK_HEADER_LEN: usize = 80;
-
-/// Magic bytes at the start of a schema-3 SoA term bank.
-pub const BANK_MAGIC: [u8; 8] = *b"OCTBANK\0";
-
-/// Size of the shared-argument bank header in bytes (schema 6, revision 1).
-pub const SHARED_BANK_HEADER_LEN: usize = 128;
-
-/// Magic bytes at the start of a schema-6 shared-argument bank.
-pub const SHARED_BANK_MAGIC: [u8; 8] = *b"OCTBANK3";
-
-/// Size of the unified schema-6 bank header in bytes (revision 2).
+/// Size of the unified schema-6 bank header in bytes.
 pub const SCHEMA6_BANK_HEADER_LEN: usize = 192;
 
-/// Bank revision stored at offset 144 of a revision-2 schema-6 bank.
-///
-/// Revision 1 has no version field; its section leaves `time_unit` and
-/// `bank_mode` at zero, which is how the reader tells the revisions apart.
+/// Bank revision stored at offset 144 of a schema-6 bank.
 pub const SCHEMA6_BANK_VERSION: u16 = 2;
+
+/// Magic bytes at the start of a schema-6 bank.
+pub const SHARED_BANK_MAGIC: [u8; 8] = *b"OCTBANK3";
 
 /// Bank flag: linear `S`/`C` planes with `F = phi0 + phi1*T`.
 pub const BANK_FLAG_LINEAR: u64 = 1 << 0;
@@ -116,13 +96,6 @@ pub const ENDIANNESS_MARKER: u32 = 0x0102_0304;
 /// Writers store the axis index (1 = X/L, 2 = Y/B, 3 = Z/R) in this byte.
 pub const COORDINATE_OFFSET: usize = 11;
 
-/// Legacy coordinate index offset accepted by the parser.
-///
-/// Early containers placed the axis index in this reserved slot. When the
-/// primary offset is zero the parser reads this byte instead; if both are zero
-/// the section is rejected with [`DataError::BadCoordinate`].
-pub const ALTERNATE_COORDINATE_OFFSET: usize = 15;
-
 /// How thoroughly [`Container::parse`] validates the input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verify {
@@ -137,7 +110,7 @@ pub enum Verify {
 pub struct Header {
     /// Container format version.
     pub format_version: u16,
-    /// Size of one section record in bytes (64 for v1, 112 for v2).
+    /// Size of one section record in bytes (112).
     pub section_len: usize,
     /// Feature flags (bit 0: metadata present).
     pub flags: u32,
@@ -167,11 +140,11 @@ impl Header {
     }
 }
 
-/// Calibration description of a v2 section.
+/// Calibration description of a section.
 ///
-/// A v2 section may store a constant bias and a set of partial derivatives so
+/// A section may store a constant bias and a set of partial derivatives so
 /// that the evaluator can compute `A_eff = A + cal.b + Σ cal.partials[k] * Δ`.
-/// Legacy (v1) sections and uncalibrated v2 series carry [`Calibration::NONE`].
+/// Uncalibrated series carry [`Calibration::NONE`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Calibration {
     /// Calibration kind: `0` = none, `1` = ELP82B main problem.
@@ -209,9 +182,6 @@ impl Calibration {
 }
 
 /// A decoded section record with its term bytes.
-///
-/// v1 containers fill only the legacy fields; `series_id`, `arg_*`,
-/// `coef_count`, `cal` and `has_period` are zero / empty for them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Section<'a> {
     /// Global body identifier.
@@ -226,18 +196,16 @@ pub struct Section<'a> {
     pub time_scale: u8,
     /// Series kind identifier.
     pub kind: u8,
-    /// Term schema identifier.
+    /// Term schema identifier (always `6`).
     pub term_schema: u16,
-    /// Power of `T` applied to the whole series (`t_power` in v2).
+    /// Power of `T` applied to the whole series (`t_power`).
     pub alpha: u8,
     /// Coordinate index inside the coordinate system (1-based).
     ///
-    /// The section record stores it at offset 11; when that byte is zero the
-    /// legacy fallback at offset 15 is used. A value of zero in both slots is
-    /// rejected with [`DataError::BadCoordinate`].
+    /// The section record stores it at offset 11. A value of zero is rejected
+    /// with [`DataError::BadCoordinate`].
     pub coordinate: u8,
-    /// Size of one term record in bytes; zero for the SoA banks (schemas 3
-    /// and 6).
+    /// Size of one term record in bytes; zero for the schema-6 bank.
     pub term_size: u16,
     /// Validity interval start as a Julian date in `time_scale`.
     pub validity_start: f64,
@@ -270,19 +238,19 @@ pub struct Section<'a> {
     pub cal: Calibration,
     /// Whether each term stores an optional period in years.
     pub has_period: bool,
-    /// Raw **term bytes** (for schema `3`: the complete term bank).
+    /// Raw **term bytes** (the complete schema-6 term bank).
     pub terms: &'a [u8],
     /// Body-level `(phi0, phi1)` argument table shared by a schema-6 bank.
     ///
-    /// Empty for every other schema and for per-term/multi-argument revision-2
-    /// banks. The table is two contiguous `f64` planes of `argument_count`
-    /// entries: `phi0[0..n]` then `phi1[0..n]`.
+    /// Empty for per-term and multi-argument banks. The table is two
+    /// contiguous `f64` planes of `argument_count` entries: `phi0[0..n]` then
+    /// `phi1[0..n]`.
     pub shared_args: &'a [u8],
-    /// Raw section record bytes (64 or 112 bytes).
+    /// Raw section record bytes (112 bytes).
     raw: &'a [u8],
-    /// Raw `time_unit` byte (offsets 99); zero for revision-1 schema-6 data.
+    /// Raw `time_unit` byte (offset 99).
     time_unit: u8,
-    /// Raw `bank_mode` byte (offset 100); zero for revision-1 schema-6 data.
+    /// Raw `bank_mode` byte (offset 100).
     bank_mode: u8,
 }
 
@@ -303,25 +271,8 @@ struct SectionExtension {
 }
 
 impl SectionExtension {
-    const LEGACY: Self = Self {
-        series_id: 0,
-        arg_set: 0,
-        param_set: 0,
-        arg_count: 0,
-        arg_max_power: 0,
-        arg_ids: [0; MAX_ARGUMENTS],
-        coef_count: 0,
-        cal: Calibration::NONE,
-        has_period: false,
-        time_unit: 0,
-        bank_mode: 0,
-    };
-
-    fn decode(raw: &[u8], section_len: usize) -> Option<Self> {
-        if section_len < SECTION_LEN_V2 {
-            return Some(Self::LEGACY);
-        }
-        let ext = raw.get(SECTION_LEN..SECTION_LEN_V2)?;
+    fn decode(raw: &[u8]) -> Option<Self> {
+        let ext = raw.get(SECTION_EXTENSION_OFFSET..SECTION_LEN_V2)?;
         let mut arg_ids = [0_u8; MAX_ARGUMENTS];
         arg_ids.copy_from_slice(ext.get(4..4 + MAX_ARGUMENTS)?);
         let mut param_ids = [0_u8; MAX_CALIBRATION_PARAMS];
@@ -347,17 +298,14 @@ impl SectionExtension {
 }
 
 impl<'a> Section<'a> {
-    fn decode(bytes: &'a [u8], index: usize, section_len: usize) -> Option<Self> {
-        let table_offset = index.checked_mul(section_len)?.checked_add(HEADER_LEN)?;
-        let raw = bytes.get(table_offset..table_offset.checked_add(section_len)?)?;
-        let base = raw.get(..SECTION_LEN)?;
+    fn decode(bytes: &'a [u8], index: usize) -> Option<Self> {
+        let table_offset = index.checked_mul(SECTION_LEN_V2)?.checked_add(HEADER_LEN)?;
+        let raw = bytes.get(table_offset..table_offset.checked_add(SECTION_LEN_V2)?)?;
+        let base = raw.get(..SECTION_LEN_V2)?;
 
         let body_id = read_u16(base, 0)?;
         let alpha = *base.get(10)?;
-        let coordinate = match *base.get(COORDINATE_OFFSET)? {
-            0 => *base.get(ALTERNATE_COORDINATE_OFFSET)?,
-            value => value,
-        };
+        let coordinate = *base.get(COORDINATE_OFFSET)?;
 
         let term_offset = read_u64(base, 32)?;
         let term_len = read_u64(base, 40)?;
@@ -366,11 +314,10 @@ impl<'a> Section<'a> {
         let len = usize::try_from(term_len).ok()?;
         let terms = bytes.get(start..start.checked_add(len)?)?;
 
-        let extension = SectionExtension::decode(raw, section_len)?;
+        let extension = SectionExtension::decode(raw)?;
         let term_schema = read_u16(base, 8)?;
-        let revision = schema6_revision(extension.time_unit, extension.bank_mode);
-        let shared_args = if term_schema == TermSchema::SharedLinearPhase.id() {
-            schema6_shared_table(bytes, terms, revision)?
+        let shared_args = if term_schema == TermSchema::Schema6.id() {
+            schema6_shared_table(bytes, terms)?
         } else {
             &[]
         };
@@ -408,39 +355,32 @@ impl<'a> Section<'a> {
         })
     }
 
-    /// Returns the independent-variable unit of a revision-2 schema-6 bank.
-    ///
-    /// Returns `None` for revision-1 schema-6 banks (which predate the field)
-    /// and for every other term schema.
+    /// Returns the independent-variable unit of a schema-6 bank.
     #[must_use]
     pub fn time_unit(&self) -> Option<TimeUnit> {
         TimeUnit::from_id(self.time_unit)
     }
 
-    /// Returns the raw `time_unit` byte (offset 99; `0` when absent).
+    /// Returns the raw `time_unit` byte (offset 99).
     #[must_use]
     pub const fn time_unit_id(&self) -> u8 {
         self.time_unit
     }
 
-    /// Returns the bank layout selector of a revision-2 schema-6 section.
-    ///
-    /// Returns `None` for revision-1 schema-6 banks and other schemas.
+    /// Returns the bank layout selector of a schema-6 section.
     #[must_use]
     pub fn bank_mode(&self) -> Option<BankMode> {
         BankMode::from_id(self.bank_mode)
     }
 
-    /// Returns the raw `bank_mode` byte (offset 100; `0` when absent).
+    /// Returns the raw `bank_mode` byte (offset 100).
     #[must_use]
     pub const fn bank_mode_id(&self) -> u8 {
         self.bank_mode
     }
 
-    /// Returns the sorted key of the section.
-    ///
-    /// v1 containers use `(body_id, coordinate, alpha)`; v2 adds `series_id`
-    /// in front of `alpha`.
+    /// Returns the sorted key of the section: `(body_id, coordinate,
+    /// series_id, alpha)`.
     #[must_use]
     pub const fn key(&self) -> (u16, u8, u16, u8) {
         (self.body_id, self.coordinate, self.series_id, self.alpha)
@@ -450,33 +390,16 @@ impl<'a> Section<'a> {
     ///
     /// The container has already validated the section, so this only repeats
     /// the bounds checks needed to build the zero-copy views.
-    ///
-    /// Schema-6 revision 1 still yields [`TermView::SharedLinearPhase`]; the
-    /// unified revision 2 yields [`TermView::Schema6`]. Use
-    /// [`Section::schema6_bank`] when both revisions must be handled through
-    /// one API.
     pub fn terms_view(&self) -> Result<TermView<'a>, DataError> {
         match self.term_schema {
-            x if x == TermSchema::V1.id() => Ok(TermView::Aos(self.terms)),
-            x if x == TermSchema::Bank.id() => Ok(TermView::Bank(self.term_bank()?)),
-            x if x == TermSchema::SharedLinearPhase.id() => {
-                let bank = self.schema6_bank()?;
-                if bank.revision() == 0 {
-                    Ok(TermView::SharedLinearPhase(bank.into_rev1_shared()?))
-                } else {
-                    Ok(TermView::Schema6(bank))
-                }
-            }
+            x if x == TermSchema::Schema6.id() => Ok(TermView::Schema6(self.schema6_bank()?)),
             found => Err(DataError::UnsupportedTermSchema { found }),
         }
     }
 
     /// Returns the unified schema-6 bank of this section.
     ///
-    /// Both bank revisions are accepted: revision 1 is exposed as a
-    /// [`LinearView`] with a shared argument table, revision 2 as either
-    /// [`LinearView`] or [`MultiArgView`]. Whether the bank is revision 1
-    /// describes the wire layout only; the term semantics are identical.
+    /// The bank is exposed as either [`LinearView`] or [`MultiArgView`].
     ///
     /// # Errors
     ///
@@ -484,35 +407,12 @@ impl<'a> Section<'a> {
     /// [`DataError::CorruptSection`] (or a more specific variant) when the
     /// bank header, its flags or its planes are inconsistent.
     pub fn schema6_bank(&self) -> Result<Schema6Bank<'a>, DataError> {
-        if self.term_schema != TermSchema::SharedLinearPhase.id() {
+        if self.term_schema != TermSchema::Schema6.id() {
             return Err(DataError::UnsupportedTermSchema {
                 found: self.term_schema,
             });
         }
         Schema6Bank::parse(self)
-    }
-
-    /// Returns the SoA term bank of a `term_schema = 3` section.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataError::UnsupportedTermSchema`] for other schemas and
-    /// [`DataError::CorruptSection`] when the bank header or its arrays do not
-    /// match the section metadata.
-    pub fn term_bank(&self) -> Result<TermBank<'a>, DataError> {
-        if self.term_schema != TermSchema::Bank.id() {
-            return Err(DataError::UnsupportedTermSchema {
-                found: self.term_schema,
-            });
-        }
-        TermBank::parse(
-            self.terms,
-            self.term_count,
-            self.arg_count,
-            self.coef_count,
-            self.cal.count,
-            self.has_period,
-        )
     }
 }
 
@@ -520,7 +420,6 @@ impl<'a> Section<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct Sections<'a> {
     bytes: &'a [u8],
-    section_len: usize,
     count: usize,
     index: usize,
 }
@@ -532,7 +431,7 @@ impl<'a> Iterator for Sections<'a> {
         if self.index >= self.count {
             return None;
         }
-        let section = Section::decode(self.bytes, self.index, self.section_len)?;
+        let section = Section::decode(self.bytes, self.index)?;
         self.index += 1;
         Some(section)
     }
@@ -550,7 +449,6 @@ impl ExactSizeIterator for Sections<'_> {}
 pub struct Container<'a> {
     bytes: &'a [u8],
     header: Header,
-    section_len: usize,
 }
 
 impl<'a> Container<'a> {
@@ -564,12 +462,7 @@ impl<'a> Container<'a> {
     /// whole file by other means.
     pub fn parse(bytes: &'a [u8], verify: Verify) -> Result<Self, DataError> {
         let header = Header::parse(bytes)?;
-        let section_len = header.section_len;
-        let container = Self {
-            bytes,
-            header,
-            section_len,
-        };
+        let container = Self { bytes, header };
         container.validate_sections()?;
 
         if verify == Verify::Payload {
@@ -610,7 +503,7 @@ impl<'a> Container<'a> {
         if index >= self.section_count() {
             return None;
         }
-        Section::decode(self.bytes, index, self.section_len)
+        Section::decode(self.bytes, index)
     }
 
     /// Iterates over all sections in table order.
@@ -618,7 +511,6 @@ impl<'a> Container<'a> {
     pub fn sections(&self) -> Sections<'a> {
         Sections {
             bytes: self.bytes,
-            section_len: self.section_len,
             count: self.section_count(),
             index: 0,
         }
@@ -635,19 +527,16 @@ impl<'a> Container<'a> {
         let end = self.upper_bound_body(body_id);
         Sections {
             bytes: self.bytes,
-            section_len: self.section_len,
             count: end,
             index: start,
         }
     }
 
     fn raw_body_id(&self, index: usize) -> Option<u16> {
-        let offset = index
-            .checked_mul(self.section_len)?
-            .checked_add(HEADER_LEN)?;
+        let offset = index.checked_mul(SECTION_LEN_V2)?.checked_add(HEADER_LEN)?;
         let raw = self
             .bytes
-            .get(offset..offset.checked_add(self.section_len)?)?;
+            .get(offset..offset.checked_add(SECTION_LEN_V2)?)?;
         read_u16(raw, 0)
     }
 
@@ -677,20 +566,20 @@ impl<'a> Container<'a> {
         low
     }
 
-    /// Finds a v1 section by body, coordinate index and power of `T`.
+    /// Finds the first section with body, coordinate index and power of `T`.
     ///
-    /// For v2 containers this returns the first matching section regardless of
-    /// its `series_id`; use [`Container::find_series`] to select a series.
+    /// The lookup ignores `series_id`; use [`Container::find_series`] to select
+    /// a series.
     #[must_use]
     pub fn find(&self, body_id: u16, coordinate: u8, alpha: u8) -> Option<Section<'a>> {
         self.sections()
             .find(|s| s.body_id == body_id && s.coordinate == coordinate && s.alpha == alpha)
     }
 
-    /// Finds a v2 section by body, coordinate index, series and power of `T`.
+    /// Finds a section by body, coordinate index, series and power of `T`.
     ///
     /// The lookup is a binary search over the sorted section table. Passing
-    /// `series_id = 0` addresses single-series data, including v1 containers.
+    /// `series_id = 0` addresses single-series data.
     #[must_use]
     pub fn find_series(
         &self,
@@ -779,8 +668,8 @@ impl<'a> Container<'a> {
                 shared_table = None;
             }
 
-            if section.term_schema == TermSchema::SharedLinearPhase.id() {
-                if let Some((offset, count, header_len)) = schema6_table_ref(&section)? {
+            if section.term_schema == TermSchema::Schema6.id() {
+                if let Some((offset, count)) = schema6_table_ref(&section)? {
                     let table_end = offset
                         .checked_add(
                             u64::try_from(count).map_err(|_| DataError::CorruptSection)?
@@ -789,7 +678,7 @@ impl<'a> Container<'a> {
                         .ok_or(DataError::CorruptSection)?;
                     let header_end = section
                         .term_offset
-                        .checked_add(header_len as u64)
+                        .checked_add(SCHEMA6_BANK_HEADER_LEN as u64)
                         .ok_or(DataError::CorruptSection)?;
                     match shared_table {
                         None => {
@@ -834,23 +723,16 @@ impl<'a> Container<'a> {
 
     /// Cross-section consistency required of one body.
     ///
-    /// v1 also requires identical `kind`, `term_schema` and `term_size`; v2
-    /// sections of one body deliberately mix schemas (ELP82B stores the main
+    /// Sections of one body deliberately mix layouts (ELP82B stores the main
     /// problem, planetary and tidal series separately), so only the observation
     /// metadata must agree.
     fn compatible_body_metadata(&self, section: &Section<'a>, previous: &Section<'a>) -> bool {
-        let base = section.frame == previous.frame
+        section.frame == previous.frame
             && section.coordinate_system == previous.coordinate_system
             && section.units == previous.units
             && section.time_scale == previous.time_scale
             && section.validity_start.to_bits() == previous.validity_start.to_bits()
-            && section.validity_end.to_bits() == previous.validity_end.to_bits();
-        if self.header.format_version >= FORMAT_VERSION_V2 {
-            return base;
-        }
-        base && section.kind == previous.kind
-            && section.term_schema == previous.term_schema
-            && section.term_size == previous.term_size
+            && section.validity_end.to_bits() == previous.validity_end.to_bits()
     }
 
     fn validate_section(
@@ -886,11 +768,6 @@ impl<'a> Container<'a> {
             TermSchema::from_id(section.term_schema).ok_or(DataError::UnsupportedTermSchema {
                 found: section.term_schema,
             })?;
-        if self.header.format_version == FORMAT_VERSION && schema != TermSchema::V1 {
-            return Err(DataError::UnsupportedTermSchema {
-                found: section.term_schema,
-            });
-        }
         if section.alpha > 20 {
             return Err(DataError::InvalidSection);
         }
@@ -922,65 +799,10 @@ impl<'a> Container<'a> {
             return Err(DataError::InvalidSection);
         }
 
-        if self.header.format_version >= FORMAT_VERSION_V2 {
-            validate_v2_extension(section)?;
-            if matches!(schema, TermSchema::V1)
-                && (section.arg_count != 0
-                    || section.coef_count != 0
-                    || section.cal.count != 0
-                    || section.has_period)
-            {
-                return Err(DataError::CorruptSection);
-            }
-        }
+        validate_v2_extension(section)?;
 
         match schema {
-            TermSchema::V1 => {
-                if usize::from(section.term_size) != TERM_SIZE {
-                    return Err(DataError::UnsupportedTermSize {
-                        found: section.term_size,
-                    });
-                }
-                if section.kind != SeriesKind::Cosine.id() {
-                    return Err(DataError::UnsupportedSeriesKind {
-                        found: section.kind,
-                    });
-                }
-                let expected = section
-                    .term_count
-                    .checked_mul(TERM_SIZE as u64)
-                    .ok_or(DataError::InvalidSection)?;
-                if expected != section.term_len {
-                    return Err(DataError::InvalidSection);
-                }
-                for term in section.terms.chunks_exact(TERM_SIZE) {
-                    let a = read_f64(term, 0).ok_or(DataError::InvalidSection)?;
-                    let b = read_f64(term, 8).ok_or(DataError::InvalidSection)?;
-                    let c = read_f64(term, 16).ok_or(DataError::InvalidSection)?;
-                    if !a.is_finite() || !b.is_finite() || !c.is_finite() {
-                        return Err(non_finite(section));
-                    }
-                }
-            }
-            TermSchema::Bank => {
-                if section.term_size != 0 {
-                    return Err(DataError::UnsupportedTermSize {
-                        found: section.term_size,
-                    });
-                }
-                let bank = TermBank::parse(
-                    section.terms,
-                    section.term_count,
-                    section.arg_count,
-                    section.coef_count,
-                    section.cal.count,
-                    section.has_period,
-                )?;
-                if !bank.all_finite() {
-                    return Err(non_finite(section));
-                }
-            }
-            TermSchema::SharedLinearPhase => {
+            TermSchema::Schema6 => {
                 if section.term_size != 0 {
                     return Err(DataError::UnsupportedTermSize {
                         found: section.term_size,
@@ -1024,56 +846,26 @@ fn non_finite(section: &Section<'_>) -> DataError {
     }
 }
 
-/// Bank revision implied by the section extension bytes 99 and 100.
+/// Reads the shared-table reference `(args_off, args_count)`.
 ///
-/// `Some(0)` is schema-6 revision 1 (both bytes zero), `Some(2)` is the unified
-/// revision 2. `None` means neither marker, which validation rejects.
-fn schema6_revision(time_unit: u8, bank_mode: u8) -> Option<u16> {
-    match (time_unit, bank_mode) {
-        (0, 0) => Some(0),
-        (unit, mode) if TimeUnit::from_id(unit).is_some() && BankMode::from_id(mode).is_some() => {
-            Some(SCHEMA6_BANK_VERSION)
-        }
-        _ => None,
-    }
-}
-
-/// Returns the bank header length implied by a decoded section.
-fn schema6_header_len(section: &Section<'_>) -> Option<usize> {
-    match schema6_revision(section.time_unit, section.bank_mode)? {
-        0 => Some(SHARED_BANK_HEADER_LEN),
-        _ => Some(SCHEMA6_BANK_HEADER_LEN),
-    }
-}
-
-/// Reads the shared-table reference `(args_off, args_count, header_len)`.
-///
-/// Returns `None` when the bank is not linear-shared (revision-2 per-term
-/// `phi` or multi-argument banks have no argument table).
-fn schema6_table_ref(section: &Section<'_>) -> Result<Option<(u64, usize, usize)>, DataError> {
-    let header_len = schema6_header_len(section).ok_or(DataError::CorruptSection)?;
+/// Returns `None` when the bank is not linear-shared (per-term `phi` or
+/// multi-argument banks have no argument table).
+fn schema6_table_ref(section: &Section<'_>) -> Result<Option<(u64, usize)>, DataError> {
     let header = section
         .terms
-        .get(..header_len)
+        .get(..SCHEMA6_BANK_HEADER_LEN)
         .ok_or(DataError::CorruptSection)?;
-    if header_len == SCHEMA6_BANK_HEADER_LEN {
-        let flags = read_u64(header, 8).ok_or(DataError::CorruptSection)?;
-        if flags & BANK_FLAG_SHARED_TABLE == 0 {
-            return Ok(None);
-        }
-        let offset = read_u64(header, 24).ok_or(DataError::CorruptSection)?;
-        let count = usize::try_from(read_u64(header, 32).ok_or(DataError::CorruptSection)?)
-            .map_err(|_| DataError::CorruptSection)?;
-        if offset == 0 || count == 0 {
-            return Err(DataError::CorruptSection);
-        }
-        Ok(Some((offset, count, header_len)))
-    } else {
-        let offset = read_u64(header, 16).ok_or(DataError::CorruptSection)?;
-        let count = usize::try_from(read_u32(header, 24).ok_or(DataError::CorruptSection)?)
-            .map_err(|_| DataError::CorruptSection)?;
-        Ok(Some((offset, count, header_len)))
+    let flags = read_u64(header, 8).ok_or(DataError::CorruptSection)?;
+    if flags & BANK_FLAG_SHARED_TABLE == 0 {
+        return Ok(None);
     }
+    let offset = read_u64(header, 24).ok_or(DataError::CorruptSection)?;
+    let count = usize::try_from(read_u64(header, 32).ok_or(DataError::CorruptSection)?)
+        .map_err(|_| DataError::CorruptSection)?;
+    if offset == 0 || count == 0 {
+        return Err(DataError::CorruptSection);
+    }
+    Ok(Some((offset, count)))
 }
 
 /// Validates the v2 section extension at offsets 64..112.
@@ -1142,43 +934,14 @@ fn validate_v2_extension(section: &Section<'_>) -> Result<(), DataError> {
         return Err(DataError::CorruptSection);
     }
 
-    if section.term_schema == TermSchema::SharedLinearPhase.id() {
-        match schema6_revision(section.time_unit, section.bank_mode) {
-            Some(0) => {
-                if raw
-                    .get(99..SECTION_LEN_V2)
-                    .is_none_or(|tail| tail.iter().any(|byte| *byte != 0))
-                {
-                    return Err(DataError::CorruptSection);
-                }
-            }
-            Some(_) => {
-                TimeUnit::from_id(section.time_unit).ok_or(DataError::BadTimeUnit {
-                    found: section.time_unit,
-                })?;
-                BankMode::from_id(section.bank_mode).ok_or(DataError::BadBankMode {
-                    found: section.bank_mode,
-                })?;
-                if raw
-                    .get(101..SECTION_LEN_V2)
-                    .is_none_or(|tail| tail.iter().any(|byte| *byte != 0))
-                {
-                    return Err(DataError::CorruptSection);
-                }
-            }
-            None => {
-                if TimeUnit::from_id(section.time_unit).is_none() {
-                    return Err(DataError::BadTimeUnit {
-                        found: section.time_unit,
-                    });
-                }
-                return Err(DataError::BadBankMode {
-                    found: section.bank_mode,
-                });
-            }
-        }
-    } else if raw
-        .get(99..SECTION_LEN_V2)
+    TimeUnit::from_id(section.time_unit).ok_or(DataError::BadTimeUnit {
+        found: section.time_unit,
+    })?;
+    BankMode::from_id(section.bank_mode).ok_or(DataError::BadBankMode {
+        found: section.bank_mode,
+    })?;
+    if raw
+        .get(101..SECTION_LEN_V2)
         .is_none_or(|tail| tail.iter().any(|byte| *byte != 0))
     {
         return Err(DataError::CorruptSection);
@@ -1520,13 +1283,7 @@ impl ExactSizeIterator for U32Iter<'_> {}
 /// Zero-copy view of the terms of a section.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TermView<'a> {
-    /// `term_schema = 1`: 24-byte `A`, `B`, `C` records (v1 layout).
-    Aos(&'a [u8]),
-    /// `term_schema = 3`: SoA term bank.
-    Bank(TermBank<'a>),
-    /// `term_schema = 6`: shared-argument linear-phase bank (revision 1).
-    SharedLinearPhase(SharedLinearPhaseBank<'a>),
-    /// `term_schema = 6`: unified revision-2 bank, linear or multi-argument.
+    /// `term_schema = 6`: linear or multi-argument bank.
     Schema6(Schema6Bank<'a>),
 }
 
@@ -1555,14 +1312,11 @@ fn plane_at<'a>(
     Ok(slice)
 }
 
-/// Zero-copy schema-6 bank (`term_schema = 6`), revision 1 or revision 2.
+/// Zero-copy schema-6 bank (`term_schema = 6`, `bank_version = 2`).
 ///
-/// Revision 1 (`OCTBANK3`, 128-byte header, `bank_version` implicit) stores a
-/// linear `S`/`C` bank whose `(phi0, phi1)` pairs live in one body-level table.
-/// Revision 2 (`OCTBANK3`, 192-byte header, `bank_version = 2`) stores either
-/// the same linear layout with a shared table or per-term phases, or a
-/// multi-argument bank with `A`, `B`, `m` and optional coefficients,
-/// calibration and period planes.
+/// The 192-byte `OCTBANK3` header stores either a linear layout with a shared
+/// body-level argument table or per-term phases, or a multi-argument bank with
+/// `A`, `B`, `m` and optional coefficients, calibration and period planes.
 ///
 /// The contribution of a linear term `i` is
 /// `(S_i*sin(F_i) + C_i*cos(F_i)) * T^alpha` with
@@ -1576,7 +1330,6 @@ fn plane_at<'a>(
 /// and the argument values are owned by the theory crate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Schema6Bank<'a> {
-    revision: u16,
     bank_len: usize,
     kind: Schema6Kind<'a>,
 }
@@ -1598,37 +1351,14 @@ pub enum Schema6View<'a> {
 
 impl<'a> Schema6Bank<'a> {
     fn parse(section: &Section<'a>) -> Result<Self, DataError> {
-        let header = section
-            .terms
-            .get(..SHARED_BANK_HEADER_LEN)
-            .ok_or(DataError::CorruptSection)?;
-        if header.get(..SHARED_BANK_MAGIC.len()) != Some(SHARED_BANK_MAGIC.as_slice()) {
-            return Err(DataError::CorruptSection);
-        }
-        match schema6_revision(section.time_unit, section.bank_mode) {
-            Some(0) => {
-                if section.coef_count != 0 || section.cal.count != 0 || section.has_period {
-                    return Err(DataError::CorruptSection);
-                }
-                let view =
-                    LinearView::parse_rev1(section.terms, section.shared_args, section.term_count)?;
-                Ok(Self {
-                    revision: 0,
-                    bank_len: view.bank_len(),
-                    kind: Schema6Kind::Linear(view),
-                })
-            }
-            Some(_) => Self::parse_rev2(section),
-            None => Err(DataError::CorruptSection),
-        }
-    }
-
-    fn parse_rev2(section: &Section<'a>) -> Result<Self, DataError> {
         let bytes = section.terms;
         let count = usize::try_from(section.term_count).map_err(|_| DataError::InvalidSection)?;
         let header = bytes
             .get(..SCHEMA6_BANK_HEADER_LEN)
             .ok_or(DataError::CorruptSection)?;
+        if header.get(..SHARED_BANK_MAGIC.len()) != Some(SHARED_BANK_MAGIC.as_slice()) {
+            return Err(DataError::CorruptSection);
+        }
         let version = read_u16(header, 144).ok_or(DataError::CorruptSection)?;
         if version != SCHEMA6_BANK_VERSION {
             return Err(DataError::UnsupportedBankVersion { found: version });
@@ -1669,7 +1399,7 @@ impl<'a> Schema6Bank<'a> {
 
         let mut ranges = BankRanges::new();
         let kind = if linear {
-            Schema6Kind::Linear(LinearView::parse_rev2(
+            Schema6Kind::Linear(LinearView::parse(
                 section,
                 count,
                 flags,
@@ -1677,7 +1407,7 @@ impl<'a> Schema6Bank<'a> {
                 &mut ranges,
             )?)
         } else {
-            Schema6Kind::MultiArg(MultiArgView::parse_rev2(
+            Schema6Kind::MultiArg(MultiArgView::parse(
                 section,
                 count,
                 flags,
@@ -1691,17 +1421,13 @@ impl<'a> Schema6Bank<'a> {
             return Err(DataError::CorruptSection);
         }
 
-        Ok(Self {
-            revision: SCHEMA6_BANK_VERSION,
-            bank_len,
-            kind,
-        })
+        Ok(Self { bank_len, kind })
     }
 
-    /// Returns the bank revision: `0` for revision 1, `2` for revision 2.
+    /// Returns the bank revision (`2`).
     #[must_use]
     pub const fn revision(&self) -> u16 {
-        self.revision
+        SCHEMA6_BANK_VERSION
     }
 
     /// Returns the number of terms.
@@ -1737,15 +1463,6 @@ impl<'a> Schema6Bank<'a> {
         match self.kind {
             Schema6Kind::Linear(view) => Schema6View::Linear(view),
             Schema6Kind::MultiArg(view) => Schema6View::MultiArg(view),
-        }
-    }
-
-    fn into_rev1_shared(self) -> Result<SharedLinearPhaseBank<'a>, DataError> {
-        match self.kind {
-            Schema6Kind::Linear(view) if self.revision == 0 && view.has_shared_table() => {
-                Ok(SharedLinearPhaseBank { inner: view })
-            }
-            _ => Err(DataError::CorruptSection),
         }
     }
 
@@ -1801,95 +1518,7 @@ pub struct LinearView<'a> {
 }
 
 impl<'a> LinearView<'a> {
-    fn parse_rev1(bytes: &'a [u8], args: &'a [u8], term_count: u64) -> Result<Self, DataError> {
-        let count = usize::try_from(term_count).map_err(|_| DataError::InvalidSection)?;
-        let header = bytes
-            .get(..SHARED_BANK_HEADER_LEN)
-            .ok_or(DataError::CorruptSection)?;
-        if header.get(..SHARED_BANK_MAGIC.len()) != Some(SHARED_BANK_MAGIC.as_slice()) {
-            return Err(DataError::CorruptSection);
-        }
-        if read_u64(header, 8) != Some(term_count) {
-            return Err(DataError::CorruptSection);
-        }
-        let table_offset = read_u64(header, 16).ok_or(DataError::CorruptSection)?;
-        let argument_count =
-            usize::try_from(read_u32(header, 24).ok_or(DataError::CorruptSection)?)
-                .map_err(|_| DataError::CorruptSection)?;
-        if argument_count == 0 {
-            return Err(DataError::CorruptSection);
-        }
-        let table_len = argument_count
-            .checked_mul(SHARED_ARGUMENT_LEN)
-            .ok_or(DataError::CorruptSection)?;
-        if args.len() != table_len {
-            return Err(DataError::CorruptSection);
-        }
-        if read_u32(header, 28) != Some(0) {
-            return Err(DataError::CorruptSection);
-        }
-        if read_u64(header, 56) != Some(0) {
-            return Err(DataError::CorruptSection);
-        }
-        let bank_len = usize::try_from(read_u64(header, 64).ok_or(DataError::CorruptSection)?)
-            .map_err(|_| DataError::CorruptSection)?;
-        if bank_len != bytes.len() || bank_len % 8 != 0 {
-            return Err(DataError::CorruptSection);
-        }
-        if header.get(72..SHARED_BANK_HEADER_LEN) != Some([0_u8; 56].as_slice()) {
-            return Err(DataError::CorruptSection);
-        }
-
-        let mut ranges = BankRanges::new();
-        let sine = plane_at(
-            bytes,
-            &mut ranges,
-            read_u64(header, 32).ok_or(DataError::CorruptSection)?,
-            count,
-            8,
-            SHARED_BANK_HEADER_LEN,
-        )?;
-        let cosine = plane_at(
-            bytes,
-            &mut ranges,
-            read_u64(header, 40).ok_or(DataError::CorruptSection)?,
-            count,
-            8,
-            SHARED_BANK_HEADER_LEN,
-        )?;
-        let indices = plane_at(
-            bytes,
-            &mut ranges,
-            read_u64(header, 48).ok_or(DataError::CorruptSection)?,
-            count,
-            4,
-            SHARED_BANK_HEADER_LEN,
-        )?;
-        let (phase0, phase1) = args.split_at(argument_count * 8);
-        let indices = U32Array::new(indices);
-        for value in indices.iter() {
-            if usize::try_from(value).map_or(true, |value| value >= argument_count) {
-                return Err(DataError::CorruptSection);
-            }
-        }
-
-        Ok(Self {
-            count,
-            bank_len,
-            sine: F64Array::new(sine),
-            cosine: F64Array::new(cosine),
-            indices: Some(indices),
-            table: Some(SharedTable {
-                offset: table_offset,
-                phase0: F64Array::new(phase0),
-                phase1: F64Array::new(phase1),
-            }),
-            phase0: None,
-            phase1: None,
-        })
-    }
-
-    fn parse_rev2(
+    fn parse(
         section: &Section<'a>,
         count: usize,
         flags: u64,
@@ -2240,7 +1869,7 @@ pub struct MultiArgView<'a> {
 }
 
 impl<'a> MultiArgView<'a> {
-    fn parse_rev2(
+    fn parse(
         section: &Section<'a>,
         count: usize,
         flags: u64,
@@ -2607,226 +2236,20 @@ impl Iterator for MultiArgIter<'_> {
 
 impl ExactSizeIterator for MultiArgIter<'_> {}
 
-/// Zero-copy shared-argument linear-phase bank (`term_schema = 6`, revision 1).
-///
-/// Revision 1 is the original 128-byte `OCTBANK3` layout: `S`, `C` and a `u32`
-/// argument index per term plus one body-level `(phi0, phi1)` table. The type
-/// is kept as a thin view over [`LinearView`] so that revision-1 containers and
-/// their consumers keep working unchanged while revision 2 is introduced.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SharedLinearPhaseBank<'a> {
-    inner: LinearView<'a>,
-}
-
-impl<'a> SharedLinearPhaseBank<'a> {
-    /// Returns the number of terms.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    /// Returns whether the bank holds no terms.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
-    /// Returns the total bank size in bytes, including trailing padding.
-    #[must_use]
-    pub const fn bank_len(&self) -> usize {
-        self.inner.bank_len()
-    }
-
-    /// Returns the absolute file offset of the argument table.
-    #[must_use]
-    pub fn args_offset(&self) -> u64 {
-        self.inner.table_offset()
-    }
-
-    /// Returns the number of distinct arguments in the table.
-    #[must_use]
-    pub fn argument_count(&self) -> usize {
-        self.inner.argument_count()
-    }
-
-    /// Returns the `phi0` plane of the shared argument table.
-    #[must_use]
-    pub fn argument_phase0_plane(&self) -> F64Array<'a> {
-        self.inner.phase0_plane()
-    }
-
-    /// Returns the `phi1` plane of the shared argument table.
-    #[must_use]
-    pub fn argument_phase1_plane(&self) -> F64Array<'a> {
-        self.inner.phase1_plane()
-    }
-
-    /// Returns the sine amplitude plane `S`.
-    #[must_use]
-    pub const fn sine_plane(&self) -> F64Array<'a> {
-        self.inner.sine_plane()
-    }
-
-    /// Returns the cosine amplitude plane `C`.
-    #[must_use]
-    pub const fn cosine_plane(&self) -> F64Array<'a> {
-        self.inner.cosine_plane()
-    }
-
-    /// Returns the `u32` argument-index plane.
-    #[must_use]
-    pub const fn index_plane(&self) -> U32Array<'a> {
-        match self.inner.index_plane() {
-            Some(plane) => plane,
-            None => U32Array::new(&[]),
-        }
-    }
-
-    /// Returns the `(phi0, phi1)` pair of argument `index`.
-    #[must_use]
-    pub fn argument(&self, index: usize) -> Option<(f64, f64)> {
-        self.inner.shared_argument(index)
-    }
-
-    /// Returns the argument index of term `index`.
-    #[must_use]
-    pub fn argument_index(&self, index: usize) -> Option<u32> {
-        self.inner.argument_index(index)
-    }
-
-    /// Returns the sine amplitude of term `index`.
-    #[must_use]
-    pub fn sine(&self, index: usize) -> Option<f64> {
-        self.inner.sine(index)
-    }
-
-    /// Returns the cosine amplitude of term `index`.
-    #[must_use]
-    pub fn cosine(&self, index: usize) -> Option<f64> {
-        self.inner.cosine(index)
-    }
-
-    /// Returns term `index` as a decoded record.
-    #[must_use]
-    pub fn term(&self, index: usize) -> Option<SharedLinearPhaseTerm> {
-        Some(SharedLinearPhaseTerm {
-            s: self.inner.sine(index)?,
-            c: self.inner.cosine(index)?,
-            argument: self.inner.argument_index(index)?,
-        })
-    }
-
-    /// Iterates over the decoded terms.
-    #[must_use]
-    pub const fn iter(&self) -> SharedLinearPhaseIter<'a> {
-        SharedLinearPhaseIter {
-            bank: *self,
-            index: 0,
-        }
-    }
-}
-
-/// One decoded shared-argument term.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SharedLinearPhaseTerm {
-    /// Sine amplitude `S`.
-    pub s: f64,
-    /// Cosine amplitude `C`.
-    pub c: f64,
-    /// Index into the body argument table.
-    pub argument: u32,
-}
-
-/// Iterator over [`SharedLinearPhaseBank`].
-#[derive(Clone, Copy, Debug)]
-pub struct SharedLinearPhaseIter<'a> {
-    bank: SharedLinearPhaseBank<'a>,
-    index: usize,
-}
-
-impl Iterator for SharedLinearPhaseIter<'_> {
-    type Item = SharedLinearPhaseTerm;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let term = self.bank.term(self.index)?;
-        self.index += 1;
-        Some(term)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.bank.len().saturating_sub(self.index);
-        (remaining, Some(remaining))
-    }
-}
-
-impl ExactSizeIterator for SharedLinearPhaseIter<'_> {}
-
 /// Resolves the argument table of a schema-6 section.
 ///
-/// Returns `Some(&[])` for a per-term or multi-argument revision-2 bank and
-/// `None` when the declared table lies outside the mapped bytes.
-fn schema6_shared_table<'a>(
-    bytes: &'a [u8],
-    terms: &[u8],
-    revision: Option<u16>,
-) -> Option<&'a [u8]> {
-    match revision {
-        Some(0) => {
-            let header = terms.get(..SHARED_BANK_HEADER_LEN)?;
-            let offset = usize::try_from(read_u64(header, 16)?).ok()?;
-            let count = usize::try_from(read_u32(header, 24)?).ok()?;
-            let len = count.checked_mul(SHARED_ARGUMENT_LEN)?;
-            bytes.get(offset..offset.checked_add(len)?)
-        }
-        Some(_) => {
-            let header = terms.get(..SCHEMA6_BANK_HEADER_LEN)?;
-            let flags = read_u64(header, 8)?;
-            if flags & BANK_FLAG_SHARED_TABLE == 0 {
-                return Some(&[]);
-            }
-            let offset = usize::try_from(read_u64(header, 24)?).ok()?;
-            let count = usize::try_from(read_u64(header, 32)?).ok()?;
-            let len = count.checked_mul(SHARED_ARGUMENT_LEN)?;
-            bytes.get(offset..offset.checked_add(len)?)
-        }
-        // Neither revision marker: let validation report the exact byte.
-        None => Some(&[]),
+/// Returns `Some(&[])` for a per-term or multi-argument bank and `None` when
+/// the declared table lies outside the mapped bytes.
+fn schema6_shared_table<'a>(bytes: &'a [u8], terms: &[u8]) -> Option<&'a [u8]> {
+    let header = terms.get(..SCHEMA6_BANK_HEADER_LEN)?;
+    let flags = read_u64(header, 8)?;
+    if flags & BANK_FLAG_SHARED_TABLE == 0 {
+        return Some(&[]);
     }
-}
-
-/// Zero-copy SoA term bank (`term_schema = 3`).
-///
-/// The bank starts with an 80-byte header (`OCTBANK\0` magic, eight `u64`
-/// array offsets, flags) followed by the arrays. Every offset is relative to
-/// the start of the bank, 8-aligned and either zero (array absent) or an exact
-/// fit for the array implied by the section metadata. Arrays follow each other
-/// with optional 8-byte padding; up to 7 bytes of trailing padding are
-/// accepted.
-///
-/// | Accessor | Length | Layout |
-/// |---|---|---|
-/// | [`TermBank::amplitudes`] | `count` | `A` |
-/// | [`TermBank::phases`] | `count` | `B` / phase |
-/// | [`TermBank::linear_coefficients`] | `count` | `C` (VSOP87; optional) |
-/// | [`TermBank::multipliers`] | `arg_count * count` | `m[j*count + i]` |
-/// | [`TermBank::coefficients`] | `coef_count * count` | `coefs[j*count + i]` |
-/// | [`TermBank::calibration_biases`] | `count` | `cal.b` |
-/// | [`TermBank::calibration_partials`] | `cal_count * count` | `partials[k*count + i]` |
-/// | [`TermBank::periods`] | `count` | `period_years` |
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TermBank<'a> {
-    count: usize,
-    arg_count: u8,
-    coef_count: u8,
-    cal_count: u8,
-    amplitudes: Option<F64Array<'a>>,
-    phases: Option<F64Array<'a>>,
-    linear: Option<F64Array<'a>>,
-    multipliers: Option<I16Array<'a>>,
-    coefficients: Option<F64Array<'a>>,
-    calibration_biases: Option<F64Array<'a>>,
-    calibration_partials: Option<F64Array<'a>>,
-    periods: Option<F64Array<'a>>,
+    let offset = usize::try_from(read_u64(header, 24)?).ok()?;
+    let count = usize::try_from(read_u64(header, 32)?).ok()?;
+    let len = count.checked_mul(SHARED_ARGUMENT_LEN)?;
+    bytes.get(offset..offset.checked_add(len)?)
 }
 
 /// Collects the byte ranges of a bank so that overlaps can be rejected.
@@ -2864,322 +2287,7 @@ impl BankRanges {
             .flatten()
             .map(|(_, end)| *end)
             .max()
-            .unwrap_or(BANK_HEADER_LEN)
-    }
-}
-
-fn bank_array<'a>(
-    bytes: &'a [u8],
-    ranges: &mut BankRanges,
-    offset: u64,
-    expected_len: usize,
-    item_size: usize,
-    absent_allowed: bool,
-) -> Result<Option<&'a [u8]>, DataError> {
-    if offset == 0 {
-        return if absent_allowed {
-            Ok(None)
-        } else {
-            Err(DataError::CorruptSection)
-        };
-    }
-    if expected_len == 0 {
-        return Err(DataError::CorruptSection);
-    }
-    let start = usize::try_from(offset).map_err(|_| DataError::CorruptSection)?;
-    if start % 8 != 0 || start < BANK_HEADER_LEN {
-        return Err(DataError::CorruptSection);
-    }
-    let size = expected_len
-        .checked_mul(item_size)
-        .ok_or(DataError::CorruptSection)?;
-    let end = start.checked_add(size).ok_or(DataError::CorruptSection)?;
-    let slice = bytes.get(start..end).ok_or(DataError::CorruptSection)?;
-    ranges.push((start, end))?;
-    Ok(Some(slice))
-}
-
-impl<'a> TermBank<'a> {
-    fn parse(
-        bytes: &'a [u8],
-        term_count: u64,
-        arg_count: u8,
-        coef_count: u8,
-        cal_count: u8,
-        has_period: bool,
-    ) -> Result<Self, DataError> {
-        let count = usize::try_from(term_count).map_err(|_| DataError::InvalidSection)?;
-        let header = bytes
-            .get(..BANK_HEADER_LEN)
-            .ok_or(DataError::CorruptSection)?;
-        if header.get(..BANK_MAGIC.len()) != Some(BANK_MAGIC.as_slice()) {
-            return Err(DataError::CorruptSection);
-        }
-        if header.get(72..BANK_HEADER_LEN) != Some([0_u8; 8].as_slice()) {
-            return Err(DataError::CorruptSection);
-        }
-
-        let mut ranges = BankRanges::new();
-        let amplitudes = bank_array(
-            bytes,
-            &mut ranges,
-            read_u64(header, 8).ok_or(DataError::CorruptSection)?,
-            count,
-            8,
-            false,
-        )?;
-        let phases = bank_array(
-            bytes,
-            &mut ranges,
-            read_u64(header, 16).ok_or(DataError::CorruptSection)?,
-            count,
-            8,
-            false,
-        )?;
-        let linear = bank_array(
-            bytes,
-            &mut ranges,
-            read_u64(header, 24).ok_or(DataError::CorruptSection)?,
-            count,
-            8,
-            true,
-        )?;
-        let multiplier_len = usize::from(arg_count)
-            .checked_mul(count)
-            .ok_or(DataError::CorruptSection)?;
-        let multipliers = bank_array(
-            bytes,
-            &mut ranges,
-            read_u64(header, 32).ok_or(DataError::CorruptSection)?,
-            multiplier_len,
-            2,
-            arg_count == 0,
-        )?
-        .map(I16Array::new);
-        let coefficient_len = usize::from(coef_count)
-            .checked_mul(count)
-            .ok_or(DataError::CorruptSection)?;
-        let coefficients = bank_array(
-            bytes,
-            &mut ranges,
-            read_u64(header, 40).ok_or(DataError::CorruptSection)?,
-            coefficient_len,
-            8,
-            coef_count == 0,
-        )?
-        .map(F64Array::new);
-        let calibration_biases = bank_array(
-            bytes,
-            &mut ranges,
-            read_u64(header, 48).ok_or(DataError::CorruptSection)?,
-            count,
-            8,
-            cal_count == 0,
-        )?
-        .map(F64Array::new);
-        let partial_len = usize::from(cal_count)
-            .checked_mul(count)
-            .ok_or(DataError::CorruptSection)?;
-        let calibration_partials = bank_array(
-            bytes,
-            &mut ranges,
-            read_u64(header, 56).ok_or(DataError::CorruptSection)?,
-            partial_len,
-            8,
-            cal_count == 0,
-        )?
-        .map(F64Array::new);
-        let periods = bank_array(
-            bytes,
-            &mut ranges,
-            read_u64(header, 64).ok_or(DataError::CorruptSection)?,
-            count,
-            8,
-            !has_period,
-        )?
-        .map(F64Array::new);
-
-        if ranges.end() > bytes.len() || bytes.len() - ranges.end() >= 8 {
-            return Err(DataError::CorruptSection);
-        }
-
-        Ok(Self {
-            count,
-            arg_count,
-            coef_count,
-            cal_count,
-            amplitudes: amplitudes.map(F64Array::new),
-            phases: phases.map(F64Array::new),
-            linear: linear.map(F64Array::new),
-            multipliers,
-            coefficients,
-            calibration_biases,
-            calibration_partials,
-            periods,
-        })
-    }
-
-    /// Returns the number of terms.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.count
-    }
-
-    /// Returns whether the bank holds no terms.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    /// Returns the number of fundamental arguments per term.
-    #[must_use]
-    pub const fn arg_count(&self) -> u8 {
-        self.arg_count
-    }
-
-    /// Returns the number of stored source coefficients per term.
-    #[must_use]
-    pub const fn coefficient_count(&self) -> u8 {
-        self.coef_count
-    }
-
-    /// Returns the number of calibration partial derivatives per term.
-    #[must_use]
-    pub const fn calibration_count(&self) -> u8 {
-        self.cal_count
-    }
-
-    /// Returns whether every term stores a period in years.
-    #[must_use]
-    pub const fn has_period(&self) -> bool {
-        self.periods.is_some()
-    }
-
-    /// Returns the amplitude column `A`.
-    #[must_use]
-    pub const fn amplitudes(&self) -> Option<F64Array<'a>> {
-        self.amplitudes
-    }
-
-    /// Returns the phase column `B`.
-    #[must_use]
-    pub const fn phases(&self) -> Option<F64Array<'a>> {
-        self.phases
-    }
-
-    /// Returns the linear coefficient column `C` (VSOP87-style banks only).
-    #[must_use]
-    pub const fn linear_coefficients(&self) -> Option<F64Array<'a>> {
-        self.linear
-    }
-
-    /// Returns the multiplier rows, `arg_count * count` elements,
-    /// row-major by argument (`m[j*count + i]`).
-    #[must_use]
-    pub const fn multipliers(&self) -> Option<I16Array<'a>> {
-        self.multipliers
-    }
-
-    /// Returns the source coefficients, `coef_count * count` elements,
-    /// row-major by coefficient (`coefs[j*count + i]`).
-    #[must_use]
-    pub const fn coefficients(&self) -> Option<F64Array<'a>> {
-        self.coefficients
-    }
-
-    /// Returns the constant calibration bias column.
-    #[must_use]
-    pub const fn calibration_biases(&self) -> Option<F64Array<'a>> {
-        self.calibration_biases
-    }
-
-    /// Returns the calibration partial derivatives, `cal_count * count`
-    /// elements, row-major by parameter (`partials[k*count + i]`).
-    #[must_use]
-    pub const fn calibration_partials(&self) -> Option<F64Array<'a>> {
-        self.calibration_partials
-    }
-
-    /// Returns the optional period column, in years.
-    #[must_use]
-    pub const fn periods(&self) -> Option<F64Array<'a>> {
-        self.periods
-    }
-
-    /// Returns the amplitude of term `index`.
-    #[must_use]
-    pub fn amplitude(&self, index: usize) -> Option<f64> {
-        self.amplitudes?.get(index)
-    }
-
-    /// Returns the phase of term `index`.
-    #[must_use]
-    pub fn phase(&self, index: usize) -> Option<f64> {
-        self.phases?.get(index)
-    }
-
-    /// Returns the linear coefficient of term `index`.
-    #[must_use]
-    pub fn linear_coefficient(&self, index: usize) -> Option<f64> {
-        self.linear?.get(index)
-    }
-
-    /// Returns multiplier `arg` of term `index`.
-    #[must_use]
-    pub fn multiplier(&self, index: usize, arg: usize) -> Option<i16> {
-        if arg >= usize::from(self.arg_count) {
-            return None;
-        }
-        self.multipliers?
-            .get(arg.checked_mul(self.count)?.checked_add(index)?)
-    }
-
-    /// Returns source coefficient `coef` of term `index`.
-    #[must_use]
-    pub fn coefficient(&self, index: usize, coef: usize) -> Option<f64> {
-        if coef >= usize::from(self.coef_count) {
-            return None;
-        }
-        self.coefficients?
-            .get(coef.checked_mul(self.count)?.checked_add(index)?)
-    }
-
-    /// Returns the constant calibration bias of term `index`.
-    #[must_use]
-    pub fn calibration_bias(&self, index: usize) -> Option<f64> {
-        self.calibration_biases?.get(index)
-    }
-
-    /// Returns calibration partial `partial` of term `index`.
-    #[must_use]
-    pub fn calibration_partial(&self, index: usize, partial: usize) -> Option<f64> {
-        if partial >= usize::from(self.cal_count) {
-            return None;
-        }
-        self.calibration_partials?
-            .get(partial.checked_mul(self.count)?.checked_add(index)?)
-    }
-
-    /// Returns the optional period in years of term `index`.
-    #[must_use]
-    pub fn period(&self, index: usize) -> Option<f64> {
-        self.periods?.get(index)
-    }
-
-    fn all_finite(&self) -> bool {
-        let columns = [
-            self.amplitudes,
-            self.phases,
-            self.linear,
-            self.coefficients,
-            self.calibration_biases,
-            self.calibration_partials,
-            self.periods,
-        ];
-        columns
-            .into_iter()
-            .flatten()
-            .all(|column| column.iter().all(f64::is_finite))
+            .unwrap_or(SCHEMA6_BANK_HEADER_LEN)
     }
 }
 
@@ -3197,16 +2305,13 @@ impl Header {
         }
 
         let format_version = read_u16(bytes, 8).ok_or(DataError::InvalidHeader)?;
-        let section_len = match format_version {
-            FORMAT_VERSION => SECTION_LEN,
-            FORMAT_VERSION_V2 => SECTION_LEN_V2,
-            _ => {
-                return Err(DataError::UnsupportedVersion {
-                    found: format_version,
-                    supported: LATEST_FORMAT_VERSION,
-                });
-            }
-        };
+        if format_version != FORMAT_VERSION_V2 {
+            return Err(DataError::UnsupportedVersion {
+                found: format_version,
+                supported: LATEST_FORMAT_VERSION,
+            });
+        }
+        let section_len = SECTION_LEN_V2;
 
         if read_u16(bytes, 10) != Some(HEADER_LEN as u16) {
             return Err(DataError::InvalidHeader);
@@ -3364,7 +2469,7 @@ mod tests {
         coordinate: u8,
         alpha: u8,
         validity: (f64, f64),
-        terms: &'static [(f64, f64, f64)],
+        terms: &'static [(f64, f64, f64, f64)],
     }
 
     const VALID: (f64, f64) = (2_400_000.0, 2_500_000.0);
@@ -3385,25 +2490,60 @@ mod tests {
         bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
 
-    fn align8(value: usize) -> usize {
-        (value + 7) & !7
+    fn align(value: usize, alignment: usize) -> usize {
+        value.div_ceil(alignment) * alignment
+    }
+
+    fn schema6_bank(terms: &[(f64, f64, f64, f64)]) -> Vec<u8> {
+        let count = terms.len();
+        let mut bytes = vec![0_u8; SCHEMA6_BANK_HEADER_LEN];
+        let plane = |bytes: &mut Vec<u8>, values: &[f64]| -> usize {
+            let start = align(bytes.len(), 64);
+            bytes.resize(start, 0);
+            for value in values {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            start
+        };
+        let s = plane(&mut bytes, &terms.iter().map(|t| t.2).collect::<Vec<_>>());
+        let c = plane(&mut bytes, &terms.iter().map(|t| t.3).collect::<Vec<_>>());
+        let phi0 = plane(&mut bytes, &terms.iter().map(|t| t.0).collect::<Vec<_>>());
+        let phi1 = plane(&mut bytes, &terms.iter().map(|t| t.1).collect::<Vec<_>>());
+        let bank_len = align(bytes.len(), 64);
+        bytes.resize(bank_len, 0);
+
+        bytes[..8].copy_from_slice(&SHARED_BANK_MAGIC);
+        write_u64(&mut bytes, 8, BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI);
+        write_u64(&mut bytes, 16, count as u64);
+        write_u64(&mut bytes, 40, s as u64);
+        write_u64(&mut bytes, 48, c as u64);
+        write_u64(&mut bytes, 64, phi0 as u64);
+        write_u64(&mut bytes, 72, phi1 as u64);
+        write_u64(&mut bytes, 136, bank_len as u64);
+        write_u16(&mut bytes, 144, SCHEMA6_BANK_VERSION);
+        bytes
     }
 
     fn build_with(theory: u16, sections: &[TestSection], metadata: &[u8]) -> Vec<u8> {
-        let table_len = SECTION_LEN * sections.len();
-        let terms_start = HEADER_LEN + table_len;
-        let terms_len: usize = sections.iter().map(|s| s.terms.len() * TERM_SIZE).sum();
-        let terms_end = terms_start + terms_len;
+        let table_len = SECTION_LEN_V2 * sections.len();
+        let mut cursor = HEADER_LEN + table_len;
+        let mut offsets = Vec::with_capacity(sections.len());
+        for section in sections {
+            cursor = align(cursor, 64);
+            offsets.push(cursor);
+            cursor += schema6_bank(section.terms).len();
+        }
+        let terms_end = cursor;
         let (metadata_offset, metadata_len, total_len) = if metadata.is_empty() {
             (0, 0, terms_end)
         } else {
-            let offset = align8(terms_end);
-            (offset, metadata.len(), align8(offset + metadata.len()))
+            let offset = align(terms_end, 8);
+            (offset, metadata.len(), align(offset + metadata.len(), 8))
         };
 
         let mut bytes = vec![0_u8; total_len];
         bytes[..8].copy_from_slice(&MAGIC);
-        write_u16(&mut bytes, 8, FORMAT_VERSION);
+        write_u16(&mut bytes, 8, FORMAT_VERSION_V2);
         write_u16(&mut bytes, 10, HEADER_LEN as u16);
         write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
         write_u32(&mut bytes, 16, u32::from(!metadata.is_empty()));
@@ -3413,41 +2553,34 @@ mod tests {
         write_u64(&mut bytes, 40, table_len as u64);
         write_u32(&mut bytes, 48, sections.len() as u32);
 
-        let mut term_cursor = terms_start;
         for (index, section) in sections.iter().enumerate() {
-            let base = HEADER_LEN + index * SECTION_LEN;
+            let bank = schema6_bank(section.terms);
+            let base = HEADER_LEN + index * SECTION_LEN_V2;
             write_u16(&mut bytes, base, section.body);
             bytes[base + 2] = 1;
             bytes[base + 3] = 1;
             write_u16(&mut bytes, base + 4, 1);
             bytes[base + 6] = 1;
-            bytes[base + 7] = 1;
-            write_u16(&mut bytes, base + 8, 1);
+            bytes[base + 7] = SeriesKind::Sine.id();
+            write_u16(&mut bytes, base + 8, TermSchema::Schema6.id());
             bytes[base + 10] = section.alpha;
             bytes[base + 11] = section.coordinate;
-            write_u16(&mut bytes, base + 12, TERM_SIZE as u16);
+            write_u16(&mut bytes, base + 12, 0);
             write_f64(&mut bytes, base + 16, section.validity.0);
             write_f64(&mut bytes, base + 24, section.validity.1);
-            write_u64(&mut bytes, base + 32, term_cursor as u64);
-            write_u64(
-                &mut bytes,
-                base + 40,
-                (section.terms.len() * TERM_SIZE) as u64,
-            );
+            write_u64(&mut bytes, base + 32, offsets[index] as u64);
+            write_u64(&mut bytes, base + 40, bank.len() as u64);
             write_u64(&mut bytes, base + 48, section.terms.len() as u64);
-            for term in section.terms {
-                write_f64(&mut bytes, term_cursor, term.0);
-                write_f64(&mut bytes, term_cursor + 8, term.1);
-                write_f64(&mut bytes, term_cursor + 16, term.2);
-                term_cursor += TERM_SIZE;
-            }
+            write_u16(&mut bytes, base + 97, 0);
+            bytes[base + 99] = TimeUnit::Millennium.id();
+            bytes[base + 100] = BankMode::LinearPerTerm.id();
+            bytes[offsets[index]..offsets[index] + bank.len()].copy_from_slice(&bank);
         }
 
         if !metadata.is_empty() {
             write_u64(&mut bytes, 88, metadata_offset as u64);
             write_u64(&mut bytes, 96, metadata_len as u64);
             bytes[metadata_offset..metadata_offset + metadata.len()].copy_from_slice(metadata);
-            write_u32(&mut bytes, 16, 1);
         }
 
         let digest = sha256(&bytes[HEADER_LEN..]);
@@ -3465,7 +2598,7 @@ mod tests {
             coordinate: 1,
             alpha: 0,
             validity: VALID,
-            terms: &[(1.0, 0.0, 0.0)],
+            terms: &[(0.0, 1.0, 0.0, 1.0)],
         }
     }
 
@@ -3473,7 +2606,7 @@ mod tests {
     fn parses_minimal_container() {
         let bytes = build(1, &[one_section()]);
         let container = Container::parse(&bytes, Verify::Payload).expect("valid container");
-        assert_eq!(container.header().format_version, FORMAT_VERSION);
+        assert_eq!(container.header().format_version, FORMAT_VERSION_V2);
         assert_eq!(container.header().theory_id, 1);
         assert_eq!(container.section_count(), 1);
 
@@ -3482,7 +2615,7 @@ mod tests {
         assert_eq!(section.coordinate, 1);
         assert_eq!(section.alpha, 0);
         assert_eq!(section.term_count, 1);
-        assert_eq!(section.terms.len(), TERM_SIZE);
+        assert_eq!(section.terms.len(), schema6_bank(one_section().terms).len());
         assert_eq!(container.metadata(), None);
         assert!(container.has_body(1));
         assert!(!container.has_body(2));
@@ -3495,7 +2628,7 @@ mod tests {
     }
 
     #[test]
-    fn exposes_v1_defaults_for_series_extension() {
+    fn exposes_schema6_extension_defaults() {
         let bytes = build(1, &[one_section()]);
         let container = Container::parse(&bytes, Verify::HeaderOnly).expect("valid");
         let section = container.section(0).expect("section");
@@ -3508,9 +2641,11 @@ mod tests {
         assert!(section.cal.is_empty());
         assert!(!section.has_period);
         assert_eq!(section.key(), (1, 1, 0, 0));
+        assert_eq!(section.time_unit(), Some(TimeUnit::Millennium));
+        assert_eq!(section.bank_mode(), Some(BankMode::LinearPerTerm));
         assert!(matches!(
             section.terms_view().expect("view"),
-            TermView::Aos(_)
+            TermView::Schema6(_)
         ));
     }
 
@@ -3554,12 +2689,14 @@ mod tests {
             Err(DataError::InvalidMagic)
         ));
 
-        let mut bytes = build(1, &[one_section()]);
-        write_u16(&mut bytes, 8, 99);
-        assert!(matches!(
-            Container::parse(&bytes, Verify::HeaderOnly),
-            Err(DataError::UnsupportedVersion { .. })
-        ));
+        for version in [1_u16, 99] {
+            let mut bytes = build(1, &[one_section()]);
+            write_u16(&mut bytes, 8, version);
+            assert!(matches!(
+                Container::parse(&bytes, Verify::HeaderOnly),
+                Err(DataError::UnsupportedVersion { found, .. }) if found == version
+            ));
+        }
 
         let mut bytes = build(1, &[one_section()]);
         write_u32(&mut bytes, 12, 0x0403_0201);
@@ -3579,7 +2716,7 @@ mod tests {
         ));
 
         let mut bytes = build(1, &[one_section()]);
-        write_u64(&mut bytes, 40, 65);
+        write_u64(&mut bytes, 40, SECTION_LEN_V2 as u64 + 1);
         assert!(matches!(
             Container::parse(&bytes, Verify::HeaderOnly),
             Err(DataError::InvalidHeader)
@@ -3622,8 +2759,8 @@ mod tests {
         let mut bytes = build(1, &[one_section()]);
         write_u16(&mut bytes, HEADER_LEN + 4, 99);
         assert!(Container::parse(&bytes, Verify::HeaderOnly).is_err());
-        let mut bytes = build(1, &[one_section()]);
-        for schema in [2_u16, 5] {
+        for schema in [1_u16, 2, 3, 5] {
+            let mut bytes = build(1, &[one_section()]);
             write_u16(&mut bytes, HEADER_LEN + 8, schema);
             assert!(matches!(
                 Container::parse(&bytes, Verify::HeaderOnly),
@@ -3639,6 +2776,19 @@ mod tests {
     }
 
     #[test]
+    fn rejects_revision_one_markers() {
+        for (time_unit, bank_mode) in [(0_u8, 2_u8), (1, 0), (0, 0)] {
+            let mut bytes = build(1, &[one_section()]);
+            bytes[HEADER_LEN + 99] = time_unit;
+            bytes[HEADER_LEN + 100] = bank_mode;
+            assert!(matches!(
+                Container::parse(&bytes, Verify::HeaderOnly),
+                Err(DataError::BadTimeUnit { .. }) | Err(DataError::BadBankMode { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn detects_bad_alpha_and_coordinate() {
         let mut bytes = build(1, &[one_section()]);
         bytes[HEADER_LEN + 10] = 21;
@@ -3649,7 +2799,6 @@ mod tests {
 
         let mut bytes = build(1, &[one_section()]);
         bytes[HEADER_LEN + 11] = 0;
-        bytes[HEADER_LEN + 15] = 0;
         assert!(matches!(
             Container::parse(&bytes, Verify::HeaderOnly),
             Err(DataError::BadCoordinate { found: 0 })
@@ -3672,27 +2821,17 @@ mod tests {
                 coordinate,
                 alpha: 0,
                 validity: VALID,
-                terms: &[(1.0, 0.0, 0.0)],
+                terms: one_section().terms,
             });
         }
         let mut bytes = build(1, &sections);
         for index in 0..sections.len() {
-            bytes[HEADER_LEN + index * SECTION_LEN + 11] = 0;
-            bytes[HEADER_LEN + index * SECTION_LEN + 15] = 0;
+            bytes[HEADER_LEN + index * SECTION_LEN_V2 + 11] = 0;
         }
         assert!(matches!(
             Container::parse(&bytes, Verify::HeaderOnly),
             Err(DataError::BadCoordinate { found: 0 })
         ));
-    }
-
-    #[test]
-    fn accepts_coordinate_in_alternate_slot() {
-        let mut bytes = build(1, &[one_section()]);
-        bytes[HEADER_LEN + 11] = 0;
-        bytes[HEADER_LEN + 15] = 1;
-        let container = Container::parse(&bytes, Verify::HeaderOnly).expect("alternate slot");
-        assert_eq!(container.section(0).expect("section").coordinate, 1);
     }
 
     #[test]
@@ -3717,10 +2856,11 @@ mod tests {
     #[test]
     fn detects_term_length_mismatch() {
         let mut bytes = build(1, &[one_section()]);
-        write_u64(&mut bytes, HEADER_LEN + 40, TERM_SIZE as u64 + 8);
+        let term_len = read_u64(&bytes, HEADER_LEN + 40).expect("term_len");
+        write_u64(&mut bytes, HEADER_LEN + 40, term_len + 8);
         assert!(matches!(
             Container::parse(&bytes, Verify::HeaderOnly),
-            Err(DataError::InvalidSection)
+            Err(DataError::CorruptSection) | Err(DataError::InvalidSection)
         ));
     }
 
@@ -3732,10 +2872,10 @@ mod tests {
             coordinate: 1,
             alpha: 1,
             validity: VALID,
-            terms: &[(1.0, 0.0, 0.0)],
+            terms: one_section().terms,
         };
         let mut bytes = build(1, &[first, second]);
-        let terms_start = HEADER_LEN + 2 * SECTION_LEN;
+        let terms_start = HEADER_LEN + 2 * SECTION_LEN_V2;
         let unaligned = (terms_start + 1) as u64;
         write_u64(&mut bytes, HEADER_LEN + 32, unaligned);
         assert!(matches!(
@@ -3751,14 +2891,14 @@ mod tests {
             coordinate: 1,
             alpha: 0,
             validity: VALID,
-            terms: &[(1.0, 0.0, 0.0)],
+            terms: one_section().terms,
         };
         let second = TestSection {
             body: 1,
             coordinate: 1,
             alpha: 1,
             validity: VALID,
-            terms: &[(1.0, 0.0, 0.0)],
+            terms: one_section().terms,
         };
 
         let bytes = build(1, &[second, first]);
@@ -3774,16 +2914,13 @@ mod tests {
         ));
 
         let mut bytes = build(1, &[first, second]);
-        let second_offset = HEADER_LEN + SECTION_LEN + 32;
-        write_u64(&mut bytes, second_offset, (header_table_end()) as u64);
+        let second_offset = HEADER_LEN + SECTION_LEN_V2 + 32;
+        let first_term_offset = read_u64(&bytes, HEADER_LEN + 32).expect("offset");
+        write_u64(&mut bytes, second_offset, first_term_offset);
         assert!(matches!(
             Container::parse(&bytes, Verify::HeaderOnly),
             Err(DataError::SectionOverlap)
         ));
-    }
-
-    fn header_table_end() -> usize {
-        HEADER_LEN + 2 * SECTION_LEN
     }
 
     #[test]
@@ -3793,14 +2930,14 @@ mod tests {
             coordinate: 1,
             alpha: 0,
             validity: VALID,
-            terms: &[(1.0, 0.0, 0.0)],
+            terms: one_section().terms,
         };
         let second = TestSection {
             body: 1,
             coordinate: 2,
             alpha: 0,
             validity: (2_300_000.0, 2_600_000.0),
-            terms: &[(1.0, 0.0, 0.0)],
+            terms: one_section().terms,
         };
         let bytes = build(1, &[first, second]);
         assert!(matches!(
@@ -3816,7 +2953,7 @@ mod tests {
             coordinate: 1,
             alpha: 0,
             validity: VALID,
-            terms: &[(f64::INFINITY, 0.0, 0.0)],
+            terms: &[(0.0, 1.0, f64::INFINITY, 1.0)],
         };
         let bytes = build(1, &[section]);
         assert!(matches!(
@@ -3838,28 +2975,28 @@ mod tests {
     }
 
     #[test]
-    fn accepts_any_section_order_within_body() {
+    fn accepts_sections_in_coordinate_order() {
         let sections = [
             TestSection {
                 body: 1,
                 coordinate: 1,
                 alpha: 0,
                 validity: VALID,
-                terms: &[(1.0, 0.0, 0.0)],
+                terms: &[(0.0, 1.0, 1.0, 0.0)],
             },
             TestSection {
                 body: 1,
                 coordinate: 2,
                 alpha: 0,
                 validity: VALID,
-                terms: &[(2.0, 0.0, 0.0)],
+                terms: &[(0.0, 1.0, 2.0, 0.0)],
             },
             TestSection {
                 body: 1,
                 coordinate: 3,
                 alpha: 0,
                 validity: VALID,
-                terms: &[(3.0, 0.0, 0.0)],
+                terms: &[(0.0, 1.0, 3.0, 0.0)],
             },
         ];
         let bytes = build(1, &sections);

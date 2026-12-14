@@ -509,7 +509,7 @@ fn validate_section(section: &octant_data::Section<'_>) -> Result<(), DataError>
             found: section.param_set,
         });
     }
-    if section.term_schema != TermSchema::SharedLinearPhase.id() {
+    if section.term_schema != TermSchema::Schema6.id() {
         return Err(DataError::UnsupportedTermSchema {
             found: section.term_schema,
         });

@@ -23,8 +23,8 @@ use std::io::Write as _;
 use std::path::Path;
 
 use crate::container6::{
-    self, BANK_MODE_LINEAR_PER_TERM, BANK_MODE_MULTI_ARG, BankData, BankRevision, LinearTerm,
-    MultiArgBank, SectionInput, SectionSpec, TIME_UNIT_CENTURY,
+    self, BANK_MODE_LINEAR_PER_TERM, BANK_MODE_MULTI_ARG, BankData, LinearTerm, MultiArgBank,
+    SectionInput, SectionSpec, TIME_UNIT_CENTURY,
 };
 use crate::elp82b::args;
 use crate::elp82b::calibration;
@@ -149,7 +149,6 @@ fn build_container(dataset: &Dataset) -> Result<container6::BuiltContainer, Stri
         .iter()
         .map(|plan| SectionInput {
             spec: &plan.spec,
-            revision: BankRevision::Rev2,
             bank: match &plan.payload {
                 Payload::Multi(columns) => BankData::MultiArg(columns.bank()),
                 Payload::Linear(terms) => BankData::LinearPerTerm { terms },
@@ -423,7 +422,7 @@ mod tests {
             .iter()
             .find(|section| section.series_id == 1)
             .expect("ELP1 section");
-        assert_eq!(section.layout, container6::BankLayout::Rev2MultiArg);
+        assert_eq!(section.layout, container6::BankLayout::MultiArg);
         assert_eq!(section.kind, 2);
         assert_eq!(section.term_count, 1_023);
         assert_eq!(section.coef_count, 6);
@@ -458,7 +457,7 @@ mod tests {
             .iter()
             .find(|section| section.series_id == 4)
             .expect("ELP4 section");
-        assert_eq!(section.layout, container6::BankLayout::Rev2LinearPerTerm);
+        assert_eq!(section.layout, container6::BankLayout::LinearPerTerm);
         assert_eq!(section.term_count, 347);
         assert_eq!(section.coef_count, 0);
         assert_eq!(section.cal_count, 0);

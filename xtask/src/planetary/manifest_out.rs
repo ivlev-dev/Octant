@@ -43,7 +43,7 @@ pub fn metadata(dataset: &Dataset, inputs: &RawInputs, theory: &Theory) -> Strin
          \"arg_count\": {},\n  \"sections\": {},\n  \"terms\": {},\n  \"max_alpha\": {},\n  \
          \"validity_policy\": \"declared\",\n  \"license\": \"IMCCE data; see NOTICE\",\n  \
          \"sources\": [\n{sources}\n  ]\n}}\n",
-        crate::planetary::writer::Layout::Schema6.schema(),
+        theory::container::TERM_SCHEMA_SHARED,
         theory.name,
         theory.theory_id,
         theory.arg_set,
@@ -65,8 +65,11 @@ pub fn render(outputs: &[TheoryOutput], inputs: &RawInputs) -> String {
     out.push_str("format_version = 2\n");
     out.push_str("generator = \"xtask\"\n");
     out.push_str("container = \"v2\"\n");
-    let layout = crate::planetary::writer::Layout::Schema6;
-    let _ = writeln!(out, "term_schema = {}", layout.schema());
+    let _ = writeln!(
+        out,
+        "term_schema = {}",
+        theory::container::TERM_SCHEMA_SHARED
+    );
     out.push_str("term_layout = \"schema6-rev2-shared-linear-phase-soa\"\n");
     out.push_str("bank_version = 2\n");
     out.push_str("coordinate_system = \"elements\"\n");
@@ -85,7 +88,11 @@ pub fn render(outputs: &[TheoryOutput], inputs: &RawInputs) -> String {
         let _ = writeln!(out, "label = \"{}\"", theory.label);
         let _ = writeln!(out, "theory_id = {}", theory.theory_id);
         let _ = writeln!(out, "file = \"{}\"", output.file);
-        let _ = writeln!(out, "term_schema = {}", layout.schema());
+        let _ = writeln!(
+            out,
+            "term_schema = {}",
+            theory::container::TERM_SCHEMA_SHARED
+        );
         let _ = writeln!(out, "arg_set_id = {}", theory.arg_set);
         let _ = writeln!(out, "param_set_id = {}", theory.param_set);
         let _ = writeln!(

@@ -150,7 +150,7 @@ pub fn build_with(
         write_u16(&mut record, 4, Units::AuRadElements.id());
         record[6] = TimeScale::Tdb.id();
         record[7] = SeriesKind::Sine.id();
-        write_u16(&mut record, 8, TermSchema::SharedLinearPhase.id());
+        write_u16(&mut record, 8, TermSchema::Schema6.id());
         record[10] = section.alpha;
         record[11] = section.coordinate;
         write_f64(&mut record, 16, section.validity_start);

@@ -919,7 +919,7 @@ fn validate_section(section: &octant_data::Section<'_>, theory: Theory) -> Resul
             found: section.units,
         });
     }
-    if section.term_schema != TermSchema::SharedLinearPhase.id() {
+    if section.term_schema != TermSchema::Schema6.id() {
         return Err(DataError::UnsupportedTermSchema {
             found: section.term_schema,
         });
