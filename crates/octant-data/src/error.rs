@@ -63,6 +63,26 @@ pub enum DataError {
         /// Term size found in a section.
         found: u16,
     },
+    /// The revision of a schema-6 term bank header is not supported.
+    UnsupportedBankVersion {
+        /// Revision found at offset 144 of the bank header.
+        found: u16,
+    },
+    /// A schema-6 bank uses unknown flag bits or conflicting mode flags.
+    BadBankFlags {
+        /// Flags found in the bank header.
+        found: u64,
+    },
+    /// The section `bank_mode` byte is unknown or contradicts the bank flags.
+    BadBankMode {
+        /// Value found in the section extension.
+        found: u8,
+    },
+    /// The section `time_unit` byte is unknown.
+    BadTimeUnit {
+        /// Value found in the section extension.
+        found: u8,
+    },
     /// The endianness marker does not match little-endian encoding.
     UnsupportedEndianness,
     /// The input ended before the requested range.
@@ -215,6 +235,18 @@ impl fmt::Display for DataError {
             }
             Self::UnsupportedTermSize { found } => {
                 write!(f, "unsupported term size {found}")
+            }
+            Self::UnsupportedBankVersion { found } => {
+                write!(f, "unsupported schema-6 bank revision {found}")
+            }
+            Self::BadBankFlags { found } => {
+                write!(f, "invalid schema-6 bank flags {found:#x}")
+            }
+            Self::BadBankMode { found } => {
+                write!(f, "invalid schema-6 bank mode {found}")
+            }
+            Self::BadTimeUnit { found } => {
+                write!(f, "invalid term time unit {found}")
             }
             Self::UnsupportedEndianness => f.write_str("unsupported endianness marker"),
             Self::Truncated { needed, available } => write!(

@@ -11,13 +11,15 @@
 //! * **v2** (`format_version = 2`, 112-byte section records) adds `series_id`
 //!   and the multi-argument extension (`arg_set`, `arg_count`, `arg_ids`,
 //!   `coef_count`, calibration and period metadata). It carries term schemas
-//!   `1`, `2`, `3`, `5` and `6`; see the module-level item documentation.
+//!   `1`, `2`, `3`, `5` and `6`; schema 6 has two bank revisions, the legacy
+//!   128-byte shared bank and the unified 192-byte revision 2 (see
+//!   [`Schema6Bank`]). See the module-level item documentation.
 //!
 //! v1 files are read exactly as before; v2 is strictly additive.
 
 use crate::checksum::sha256;
 use crate::error::DataError;
-use crate::ids::{CoordinateSystem, SeriesKind, TermSchema, TimeScale, Units};
+use crate::ids::{BankMode, CoordinateSystem, SeriesKind, TermSchema, TimeScale, TimeUnit, Units};
 
 /// Container magic bytes.
 pub const MAGIC: [u8; 8] = *b"OCTANT\0\0";
@@ -55,11 +57,50 @@ pub const LINEAR_PHASE_BANK_HEADER_LEN: usize = 128;
 /// Magic bytes at the start of a schema-5 linear-phase bank.
 pub const LINEAR_PHASE_BANK_MAGIC: [u8; 8] = *b"OCTBANK2";
 
-/// Size of the shared-argument bank header in bytes (schema 6).
+/// Size of the shared-argument bank header in bytes (schema 6, revision 1).
 pub const SHARED_BANK_HEADER_LEN: usize = 128;
 
 /// Magic bytes at the start of a schema-6 shared-argument bank.
 pub const SHARED_BANK_MAGIC: [u8; 8] = *b"OCTBANK3";
+
+/// Size of the unified schema-6 bank header in bytes (revision 2).
+pub const SCHEMA6_BANK_HEADER_LEN: usize = 192;
+
+/// Bank revision stored at offset 144 of a revision-2 schema-6 bank.
+///
+/// Revision 1 has no version field; its section leaves `time_unit` and
+/// `bank_mode` at zero, which is how the reader tells the revisions apart.
+pub const SCHEMA6_BANK_VERSION: u16 = 2;
+
+/// Bank flag: linear `S`/`C` planes with `F = phi0 + phi1*T`.
+pub const BANK_FLAG_LINEAR: u64 = 1 << 0;
+
+/// Bank flag: multi-argument `A`/`B`/`m` planes.
+pub const BANK_FLAG_MULTI_ARG: u64 = 1 << 1;
+
+/// Bank flag: `(phi0, phi1)` live in one body-level table.
+pub const BANK_FLAG_SHARED_TABLE: u64 = 1 << 2;
+
+/// Bank flag: `phi0`/`phi1` are stored per term.
+pub const BANK_FLAG_PER_TERM_PHI: u64 = 1 << 3;
+
+/// Bank flag: the `coef_off` plane is present.
+pub const BANK_FLAG_HAS_COEFS: u64 = 1 << 4;
+
+/// Bank flag: the `cal_b_off`/`cal_partials_off` planes are present.
+pub const BANK_FLAG_HAS_CAL: u64 = 1 << 5;
+
+/// Bank flag: the `period_off` plane is present.
+pub const BANK_FLAG_HAS_PERIOD: u64 = 1 << 6;
+
+/// All bank flag bits defined by schema-6 revision 2.
+pub const BANK_FLAGS_KNOWN: u64 = BANK_FLAG_LINEAR
+    | BANK_FLAG_MULTI_ARG
+    | BANK_FLAG_SHARED_TABLE
+    | BANK_FLAG_PER_TERM_PHI
+    | BANK_FLAG_HAS_COEFS
+    | BANK_FLAG_HAS_CAL
+    | BANK_FLAG_HAS_PERIOD;
 
 /// Size in bytes of one `(phi0, phi1)` pair of a schema-6 argument table.
 pub const SHARED_ARGUMENT_LEN: usize = 16;
@@ -201,8 +242,8 @@ pub struct Section<'a> {
     /// legacy fallback at offset 15 is used. A value of zero in both slots is
     /// rejected with [`DataError::BadCoordinate`].
     pub coordinate: u8,
-    /// Size of one term record in bytes; zero for the SoA banks (schemas 3
-    /// and 5).
+    /// Size of one term record in bytes; zero for the SoA banks (schemas 3, 5
+    /// and 6).
     pub term_size: u16,
     /// Validity interval start as a Julian date in `time_scale`.
     pub validity_start: f64,
@@ -235,15 +276,20 @@ pub struct Section<'a> {
     pub cal: Calibration,
     /// Whether each term stores an optional period in years.
     pub has_period: bool,
-    /// Raw term bytes (for schema `3`: the complete term bank).
+    /// Raw **term bytes** (for schema `3`: the complete term bank).
     pub terms: &'a [u8],
     /// Body-level `(phi0, phi1)` argument table shared by a schema-6 bank.
     ///
-    /// Empty for every other schema. The table is two contiguous `f64` planes
-    /// of `argument_count` entries: `phi0[0..n]` then `phi1[0..n]`.
+    /// Empty for every other schema and for per-term/multi-argument revision-2
+    /// banks. The table is two contiguous `f64` planes of `argument_count`
+    /// entries: `phi0[0..n]` then `phi1[0..n]`.
     pub shared_args: &'a [u8],
     /// Raw section record bytes (64 or 112 bytes).
     raw: &'a [u8],
+    /// Raw `time_unit` byte (offsets 99); zero for revision-1 schema-6 data.
+    time_unit: u8,
+    /// Raw `bank_mode` byte (offset 100); zero for revision-1 schema-6 data.
+    bank_mode: u8,
 }
 
 /// Decoded v2 section extension (offsets 64..112).
@@ -258,6 +304,8 @@ struct SectionExtension {
     coef_count: u8,
     cal: Calibration,
     has_period: bool,
+    time_unit: u8,
+    bank_mode: u8,
 }
 
 impl SectionExtension {
@@ -271,6 +319,8 @@ impl SectionExtension {
         coef_count: 0,
         cal: Calibration::NONE,
         has_period: false,
+        time_unit: 0,
+        bank_mode: 0,
     };
 
     fn decode(raw: &[u8], section_len: usize) -> Option<Self> {
@@ -296,6 +346,8 @@ impl SectionExtension {
             },
             has_period: *ext.get(24)? != 0,
             series_id: read_u16(ext, 33)?,
+            time_unit: *ext.get(35)?,
+            bank_mode: *ext.get(36)?,
         })
     }
 }
@@ -322,8 +374,9 @@ impl<'a> Section<'a> {
 
         let extension = SectionExtension::decode(raw, section_len)?;
         let term_schema = read_u16(base, 8)?;
+        let revision = schema6_revision(extension.time_unit, extension.bank_mode);
         let shared_args = if term_schema == TermSchema::SharedLinearPhase.id() {
-            shared_argument_table(bytes, terms)?
+            schema6_shared_table(bytes, terms, revision)?
         } else {
             &[]
         };
@@ -356,7 +409,38 @@ impl<'a> Section<'a> {
             terms,
             shared_args,
             raw,
+            time_unit: extension.time_unit,
+            bank_mode: extension.bank_mode,
         })
+    }
+
+    /// Returns the independent-variable unit of a revision-2 schema-6 bank.
+    ///
+    /// Returns `None` for revision-1 schema-6 banks (which predate the field)
+    /// and for every other term schema.
+    #[must_use]
+    pub fn time_unit(&self) -> Option<TimeUnit> {
+        TimeUnit::from_id(self.time_unit)
+    }
+
+    /// Returns the raw `time_unit` byte (offset 99; `0` when absent).
+    #[must_use]
+    pub const fn time_unit_id(&self) -> u8 {
+        self.time_unit
+    }
+
+    /// Returns the bank layout selector of a revision-2 schema-6 section.
+    ///
+    /// Returns `None` for revision-1 schema-6 banks and other schemas.
+    #[must_use]
+    pub fn bank_mode(&self) -> Option<BankMode> {
+        BankMode::from_id(self.bank_mode)
+    }
+
+    /// Returns the raw `bank_mode` byte (offset 100; `0` when absent).
+    #[must_use]
+    pub const fn bank_mode_id(&self) -> u8 {
+        self.bank_mode
     }
 
     /// Returns the sorted key of the section.
@@ -372,6 +456,11 @@ impl<'a> Section<'a> {
     ///
     /// The container has already validated the section, so this only repeats
     /// the bounds checks needed to build the zero-copy views.
+    ///
+    /// Schema-6 revision 1 still yields [`TermView::SharedLinearPhase`]; the
+    /// unified revision 2 yields [`TermView::Schema6`]. Use
+    /// [`Section::schema6_bank`] when both revisions must be handled through
+    /// one API.
     pub fn terms_view(&self) -> Result<TermView<'a>, DataError> {
         match self.term_schema {
             x if x == TermSchema::V1.id() => Ok(TermView::Aos(self.terms)),
@@ -382,11 +471,37 @@ impl<'a> Section<'a> {
             x if x == TermSchema::LinearPhase.id() => Ok(TermView::LinearPhase(
                 LinearPhaseBank::parse(self.terms, self.term_count)?,
             )),
-            x if x == TermSchema::SharedLinearPhase.id() => Ok(TermView::SharedLinearPhase(
-                SharedLinearPhaseBank::parse(self.terms, self.shared_args, self.term_count)?,
-            )),
+            x if x == TermSchema::SharedLinearPhase.id() => {
+                let bank = self.schema6_bank()?;
+                if bank.revision() == 0 {
+                    Ok(TermView::SharedLinearPhase(bank.into_rev1_shared()?))
+                } else {
+                    Ok(TermView::Schema6(bank))
+                }
+            }
             found => Err(DataError::UnsupportedTermSchema { found }),
         }
+    }
+
+    /// Returns the unified schema-6 bank of this section.
+    ///
+    /// Both bank revisions are accepted: revision 1 is exposed as a
+    /// [`LinearView`] with a shared argument table, revision 2 as either
+    /// [`LinearView`] or [`MultiArgView`]. Whether the bank is revision 1
+    /// describes the wire layout only; the term semantics are identical.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataError::UnsupportedTermSchema`] for other schemas and
+    /// [`DataError::CorruptSection`] (or a more specific variant) when the
+    /// bank header, its flags or its planes are inconsistent.
+    pub fn schema6_bank(&self) -> Result<Schema6Bank<'a>, DataError> {
+        if self.term_schema != TermSchema::SharedLinearPhase.id() {
+            return Err(DataError::UnsupportedTermSchema {
+                found: self.term_schema,
+            });
+        }
+        Schema6Bank::parse(self)
     }
 
     /// Returns the SoA term bank of a `term_schema = 3` section.
@@ -677,28 +792,32 @@ impl<'a> Container<'a> {
             }
 
             if section.term_schema == TermSchema::SharedLinearPhase.id() {
-                let (offset, count) = shared_table_header(section.terms)?;
-                match shared_table {
-                    None => {
-                        let table_end = offset
-                            .checked_add(
-                                u64::try_from(count).map_err(|_| DataError::CorruptSection)?
-                                    * SHARED_ARGUMENT_LEN as u64,
-                            )
-                            .ok_or(DataError::CorruptSection)?;
-                        let header_end = section
-                            .term_offset
-                            .checked_add(SHARED_BANK_HEADER_LEN as u64)
-                            .ok_or(DataError::CorruptSection)?;
-                        if offset % 8 != 0 || offset < header_end || table_end > section_term_end {
+                if let Some((offset, count, header_len)) = schema6_table_ref(&section)? {
+                    let table_end = offset
+                        .checked_add(
+                            u64::try_from(count).map_err(|_| DataError::CorruptSection)?
+                                * SHARED_ARGUMENT_LEN as u64,
+                        )
+                        .ok_or(DataError::CorruptSection)?;
+                    let header_end = section
+                        .term_offset
+                        .checked_add(header_len as u64)
+                        .ok_or(DataError::CorruptSection)?;
+                    match shared_table {
+                        None => {
+                            if offset % 8 != 0
+                                || offset < header_end
+                                || table_end > section_term_end
+                            {
+                                return Err(DataError::CorruptSection);
+                            }
+                            shared_table = Some((offset, count));
+                        }
+                        Some(owner) if owner != (offset, count) => {
                             return Err(DataError::CorruptSection);
                         }
-                        shared_table = Some((offset, count));
+                        Some(_) => {}
                     }
-                    Some(owner) if owner != (offset, count) => {
-                        return Err(DataError::CorruptSection);
-                    }
-                    Some(_) => {}
                 }
             }
 
@@ -918,11 +1037,26 @@ impl<'a> Container<'a> {
                         found: section.term_size,
                     });
                 }
-                let bank = SharedLinearPhaseBank::parse(
-                    section.terms,
-                    section.shared_args,
-                    section.term_count,
-                )?;
+                let bank = Schema6Bank::parse(section)?;
+                match bank.view() {
+                    Schema6View::Linear(_) => {
+                        if section.kind != SeriesKind::Sine.id() {
+                            return Err(DataError::UnsupportedSeriesKind {
+                                found: section.kind,
+                            });
+                        }
+                    }
+                    Schema6View::MultiArg(_) => {
+                        if !matches!(
+                            SeriesKind::from_id(section.kind),
+                            Some(SeriesKind::Sine | SeriesKind::MultiArgCosine)
+                        ) {
+                            return Err(DataError::UnsupportedSeriesKind {
+                                found: section.kind,
+                            });
+                        }
+                    }
+                }
                 if !bank.all_finite() {
                     return Err(non_finite(section));
                 }
@@ -941,15 +1075,56 @@ fn non_finite(section: &Section<'_>) -> DataError {
     }
 }
 
-/// Reads `(args_off, argument_count)` from a schema-6 bank header.
-fn shared_table_header(terms: &[u8]) -> Result<(u64, usize), DataError> {
-    let header = terms
-        .get(..SHARED_BANK_HEADER_LEN)
+/// Bank revision implied by the section extension bytes 99 and 100.
+///
+/// `Some(0)` is schema-6 revision 1 (both bytes zero), `Some(2)` is the unified
+/// revision 2. `None` means neither marker, which validation rejects.
+fn schema6_revision(time_unit: u8, bank_mode: u8) -> Option<u16> {
+    match (time_unit, bank_mode) {
+        (0, 0) => Some(0),
+        (unit, mode) if TimeUnit::from_id(unit).is_some() && BankMode::from_id(mode).is_some() => {
+            Some(SCHEMA6_BANK_VERSION)
+        }
+        _ => None,
+    }
+}
+
+/// Returns the bank header length implied by a decoded section.
+fn schema6_header_len(section: &Section<'_>) -> Option<usize> {
+    match schema6_revision(section.time_unit, section.bank_mode)? {
+        0 => Some(SHARED_BANK_HEADER_LEN),
+        _ => Some(SCHEMA6_BANK_HEADER_LEN),
+    }
+}
+
+/// Reads the shared-table reference `(args_off, args_count, header_len)`.
+///
+/// Returns `None` when the bank is not linear-shared (revision-2 per-term
+/// `phi` or multi-argument banks have no argument table).
+fn schema6_table_ref(section: &Section<'_>) -> Result<Option<(u64, usize, usize)>, DataError> {
+    let header_len = schema6_header_len(section).ok_or(DataError::CorruptSection)?;
+    let header = section
+        .terms
+        .get(..header_len)
         .ok_or(DataError::CorruptSection)?;
-    let offset = read_u64(header, 16).ok_or(DataError::CorruptSection)?;
-    let count = usize::try_from(read_u32(header, 24).ok_or(DataError::CorruptSection)?)
-        .map_err(|_| DataError::CorruptSection)?;
-    Ok((offset, count))
+    if header_len == SCHEMA6_BANK_HEADER_LEN {
+        let flags = read_u64(header, 8).ok_or(DataError::CorruptSection)?;
+        if flags & BANK_FLAG_SHARED_TABLE == 0 {
+            return Ok(None);
+        }
+        let offset = read_u64(header, 24).ok_or(DataError::CorruptSection)?;
+        let count = usize::try_from(read_u64(header, 32).ok_or(DataError::CorruptSection)?)
+            .map_err(|_| DataError::CorruptSection)?;
+        if offset == 0 || count == 0 {
+            return Err(DataError::CorruptSection);
+        }
+        Ok(Some((offset, count, header_len)))
+    } else {
+        let offset = read_u64(header, 16).ok_or(DataError::CorruptSection)?;
+        let count = usize::try_from(read_u32(header, 24).ok_or(DataError::CorruptSection)?)
+            .map_err(|_| DataError::CorruptSection)?;
+        Ok(Some((offset, count, header_len)))
+    }
 }
 
 /// Validates the v2 section extension at offsets 64..112.
@@ -1017,7 +1192,43 @@ fn validate_v2_extension(section: &Section<'_>) -> Result<(), DataError> {
     if raw.get(88).is_some_and(|byte| *byte > 1) {
         return Err(DataError::CorruptSection);
     }
-    if raw
+
+    if section.term_schema == TermSchema::SharedLinearPhase.id() {
+        match schema6_revision(section.time_unit, section.bank_mode) {
+            Some(0) => {
+                if raw
+                    .get(99..SECTION_LEN_V2)
+                    .is_none_or(|tail| tail.iter().any(|byte| *byte != 0))
+                {
+                    return Err(DataError::CorruptSection);
+                }
+            }
+            Some(_) => {
+                TimeUnit::from_id(section.time_unit).ok_or(DataError::BadTimeUnit {
+                    found: section.time_unit,
+                })?;
+                BankMode::from_id(section.bank_mode).ok_or(DataError::BadBankMode {
+                    found: section.bank_mode,
+                })?;
+                if raw
+                    .get(101..SECTION_LEN_V2)
+                    .is_none_or(|tail| tail.iter().any(|byte| *byte != 0))
+                {
+                    return Err(DataError::CorruptSection);
+                }
+            }
+            None => {
+                if TimeUnit::from_id(section.time_unit).is_none() {
+                    return Err(DataError::BadTimeUnit {
+                        found: section.time_unit,
+                    });
+                }
+                return Err(DataError::BadBankMode {
+                    found: section.bank_mode,
+                });
+            }
+        }
+    } else if raw
         .get(99..SECTION_LEN_V2)
         .is_none_or(|tail| tail.iter().any(|byte| *byte != 0))
     {
@@ -1381,8 +1592,10 @@ pub enum TermView<'a> {
     Bank(TermBank<'a>),
     /// `term_schema = 5`: linear-phase SoA bank.
     LinearPhase(LinearPhaseBank<'a>),
-    /// `term_schema = 6`: shared-argument linear-phase bank.
+    /// `term_schema = 6`: shared-argument linear-phase bank (revision 1).
     SharedLinearPhase(SharedLinearPhaseBank<'a>),
+    /// `term_schema = 6`: unified revision-2 bank, linear or multi-argument.
+    Schema6(Schema6Bank<'a>),
 }
 
 /// Returns the record size of a multi-argument term (`term_schema = 2`).
@@ -1891,8 +2104,27 @@ fn linear_plane<'a>(
     count: usize,
     item_size: usize,
 ) -> Result<&'a [u8], DataError> {
+    plane_at(
+        bytes,
+        ranges,
+        offset,
+        count,
+        item_size,
+        LINEAR_PHASE_BANK_HEADER_LEN,
+    )
+}
+
+/// Resolves one `count`-element plane that must start at or after `min_offset`.
+fn plane_at<'a>(
+    bytes: &'a [u8],
+    ranges: &mut BankRanges,
+    offset: u64,
+    count: usize,
+    item_size: usize,
+    min_offset: usize,
+) -> Result<&'a [u8], DataError> {
     let start = usize::try_from(offset).map_err(|_| DataError::CorruptSection)?;
-    if start % 8 != 0 || start < LINEAR_PHASE_BANK_HEADER_LEN {
+    if start % 8 != 0 || start < min_offset {
         return Err(DataError::CorruptSection);
     }
     if count == 0 {
@@ -1944,51 +2176,253 @@ impl Iterator for LinearPhaseIter<'_> {
 
 impl ExactSizeIterator for LinearPhaseIter<'_> {}
 
-/// Zero-copy shared-argument linear-phase bank (`term_schema = 6`).
+/// Zero-copy schema-6 bank (`term_schema = 6`), revision 1 or revision 2.
 ///
-/// The bank starts with a 128-byte header (`OCTBANK3` magic). Unlike schema 5,
-/// `phi0`/`phi1` are **not** stored per term: one `(phi0, phi1)` pair per
-/// distinct argument lives in a body-level table and every term stores a `u32`
-/// index into it. The contribution of term `i` is
-/// `(S_i*sin(phi0_k + phi1_k*T) + C_i*cos(phi0_k + phi1_k*T)) * T^alpha` with
-/// `k = index_i`.
+/// Revision 1 (`OCTBANK3`, 128-byte header, `bank_version` implicit) stores a
+/// linear `S`/`C` bank whose `(phi0, phi1)` pairs live in one body-level table.
+/// Revision 2 (`OCTBANK3`, 192-byte header, `bank_version = 2`) stores either
+/// the same linear layout with a shared table or per-term phases, or a
+/// multi-argument bank with `A`, `B`, `m` and optional coefficients,
+/// calibration and period planes.
 ///
-/// Header layout, relative to the bank start:
+/// The contribution of a linear term `i` is
+/// `(S_i*sin(F_i) + C_i*cos(F_i)) * T^alpha` with
+/// `F_i = phi0_k + phi1_k*T` for the shared layout (`k = index_i`) and
+/// `F_i = phi0_i + phi1_i*T` for the per-term layout.
 ///
-/// | Offset | Size | Field |
-/// |---:|---:|---|
-/// | 0 | 8 | magic `OCTBANK3` |
-/// | 8 | 8 | `count`, must equal the section `term_count` |
-/// | 16 | 8 | `args_off`, absolute offset of the body argument table |
-/// | 24 | 4 | `argument_count` (`u32`) |
-/// | 28 | 4 | reserved (zero) |
-/// | 32 | 8 | `s_off` |
-/// | 40 | 8 | `c_off` |
-/// | 48 | 8 | `idx_off` (`u32` per term) |
-/// | 56 | 8 | flags (zero) |
-/// | 64 | 8 | `bank_len`, must equal `term_len` |
-/// | 72 | 56 | reserved (zero) |
+/// A multi-argument term `i` contributes
+/// `(A_i + cal_b_i + Σ partials_ik*Δ_k) * sin_or_cos(B_i + Σ m_ij*arg_j) * T^alpha`.
 ///
-/// The argument table is two contiguous `f64` planes of `argument_count`
-/// entries (`phi0` then `phi1`). It is owned by the first schema-6 section of a
-/// body (it lies inside that section's bank) and every other schema-6 section
-/// of the same body points at the same absolute offset. The container parser
-/// enforces that equality, so a bank group is self-consistent.
+/// The bank never allocates: every plane is addressed in place and `T^alpha`
+/// and the argument values are owned by the theory crate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SharedLinearPhaseBank<'a> {
-    count: usize,
+pub struct Schema6Bank<'a> {
+    revision: u16,
     bank_len: usize,
-    args_offset: u64,
-    argument_count: usize,
-    phase0: F64Array<'a>,
-    phase1: F64Array<'a>,
-    sine: F64Array<'a>,
-    cosine: F64Array<'a>,
-    index: U32Array<'a>,
+    kind: Schema6Kind<'a>,
 }
 
-impl<'a> SharedLinearPhaseBank<'a> {
-    fn parse(bytes: &'a [u8], args: &'a [u8], term_count: u64) -> Result<Self, DataError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Schema6Kind<'a> {
+    Linear(LinearView<'a>),
+    MultiArg(MultiArgView<'a>),
+}
+
+/// Borrowed view of one schema-6 bank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Schema6View<'a> {
+    /// Linear `S*sin(F) + C*cos(F)` terms (shared or per-term phases).
+    Linear(LinearView<'a>),
+    /// Multi-argument terms `A*sin_or_cos(B + Σ m_j*arg_j)`.
+    MultiArg(MultiArgView<'a>),
+}
+
+impl<'a> Schema6Bank<'a> {
+    fn parse(section: &Section<'a>) -> Result<Self, DataError> {
+        let header = section
+            .terms
+            .get(..SHARED_BANK_HEADER_LEN)
+            .ok_or(DataError::CorruptSection)?;
+        if header.get(..SHARED_BANK_MAGIC.len()) != Some(SHARED_BANK_MAGIC.as_slice()) {
+            return Err(DataError::CorruptSection);
+        }
+        match schema6_revision(section.time_unit, section.bank_mode) {
+            Some(0) => {
+                if section.coef_count != 0 || section.cal.count != 0 || section.has_period {
+                    return Err(DataError::CorruptSection);
+                }
+                let view =
+                    LinearView::parse_rev1(section.terms, section.shared_args, section.term_count)?;
+                Ok(Self {
+                    revision: 0,
+                    bank_len: view.bank_len(),
+                    kind: Schema6Kind::Linear(view),
+                })
+            }
+            Some(_) => Self::parse_rev2(section),
+            None => Err(DataError::CorruptSection),
+        }
+    }
+
+    fn parse_rev2(section: &Section<'a>) -> Result<Self, DataError> {
+        let bytes = section.terms;
+        let count = usize::try_from(section.term_count).map_err(|_| DataError::InvalidSection)?;
+        let header = bytes
+            .get(..SCHEMA6_BANK_HEADER_LEN)
+            .ok_or(DataError::CorruptSection)?;
+        let version = read_u16(header, 144).ok_or(DataError::CorruptSection)?;
+        if version != SCHEMA6_BANK_VERSION {
+            return Err(DataError::UnsupportedBankVersion { found: version });
+        }
+        if header.get(146..SCHEMA6_BANK_HEADER_LEN) != Some([0_u8; 46].as_slice()) {
+            return Err(DataError::CorruptSection);
+        }
+        if read_u64(header, 16) != Some(section.term_count) {
+            return Err(DataError::CorruptSection);
+        }
+        let flags = read_u64(header, 8).ok_or(DataError::CorruptSection)?;
+        if flags & !BANK_FLAGS_KNOWN != 0 {
+            return Err(DataError::BadBankFlags { found: flags });
+        }
+        let linear = flags & BANK_FLAG_LINEAR != 0;
+        let multi_arg = flags & BANK_FLAG_MULTI_ARG != 0;
+        if linear == multi_arg {
+            return Err(DataError::BadBankFlags { found: flags });
+        }
+        let bank_len = usize::try_from(read_u64(header, 136).ok_or(DataError::CorruptSection)?)
+            .map_err(|_| DataError::CorruptSection)?;
+        if bank_len != bytes.len() || bank_len < SCHEMA6_BANK_HEADER_LEN || bank_len % 8 != 0 {
+            return Err(DataError::CorruptSection);
+        }
+
+        let expected_mode = if multi_arg {
+            BankMode::MultiArg
+        } else if flags & BANK_FLAG_SHARED_TABLE != 0 {
+            BankMode::LinearShared
+        } else {
+            BankMode::LinearPerTerm
+        };
+        if section.bank_mode != expected_mode.id() {
+            return Err(DataError::BadBankMode {
+                found: section.bank_mode,
+            });
+        }
+
+        let mut ranges = BankRanges::new();
+        let kind = if linear {
+            Schema6Kind::Linear(LinearView::parse_rev2(
+                section,
+                count,
+                flags,
+                header,
+                &mut ranges,
+            )?)
+        } else {
+            Schema6Kind::MultiArg(MultiArgView::parse_rev2(
+                section,
+                count,
+                flags,
+                header,
+                &mut ranges,
+            )?)
+        };
+
+        let end = ranges.end();
+        if bytes.len() < end || bytes.len() - end >= 64 {
+            return Err(DataError::CorruptSection);
+        }
+
+        Ok(Self {
+            revision: SCHEMA6_BANK_VERSION,
+            bank_len,
+            kind,
+        })
+    }
+
+    /// Returns the bank revision: `0` for revision 1, `2` for revision 2.
+    #[must_use]
+    pub const fn revision(&self) -> u16 {
+        self.revision
+    }
+
+    /// Returns the number of terms.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        match &self.kind {
+            Schema6Kind::Linear(view) => view.len(),
+            Schema6Kind::MultiArg(view) => view.len(),
+        }
+    }
+
+    /// Returns whether the bank holds no terms.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the total bank size in bytes, including trailing padding.
+    #[must_use]
+    pub const fn bank_len(&self) -> usize {
+        self.bank_len
+    }
+
+    /// Returns whether this is a multi-argument bank.
+    #[must_use]
+    pub const fn is_multi_arg(&self) -> bool {
+        matches!(self.kind, Schema6Kind::MultiArg(_))
+    }
+
+    /// Returns the typed view of the bank.
+    #[must_use]
+    pub const fn view(&self) -> Schema6View<'a> {
+        match self.kind {
+            Schema6Kind::Linear(view) => Schema6View::Linear(view),
+            Schema6Kind::MultiArg(view) => Schema6View::MultiArg(view),
+        }
+    }
+
+    fn into_rev1_shared(self) -> Result<SharedLinearPhaseBank<'a>, DataError> {
+        match self.kind {
+            Schema6Kind::Linear(view) if self.revision == 0 && view.has_shared_table() => {
+                Ok(SharedLinearPhaseBank { inner: view })
+            }
+            _ => Err(DataError::CorruptSection),
+        }
+    }
+
+    fn all_finite(&self) -> bool {
+        match &self.kind {
+            Schema6Kind::Linear(view) => view.all_finite(),
+            Schema6Kind::MultiArg(view) => view.all_finite(),
+        }
+    }
+}
+
+impl<'a> Schema6View<'a> {
+    /// Returns the number of terms.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        match self {
+            Self::Linear(view) => view.len(),
+            Self::MultiArg(view) => view.len(),
+        }
+    }
+
+    /// Returns whether the view holds no terms.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Shared body-level `(phi0, phi1)` table of a linear schema-6 bank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedTable<'a> {
+    offset: u64,
+    phase0: F64Array<'a>,
+    phase1: F64Array<'a>,
+}
+
+/// Zero-copy linear schema-6 view (shared or per-term phases).
+///
+/// Planes are addressed in place. With a shared table the term only stores a
+/// `u32` index into the body-level table; with per-term phases the `phi0` and
+/// `phi1` planes have one entry per term. The two layouts are mutually
+/// exclusive, which the bank flags enforce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinearView<'a> {
+    count: usize,
+    bank_len: usize,
+    sine: F64Array<'a>,
+    cosine: F64Array<'a>,
+    indices: Option<U32Array<'a>>,
+    table: Option<SharedTable<'a>>,
+    phase0: Option<F64Array<'a>>,
+    phase1: Option<F64Array<'a>>,
+}
+
+impl<'a> LinearView<'a> {
+    fn parse_rev1(bytes: &'a [u8], args: &'a [u8], term_count: u64) -> Result<Self, DataError> {
         let count = usize::try_from(term_count).map_err(|_| DataError::InvalidSection)?;
         let header = bytes
             .get(..SHARED_BANK_HEADER_LEN)
@@ -1999,14 +2433,17 @@ impl<'a> SharedLinearPhaseBank<'a> {
         if read_u64(header, 8) != Some(term_count) {
             return Err(DataError::CorruptSection);
         }
-        let args_offset = read_u64(header, 16).ok_or(DataError::CorruptSection)?;
+        let table_offset = read_u64(header, 16).ok_or(DataError::CorruptSection)?;
         let argument_count =
             usize::try_from(read_u32(header, 24).ok_or(DataError::CorruptSection)?)
                 .map_err(|_| DataError::CorruptSection)?;
         if argument_count == 0 {
             return Err(DataError::CorruptSection);
         }
-        if args.len() != argument_count * SHARED_ARGUMENT_LEN {
+        let table_len = argument_count
+            .checked_mul(SHARED_ARGUMENT_LEN)
+            .ok_or(DataError::CorruptSection)?;
+        if args.len() != table_len {
             return Err(DataError::CorruptSection);
         }
         if read_u32(header, 28) != Some(0) {
@@ -2025,36 +2462,33 @@ impl<'a> SharedLinearPhaseBank<'a> {
         }
 
         let mut ranges = BankRanges::new();
-        let sine = linear_plane(
+        let sine = plane_at(
             bytes,
             &mut ranges,
             read_u64(header, 32).ok_or(DataError::CorruptSection)?,
             count,
             8,
+            SHARED_BANK_HEADER_LEN,
         )?;
-        let cosine = linear_plane(
+        let cosine = plane_at(
             bytes,
             &mut ranges,
             read_u64(header, 40).ok_or(DataError::CorruptSection)?,
             count,
             8,
+            SHARED_BANK_HEADER_LEN,
         )?;
-        let index = linear_plane(
+        let indices = plane_at(
             bytes,
             &mut ranges,
             read_u64(header, 48).ok_or(DataError::CorruptSection)?,
             count,
             4,
+            SHARED_BANK_HEADER_LEN,
         )?;
-
-        let end = ranges.end();
-        if bytes.len() < end || bytes.len() - end >= 64 {
-            return Err(DataError::CorruptSection);
-        }
-
         let (phase0, phase1) = args.split_at(argument_count * 8);
-        let index = U32Array::new(index);
-        for value in index.iter() {
+        let indices = U32Array::new(indices);
+        for value in indices.iter() {
             if usize::try_from(value).map_or(true, |value| value >= argument_count) {
                 return Err(DataError::CorruptSection);
             }
@@ -2063,13 +2497,132 @@ impl<'a> SharedLinearPhaseBank<'a> {
         Ok(Self {
             count,
             bank_len,
-            args_offset,
-            argument_count,
-            phase0: F64Array::new(phase0),
-            phase1: F64Array::new(phase1),
             sine: F64Array::new(sine),
             cosine: F64Array::new(cosine),
-            index,
+            indices: Some(indices),
+            table: Some(SharedTable {
+                offset: table_offset,
+                phase0: F64Array::new(phase0),
+                phase1: F64Array::new(phase1),
+            }),
+            phase0: None,
+            phase1: None,
+        })
+    }
+
+    fn parse_rev2(
+        section: &Section<'a>,
+        count: usize,
+        flags: u64,
+        header: &[u8],
+        ranges: &mut BankRanges,
+    ) -> Result<Self, DataError> {
+        let shared = flags & BANK_FLAG_SHARED_TABLE != 0;
+        let per_term = flags & BANK_FLAG_PER_TERM_PHI != 0;
+        if shared == per_term
+            || flags & (BANK_FLAG_HAS_COEFS | BANK_FLAG_HAS_CAL | BANK_FLAG_HAS_PERIOD) != 0
+        {
+            return Err(DataError::BadBankFlags { found: flags });
+        }
+        if section.coef_count != 0 || section.cal.count != 0 || section.has_period {
+            return Err(DataError::CorruptSection);
+        }
+        for offset in [80_usize, 88, 96, 104, 112, 120, 128] {
+            if read_u64(header, offset) != Some(0) {
+                return Err(DataError::CorruptSection);
+            }
+        }
+        let bytes = section.terms;
+        let sine = F64Array::new(plane_at(
+            bytes,
+            ranges,
+            read_u64(header, 40).ok_or(DataError::CorruptSection)?,
+            count,
+            8,
+            SCHEMA6_BANK_HEADER_LEN,
+        )?);
+        let cosine = F64Array::new(plane_at(
+            bytes,
+            ranges,
+            read_u64(header, 48).ok_or(DataError::CorruptSection)?,
+            count,
+            8,
+            SCHEMA6_BANK_HEADER_LEN,
+        )?);
+
+        let (indices, table, phase0, phase1) = if shared {
+            let args_offset = read_u64(header, 24).ok_or(DataError::CorruptSection)?;
+            let argument_count =
+                usize::try_from(read_u64(header, 32).ok_or(DataError::CorruptSection)?)
+                    .map_err(|_| DataError::CorruptSection)?;
+            if args_offset == 0 || argument_count == 0 {
+                return Err(DataError::CorruptSection);
+            }
+            let table_len = argument_count
+                .checked_mul(SHARED_ARGUMENT_LEN)
+                .ok_or(DataError::CorruptSection)?;
+            if section.shared_args.len() != table_len {
+                return Err(DataError::CorruptSection);
+            }
+            let indices = U32Array::new(plane_at(
+                bytes,
+                ranges,
+                read_u64(header, 56).ok_or(DataError::CorruptSection)?,
+                count,
+                4,
+                SCHEMA6_BANK_HEADER_LEN,
+            )?);
+            for value in indices.iter() {
+                if usize::try_from(value).map_or(true, |value| value >= argument_count) {
+                    return Err(DataError::CorruptSection);
+                }
+            }
+            let (phase0, phase1) = section.shared_args.split_at(argument_count * 8);
+            (
+                Some(indices),
+                Some(SharedTable {
+                    offset: args_offset,
+                    phase0: F64Array::new(phase0),
+                    phase1: F64Array::new(phase1),
+                }),
+                None,
+                None,
+            )
+        } else {
+            if read_u64(header, 24) != Some(0)
+                || read_u64(header, 32) != Some(0)
+                || read_u64(header, 56) != Some(0)
+            {
+                return Err(DataError::CorruptSection);
+            }
+            let phase0 = F64Array::new(plane_at(
+                bytes,
+                ranges,
+                read_u64(header, 64).ok_or(DataError::CorruptSection)?,
+                count,
+                8,
+                SCHEMA6_BANK_HEADER_LEN,
+            )?);
+            let phase1 = F64Array::new(plane_at(
+                bytes,
+                ranges,
+                read_u64(header, 72).ok_or(DataError::CorruptSection)?,
+                count,
+                8,
+                SCHEMA6_BANK_HEADER_LEN,
+            )?);
+            (None, None, Some(phase0), Some(phase1))
+        };
+
+        Ok(Self {
+            count,
+            bank_len: section.terms.len(),
+            sine,
+            cosine,
+            indices,
+            table,
+            phase0,
+            phase1,
         })
     }
 
@@ -2079,7 +2632,7 @@ impl<'a> SharedLinearPhaseBank<'a> {
         self.count
     }
 
-    /// Returns whether the bank holds no terms.
+    /// Returns whether the view holds no terms.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.count == 0
@@ -2091,28 +2644,52 @@ impl<'a> SharedLinearPhaseBank<'a> {
         self.bank_len
     }
 
-    /// Returns the absolute file offset of the argument table.
+    /// Returns whether the bank references one shared argument table.
     #[must_use]
-    pub const fn args_offset(&self) -> u64 {
-        self.args_offset
+    pub const fn has_shared_table(&self) -> bool {
+        self.table.is_some()
     }
 
-    /// Returns the number of distinct arguments in the table.
+    /// Returns whether every term stores its own `phi0`/`phi1` pair.
     #[must_use]
-    pub const fn argument_count(&self) -> usize {
-        self.argument_count
+    pub const fn has_per_term_phases(&self) -> bool {
+        self.phase0.is_some() && self.phase1.is_some()
     }
 
-    /// Returns the `phi0` plane of the shared argument table.
+    /// Returns the number of entries in the shared argument table.
+    ///
+    /// Zero for a per-term bank.
     #[must_use]
-    pub const fn argument_phase0_plane(&self) -> F64Array<'a> {
-        self.phase0
+    pub fn argument_count(&self) -> usize {
+        self.table.map_or(0, |table| table.phase0.len())
     }
 
-    /// Returns the `phi1` plane of the shared argument table.
+    /// Returns the absolute offset of the shared argument table, or zero.
     #[must_use]
-    pub const fn argument_phase1_plane(&self) -> F64Array<'a> {
-        self.phase1
+    pub fn table_offset(&self) -> u64 {
+        self.table.map_or(0, |table| table.offset)
+    }
+
+    /// Returns the `phi0` plane: the table for a shared bank, per-term values
+    /// otherwise.
+    #[must_use]
+    pub fn phase0_plane(&self) -> F64Array<'a> {
+        match (&self.table, self.phase0) {
+            (Some(table), _) => table.phase0,
+            (None, Some(plane)) => plane,
+            (None, None) => F64Array::new(&[]),
+        }
+    }
+
+    /// Returns the `phi1` plane: the table for a shared bank, per-term values
+    /// otherwise.
+    #[must_use]
+    pub fn phase1_plane(&self) -> F64Array<'a> {
+        match (&self.table, self.phase1) {
+            (Some(table), _) => table.phase1,
+            (None, Some(plane)) => plane,
+            (None, None) => F64Array::new(&[]),
+        }
     }
 
     /// Returns the sine amplitude plane `S`.
@@ -2127,22 +2704,51 @@ impl<'a> SharedLinearPhaseBank<'a> {
         self.cosine
     }
 
-    /// Returns the `u32` argument-index plane.
+    /// Returns the `u32` argument-index plane of a shared bank.
     #[must_use]
-    pub const fn index_plane(&self) -> U32Array<'a> {
-        self.index
+    pub const fn index_plane(&self) -> Option<U32Array<'a>> {
+        self.indices
     }
 
-    /// Returns the `(phi0, phi1)` pair of argument `index`.
+    /// Returns the shared table entry `index`.
     #[must_use]
-    pub fn argument(&self, index: usize) -> Option<(f64, f64)> {
-        Some((self.phase0.get(index)?, self.phase1.get(index)?))
+    pub fn shared_argument(&self, index: usize) -> Option<(f64, f64)> {
+        let table = self.table?;
+        Some((table.phase0.get(index)?, table.phase1.get(index)?))
     }
 
     /// Returns the argument index of term `index`.
     #[must_use]
     pub fn argument_index(&self, index: usize) -> Option<u32> {
-        self.index.get(index)
+        self.indices?.get(index)
+    }
+
+    /// Returns the phase at `T = 0` of term `index`.
+    #[must_use]
+    pub fn phase0(&self, index: usize) -> Option<f64> {
+        match &self.table {
+            Some(table) => table
+                .phase0
+                .get(usize::try_from(self.indices?.get(index)?).ok()?),
+            None => self.phase0?.get(index),
+        }
+    }
+
+    /// Returns the phase rate of term `index`.
+    #[must_use]
+    pub fn phase1(&self, index: usize) -> Option<f64> {
+        match &self.table {
+            Some(table) => table
+                .phase1
+                .get(usize::try_from(self.indices?.get(index)?).ok()?),
+            None => self.phase1?.get(index),
+        }
+    }
+
+    /// Returns the `(phi0, phi1)` pair of term `index`.
+    #[must_use]
+    pub fn argument(&self, index: usize) -> Option<(f64, f64)> {
+        Some((self.phase0(index)?, self.phase1(index)?))
     }
 
     /// Returns the sine amplitude of term `index`.
@@ -2159,11 +2765,575 @@ impl<'a> SharedLinearPhaseBank<'a> {
 
     /// Returns term `index` as a decoded record.
     #[must_use]
-    pub fn term(&self, index: usize) -> Option<SharedLinearPhaseTerm> {
-        Some(SharedLinearPhaseTerm {
+    pub fn term(&self, index: usize) -> Option<LinearTerm> {
+        Some(LinearTerm {
             s: self.sine.get(index)?,
             c: self.cosine.get(index)?,
-            argument: self.index.get(index)?,
+            phase0: self.phase0(index)?,
+            phase1: self.phase1(index)?,
+        })
+    }
+
+    /// Iterates over the decoded terms.
+    #[must_use]
+    pub const fn iter(&self) -> LinearIter<'a> {
+        LinearIter {
+            view: *self,
+            index: 0,
+        }
+    }
+
+    fn all_finite(&self) -> bool {
+        let planes = [Some(self.sine), Some(self.cosine), self.phase0, self.phase1];
+        let table_finite = self.table.into_iter().all(|table| {
+            table
+                .phase0
+                .iter()
+                .chain(table.phase1.iter())
+                .all(f64::is_finite)
+        });
+        table_finite
+            && planes
+                .into_iter()
+                .flatten()
+                .all(|plane| plane.iter().all(f64::is_finite))
+    }
+}
+
+/// One decoded linear schema-6 term.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinearTerm {
+    /// Sine amplitude `S`.
+    pub s: f64,
+    /// Cosine amplitude `C`.
+    pub c: f64,
+    /// Phase at `T = 0`, radians.
+    pub phase0: f64,
+    /// Phase rate per time unit, radians.
+    pub phase1: f64,
+}
+
+/// Iterator over [`LinearView`].
+#[derive(Clone, Copy, Debug)]
+pub struct LinearIter<'a> {
+    view: LinearView<'a>,
+    index: usize,
+}
+
+impl Iterator for LinearIter<'_> {
+    type Item = LinearTerm;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let term = self.view.term(self.index)?;
+        self.index += 1;
+        Some(term)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.view.count.saturating_sub(self.index);
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for LinearIter<'_> {}
+
+/// Zero-copy multi-argument schema-6 view.
+///
+/// Plane layout matches the schema-3 bank: one `A` and one `B` value per term,
+/// `m[j*count + i]` multipliers for argument `j` and term `i`, and optional
+/// `coefs[j*count + i]`, `cal_b[i]`, `partials[k*count + i]` and `period[i]`
+/// planes. `T^alpha`, the arguments and the calibration deltas are owned by
+/// the theory crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MultiArgView<'a> {
+    count: usize,
+    bank_len: usize,
+    arg_count: u8,
+    coef_count: u8,
+    cal_count: u8,
+    amplitude: F64Array<'a>,
+    phase: F64Array<'a>,
+    multipliers: I16Array<'a>,
+    coefficients: Option<F64Array<'a>>,
+    calibration_bias: Option<F64Array<'a>>,
+    calibration_partials: Option<F64Array<'a>>,
+    periods: Option<F64Array<'a>>,
+}
+
+impl<'a> MultiArgView<'a> {
+    fn parse_rev2(
+        section: &Section<'a>,
+        count: usize,
+        flags: u64,
+        header: &[u8],
+        ranges: &mut BankRanges,
+    ) -> Result<Self, DataError> {
+        for offset in [24_usize, 32, 56, 64, 72] {
+            if read_u64(header, offset) != Some(0) {
+                return Err(DataError::CorruptSection);
+            }
+        }
+        let arg_count = usize::from(section.arg_count);
+        if arg_count == 0 || arg_count > MAX_ARGUMENTS {
+            return Err(DataError::BadArgumentCount {
+                found: section.arg_count,
+            });
+        }
+        let bytes = section.terms;
+        let amplitude = F64Array::new(plane_at(
+            bytes,
+            ranges,
+            read_u64(header, 80).ok_or(DataError::CorruptSection)?,
+            count,
+            8,
+            SCHEMA6_BANK_HEADER_LEN,
+        )?);
+        let phase = F64Array::new(plane_at(
+            bytes,
+            ranges,
+            read_u64(header, 88).ok_or(DataError::CorruptSection)?,
+            count,
+            8,
+            SCHEMA6_BANK_HEADER_LEN,
+        )?);
+        let multipliers = I16Array::new(plane_at(
+            bytes,
+            ranges,
+            read_u64(header, 96).ok_or(DataError::CorruptSection)?,
+            arg_count
+                .checked_mul(count)
+                .ok_or(DataError::CorruptSection)?,
+            2,
+            SCHEMA6_BANK_HEADER_LEN,
+        )?);
+
+        let has_coefs = flags & BANK_FLAG_HAS_COEFS != 0;
+        if has_coefs != (section.coef_count != 0) {
+            return Err(DataError::CorruptSection);
+        }
+        let coefficients = if has_coefs {
+            let coefficient_len = usize::from(section.coef_count)
+                .checked_mul(count)
+                .ok_or(DataError::CorruptSection)?;
+            Some(F64Array::new(plane_at(
+                bytes,
+                ranges,
+                read_u64(header, 104).ok_or(DataError::CorruptSection)?,
+                coefficient_len,
+                8,
+                SCHEMA6_BANK_HEADER_LEN,
+            )?))
+        } else {
+            if read_u64(header, 104) != Some(0) {
+                return Err(DataError::CorruptSection);
+            }
+            None
+        };
+
+        let has_cal = flags & BANK_FLAG_HAS_CAL != 0;
+        if has_cal != (section.cal.count != 0) || has_cal != (section.cal.kind != 0) {
+            return Err(DataError::CorruptSection);
+        }
+        let (calibration_bias, calibration_partials) = if has_cal {
+            let bias = F64Array::new(plane_at(
+                bytes,
+                ranges,
+                read_u64(header, 112).ok_or(DataError::CorruptSection)?,
+                count,
+                8,
+                SCHEMA6_BANK_HEADER_LEN,
+            )?);
+            let partial_len = usize::from(section.cal.count)
+                .checked_mul(count)
+                .ok_or(DataError::CorruptSection)?;
+            let partials = F64Array::new(plane_at(
+                bytes,
+                ranges,
+                read_u64(header, 120).ok_or(DataError::CorruptSection)?,
+                partial_len,
+                8,
+                SCHEMA6_BANK_HEADER_LEN,
+            )?);
+            (Some(bias), Some(partials))
+        } else {
+            if read_u64(header, 112) != Some(0) || read_u64(header, 120) != Some(0) {
+                return Err(DataError::CorruptSection);
+            }
+            (None, None)
+        };
+
+        let has_period = flags & BANK_FLAG_HAS_PERIOD != 0;
+        if has_period != section.has_period {
+            return Err(DataError::CorruptSection);
+        }
+        let periods = if has_period {
+            Some(F64Array::new(plane_at(
+                bytes,
+                ranges,
+                read_u64(header, 128).ok_or(DataError::CorruptSection)?,
+                count,
+                8,
+                SCHEMA6_BANK_HEADER_LEN,
+            )?))
+        } else {
+            if read_u64(header, 128) != Some(0) {
+                return Err(DataError::CorruptSection);
+            }
+            None
+        };
+
+        Ok(Self {
+            count,
+            bank_len: bytes.len(),
+            arg_count: section.arg_count,
+            coef_count: section.coef_count,
+            cal_count: section.cal.count,
+            amplitude,
+            phase,
+            multipliers,
+            coefficients,
+            calibration_bias,
+            calibration_partials,
+            periods,
+        })
+    }
+
+    /// Returns the number of terms.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Returns whether the view holds no terms.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Returns the total bank size in bytes, including trailing padding.
+    #[must_use]
+    pub const fn bank_len(&self) -> usize {
+        self.bank_len
+    }
+
+    /// Returns the number of fundamental arguments per term.
+    #[must_use]
+    pub const fn arg_count(&self) -> u8 {
+        self.arg_count
+    }
+
+    /// Returns the number of stored source coefficients per term.
+    #[must_use]
+    pub const fn coefficient_count(&self) -> u8 {
+        self.coef_count
+    }
+
+    /// Returns the number of calibration partial derivatives per term.
+    #[must_use]
+    pub const fn calibration_count(&self) -> u8 {
+        self.cal_count
+    }
+
+    /// Returns whether every term stores a period in years.
+    #[must_use]
+    pub const fn has_period(&self) -> bool {
+        self.periods.is_some()
+    }
+
+    /// Returns the raw amplitude plane `A`.
+    #[must_use]
+    pub const fn amplitude_plane(&self) -> F64Array<'a> {
+        self.amplitude
+    }
+
+    /// Returns the raw phase plane `B`.
+    #[must_use]
+    pub const fn phase_plane(&self) -> F64Array<'a> {
+        self.phase
+    }
+
+    /// Returns the multiplier plane, `arg_count * count` elements laid out as
+    /// `m[j*count + i]`.
+    #[must_use]
+    pub const fn multiplier_plane(&self) -> I16Array<'a> {
+        self.multipliers
+    }
+
+    /// Returns the source coefficient plane, `coef_count * count` elements
+    /// laid out as `coefs[j*count + i]`.
+    #[must_use]
+    pub const fn coefficient_plane(&self) -> Option<F64Array<'a>> {
+        self.coefficients
+    }
+
+    /// Returns the constant calibration bias plane `cal.b`.
+    #[must_use]
+    pub const fn calibration_bias_plane(&self) -> Option<F64Array<'a>> {
+        self.calibration_bias
+    }
+
+    /// Returns the calibration partial plane, `cal_count * count` elements
+    /// laid out as `partials[k*count + i]`.
+    #[must_use]
+    pub const fn calibration_partial_plane(&self) -> Option<F64Array<'a>> {
+        self.calibration_partials
+    }
+
+    /// Returns the optional period plane, in years.
+    #[must_use]
+    pub const fn period_plane(&self) -> Option<F64Array<'a>> {
+        self.periods
+    }
+
+    /// Returns multiplier `arg` of term `index`.
+    #[must_use]
+    pub fn multiplier(&self, index: usize, arg: usize) -> Option<i16> {
+        if arg >= usize::from(self.arg_count) {
+            return None;
+        }
+        self.multipliers
+            .get(arg.checked_mul(self.count)?.checked_add(index)?)
+    }
+
+    /// Returns the raw amplitude `A` of term `index`.
+    #[must_use]
+    pub fn amplitude(&self, index: usize) -> Option<f64> {
+        self.amplitude.get(index)
+    }
+
+    /// Returns the phase `B` of term `index`.
+    #[must_use]
+    pub fn phase(&self, index: usize) -> Option<f64> {
+        self.phase.get(index)
+    }
+
+    /// Returns source coefficient `coef` of term `index`.
+    #[must_use]
+    pub fn coefficient(&self, index: usize, coef: usize) -> Option<f64> {
+        if coef >= usize::from(self.coef_count) {
+            return None;
+        }
+        self.coefficients?
+            .get(coef.checked_mul(self.count)?.checked_add(index)?)
+    }
+
+    /// Returns the constant calibration bias of term `index`.
+    #[must_use]
+    pub fn calibration_bias(&self, index: usize) -> Option<f64> {
+        self.calibration_bias?.get(index)
+    }
+
+    /// Returns calibration partial `partial` of term `index`.
+    #[must_use]
+    pub fn calibration_partial(&self, index: usize, partial: usize) -> Option<f64> {
+        if partial >= usize::from(self.cal_count) {
+            return None;
+        }
+        self.calibration_partials?
+            .get(partial.checked_mul(self.count)?.checked_add(index)?)
+    }
+
+    /// Returns the optional period in years of term `index`.
+    #[must_use]
+    pub fn period(&self, index: usize) -> Option<f64> {
+        self.periods?.get(index)
+    }
+
+    /// Returns term `index` as a decoded record.
+    #[must_use]
+    pub fn term(&self, index: usize) -> Option<MultiArgTerm> {
+        let mut multipliers = [0_i16; MAX_ARGUMENTS];
+        for (arg, slot) in multipliers
+            .iter_mut()
+            .take(usize::from(self.arg_count))
+            .enumerate()
+        {
+            *slot = self.multiplier(index, arg)?;
+        }
+        Some(MultiArgTerm {
+            multipliers,
+            arg_count: self.arg_count,
+            amplitude: self.amplitude.get(index)?,
+            phase: self.phase.get(index)?,
+        })
+    }
+
+    /// Iterates over the decoded terms.
+    #[must_use]
+    pub const fn iter(&self) -> MultiArgIter<'a> {
+        MultiArgIter {
+            view: *self,
+            index: 0,
+        }
+    }
+
+    fn all_finite(&self) -> bool {
+        let planes = [
+            Some(self.amplitude),
+            Some(self.phase),
+            self.coefficients,
+            self.calibration_bias,
+            self.calibration_partials,
+            self.periods,
+        ];
+        planes
+            .into_iter()
+            .flatten()
+            .all(|plane| plane.iter().all(f64::is_finite))
+    }
+}
+
+/// One decoded multi-argument schema-6 term.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MultiArgTerm {
+    /// Multipliers `m_j` for the first `arg_count` arguments (zero padded).
+    pub multipliers: [i16; MAX_ARGUMENTS],
+    /// Number of meaningful multiplier entries.
+    pub arg_count: u8,
+    /// Raw amplitude `A`.
+    pub amplitude: f64,
+    /// Phase `B`, radians.
+    pub phase: f64,
+}
+
+impl MultiArgTerm {
+    /// Returns the multipliers that are in use.
+    #[must_use]
+    pub fn multipliers(&self) -> &[i16] {
+        &self.multipliers[..usize::from(self.arg_count).min(MAX_ARGUMENTS)]
+    }
+}
+
+/// Iterator over [`MultiArgView`].
+#[derive(Clone, Copy, Debug)]
+pub struct MultiArgIter<'a> {
+    view: MultiArgView<'a>,
+    index: usize,
+}
+
+impl Iterator for MultiArgIter<'_> {
+    type Item = MultiArgTerm;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let term = self.view.term(self.index)?;
+        self.index += 1;
+        Some(term)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.view.count.saturating_sub(self.index);
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for MultiArgIter<'_> {}
+
+/// Zero-copy shared-argument linear-phase bank (`term_schema = 6`, revision 1).
+///
+/// Revision 1 is the original 128-byte `OCTBANK3` layout: `S`, `C` and a `u32`
+/// argument index per term plus one body-level `(phi0, phi1)` table. The type
+/// is kept as a thin view over [`LinearView`] so that revision-1 containers and
+/// their consumers keep working unchanged while revision 2 is introduced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedLinearPhaseBank<'a> {
+    inner: LinearView<'a>,
+}
+
+impl<'a> SharedLinearPhaseBank<'a> {
+    /// Returns the number of terms.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Returns whether the bank holds no terms.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Returns the total bank size in bytes, including trailing padding.
+    #[must_use]
+    pub const fn bank_len(&self) -> usize {
+        self.inner.bank_len()
+    }
+
+    /// Returns the absolute file offset of the argument table.
+    #[must_use]
+    pub fn args_offset(&self) -> u64 {
+        self.inner.table_offset()
+    }
+
+    /// Returns the number of distinct arguments in the table.
+    #[must_use]
+    pub fn argument_count(&self) -> usize {
+        self.inner.argument_count()
+    }
+
+    /// Returns the `phi0` plane of the shared argument table.
+    #[must_use]
+    pub fn argument_phase0_plane(&self) -> F64Array<'a> {
+        self.inner.phase0_plane()
+    }
+
+    /// Returns the `phi1` plane of the shared argument table.
+    #[must_use]
+    pub fn argument_phase1_plane(&self) -> F64Array<'a> {
+        self.inner.phase1_plane()
+    }
+
+    /// Returns the sine amplitude plane `S`.
+    #[must_use]
+    pub const fn sine_plane(&self) -> F64Array<'a> {
+        self.inner.sine_plane()
+    }
+
+    /// Returns the cosine amplitude plane `C`.
+    #[must_use]
+    pub const fn cosine_plane(&self) -> F64Array<'a> {
+        self.inner.cosine_plane()
+    }
+
+    /// Returns the `u32` argument-index plane.
+    #[must_use]
+    pub const fn index_plane(&self) -> U32Array<'a> {
+        match self.inner.index_plane() {
+            Some(plane) => plane,
+            None => U32Array::new(&[]),
+        }
+    }
+
+    /// Returns the `(phi0, phi1)` pair of argument `index`.
+    #[must_use]
+    pub fn argument(&self, index: usize) -> Option<(f64, f64)> {
+        self.inner.shared_argument(index)
+    }
+
+    /// Returns the argument index of term `index`.
+    #[must_use]
+    pub fn argument_index(&self, index: usize) -> Option<u32> {
+        self.inner.argument_index(index)
+    }
+
+    /// Returns the sine amplitude of term `index`.
+    #[must_use]
+    pub fn sine(&self, index: usize) -> Option<f64> {
+        self.inner.sine(index)
+    }
+
+    /// Returns the cosine amplitude of term `index`.
+    #[must_use]
+    pub fn cosine(&self, index: usize) -> Option<f64> {
+        self.inner.cosine(index)
+    }
+
+    /// Returns term `index` as a decoded record.
+    #[must_use]
+    pub fn term(&self, index: usize) -> Option<SharedLinearPhaseTerm> {
+        Some(SharedLinearPhaseTerm {
+            s: self.inner.sine(index)?,
+            c: self.inner.cosine(index)?,
+            argument: self.inner.argument_index(index)?,
         })
     }
 
@@ -2174,15 +3344,6 @@ impl<'a> SharedLinearPhaseBank<'a> {
             bank: *self,
             index: 0,
         }
-    }
-
-    fn all_finite(&self) -> bool {
-        self.phase0
-            .iter()
-            .chain(self.phase1.iter())
-            .chain(self.sine.iter())
-            .chain(self.cosine.iter())
-            .all(f64::is_finite)
     }
 }
 
@@ -2214,20 +3375,44 @@ impl Iterator for SharedLinearPhaseIter<'_> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.bank.count.saturating_sub(self.index);
+        let remaining = self.bank.len().saturating_sub(self.index);
         (remaining, Some(remaining))
     }
 }
 
 impl ExactSizeIterator for SharedLinearPhaseIter<'_> {}
 
-/// Resolves the body-level argument table of a schema-6 section.
-fn shared_argument_table<'a>(bytes: &'a [u8], terms: &[u8]) -> Option<&'a [u8]> {
-    let header = terms.get(..SHARED_BANK_HEADER_LEN)?;
-    let offset = usize::try_from(read_u64(header, 16)?).ok()?;
-    let count = usize::try_from(read_u32(header, 24)?).ok()?;
-    let len = count.checked_mul(SHARED_ARGUMENT_LEN)?;
-    bytes.get(offset..offset.checked_add(len)?)
+/// Resolves the argument table of a schema-6 section.
+///
+/// Returns `Some(&[])` for a per-term or multi-argument revision-2 bank and
+/// `None` when the declared table lies outside the mapped bytes.
+fn schema6_shared_table<'a>(
+    bytes: &'a [u8],
+    terms: &[u8],
+    revision: Option<u16>,
+) -> Option<&'a [u8]> {
+    match revision {
+        Some(0) => {
+            let header = terms.get(..SHARED_BANK_HEADER_LEN)?;
+            let offset = usize::try_from(read_u64(header, 16)?).ok()?;
+            let count = usize::try_from(read_u32(header, 24)?).ok()?;
+            let len = count.checked_mul(SHARED_ARGUMENT_LEN)?;
+            bytes.get(offset..offset.checked_add(len)?)
+        }
+        Some(_) => {
+            let header = terms.get(..SCHEMA6_BANK_HEADER_LEN)?;
+            let flags = read_u64(header, 8)?;
+            if flags & BANK_FLAG_SHARED_TABLE == 0 {
+                return Some(&[]);
+            }
+            let offset = usize::try_from(read_u64(header, 24)?).ok()?;
+            let count = usize::try_from(read_u64(header, 32)?).ok()?;
+            let len = count.checked_mul(SHARED_ARGUMENT_LEN)?;
+            bytes.get(offset..offset.checked_add(len)?)
+        }
+        // Neither revision marker: let validation report the exact byte.
+        None => Some(&[]),
+    }
 }
 
 /// Zero-copy SoA term bank (`term_schema = 3`).
@@ -2267,14 +3452,14 @@ pub struct TermBank<'a> {
 
 /// Collects the byte ranges of a bank so that overlaps can be rejected.
 struct BankRanges {
-    ranges: [Option<(usize, usize)>; 8],
+    ranges: [Option<(usize, usize)>; 16],
     used: usize,
 }
 
 impl BankRanges {
     fn new() -> Self {
         Self {
-            ranges: [None; 8],
+            ranges: [None; 16],
             used: 0,
         }
     }

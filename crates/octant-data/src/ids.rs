@@ -176,7 +176,7 @@ impl TimeScale {
 pub enum SeriesKind {
     /// Cosine series `A * cos(B + C*T) * T^alpha` (v1 layout).
     Cosine = 1,
-    /// Multi-argument sine, or `S*sin(F) + C*cos(F)` for schema 5.
+    /// Multi-argument sine, or `S*sin(F) + C*cos(F)` for schemas 5 and 6.
     Sine = 2,
     /// Multi-argument cosine series `A * cos(B + Σ m_j*arg_j) * T^alpha`.
     MultiArgCosine = 3,
@@ -215,8 +215,9 @@ pub enum TermSchema {
     /// Linear-phase SoA bank with `phi0`, `phi1`, `S` and `C` planes
     /// (128-byte bank header).
     LinearPhase = 5,
-    /// Shared-argument linear-phase bank: one `phi0`/`phi1` table per body
-    /// plus `S`, `C` and `u32` argument-index planes (128-byte bank header).
+    /// Shared-argument linear-phase bank, revision 1 (128-byte header), or the
+    /// unified revision-2 bank (192-byte header) with linear shared, linear
+    /// per-term and multi-argument modes.
     SharedLinearPhase = 6,
 }
 
@@ -236,6 +237,70 @@ impl TermSchema {
             3 => Some(Self::Bank),
             5 => Some(Self::LinearPhase),
             6 => Some(Self::SharedLinearPhase),
+            _ => None,
+        }
+    }
+}
+
+/// Independent variable `T` of a schema-6 term bank.
+///
+/// The container never guesses the time base: the section stores it and the
+/// theory crate computes `T` before evaluating the bank.
+#[repr(u8)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TimeUnit {
+    /// Julian millennium, `T = (JD - 2451545.0) / 365250` (VSOP87, VSOP/TOP).
+    Millennium = 1,
+    /// Julian century, `T = (JD - 2451545.0) / 36525` (ELP2000-82B).
+    Century = 2,
+}
+
+impl TimeUnit {
+    /// Returns the numeric container identifier.
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        self as u8
+    }
+
+    /// Converts a numeric identifier, returning `None` when unknown.
+    #[must_use]
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(Self::Millennium),
+            2 => Some(Self::Century),
+            _ => None,
+        }
+    }
+}
+
+/// Layout selector of a schema-6 term bank (`bank_mode` in the section).
+#[repr(u8)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BankMode {
+    /// Linear terms whose `(phi0, phi1)` pairs live in one body-level table.
+    LinearShared = 1,
+    /// Linear terms that store their own `phi0`/`phi1` planes.
+    LinearPerTerm = 2,
+    /// Multi-argument terms with `A`, `B`, `m` and optional coefs/cal/period.
+    MultiArg = 3,
+}
+
+impl BankMode {
+    /// Returns the numeric container identifier.
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        self as u8
+    }
+
+    /// Converts a numeric identifier, returning `None` when unknown.
+    #[must_use]
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(Self::LinearShared),
+            2 => Some(Self::LinearPerTerm),
+            3 => Some(Self::MultiArg),
             _ => None,
         }
     }
@@ -396,6 +461,25 @@ mod tests {
             let schema = TermSchema::from_id(id).expect("known term schema");
             assert_eq!(schema.id(), id);
         }
+        for id in 1_u8..=2 {
+            let unit = TimeUnit::from_id(id).expect("known time unit");
+            assert_eq!(unit.id(), id);
+            assert_eq!(
+                unit,
+                if id == 1 {
+                    TimeUnit::Millennium
+                } else {
+                    TimeUnit::Century
+                }
+            );
+        }
+        for id in 1_u8..=3 {
+            let mode = BankMode::from_id(id).expect("known bank mode");
+            assert_eq!(mode.id(), id);
+        }
+        assert_eq!(TimeUnit::from_id(0), None);
+        assert_eq!(BankMode::from_id(0), None);
+        assert_eq!(BankMode::from_id(4), None);
         assert_eq!(TermSchema::SharedLinearPhase.id(), 6);
         assert_eq!(Units::from_id(4), Some(Units::ArcsecKm));
         assert_eq!(theory_id::ELP2000_82B, 10);
