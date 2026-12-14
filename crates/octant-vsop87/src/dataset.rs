@@ -40,7 +40,10 @@ pub(crate) fn parse<'a>(bytes: &'a [u8], spec: &TheorySpec) -> Result<Container<
     Ok(container)
 }
 
-/// Parses a container whose payload checksum has already been verified.
+/// Parses a container with structural validation only.
+///
+/// Used by the file loader after it has either verified the payload checksum
+/// (`Verify::Payload`) or deliberately skipped it (`Verify::HeaderOnly`).
 #[cfg(all(feature = "std", any(feature = "mmap", feature = "copy-fallback")))]
 pub(crate) fn parse_verified<'a>(
     bytes: &'a [u8],

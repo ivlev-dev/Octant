@@ -1597,6 +1597,77 @@ impl Iterator for U32Iter<'_> {
 
 impl ExactSizeIterator for U32Iter<'_> {}
 
+/// Returns whether every complete little-endian `f64` in `plane` is finite.
+///
+/// Native little-endian aligned planes take the zero-copy `as_slice` fast path
+/// and are checked in fixed-size chunks without early exit inside a chunk so
+/// LLVM can vectorise the comparison. Foreign-endian or unaligned planes fall
+/// back to the scalar iterator. Both paths accept exactly
+/// `plane.iter().all(f64::is_finite)`: `NaN` and both infinities are rejected
+/// and trailing partial bytes are ignored.
+fn f64_plane_all_finite(plane: F64Array<'_>) -> bool {
+    if let Some(values) = plane.as_slice() {
+        all_finite_slice(values)
+    } else {
+        plane.iter().all(f64::is_finite)
+    }
+}
+
+/// Finite check for a native `f64` slice, equivalent to
+/// `values.iter().all(f64::is_finite)`.
+fn all_finite_slice(values: &[f64]) -> bool {
+    let mut chunks = values.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        let first = chunk[0].is_finite()
+            & chunk[1].is_finite()
+            & chunk[2].is_finite()
+            & chunk[3].is_finite();
+        let second = chunk[4].is_finite()
+            & chunk[5].is_finite()
+            & chunk[6].is_finite()
+            & chunk[7].is_finite();
+        if !(first & second) {
+            return false;
+        }
+    }
+    chunks.remainder().iter().all(|value| value.is_finite())
+}
+
+/// Returns whether every `u32` index in `indices` is below `argument_count`.
+///
+/// This is exactly the condition
+/// `usize::try_from(value).is_ok_and(|value| value < argument_count)` for every
+/// element: on a 16-bit `usize` values above `usize::MAX` are also rejected
+/// because `argument_count` cannot exceed `usize::MAX`. Native little-endian
+/// aligned planes use the zero-copy `as_slice` fast path; other inputs decode
+/// through the scalar iterator.
+fn all_indices_below(indices: U32Array<'_>, argument_count: usize) -> bool {
+    let Ok(limit) = u32::try_from(argument_count) else {
+        // `argument_count > u32::MAX`: every `u32` index and every successful
+        // `usize::try_from(u32)` is strictly below the limit.
+        return true;
+    };
+    let below = |value: u32| value < limit;
+    if let Some(values) = indices.as_slice() {
+        let mut chunks = values.chunks_exact(8);
+        for chunk in chunks.by_ref() {
+            let in_range = below(chunk[0])
+                & below(chunk[1])
+                & below(chunk[2])
+                & below(chunk[3])
+                & below(chunk[4])
+                & below(chunk[5])
+                & below(chunk[6])
+                & below(chunk[7]);
+            if !in_range {
+                return false;
+            }
+        }
+        return chunks.remainder().iter().all(|value| below(*value));
+    }
+    indices.iter().all(below)
+}
+
 /// Zero-copy view of the terms of a section.
 ///
 /// The enum is `#[non_exhaustive]` so future term schemas can add variants
@@ -1985,10 +2056,8 @@ impl<'a> LinearView<'a> {
                 4,
                 SCHEMA6_BANK_HEADER_LEN,
             )?);
-            for value in indices.iter() {
-                if usize::try_from(value).map_or(true, |value| value >= argument_count) {
-                    return Err(DataError::CorruptSection);
-                }
+            if !all_indices_below(indices, argument_count) {
+                return Err(DataError::CorruptSection);
             }
             let (phase0, phase1) = section.shared_args.split_at(argument_count * 8);
             (
@@ -2230,18 +2299,11 @@ impl<'a> LinearView<'a> {
 
     fn all_finite(&self) -> bool {
         let planes = [Some(self.sine), Some(self.cosine), self.phase0, self.phase1];
-        let table_finite = self.table.into_iter().all(|table| {
-            table
-                .phase0
-                .iter()
-                .chain(table.phase1.iter())
-                .all(f64::is_finite)
-        });
-        table_finite
-            && planes
-                .into_iter()
-                .flatten()
-                .all(|plane| plane.iter().all(f64::is_finite))
+        let table_finite = self
+            .table
+            .into_iter()
+            .all(|table| f64_plane_all_finite(table.phase0) && f64_plane_all_finite(table.phase1));
+        table_finite && planes.into_iter().flatten().all(f64_plane_all_finite)
     }
 }
 
@@ -2654,10 +2716,7 @@ impl<'a> MultiArgView<'a> {
             self.calibration_partials,
             self.periods,
         ];
-        planes
-            .into_iter()
-            .flatten()
-            .all(|plane| plane.iter().all(f64::is_finite))
+        planes.into_iter().flatten().all(f64_plane_all_finite)
     }
 }
 
@@ -3634,5 +3693,160 @@ mod tests {
             schema6_table_end(192, 2).expect("valid table end"),
             192 + 2 * SHARED_ARGUMENT_LEN as u64
         );
+    }
+
+    #[test]
+    fn f64_plane_validation_matches_scalar_iterator() {
+        const VALUES: [f64; 8] = [
+            0.0,
+            1.0,
+            -2.5,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            -0.0,
+            1.0e300,
+            -1.0e-300,
+        ];
+        #[repr(align(8))]
+        struct Aligned([u8; 8 * 8]);
+
+        let mut aligned_bytes = Aligned([0_u8; 8 * 8]);
+        for (slot, value) in aligned_bytes.0.chunks_exact_mut(8).zip(VALUES) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        let aligned = F64Array::new(&aligned_bytes.0);
+        assert_eq!(
+            f64_plane_all_finite(aligned),
+            aligned.iter().all(f64::is_finite)
+        );
+        assert!(f64_plane_all_finite(aligned));
+
+        // Offset by one byte so `as_slice` returns `None` and the scalar
+        // iterator handles the same values.
+        #[repr(align(8))]
+        struct Shifted([u8; 8 * 8 + 1]);
+        let mut shifted_bytes = Shifted([0_u8; 8 * 8 + 1]);
+        shifted_bytes.0[1..].copy_from_slice(&aligned_bytes.0);
+        let shifted = F64Array::new(&shifted_bytes.0[1..]);
+        assert!(shifted.as_slice().is_none());
+        assert!(f64_plane_all_finite(shifted));
+        assert_eq!(
+            f64_plane_all_finite(shifted),
+            aligned.iter().all(f64::is_finite)
+        );
+
+        // `NaN`, `+∞` and `-∞` are rejected at every position on both paths.
+        for special in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for index in 0..VALUES.len() {
+                let mut bytes = aligned_bytes.0;
+                bytes[index * 8..index * 8 + 8].copy_from_slice(&special.to_le_bytes());
+                let fast = F64Array::new(&bytes);
+                if cfg!(target_endian = "little") {
+                    assert!(fast.as_slice().is_some());
+                } else {
+                    assert!(fast.as_slice().is_none());
+                }
+                assert!(!f64_plane_all_finite(fast));
+                assert_eq!(f64_plane_all_finite(fast), fast.iter().all(f64::is_finite));
+
+                let mut shifted = Shifted([0_u8; 8 * 8 + 1]);
+                shifted.0[1..].copy_from_slice(&bytes);
+                shifted.0[1 + index * 8..1 + index * 8 + 8].copy_from_slice(&special.to_le_bytes());
+                let fallback = F64Array::new(&shifted.0[1..]);
+                assert!(fallback.as_slice().is_none());
+                assert!(!f64_plane_all_finite(fallback));
+                assert_eq!(
+                    f64_plane_all_finite(fallback),
+                    fallback.iter().all(f64::is_finite)
+                );
+            }
+        }
+
+        // Trailing partial bytes are ignored by both paths.
+        let mut partial = [0_u8; 8 * 8 + 4];
+        partial[..8 * 8].copy_from_slice(&aligned_bytes.0);
+        partial[8 * 8..].copy_from_slice(&f64::INFINITY.to_le_bytes()[..4]);
+        let partial = F64Array::new(&partial);
+        assert!(partial.as_slice().is_none());
+        assert!(f64_plane_all_finite(partial));
+    }
+
+    #[test]
+    fn u32_index_validation_matches_scalar_iterator() {
+        let reference = |array: U32Array<'_>, count: usize| {
+            array
+                .iter()
+                .all(|value| usize::try_from(value).is_ok_and(|value| value < count))
+        };
+
+        #[repr(align(4))]
+        struct Aligned([u8; 12]);
+        let mut aligned_bytes = Aligned([0_u8; 12]);
+        for (slot, value) in aligned_bytes.0.chunks_exact_mut(4).zip([0_u32, 5, 9]) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        let aligned = U32Array::new(&aligned_bytes.0);
+        assert_eq!(all_indices_below(aligned, 10), reference(aligned, 10));
+        assert!(all_indices_below(aligned, 10));
+        assert!(!all_indices_below(aligned, 9));
+        assert!(!all_indices_below(aligned, 6));
+        assert!(all_indices_below(aligned, usize::MAX));
+
+        #[repr(align(8))]
+        struct Shifted([u8; 13]);
+        let mut shifted_bytes = Shifted([0_u8; 13]);
+        shifted_bytes.0[1..].copy_from_slice(&aligned_bytes.0);
+        let shifted = U32Array::new(&shifted_bytes.0[1..]);
+        for count in [0, 1, 5, 6, 9, 10, usize::MAX] {
+            assert_eq!(all_indices_below(shifted, count), reference(shifted, count));
+            assert_eq!(
+                all_indices_below(aligned, count),
+                all_indices_below(shifted, count)
+            );
+        }
+
+        // Maximum `u32` values are out of range for every count that fits in
+        // `u32`, and in range when the count exceeds `u32::MAX` (64-bit).
+        let max_bytes = u32::MAX.to_le_bytes();
+        let max = U32Array::new(&max_bytes);
+        assert!(!all_indices_below(max, usize::from(u16::MAX)));
+        if usize::BITS > 32 {
+            assert!(all_indices_below(max, usize::MAX));
+            assert_eq!(
+                all_indices_below(max, usize::MAX),
+                reference(max, usize::MAX)
+            );
+        }
+    }
+
+    #[cfg(target_endian = "big")]
+    #[test]
+    fn big_endian_container_uses_scalar_fallback() {
+        let bytes = build(1, &[one_section()]);
+        let container = Container::parse(&bytes, Verify::Payload).expect("valid container");
+        let bank = container
+            .section(0)
+            .expect("section")
+            .schema6_bank()
+            .expect("bank");
+        let Schema6View::Linear(view) = bank.view() else {
+            panic!("expected linear bank");
+        };
+        assert!(view.sine_plane().as_slice().is_none());
+        assert!(view.cosine_plane().as_slice().is_none());
+        assert!(view.phase0_plane().as_slice().is_none());
+        assert!(view.phase1_plane().as_slice().is_none());
+
+        let section = TestSection {
+            body: 1,
+            coordinate: 1,
+            alpha: 0,
+            validity: VALID,
+            terms: &[(0.0, 1.0, f64::NAN, 1.0)],
+        };
+        assert!(matches!(
+            Container::parse(&build(1, &[section]), Verify::HeaderOnly),
+            Err(DataError::NonFiniteTerm { .. })
+        ));
     }
 }

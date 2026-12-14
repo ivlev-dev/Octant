@@ -1122,6 +1122,153 @@ fn rejects_missing_period_plane() {
 // Robustness
 // ---------------------------------------------------------------------------
 
+/// Copies `bytes` into a buffer whose start is deliberately not 8-byte aligned,
+/// forcing the scalar iterator fallback in every plane check.
+fn unaligned_copy(bytes: &[u8]) -> (Vec<u8>, usize) {
+    let mut storage = vec![0_u8; bytes.len() + 8];
+    let base = storage.as_ptr() as usize;
+    let offset = (1 + 8 - base % 8) % 8;
+    storage[offset..offset + bytes.len()].copy_from_slice(bytes);
+    (storage, offset)
+}
+
+#[test]
+fn unaligned_fallback_agrees_on_non_finite_planes() {
+    let linear = |terms: &[(f64, f64, f64, f64)]| {
+        build(&[
+            SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
+                .with_payload(linear_per_term_bank(terms)),
+        ])
+    };
+    let shared = |arguments: &[(f64, f64)]| {
+        build(&[
+            SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, false)
+                .with_payload(linear_shared_bank(arguments, &[(0, 1.0, 2.0)], true)),
+        ])
+    };
+    let multi_arg = |mutate: &dyn Fn(&mut MultiArg)| {
+        let mut spec = elp_multi_arg();
+        mutate(&mut spec);
+        build(&[SectionSpec::multi_arg(BODY_MOON, 1, 1).with_payload(multi_arg_bank(&spec, 0))])
+    };
+
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("per-term phase NaN", linear(&[(f64::NAN, 0.0, 0.0, 1.0)])),
+        (
+            "per-term sine +inf",
+            linear(&[(0.0, 1.0, f64::INFINITY, 1.0)]),
+        ),
+        (
+            "per-term cosine -inf",
+            linear(&[(0.0, 1.0, 0.0, f64::NEG_INFINITY)]),
+        ),
+        ("shared argument NaN", shared(&[(f64::NAN, 0.0)])),
+        ("shared argument +inf rate", shared(&[(0.0, f64::INFINITY)])),
+        (
+            "multi-arg amplitude NaN",
+            multi_arg(&|spec| spec.amplitude[1] = f64::NAN),
+        ),
+        (
+            "multi-arg phase +inf",
+            multi_arg(&|spec| spec.phase[0] = f64::INFINITY),
+        ),
+        (
+            "multi-arg coefficient NaN",
+            multi_arg(&|spec| spec.coefficients[2] = f64::NAN),
+        ),
+        (
+            "multi-arg calibration bias -inf",
+            multi_arg(&|spec| spec.calibration_bias[1] = f64::NEG_INFINITY),
+        ),
+        (
+            "multi-arg calibration partial NaN",
+            multi_arg(&|spec| spec.calibration_partials[3] = f64::NAN),
+        ),
+        (
+            "multi-arg period +inf",
+            multi_arg(&|spec| spec.periods[2] = f64::INFINITY),
+        ),
+    ];
+
+    for (name, bytes) in cases {
+        let aligned = Container::parse(&bytes, Verify::Payload).unwrap_err();
+        assert!(
+            matches!(aligned, DataError::NonFiniteTerm { .. }),
+            "{name}: unexpected aligned error {aligned:?}"
+        );
+        let (storage, offset) = unaligned_copy(&bytes);
+        assert_ne!((storage.as_ptr() as usize + offset) % 8, 0);
+        let unaligned =
+            Container::parse(&storage[offset..offset + bytes.len()], Verify::Payload).unwrap_err();
+        assert_eq!(aligned, unaligned, "{name}: fallback error differs");
+    }
+}
+
+#[test]
+fn unaligned_fallback_agrees_on_out_of_range_indices() {
+    let arguments = [(0.0, 0.0), (1.0, 2.0)];
+    let bytes = build(&[
+        SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, false)
+            .with_payload(linear_shared_bank(&arguments, &[(9, 1.0, 2.0)], true)),
+    ]);
+    assert_eq!(
+        Container::parse(&bytes, Verify::Payload).unwrap_err(),
+        DataError::CorruptSection
+    );
+
+    let (storage, offset) = unaligned_copy(&bytes);
+    assert_ne!((storage.as_ptr() as usize + offset) % 8, 0);
+    assert_eq!(
+        Container::parse(&storage[offset..offset + bytes.len()], Verify::Payload).unwrap_err(),
+        DataError::CorruptSection
+    );
+
+    // The same valid container parses identically when unaligned.
+    let arguments = [(0.5, 0.25), (-0.5, 0.75)];
+    let valid = build(&[
+        SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, false)
+            .with_payload(linear_shared_bank(&arguments, &[(1, 1.0, 2.0)], true)),
+    ]);
+    let (storage, offset) = unaligned_copy(&valid);
+    assert_eq!(
+        parse(&storage[offset..offset + valid.len()])
+            .section(0)
+            .expect("section")
+            .term_count,
+        1
+    );
+}
+
+#[cfg(target_endian = "big")]
+#[test]
+fn big_endian_hosts_parse_through_the_scalar_fallback() {
+    let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
+        .with_payload(linear_per_term_bank(&VSOP_TERMS));
+    let bytes = build(&[section]);
+    let container = Container::parse(&bytes, Verify::Payload).expect("valid container");
+    if let TermView::Schema6(bank) = container
+        .section(0)
+        .expect("section")
+        .terms_view()
+        .expect("view")
+    {
+        let octant_data::Schema6View::Linear(view) = bank.view() else {
+            panic!("expected linear view");
+        };
+        assert!(view.sine_plane().as_slice().is_none());
+        assert!(view.cosine_plane().as_slice().is_none());
+    }
+
+    let non_finite = build(&[
+        SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
+            .with_payload(linear_per_term_bank(&[(f64::NAN, 0.0, 0.0, 1.0)])),
+    ]);
+    assert!(matches!(
+        Container::parse(&non_finite, Verify::Payload),
+        Err(DataError::NonFiniteTerm { .. })
+    ));
+}
+
 #[test]
 fn prefixes_never_panic() {
     let sections = [

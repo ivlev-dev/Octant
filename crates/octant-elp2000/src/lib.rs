@@ -125,6 +125,25 @@
 //! `docs/benchmarks.md`: on the reference laptop the AVX2 kernel evaluates a
 //! state in about 143 µs (37 872 terms, ~3.8 ns/term).
 //!
+//! # Verification modes
+//!
+//! [`File::open_from_env`] and the other default file constructors use
+//! [`octant_data::Verify::Payload`]: [`File::dataset`] verifies the payload
+//! SHA-256 once per handle before returning a dataset. The `*_with_verify`
+//! constructors accept [`octant_data::Verify`] explicitly:
+//!
+//! * [`octant_data::Verify::Payload`] — the default; the whole payload is
+//!   hashed.
+//! * [`octant_data::Verify::HeaderOnly`] — structural validation only. **The
+//!   checksum is not checked**: [`File::dataset`] accepts bytes that may have
+//!   been altered at rest and [`File::payload_verified`] stays `false`; call
+//!   [`File::verify_payload`] later to check and cache the digest. The
+//!   structural parser, data-root allowlist and mmap/`stat` checks still run.
+//!
+//! This opt-in is intended for a trusted, immutable data directory or when the
+//! caller verifies the file by other means (for example an external
+//! `SHA256SUMS` check).
+//!
 //! # Features
 //!
 //! | feature | default | effect |

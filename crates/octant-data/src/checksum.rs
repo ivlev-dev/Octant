@@ -1,7 +1,13 @@
 //! SHA-256 payload checksums.
 //!
 //! Runtime verification uses the pinned `sha2` crate (`0.10.x`, `no_std`
-//! capable). The `xtask` converter deliberately keeps its own zero-dependency
+//! capable). On x86/x86-64 the crate's built-in backend detects the CPU's
+//! SHA-NI extension at run time (through `cpufeatures`) and uses the hardware
+//! compression instructions when available, falling back to the portable
+//! software implementation otherwise; the `asm` feature is not needed (and
+//! pulls in a C toolchain plus a block-by-block wrapper). Every path computes
+//! the standard FIPS 180-4 SHA-256 digest. The `xtask` converter deliberately
+//! keeps its own zero-dependency
 //! SHA-256 implementation so that the data tool can be built before the library
 //! crates exist and without adding a dependency to the data pipeline. Both
 //! implementations follow FIPS 180-4; the known-answer vectors below pin the

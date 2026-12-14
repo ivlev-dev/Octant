@@ -238,8 +238,10 @@ impl<'a> Elp82b<'a> {
         Self::from_bytes(store.as_bytes())
     }
 
-    /// Parses a container whose payload checksum was already verified.
+    /// Parses a container with structural validation only.
     ///
+    /// Used by the file loader once it has applied its verification mode
+    /// (`Verify::Payload` or the explicit `Verify::HeaderOnly` opt-in).
     /// Structural and theory-level validation still run.
     #[cfg(all(feature = "std", any(feature = "mmap", feature = "copy-fallback")))]
     pub(crate) fn from_verified_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {

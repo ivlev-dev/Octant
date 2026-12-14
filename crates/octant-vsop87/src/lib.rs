@@ -106,6 +106,24 @@
 //! # }
 //! ```
 //!
+//! # Verification modes
+//!
+//! The default file constructors (`File::open*`, `File::open_from_env`) use
+//! `octant_data::Verify::Payload`: `File::dataset()` verifies the payload
+//! SHA-256 once per handle before returning a dataset. The `*_with_verify`
+//! constructors accept `octant_data::Verify` explicitly:
+//!
+//! * `Verify::Payload` — the default; the whole payload is hashed.
+//! * `Verify::HeaderOnly` — structural validation only. **The checksum is not
+//!   checked**: `File::dataset()` accepts bytes that may have been altered at
+//!   rest and `File::payload_verified()` stays `false`; call
+//!   `File::verify_payload()` later to check and cache the digest. The
+//!   structural parser, data-root allowlist and mmap/`stat` checks still run.
+//!
+//! This opt-in is intended for a trusted, immutable data directory or when the
+//! caller verifies the file by other means (for example an external
+//! `SHA256SUMS` check).
+//!
 //! # Kernels and performance
 //!
 //! The `sin`/`cos` kernels and the SIMD dispatch live in [`octant_series`]. This

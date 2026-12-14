@@ -23,7 +23,7 @@ macro_rules! define_vsop87_variant {
                 feature = "std",
                 any(feature = "mmap", feature = "copy-fallback")
             ))]
-            use octant_data::LoadError;
+            use octant_data::{LoadError, Verify};
 
             const BODY_IDS: &[u16] = &[$($body_id),+];
 
@@ -191,10 +191,12 @@ macro_rules! define_vsop87_variant {
                     Self::build(container)
                 }
 
-                /// Parses a container whose payload checksum has already been
-                /// verified by [`File::dataset`].
+                /// Parses a container with structural validation only.
                 ///
-                /// Structural validation and variant checks still run.
+                /// Used by [`File::dataset`] once the file loader has applied
+                /// its verification mode (`Verify::Payload` or the explicit
+                /// `Verify::HeaderOnly` opt-in). Structural validation and
+                /// variant checks still run.
                 #[cfg(all(
                     feature = "std",
                     any(feature = "mmap", feature = "copy-fallback")
@@ -643,11 +645,34 @@ macro_rules! define_vsop87_variant {
             /// A loaded, memory-mapped (or copied) container file.
             ///
             /// The handle keeps the canonical data root and the byte store
-            /// alive for any [`Dataset`] parsed from it. The payload SHA-256 is
-            /// verified once per handle (cached in a `OnceLock`) by
-            /// [`File::dataset`]; the handle is immutable and safe to share
-            /// across threads. Available only with `std` and at least one of
-            /// `mmap`/`copy-fallback`.
+            /// alive for any [`Dataset`] parsed from it. The handle is immutable
+            /// and safe to share across threads. Available only with `std` and
+            /// at least one of `mmap`/`copy-fallback`.
+            ///
+            /// # Verification modes
+            ///
+            /// [`File::open`] and the other default constructors verify the
+            /// payload SHA-256 once per handle (cached in a `OnceLock`) before
+            /// [`File::dataset`] returns. The `*_with_verify` constructors take
+            /// [`Verify`] explicitly, mirroring `octant-planetary::File`:
+            ///
+            /// * [`Verify::Payload`] — the default; the whole payload is
+            ///   hashed before a dataset is returned.
+            /// * [`Verify::HeaderOnly`] — structural validation only. **The
+            ///   checksum is not checked**: [`File::dataset`] accepts bytes that
+            ///   may have been altered while the file was at rest, and
+            ///   [`File::payload_verified`] stays `false`. Call
+            ///   [`File::verify_payload`] later (for example on a worker thread
+            ///   once the first evaluation is running, or whenever the data are
+            ///   not on the hot start-up path) to check the digest and cache
+            ///   the outcome.
+            ///
+            /// This is an explicit opt-in for a trusted, immutable data
+            /// directory: `HeaderOnly` only removes the SHA-256 pass, while the
+            /// data-root allowlist, the structural parser (magic, version,
+            /// bounds, alignment, section ordering, term layout, finite
+            /// coefficients) and the mmap/`stat` snapshot checks run exactly as
+            /// before.
             #[cfg(all(
                 feature = "std",
                 any(feature = "mmap", feature = "copy-fallback")
@@ -666,14 +691,36 @@ macro_rules! define_vsop87_variant {
 
                 /// Opens the variant through a read-only memory map.
                 ///
+                /// The payload SHA-256 is verified when [`File::dataset`] is
+                /// called ([`Verify::Payload`]).
+                ///
                 /// # Errors
                 ///
                 /// Returns [`LoadError`] when the file cannot be resolved,
                 /// opened or mapped.
                 #[cfg(feature = "mmap")]
                 pub fn open(root: &octant_data::DataRoot) -> Result<Self, LoadError> {
+                    Self::open_with_verify(root, Verify::Payload)
+                }
+
+                /// Opens the variant through a read-only memory map with an
+                /// explicit [`Verify`] mode.
+                ///
+                /// [`Verify::Payload`] behaves exactly like [`File::open`];
+                /// [`Verify::HeaderOnly`] skips the payload SHA-256 (see the
+                /// [`File`] documentation) and is the opt-in fast start-up path
+                /// for a trusted, immutable data directory.
+                ///
+                /// # Errors
+                ///
+                /// See [`File::open`].
+                #[cfg(feature = "mmap")]
+                pub fn open_with_verify(
+                    root: &octant_data::DataRoot,
+                    verify: Verify,
+                ) -> Result<Self, LoadError> {
                     Ok(Self {
-                        data: crate::file::FileData::open_mmap(root, Self::FILE_NAME)?,
+                        data: crate::file::FileData::open_mmap(root, Self::FILE_NAME, verify)?,
                     })
                 }
 
@@ -688,8 +735,23 @@ macro_rules! define_vsop87_variant {
                     root: &octant_data::DataRoot,
                     path: impl AsRef<std::path::Path>,
                 ) -> Result<Self, LoadError> {
+                    Self::open_path_with_verify(root, path, Verify::Payload)
+                }
+
+                /// Opens an explicit path through a read-only memory map with an
+                /// explicit [`Verify`] mode.
+                ///
+                /// # Errors
+                ///
+                /// See [`File::open_path`].
+                #[cfg(feature = "mmap")]
+                pub fn open_path_with_verify(
+                    root: &octant_data::DataRoot,
+                    path: impl AsRef<std::path::Path>,
+                    verify: Verify,
+                ) -> Result<Self, LoadError> {
                     Ok(Self {
-                        data: crate::file::FileData::open_path_mmap(root, path)?,
+                        data: crate::file::FileData::open_path_mmap(root, path, verify)?,
                     })
                 }
 
@@ -700,8 +762,22 @@ macro_rules! define_vsop87_variant {
                 /// Returns [`LoadError`] when the file cannot be read.
                 #[cfg(feature = "copy-fallback")]
                 pub fn open_copy(root: &octant_data::DataRoot) -> Result<Self, LoadError> {
+                    Self::open_copy_with_verify(root, Verify::Payload)
+                }
+
+                /// Opens the variant by copying it into memory with an explicit
+                /// [`Verify`] mode.
+                ///
+                /// # Errors
+                ///
+                /// See [`File::open_copy`].
+                #[cfg(feature = "copy-fallback")]
+                pub fn open_copy_with_verify(
+                    root: &octant_data::DataRoot,
+                    verify: Verify,
+                ) -> Result<Self, LoadError> {
                     Ok(Self {
-                        data: crate::file::FileData::open_copy(root, Self::FILE_NAME)?,
+                        data: crate::file::FileData::open_copy(root, Self::FILE_NAME, verify)?,
                     })
                 }
 
@@ -716,18 +792,36 @@ macro_rules! define_vsop87_variant {
                     root: &octant_data::DataRoot,
                     path: impl AsRef<std::path::Path>,
                 ) -> Result<Self, LoadError> {
+                    Self::open_path_copy_with_verify(root, path, Verify::Payload)
+                }
+
+                /// Opens an explicit path by copying it into memory with an
+                /// explicit [`Verify`] mode.
+                ///
+                /// # Errors
+                ///
+                /// See [`File::open_path_copy`].
+                #[cfg(feature = "copy-fallback")]
+                pub fn open_path_copy_with_verify(
+                    root: &octant_data::DataRoot,
+                    path: impl AsRef<std::path::Path>,
+                    verify: Verify,
+                ) -> Result<Self, LoadError> {
                     Ok(Self {
-                        data: crate::file::FileData::open_path_copy(root, path)?,
+                        data: crate::file::FileData::open_path_copy(root, path, verify)?,
                     })
                 }
 
                 /// Opens the variant from `OCTANT_VSOP87*_FILE` or
                 /// `OCTANT_DATA_DIR`.
                 ///
-                /// If the variant-specific variable (for example
-                /// `OCTANT_VSOP87A_FILE`) is set, that explicit path is confined
-                /// to the canonical `OCTANT_DATA_DIR` root and takes precedence
-                /// over the bundled `vsop87?.octant` name.
+                /// This default constructor verifies the payload
+                /// (`Verify::Payload`); use [`File::open_from_env_with_verify`]
+                /// to opt into [`Verify::HeaderOnly`]. If the variant-specific
+                /// variable (for example `OCTANT_VSOP87A_FILE`) is set, that
+                /// explicit path is confined to the canonical `OCTANT_DATA_DIR`
+                /// root and takes precedence over the bundled
+                /// `vsop87?.octant` name.
                 ///
                 /// # Errors
                 ///
@@ -757,8 +851,18 @@ macro_rules! define_vsop87_variant {
                 /// # fn main() {}
                 /// ```
                 pub fn open_from_env() -> Result<Self, LoadError> {
+                    Self::open_from_env_with_verify(Verify::Payload)
+                }
+
+                /// Opens the variant from `OCTANT_VSOP87*_FILE` or
+                /// `OCTANT_DATA_DIR` with an explicit [`Verify`] mode.
+                ///
+                /// # Errors
+                ///
+                /// See [`File::open_from_env`].
+                pub fn open_from_env_with_verify(verify: Verify) -> Result<Self, LoadError> {
                     Ok(Self {
-                        data: crate::file::FileData::open_from_env(Self::FILE_NAME, $env)?,
+                        data: crate::file::FileData::open_from_env(Self::FILE_NAME, $env, verify)?,
                     })
                 }
 
@@ -768,16 +872,62 @@ macro_rules! define_vsop87_variant {
                     self.data.as_bytes()
                 }
 
+                /// Returns the [`Verify`] mode requested at open time.
+                ///
+                /// [`Verify::HeaderOnly`] means [`File::dataset`] does **not**
+                /// check the payload checksum; it does not mean the checksum has
+                /// already been checked. Use [`File::payload_verified`] for the
+                /// observed state.
+                #[must_use]
+                pub const fn verify_mode(&self) -> Verify {
+                    self.data.verify_mode()
+                }
+
+                /// Returns whether this handle has successfully verified the
+                /// payload SHA-256 so far.
+                ///
+                /// This is `true` only after a [`Verify::Payload`] parse
+                /// succeeded for these bytes — through [`File::dataset`] on a
+                /// `Payload` handle or through [`File::verify_payload`]. A
+                /// freshly opened [`Verify::HeaderOnly`] handle reports `false`,
+                /// because the checksum has not been checked yet.
+                #[must_use]
+                pub fn payload_verified(&self) -> bool {
+                    self.data.payload_verified()
+                }
+
+                /// Verifies the payload SHA-256 (once per handle) and caches the
+                /// outcome.
+                ///
+                /// This is the deferred check for handles opened with
+                /// [`Verify::HeaderOnly`]. Structural validation runs again as
+                /// part of the parse; later calls are free.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`DataError::ChecksumMismatch`] when the bytes no
+                /// longer match the digest in the header, or any structural
+                /// [`DataError`].
+                pub fn verify_payload(&self) -> Result<(), DataError> {
+                    self.data.verify_payload()
+                }
+
                 /// Parses the loaded file.
                 ///
-                /// The payload SHA-256 is verified once per [`File`]; later
-                /// calls reuse that result. Structural validation still runs on
+                /// On a handle opened with [`Verify::Payload`] (the default) the
+                /// payload SHA-256 is verified once per [`File`]; later calls
+                /// reuse that result. On a handle opened with
+                /// [`Verify::HeaderOnly`] the payload checksum is **not**
+                /// checked here: the returned [`Dataset`] is backed by bytes
+                /// whose digest is still unverified and [`File::payload_verified`]
+                /// remains `false`; call [`File::verify_payload`] to close that
+                /// gap. Structural validation and variant checks still run on
                 /// every call, so bind the returned [`Dataset`] once and reuse
                 /// it instead of calling this method in a hot loop.
                 ///
                 /// # Errors
                 ///
-                /// Returns [`DataError`] when the payload checksum fails
+                /// Returns [`DataError`] when a requested payload checksum fails
                 /// (`DataError::ChecksumMismatch`) or the container is malformed
                 /// or does not belong to this variant.
                 ///
@@ -800,7 +950,12 @@ macro_rules! define_vsop87_variant {
                 /// # fn main() {}
                 /// ```
                 pub fn dataset(&self) -> Result<Dataset<'_>, DataError> {
-                    self.data.ensure_verified()?;
+                    // `HeaderOnly` deliberately skips the digest:
+                    // `from_verified_bytes` still runs the full structural
+                    // validation, and the checksum is left to `verify_payload`.
+                    if self.data.verify_mode() == Verify::Payload {
+                        self.data.verify_payload()?;
+                    }
                     Dataset::from_verified_bytes(self.data.as_bytes())
                 }
             }
@@ -1023,6 +1178,205 @@ macro_rules! define_vsop87_variant {
                     assert!((velocity[0] - 1.0 / octant_core::DAYS_PER_JULIAN_MILLENNIUM).abs() < 1e-18);
                     assert_eq!(velocity[1], 0.0);
                     assert_eq!(velocity[2], 0.0);
+                }
+
+                #[cfg(any(feature = "mmap", feature = "copy-fallback"))]
+                mod file_verify {
+                    use super::*;
+                    use octant_data::{DataRoot, Verify};
+                    use std::path::{Path, PathBuf};
+                    use std::sync::atomic::{AtomicUsize, Ordering};
+
+                    struct TempDir {
+                        path: PathBuf,
+                    }
+
+                    impl TempDir {
+                        fn new(tag: &str) -> Self {
+                            static NEXT: AtomicUsize = AtomicUsize::new(0);
+                            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+                            let path = std::env::temp_dir().join(format!(
+                                "octant-vsop87-file-{tag}-{file}-{}-{sequence}",
+                                std::process::id(),
+                                file = $file,
+                            ));
+                            std::fs::create_dir_all(&path).expect("create temp dir");
+                            Self { path }
+                        }
+
+                        fn root(&self) -> DataRoot {
+                            DataRoot::new(&self.path).expect("data root")
+                        }
+
+                        fn write(&self, bytes: &[u8]) -> PathBuf {
+                            let path = self.path.join($file);
+                            std::fs::write(&path, bytes).expect("write container");
+                            path
+                        }
+                    }
+
+                    impl Drop for TempDir {
+                        fn drop(&mut self) {
+                            let _ = std::fs::remove_dir_all(&self.path);
+                        }
+                    }
+
+                    /// Flips one mantissa bit of the first cosine amplitude:
+                    /// structurally valid, but the payload digest no longer
+                    /// matches the header.
+                    fn corrupted_payload() -> Vec<u8> {
+                        let mut bytes = basic_bytes();
+                        let container =
+                            Container::parse(&bytes, Verify::HeaderOnly).expect("valid fixture");
+                        let section = container.section(0).expect("section");
+                        let start = usize::try_from(section.term_offset).expect("offset");
+                        let cosine = usize::try_from(u64::from_le_bytes(
+                            section.terms[48..56].try_into().expect("cosine field"),
+                        ))
+                        .expect("cosine offset");
+                        bytes[start + cosine] ^= 0x01;
+                        bytes
+                    }
+
+                    #[cfg(feature = "mmap")]
+                    fn open_default(root: &DataRoot, path: &Path) -> Result<File, LoadError> {
+                        File::open_path(root, path)
+                    }
+
+                    #[cfg(all(not(feature = "mmap"), feature = "copy-fallback"))]
+                    fn open_default(root: &DataRoot, path: &Path) -> Result<File, LoadError> {
+                        File::open_path_copy(root, path)
+                    }
+
+                    #[cfg(feature = "mmap")]
+                    fn open_verified(
+                        root: &DataRoot,
+                        path: &Path,
+                        verify: Verify,
+                    ) -> Result<File, LoadError> {
+                        File::open_path_with_verify(root, path, verify)
+                    }
+
+                    #[cfg(all(not(feature = "mmap"), feature = "copy-fallback"))]
+                    fn open_verified(
+                        root: &DataRoot,
+                        path: &Path,
+                        verify: Verify,
+                    ) -> Result<File, LoadError> {
+                        File::open_path_copy_with_verify(root, path, verify)
+                    }
+
+                    #[test]
+                    fn default_verifies_payload_and_header_only_defers() {
+                        let directory = TempDir::new("modes");
+                        let path = directory.write(&basic_bytes());
+                        let root = directory.root();
+
+                        let default = open_default(&root, &path).expect("default open");
+                        assert_eq!(default.verify_mode(), Verify::Payload);
+                        assert!(!default.payload_verified());
+                        let verified = default.dataset().expect("verified dataset");
+                        assert!(default.payload_verified());
+                        assert!(default.verify_payload().is_ok(), "cached success");
+                        let verified_state = verified
+                            .state(Body::ALL[0], JulianDate::J2000)
+                            .expect("state");
+
+                        let header =
+                            open_verified(&root, &path, Verify::HeaderOnly).expect("header open");
+                        assert_eq!(header.verify_mode(), Verify::HeaderOnly);
+                        assert!(!header.payload_verified());
+                        let dataset = header.dataset().expect("header-only dataset");
+                        assert!(
+                            !header.payload_verified(),
+                            "dataset() must not claim a digest"
+                        );
+                        let state = dataset
+                            .state(Body::ALL[0], JulianDate::J2000)
+                            .expect("state");
+                        assert_eq!(
+                            state.position.to_array(),
+                            verified_state.position.to_array()
+                        );
+                        assert_eq!(
+                            state.velocity.to_array(),
+                            verified_state.velocity.to_array()
+                        );
+
+                        header.verify_payload().expect("deferred digest");
+                        assert!(header.payload_verified());
+                    }
+
+                    #[test]
+                    fn default_rejects_corrupt_payload_header_only_leaves_it_deferred() {
+                        let directory = TempDir::new("corrupt");
+                        let path = directory.write(&corrupted_payload());
+                        let root = directory.root();
+
+                        let header = open_verified(&root, &path, Verify::HeaderOnly)
+                            .expect("structural open");
+                        let dataset = header.dataset().expect("header-only skips digest");
+                        let position = dataset
+                            .state(Body::ALL[0], JulianDate::J2000)
+                            .expect("state")
+                            .position
+                            .to_array();
+                        assert!((position[0] - 1.0).abs() < 1e-15);
+                        assert_eq!([position[1], position[2]], [2.0, 3.0]);
+                        assert!(!header.payload_verified());
+                        match header.verify_payload() {
+                            Err(DataError::ChecksumMismatch { .. }) => {}
+                            other => panic!("expected ChecksumMismatch, got {other:?}"),
+                        }
+                        assert!(!header.payload_verified(), "a failure is not a pass");
+
+                        let default = open_default(&root, &path).expect("mmap open");
+                        assert_eq!(default.verify_mode(), Verify::Payload);
+                        match default.dataset() {
+                            Err(DataError::ChecksumMismatch { .. }) => {}
+                            other => panic!("expected ChecksumMismatch, got {other:?}"),
+                        }
+                        assert!(!default.payload_verified());
+                        assert!(matches!(
+                            default.verify_payload(),
+                            Err(DataError::ChecksumMismatch { .. })
+                        ));
+                    }
+
+                    #[test]
+                    fn bundled_constructors_honor_verify_mode() {
+                        let directory = TempDir::new("bundled");
+                        let _ = directory.write(&corrupted_payload());
+                        let root = directory.root();
+
+                        #[cfg(feature = "mmap")]
+                        {
+                            let header = File::open_with_verify(&root, Verify::HeaderOnly)
+                                .expect("bundled header-only");
+                            assert_eq!(header.verify_mode(), Verify::HeaderOnly);
+                            header.dataset().expect("header-only dataset");
+                            assert!(!header.payload_verified());
+
+                            let default = File::open(&root).expect("bundled default");
+                            assert_eq!(default.verify_mode(), Verify::Payload);
+                            assert!(matches!(
+                                default.dataset(),
+                                Err(DataError::ChecksumMismatch { .. })
+                            ));
+                        }
+                        #[cfg(feature = "copy-fallback")]
+                        {
+                            let header = File::open_copy_with_verify(&root, Verify::HeaderOnly)
+                                .expect("copy header-only");
+                            assert_eq!(header.verify_mode(), Verify::HeaderOnly);
+                            header.dataset().expect("header-only dataset");
+                            let default = File::open_copy(&root).expect("copy default");
+                            assert!(matches!(
+                                default.dataset(),
+                                Err(DataError::ChecksumMismatch { .. })
+                            ));
+                        }
+                    }
                 }
             }
     };
