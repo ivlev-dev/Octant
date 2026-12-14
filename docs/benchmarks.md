@@ -1,8 +1,10 @@
 # Benchmarks
 
 Criterion benchmarks live in `crates/octant-tests/benches/eval.rs`
-(`harness = false`, `[[bench]] name = "eval"`). CI only checks that they
-compile (`cargo bench --no-run`); numbers are collected manually.
+(`harness = false`, `[[bench]] name = "eval"`). The composite-system bench is
+the dependency-free `crates/octant-tests/benches/system.rs`
+(`[[bench]] name = "system"`). CI only checks that they compile
+(`cargo bench --no-run`); numbers are collected manually.
 
 ## Running
 
@@ -12,6 +14,7 @@ cargo bench -p octant-tests --features parallel               # rayon batch grou
 cargo bench -p octant-tests -- a/j2000/state/Earth            # one case
 cargo bench -p octant-tests -- 'A/(kernels|batch)'            # new groups only
 cargo bench -p octant-tests --no-default-features             # portable kernels only
+cargo bench -p octant-tests --bench system                    # composite System (needs planetary + ELP data)
 ```
 
 `-p octant-vsop87` has no bench target and runs nothing; use `octant-tests`.
@@ -145,6 +148,50 @@ Load time for the 83 MB VSOP2013 container is ≈230 ms: 84 ms of payload
 SHA-256, 16 ms of structural validation and ≈128 ms building the shared argument
 table (`BTreeMap` of 327 k entries). The table can be built lazily if that cost
 ever matters.
+
+### Composite system (VSOP2013 + TOP2013 + ELP2000-82B)
+
+`cargo bench -p octant-tests --bench system` exercises
+`octant::system::System`: five targets in one call, namely VSOP2013 EMB
+(294 426 terms) and Mars (309 140), TOP2013 Uranus (81 272) and Neptune
+(41 026), and the ELP2000-82B Moon (37 872), 763 736 terms per date. The
+planetary containers are read from `OCTANT_PLANETARY_DIR` (default
+`/tmp/opencode/planetary-out`, the same directory as the planetary bench) and
+the Moon from `data/elp82b/octant/elp82b.octant`. When a file is absent the
+bench prints the missing path and exits successfully. The bench uses
+`DataRoot::with_max_file_size` (256 MiB) and passes the files through
+`File::open_path`, so it does not depend on the default 128 MiB cap or on which
+names the bundled-data allowlist carries.
+
+The output matrix is allocated once and reused; each row is the minimum over
+short bursts (run-to-run spread on this laptop is ±10–15 %, so read the ratios).
+One date, `ns/state` is the per-target cost:
+
+| Mode | 1 date | ns/state | 1000 dates | ns/state |
+|---|---:|---:|---:|---:|
+| `Auto` | 2.2 ms | 436 000 | 1.65 s | 331 000 |
+| `Dates` | 3.9 ms | 783 000 | 1.71 s | 341 000 |
+| `Targets` | 2.1 ms | 423 000 | 2.26 s | 453 000 |
+| `Both` | 1.9 ms | 389 000 | 1.70 s | 340 000 |
+
+With one date `Auto` resolves to `Targets`, so both spread the five targets
+over the pool; the `Dates` row is the sequential reference (3.9 ms for the
+763 736 terms, 5.1 ns/term). At 1000 dates the whole matrix is 1.65–2.3 s:
+`Both` and `Dates` are now within noise of each other, and `Auto` (which
+resolves to `Both` at this size) is the fastest row. `Dates` used to be about
+15 % slower than `Both` because it built a fresh planetary `Workspace` for every
+group of every date; the workspace is now reused per rayon worker
+(`states_for_bodies_at_with`), which also makes `Auto` switch to the flat pair
+loop as soon as it has a handful of `(date, target)` pairs. The bench's
+`Auto crossover` block measures that switch on 2–32 dates: with five targets,
+`Both` is up to about 30 % faster than `Dates` from two dates upwards (at eight
+dates the two are within noise).
+
+Reusing the caller-owned buffer changes the 64-date call by only ±3 %
+(105–107 ms) versus `states_batch_vec`, i.e. the zero-fill of the fresh matrix
+is below the noise floor at this scale. The 1000-date rows use three bursts by
+default to keep the run near 30 s on this laptop; set
+`OCTANT_SYSTEM_BENCH_ROUNDS=5` (or more) on a faster machine.
 
 ## Performance gate
 

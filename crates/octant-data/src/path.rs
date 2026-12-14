@@ -5,6 +5,11 @@ use std::path::{Component, Path};
 use crate::LoadError;
 
 /// Container file names accepted by [`crate::DataRoot::open`].
+///
+/// VSOP87A–E and ELP2000-82B are bundled with the data archive; the four
+/// planetary containers are fetch-only (see `NOTICE`) but are legitimate
+/// container names of this workspace, so a data directory populated by
+/// `cargo xtask planetary convert` resolves them through the same allowlist.
 pub const ALLOWED_FILE_NAMES: &[&str] = &[
     "vsop87a.octant",
     "vsop87b.octant",
@@ -12,6 +17,10 @@ pub const ALLOWED_FILE_NAMES: &[&str] = &[
     "vsop87d.octant",
     "vsop87e.octant",
     "elp82b.octant",
+    "vsop2013.octant",
+    "vsop2010.octant",
+    "top2013.octant",
+    "top2010.octant",
 ];
 
 /// Returns whether `name` is one of the bundled container file names.
@@ -67,10 +76,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_bundled_names() {
+    fn accepts_every_allowed_name() {
         for name in ALLOWED_FILE_NAMES {
             assert!(validate_file_name(name).is_ok());
             assert!(is_allowed_file_name(name));
+        }
+    }
+
+    #[test]
+    fn accepts_the_fetch_only_planetary_containers() {
+        for name in [
+            "vsop2013.octant",
+            "vsop2010.octant",
+            "top2013.octant",
+            "top2010.octant",
+        ] {
+            assert!(is_allowed_file_name(name), "rejected {name:?}");
+            assert!(validate_file_name(name).is_ok(), "invalid {name:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_planetary_lookalikes_and_manifests() {
+        for name in [
+            "vsop2012.octant",
+            "vsop2013.octant.bak",
+            "VSOP2013.octant",
+            "top2013.ocnt",
+            "planetary.octant",
+            "manifest.toml",
+            "manifest-vsop87.toml",
+            "manifest-elp82b.toml",
+        ] {
+            assert!(!is_allowed_file_name(name), "accepted {name:?}");
         }
     }
 

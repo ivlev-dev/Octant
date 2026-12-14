@@ -15,11 +15,18 @@ use std::io::Read;
 #[cfg(feature = "mmap")]
 use crate::mmap::map_read_only;
 
-/// Default upper bound for a data file: 64 MiB.
+/// Default upper bound for a data file: 128 MiB.
 ///
-/// VSOP87 containers are about 5 MB; the limit leaves room for future theories
-/// while preventing accidental mapping of enormous files.
-pub const DEFAULT_MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
+/// This is a **resource limit, not a security boundary**: it stops an accidental
+/// `mmap` of an enormous or special file before address space and parser work
+/// are committed, while the parser itself stays linear in the checked size.
+///
+/// The largest containers of the workspace are VSOP2013 (~80 MiB) and VSOP2010
+/// (~77 MiB); VSOP87 is about 5 MB, ELP2000-82B about 20 MB and TOP2010/TOP2013
+/// about 9 and 11 MB, so the default loads every published container and leaves
+/// room for future theories. `DataRoot::with_max_file_size` overrides it for
+/// callers that want a tighter or looser bound.
+pub const DEFAULT_MAX_FILE_SIZE: u64 = 128 * 1024 * 1024;
 
 /// A canonicalised data directory with a path allowlist.
 ///

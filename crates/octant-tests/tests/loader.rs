@@ -452,18 +452,31 @@ fn data_root_rejects_non_regular_files() {
 fn data_root_enforces_the_size_limit() {
     let directory = TempDir::new("huge");
     let path = directory.path().join("vsop87a.octant");
-    let file = File::create(&path).expect("create sparse file");
-    file.set_len(80 * 1024 * 1024).expect("sparse length");
-    drop(file);
+    let limit = octant_data::DEFAULT_MAX_FILE_SIZE;
+    let sparse = |length: u64| {
+        let file = File::create(&path).expect("create sparse file");
+        file.set_len(length).expect("sparse length");
+        drop(file);
+    };
 
-    assert!(matches!(
-        DataRoot::new(directory.path()).expect("root").open("vsop87a.octant"),
-        Err(LoadError::TooLarge {
-            size,
-            limit: octant_data::DEFAULT_MAX_FILE_SIZE,
-            ..
-        }) if size == 80 * 1024 * 1024
-    ));
+    // One byte over the cap is rejected.
+    sparse(limit + 1);
+    assert!(
+        matches!(
+            DataRoot::new(directory.path()).expect("root").open("vsop87a.octant"),
+            Err(LoadError::TooLarge { size, limit: reported, .. })
+                if size == limit + 1 && reported == limit
+        ),
+        "a file one byte over {limit} must be rejected with TooLarge"
+    );
+
+    // The cap itself is inclusive: exactly `limit` bytes pass the size check.
+    sparse(limit);
+    let root = DataRoot::new(directory.path()).expect("root");
+    assert!(
+        root.open("vsop87a.octant").is_ok(),
+        "a file of exactly {limit} bytes must pass the size check"
+    );
 
     assert!(matches!(
         DataRoot::with_max_file_size(directory.path(), 1024)

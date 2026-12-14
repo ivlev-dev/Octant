@@ -78,21 +78,30 @@ order exactly, so a repeated target occupies repeated slots. `out` must hold
 
 | mode | axis | work inside a task |
 |---|---|---|
-| `Dates` | one ray task per date | targets grouped by theory; each group calls `Planetary::states_for_bodies_at` (one workspace, each body's shared argument table evaluated once) and the Moon calls `Elp82b::state` |
+| `Dates` | one ray task per date | targets grouped by theory **once per call**; each group calls `Planetary::states_for_bodies_at_with` with the worker's reusable `Workspace` (each body's shared argument table evaluated once) and the Moon calls `Elp82b::state` |
 | `Targets` | dates in order, one ray task per target | `Planetary::state` / `Elp82b::state` |
 | `Both` | one flat task per `(date, target)` pair | `Planetary::state` / `Elp82b::state` |
-| `Auto` | `dates >= 2` → `Dates`; otherwise `targets > 1` → `Targets`; otherwise sequential | — |
+| `Auto` | `dates == 1` → `Targets` when `targets > 1`, else sequential `Dates`; `dates > 1`, `targets > 1` and `dates * targets >= AUTO_BOTH_MIN_PAIRS` (4) → `Both`; otherwise `Dates` | — |
 
-`Parallelism::Dates` is the efficient mode for long time series because the
-bodies of one container share a workspace and each body evaluates its own
-argument table once; `Targets` and `Both` trade that reuse for more parallelism
-when there are many targets and few dates.
+`Parallelism::Dates` keeps one planetary workspace and one state buffer per
+rayon worker (or one for the whole sequential loop), so no date allocates after
+the first one and the theory grouping itself is prepared once per call.
+`Targets` and `Both` rely on the thread-local workspace of `Planetary::state`,
+which is also allocation-free after the first call on a worker.
+
+The flat `Both` loop wins once there are several `(date, target)` pairs: with
+two dates and five targets it uses one task per target instead of filling only
+two workers, and the composite benchmark measures it about 20–30 % faster than
+`Dates`. For a single target the date axis is used, since `Both` would be the
+same loop without the grouping. `Dates` remains the mode to reach for when the
+planetary grouping is the point (many dates, several bodies of one container)
+and it is within a few percent of `Both` on the 1000-date series.
 
 Rayon is used only with the facade's `parallel` feature (default) and at least
 `system::PARALLEL_MIN_TASKS` (2) items on the chosen axis; below that the same
 code runs sequentially. The modes never nest: the `Dates` evaluator calls the
-sequential planetary batch function, so a composite call never enters a rayon
-pool from inside another.
+sequential `states_for_bodies_at_with` (never `states_for_bodies_batch`), so a
+composite call never enters a rayon pool from inside another.
 
 The scalar math is shared with the theory crates: all modes return bit-identical
 states for the same `(target, date)`, and the tests assert exact equality

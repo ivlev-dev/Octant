@@ -5,7 +5,7 @@ mod support;
 use octant_core::{Cartesian, JulianDate, State, Tdb};
 #[cfg(feature = "parallel")]
 use octant_planetary::PARALLEL_MIN_DATES;
-use octant_planetary::{Body, EvalError, Planetary};
+use octant_planetary::{Body, EvalError, Planetary, Workspace};
 
 fn jd(value: f64) -> JulianDate<Tdb> {
     JulianDate::from_jd(value).expect("finite date")
@@ -229,6 +229,32 @@ fn subset_at_matches_the_individual_states() {
         out[0].position.x.to_bits(),
         out[1].position.x.to_bits(),
         "the two bodies must be distinguishable"
+    );
+}
+
+#[test]
+fn subset_at_with_reuses_one_workspace_across_dates() {
+    let dataset = mixed_dataset();
+    let bodies = [Body::Jupiter, Body::Mercury];
+    let times: Vec<JulianDate<Tdb>> = (0..4)
+        .map(|index| jd(2_411_545.0 + f64::from(index) * 700.0))
+        .collect();
+    let mut workspace = Workspace::new();
+    let mut block = vec![zero(); bodies.len()];
+    for &time in &times {
+        dataset
+            .states_for_bodies_at_with(&bodies, time, &mut block, &mut workspace)
+            .expect("subset with a caller-owned workspace");
+        for (slot, &body) in block.iter().zip(&bodies) {
+            let expected = dataset.state(body, time).expect("state");
+            assert_eq!(slot.position.x.to_bits(), expected.position.x.to_bits());
+            assert_eq!(slot.position.z.to_bits(), expected.position.z.to_bits());
+            assert_eq!(slot.velocity.z.to_bits(), expected.velocity.z.to_bits());
+        }
+    }
+    assert!(
+        workspace.capacity() > 0,
+        "the reused workspace must be sized after the first date"
     );
 }
 

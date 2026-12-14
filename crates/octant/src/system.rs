@@ -18,14 +18,16 @@
 //! spread over a rayon pool only with the `parallel` feature and at least
 //! [`PARALLEL_MIN_TASKS`] items on the chosen axis; otherwise the same code
 //! runs sequentially. The three modes never nest: [`Parallelism::Dates`] calls
-//! the sequential `Planetary::states_for_bodies_at` and `Elp82b::state`, and
-//! the per-target modes call `Planetary::state` and `Elp82b::state`. A single
-//! call therefore never joins a rayon pool from inside another.
+//! the sequential `Planetary::states_for_bodies_at_with` and `Elp82b::state`,
+//! and the per-target modes call `Planetary::state` and `Elp82b::state`. A
+//! single call therefore never joins a rayon pool from inside another.
 //!
 //! [`Parallelism::Dates`] groups the targets of a date by theory, so the
 //! planetary bodies of one container are evaluated together: one workspace is
 //! shared across the group and each body's shared argument table is evaluated
-//! once, which is the efficient path for long time series.
+//! once, which is the efficient path for long time series. The grouping is
+//! prepared once per call and one reusable workspace plus state buffer lives
+//! per rayon worker, so a date never allocates.
 //! [`Parallelism::Targets`] and [`Parallelism::Both`] trade that sharing for
 //! more parallelism.
 //!
@@ -75,7 +77,7 @@ use std::error::Error;
 use std::fmt;
 
 use crate::elp2000::{self, Elp82b, LunarState};
-use crate::planetary::{Body, EvalError as PlanetEvalError, Planetary, Theory};
+use crate::planetary::{Body, EvalError as PlanetEvalError, Planetary, Theory, Workspace};
 use crate::{Cartesian, JulianDate, State, Tdb};
 
 /// Number of items on a chosen axis before the composite uses a rayon pool.
@@ -83,6 +85,16 @@ use crate::{Cartesian, JulianDate, State, Tdb};
 /// Dates, targets and `(date, target)` pairs share the threshold: one task is
 /// always sequential and two is where a pool starts to pay for itself.
 pub const PARALLEL_MIN_TASKS: usize = 2;
+
+/// Number of `(date, target)` pairs at which [`Parallelism::Auto`] prefers
+/// [`Parallelism::Both`] over [`Parallelism::Dates`].
+///
+/// The composite benchmark shows the flat loop already winning at two dates and
+/// five targets (ten pairs, over 20 % faster than the date axis) because the
+/// date axis only fills two workers while `Both` uses one task per target. Four
+/// pairs is the smallest useful switch; below it the pool barely matters and
+/// the simpler date loop is kept.
+pub const AUTO_BOTH_MIN_PAIRS: usize = 4;
 
 /// A zero planetary state, used for [`SystemState::default`] and to size
 /// reusable scratch buffers.
@@ -257,8 +269,11 @@ impl From<elp2000::EvalError> for SystemError {
 /// Which axis a composite call parallelises.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Parallelism {
-    /// Many dates use [`Parallelism::Dates`]; one date with more than one
-    /// target uses [`Parallelism::Targets`]; anything else runs sequentially.
+    /// One date with more than one target uses [`Parallelism::Targets`]; several
+    /// dates with more than one target use [`Parallelism::Both`] once the
+    /// request has at least [`AUTO_BOTH_MIN_PAIRS`] `(date, target)` pairs;
+    /// everything else uses [`Parallelism::Dates`], which also covers the
+    /// sequential `1 x 1` call.
     #[default]
     Auto,
     /// Parallel dates. Within a date the targets are grouped by theory and
@@ -272,13 +287,25 @@ pub enum Parallelism {
 
 impl Parallelism {
     /// Resolves [`Parallelism::Auto`] against the request shape.
+    ///
+    /// One date with several targets spreads the targets; one date and one
+    /// target is the sequential shape; several dates with more than one target
+    /// use the flat [`Mode::Both`] loop once it has at least
+    /// [`AUTO_BOTH_MIN_PAIRS`] pairs, because the benchmark shows it balances
+    /// the pool better than the date axis alone. Everything else uses
+    /// [`Mode::Dates`], whose per-worker planetary workspace pays off on long
+    /// single-target series.
     const fn resolve(self, targets: usize, dates: usize) -> Mode {
         match self {
             Self::Auto => {
-                if dates >= 2 {
-                    Mode::Dates
-                } else if targets > 1 {
-                    Mode::Targets
+                if dates == 1 {
+                    if targets > 1 {
+                        Mode::Targets
+                    } else {
+                        Mode::Dates
+                    }
+                } else if targets > 1 && dates.saturating_mul(targets) >= AUTO_BOTH_MIN_PAIRS {
+                    Mode::Both
                 } else {
                     Mode::Dates
                 }
@@ -378,7 +405,11 @@ impl<'a> System<'a> {
             return Ok(());
         }
         match parallelism.resolve(targets.len(), times.len()) {
-            Mode::Dates => self.eval_dates(targets, times, out),
+            Mode::Dates => {
+                // Grouping allocates once per call, never per date.
+                let plan = self.plan(targets)?;
+                self.eval_dates(&plan, times, out)
+            }
             Mode::Targets => self.eval_targets(targets, times, out),
             Mode::Both => self.eval_both(targets, times, out),
         }
@@ -572,20 +603,24 @@ impl<'a> System<'a> {
             }
         }
         Ok(Plan {
+            width: targets.len(),
             groups: groups.into_iter().flatten().collect(),
             moon_slots,
         })
     }
 
     /// Parallel dates, sequential target groups inside each date.
+    ///
+    /// One [`WorkerScratch`] lives per rayon worker (or one for the whole
+    /// sequential loop), so both the planetary workspace and the per-group
+    /// state buffer are allocated once per worker instead of once per date.
     fn eval_dates(
         &self,
-        targets: &[Target],
+        plan: &Plan<'a>,
         times: &[JulianDate<Tdb>],
         out: &mut [SystemState],
     ) -> Result<(), SystemError> {
-        let plan = self.plan(targets)?;
-        let width = targets.len();
+        let width = plan.width;
 
         #[cfg(feature = "parallel")]
         if times.len() >= PARALLEL_MIN_TASKS {
@@ -593,15 +628,15 @@ impl<'a> System<'a> {
 
             out.par_chunks_mut(width)
                 .zip(times.par_iter())
-                .try_for_each_init(Vec::new, |scratch, (block, &time)| {
-                    self.eval_date(&plan, time, block, scratch)
+                .try_for_each_init(WorkerScratch::new, |scratch, (block, &time)| {
+                    self.eval_date(plan, time, block, scratch)
                 })?;
             return Ok(());
         }
 
-        let mut scratch = Vec::new();
+        let mut scratch = WorkerScratch::new();
         for (block, &time) in out.chunks_mut(width).zip(times) {
-            self.eval_date(&plan, time, block, &mut scratch)?;
+            self.eval_date(plan, time, block, &mut scratch)?;
         }
         Ok(())
     }
@@ -612,16 +647,21 @@ impl<'a> System<'a> {
         plan: &Plan<'a>,
         time: JulianDate<Tdb>,
         out: &mut [SystemState],
-        scratch: &mut Vec<State<Cartesian>>,
+        scratch: &mut WorkerScratch,
     ) -> Result<(), SystemError> {
         for group in &plan.groups {
             let count = group.bodies.len();
-            scratch.resize(count, ZERO_PLANET);
+            scratch.states.resize(count, ZERO_PLANET);
             group
                 .dataset
-                .states_for_bodies_at(&group.bodies, time, &mut scratch[..count])
+                .states_for_bodies_at_with(
+                    &group.bodies,
+                    time,
+                    &mut scratch.states[..count],
+                    &mut scratch.workspace,
+                )
                 .map_err(SystemError::Planet)?;
-            for (value, &slot) in scratch[..count].iter().zip(&group.slots) {
+            for (value, &slot) in scratch.states[..count].iter().zip(&group.slots) {
                 out[slot] = SystemState::Planet(*value);
             }
         }
@@ -739,6 +779,77 @@ struct Group<'a> {
 
 /// A prepared [`Mode::Dates`] evaluation.
 struct Plan<'a> {
+    /// Targets per date (the stride of the date-major matrix).
+    width: usize,
     groups: Vec<Group<'a>>,
     moon_slots: Vec<usize>,
+}
+
+/// Per-worker reusable buffers for [`Mode::Dates`].
+///
+/// The planetary workspace keeps every body's `sin`/`cos` argument table
+/// allocated; `states` is the per-group output staging area. One of these is
+/// created per rayon worker (or per sequential call), never per date.
+struct WorkerScratch {
+    workspace: Workspace,
+    states: Vec<State<Cartesian>>,
+}
+
+impl WorkerScratch {
+    /// Empty buffers; the workspace and the state vector grow on first use.
+    fn new() -> Self {
+        Self {
+            workspace: Workspace::new(),
+            states: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_resolves_by_request_shape() {
+        // One date and one target is the sequential shape, spelled as `Dates`.
+        assert_eq!(Parallelism::Auto.resolve(1, 1), Mode::Dates);
+        // One date with several targets spreads the targets.
+        assert_eq!(Parallelism::Auto.resolve(5, 1), Mode::Targets);
+        // A single target never needs the flat pair loop.
+        assert_eq!(Parallelism::Auto.resolve(1, 1000), Mode::Dates);
+        // Several dates and targets: `Both` from the calibrated pair count.
+        assert_eq!(Parallelism::Auto.resolve(2, 2), Mode::Both);
+        assert_eq!(Parallelism::Auto.resolve(5, 2), Mode::Both);
+        assert_eq!(Parallelism::Auto.resolve(5, 1000), Mode::Both);
+        // An empty request is the sequential `Dates` shape too.
+        assert_eq!(Parallelism::Auto.resolve(0, 0), Mode::Dates);
+        // Explicit modes ignore the request shape.
+        assert_eq!(Parallelism::Dates.resolve(5, 1000), Mode::Dates);
+        assert_eq!(Parallelism::Targets.resolve(5, 1000), Mode::Targets);
+        assert_eq!(Parallelism::Both.resolve(1, 1), Mode::Both);
+    }
+
+    #[test]
+    fn plan_is_empty_or_single_target() {
+        let system = System::new();
+
+        let empty = system.plan(&[]).expect("an empty request needs no data");
+        assert_eq!(empty.width, 0);
+        assert!(empty.groups.is_empty());
+        assert!(empty.moon_slots.is_empty());
+
+        let one = system
+            .plan(&[Target::moon()])
+            .expect("the Moon is not a planetary group");
+        assert_eq!(one.width, 1);
+        assert!(one.groups.is_empty());
+        assert_eq!(one.moon_slots, [0]);
+
+        let repeated = system
+            .plan(&[Target::moon(), Target::moon()])
+            .expect("the Moon is not a planetary group");
+        assert_eq!(repeated.width, 2);
+        assert!(repeated.groups.is_empty());
+        assert_eq!(repeated.moon_slots, [0, 1]);
+    }
 }

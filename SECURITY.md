@@ -85,7 +85,8 @@ Please do not:
   This is a platform property of `mmap`; use `copy-fallback` or an immutable
   directory. It is documented, not a vulnerability.
 - Denial of service from an archive that is enormous on disk, or from
-  evaluating millions of valid terms; the per-file cap is 64 MiB.
+  evaluating millions of valid terms; the per-file cap is 128 MiB. It is a
+  resource limit, not a security boundary.
 - Numerical accuracy of VSOP87, ELP2000-82B, VSOP2013/2010 or TOP2013/2010.
   Report coefficient or theory issues upstream (IMCCE) or as ordinary bugs.
 - License disputes about the upstream data. See `docs/licenses.md`; this is a

@@ -230,7 +230,8 @@ The archive is **not** embedded in any `.crate`;
 ## 7. Runtime lookup and security
 
 - `OCTANT_DATA_DIR` selects the data root. The loader opens `vsop87a.octant` …
-  `vsop87e.octant` and `elp82b.octant` inside it by exact name.
+  `vsop87e.octant`, `elp82b.octant` and the four planetary containers
+  (`vsop2013/vsop2010/top2013/top2010.octant`) inside it by exact name.
 - Explicit paths: `OCTANT_VSOP87A_FILE` … `OCTANT_VSOP87E_FILE`,
   `OCTANT_ELP82B_FILE`, `OCTANT_PLANETARY_FILE`, or the API `open_path`.
   They must stay inside the canonical root; traversal, absolute escapes and
@@ -238,8 +239,11 @@ The archive is **not** embedded in any `.crate`;
 - Files are opened read-only and mapped read-only. Device/inode/size/mtime are
   compared before opening, after opening and after mapping. The payload SHA-256
   is verified by `Container::parse(Verify::Payload)`.
-- The per-file limit is 64 MiB. Special files, empty files and symlinks are
-  rejected.
+- The per-file limit is 128 MiB. This is a resource limit, not a security
+  boundary: it bounds `mmap` address space and parser work, while the trust
+  boundary is the path allowlist plus the checksum. The largest containers
+  (VSOP2013 ≈80 MB, VSOP2010 ≈77 MB) fit well inside it. Special files, empty
+  files and symlinks are rejected.
 - Treat the data directory as immutable. Truncating a file after `mmap` can
   raise `SIGBUS`; this is a documented residual risk. Use the `copy-fallback`
   feature or a read-only mount if that matters.

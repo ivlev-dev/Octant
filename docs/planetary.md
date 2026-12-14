@@ -50,6 +50,41 @@ Errors are [`EvalError`]: `UnsupportedBody`, `OutOfRange { start_jd, end_jd, jd 
 `LengthMismatch { expected, found }`, `Degenerate { body_id, jd }`. Container
 problems surface as [`octant_data::DataError`].
 
+## Load and verification
+
+`File` opens the container read-only (mmap by default, `copy-fallback` on
+request) and validates it in two steps: a structural parse of the whole file and
+a SHA-256 digest of the payload (`bytes[128..]`). The default constructors
+always compare the digest before `dataset()` succeeds:
+
+| item | verification |
+|---|---|
+| `File::open`, `open_path`, `open_from_env`, `open_copy`, `open_path_copy` | `Verify::Payload` (default) |
+| `File::*_with_verify(..., Verify::HeaderOnly)` | structure only; **the checksum is not checked** |
+| `File::verify_payload` | runs the payload digest once and caches the result |
+| `File::payload_verified` | whether this handle has a successful digest |
+| `File::verify_mode` | the mode requested at open time |
+
+`Verify::HeaderOnly` is an opt-in fast start-up path for a trusted, immutable
+data directory. It removes the SHA-256 pass only: every structural check, the
+`DataRoot` path allowlist and the mmap/`stat` TOCTOU checks run exactly as
+before, and the format and the data are untouched. In that mode `dataset()`
+does **not** check the checksum — `payload_verified()` stays `false` — so call
+`verify_payload()` once the first evaluation is running (or at any later
+point) to close the gap:
+
+```rust
+use octant_data::Verify;
+
+let file = File::open_path_with_verify(&root, "vsop2013.octant", Verify::HeaderOnly)?;
+let dataset = file.dataset()?;       // structural validation only
+// ... start evaluating ...
+file.verify_payload()?;              // SHA-256, cached per handle
+```
+
+Both paths report corruption as `DataError::ChecksumMismatch`; the difference is
+only *when* the check happens.
+
 ## Units, frame and time
 
 * **Time**: `JulianDate<Tdb>`; the internal variable is
@@ -137,8 +172,23 @@ VSOP2013, all nine bodies at one date, 11 dates of the `.ctl` grid, Ryzen 5
 
 TOP2013 is 4.0 ns/term (≈1 380 µs per date) and 0.9 ns/term for a 512-date
 parallel batch. With the `parallel` feature and 128+ dates the batch runs on a
-rayon pool. Load time for the 83 MB VSOP2013
-container is ≈230 ms (SHA-256 verification plus the argument table).
+rayon pool.
+
+Load time of the 80 MiB VSOP2013 container (release build, warm page cache, best
+of three, one `open` + `dataset` per repetition):
+
+| path | load | note |
+|---|---:|---|
+| `Verify::Payload` (default) | 138.6 ms | structural parse + payload SHA-256 |
+| `Verify::HeaderOnly` | 69.6 ms | structural parse only; checksum unchecked |
+| deferred `verify_payload()` | 66.7 ms | after the dataset is built (same SHA-256) |
+
+So the opt-in path halves the start-up cost and the deferred check can run on a
+worker thread. Reproduce with:
+
+```bash
+cargo test -p octant-planetary --release --test file_verify -- --ignored --nocapture
+```
 
 Reproduce with:
 
@@ -162,6 +212,14 @@ export OCTANT_DATA_DIR=/tmp/octant-planetary-out
 `scripts/fetch-planetary-data.sh` pins every URL and SHA-256 and prints the
 conditions; `cargo xtask planetary convert` refuses to write inside a
 repository. See `NOTICE` for the attribution.
+
+The four container names are on the `DataRoot` name allowlist
+(`octant_data::path::ALLOWED_FILE_NAMES`), so `File::open`/`open_from_env` find
+them in `OCTANT_DATA_DIR` exactly like an explicit `OCTANT_PLANETARY_FILE`.
+`DataRoot::new` allows up to 128 MiB per file — a resource limit, not a security
+boundary — which covers every container: TOP2010/TOP2013 (~9 and 11 MB),
+VSOP2010 (~77 MB) and VSOP2013 (~80 MB). Use `DataRoot::with_max_file_size` only
+if you want a tighter bound.
 
 ## Features
 

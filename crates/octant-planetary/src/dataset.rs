@@ -548,6 +548,28 @@ impl<'a> Planetary<'a> {
         time: JulianDate<Tdb>,
         out: &mut [State<Cartesian>],
     ) -> Result<(), EvalError> {
+        let mut workspace = Workspace::new();
+        self.states_for_bodies_at_with(bodies, time, out, &mut workspace)
+    }
+
+    /// [`Planetary::states_for_bodies_at`] with a caller-owned workspace.
+    ///
+    /// The workspace is reused across calls, so a date loop that keeps one
+    /// [`Workspace`] per worker allocates nothing after the first date. Length
+    /// and body/date validation order are identical to
+    /// [`Planetary::states_for_bodies_at`]; the workspace only replaces the
+    /// internal allocation.
+    ///
+    /// # Errors
+    ///
+    /// See [`Planetary::states_for_bodies_at`].
+    pub fn states_for_bodies_at_with(
+        &self,
+        bodies: &[Body],
+        time: JulianDate<Tdb>,
+        out: &mut [State<Cartesian>],
+        workspace: &mut Workspace,
+    ) -> Result<(), EvalError> {
         if bodies.len() != out.len() {
             return Err(EvalError::LengthMismatch {
                 expected: bodies.len(),
@@ -559,8 +581,7 @@ impl<'a> Planetary<'a> {
             self.checked(body, jd)?;
         }
 
-        let mut workspace = Workspace::new();
-        self.eval_block(&|index| bodies[index], time, out, &mut workspace)
+        self.eval_block(&|index| bodies[index], time, out, workspace)
     }
 
     /// States of a chosen set of bodies at many dates, date-major.

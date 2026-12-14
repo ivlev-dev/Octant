@@ -69,7 +69,7 @@ Adversary **explicitly out of scope** (documented residual risk):
 - Accuracy of the published VSOP87/ELP2000-82B theories themselves; report
   those upstream, not as Octant vulnerabilities.
 - Denial of service through an archive that is enormous on disk; the loader
-  caps individual files (64 MiB) but does not police the extraction process.
+  caps individual files (128 MiB) but does not police the extraction process.
 
 ## 3. Threats and mitigations
 
@@ -339,14 +339,16 @@ evaluator into a huge loop.
 
 **Impact.** Denial of service for the process.
 
-**Mitigation.** `DEFAULT_MAX_FILE_SIZE` is 64 MiB; the size is checked before
-opening and compared with the mapped length. Non-regular files, empty files and
-symlinks are rejected. Term counts are bounded by `term_len`, which is bounded
-by the file, and the parser is linear in input size. There is no recursion and
-no unbounded allocation in `octant-data` (it is `no_std`); `copy-fallback`
-allocates exactly the checked file size.
+**Mitigation.** `DEFAULT_MAX_FILE_SIZE` is 128 MiB; the size is checked before
+opening and compared with the mapped length. The cap is a resource limit, not a
+security boundary: it bounds address space and parser work, while integrity is
+enforced by the checksum and the path allowlist. Non-regular files, empty files
+and symlinks are rejected. Term counts are bounded by `term_len`, which is
+bounded by the file, and the parser is linear in input size. There is no
+recursion and no unbounded allocation in `octant-data` (it is `no_std`);
+`copy-fallback` allocates exactly the checked file size.
 
-**Residual.** A 64 MiB container with millions of tiny terms can still take
+**Residual.** A 128 MiB container with millions of tiny terms can still take
 noticeable time to validate and evaluate. Extraction of an archive is not
 size-policed by the library.
 

@@ -331,6 +331,7 @@ name = "octant-tests"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "octant",
  "octant-core",
  "octant-data",
  "octant-vsop87",
