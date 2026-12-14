@@ -10,7 +10,10 @@ multi-argument terms. Both revisions remain readable during the migration;
 section schema id `6` is unchanged. The reader accepts term schemas `1` (AoS),
 `3` (SoA bank) and `6` (revision 1 or 2); any other id is rejected with
 `UnsupportedTermSchema`. Version 1 is unchanged: every v1 file keeps
-parsing exactly as before, and a v2 reader also accepts v1 files.
+parsing exactly as before, and a v2 reader also accepts v1 files. The ELP82B
+schema-6 revision-2 converter is implemented in `xtask`; its output is a
+staging artifact outside the repository until the evaluator moves off the
+committed schema-3 container (§10).
 
 The container is a self-describing, mmap-friendly, little-endian binary file.
 One file represents one theory variant (for example `vsop87a.octant` or
@@ -218,8 +221,9 @@ lunar theory crate owns its interpretation.
   `time_scale` and the validity interval
   (`DataError::InconsistentValidity`). v1 additionally requires identical
   `kind`, `term_schema` and `term_size`. v2 deliberately allows one body to mix
-  schemas and kinds: ELP82B stores the main problem, planetary and tidal series
-  as separate sections with different `arg_count`, `coef_count` and `kind`.
+  schemas, kinds, bank modes and schema-6 revisions: ELP82B stores the main
+  problem, planetary and tidal series as separate sections with different
+  `arg_count`, `coef_count`, `kind` and bank layouts.
 - `alpha` (`t_power`) is `0..=20`; ELP82B uses `0..=2`, ELP/MPP02 `0..=3`.
 - `validity_start`/`validity_end` are finite and `start <= end`.
 - `term_count > 0`, `term_len > 0`.
@@ -410,6 +414,14 @@ VSOP87 uses `time_unit = 1`, `bank_mode = 2` (`LINEAR|PER_TERM_PHI`, no
 shared table). Revision-1 containers remain readable
 so that they can be rebuilt byte-for-byte.
 
+The ELP82B staging converter (`cargo xtask elp82b convert6`) writes a mixed
+revision-2 container: ELP1–ELP3 use multi-argument banks and ELP4–ELP36 use
+linear per-term banks, all with `time_unit = 2` (Julian century). Per-body
+metadata (frame, coordinate system, units, time scale, validity) is shared;
+the layout may differ per section. `container6::detect_layout` remains a
+uniform-layout helper for the single-layout theories, while `parse` resolves
+the layout of each section.
+
 The VSOP87 schema-6 rev2 layout is a direct re-encoding of the v1 terms:
 
 | term field | value |
@@ -425,8 +437,8 @@ The VSOP87 schema-6 rev2 layout is a direct re-encoding of the v1 terms:
 
 No shared table, coefficients, calibration or period planes are written.
 `xtask/src/container6.rs` owns the common header, section table, bank and
-checksum machinery used by both the planetary and VSOP87 converters. The
-committed `data/vsop87/octant/` files use this layout.
+checksum machinery used by the planetary, VSOP87 and ELP82B staging converters.
+The committed `data/vsop87/octant/` files use this layout.
 
 ### 6.3 One table per body, owned by its first bank
 
@@ -542,8 +554,25 @@ value is documented rather than invented.
 
 The converter picks the layout while legacy formats are still accepted. The
 migration target is schema-6 revision 2: ELP1–3 become one multi-argument bank
-per section and ELP4–36 become linear banks with a shared body table. Raw
-amplitudes are stored; calibration is applied by the evaluator.
+per section and ELP4–36 become linear per-term banks. Raw amplitudes are
+stored; calibration is applied by the evaluator.
+
+The implemented staging layout (`cargo xtask elp82b convert6 --out <dir>`) is:
+
+| series | layout | flags | planes |
+|---|---|---|---|
+| ELP1–3 | multi-argument (`bank_mode = 3`) | `MULTI_ARG \| HAS_COEFS \| HAS_CAL` | `A`, `B`, `m`, `coefs`, `cal.b`, `cal.partials` |
+| ELP4–36 | linear per-term (`bank_mode = 2`) | `LINEAR \| PER_TERM_PHI` | `S`, `C`, `phi0`, `phi1` |
+
+Perturbations use `S = A`, `C = 0`, `phi0 = B + Σ m_j·c_j0` and
+`phi1 = Σ m_j·c_j1`, where `c_j0`/`c_j1` are the constant and linear
+coefficients of the official argument polynomials and `t` is in Julian
+centuries. The raw period column is *not* stored: a linear revision-2 bank
+cannot carry a period, and the official Fortran does not read it. The period is
+an audit value; `check6` verifies that `2π/|phi1|` reproduces it for
+short-period terms (long and near-cancelling periods are audit-only). The
+committed `data/elp82b/octant/elp82b.octant` remains the schema-3 container
+read by `octant-elp2000`.
 
 ## 11. Size
 
@@ -564,9 +593,12 @@ Each bank has a 192-byte header and four 64-byte-aligned `f64` planes (`S`, `C`,
 `phi0`, `phi1`), i.e. 32 bytes per term plus padding. The former v1 files
 (5 058 856 B total) are no longer shipped; the reader still accepts v1.
 
-For ELP82B: 37 872 terms; the SoA bank costs `8 bytes per f64 column element`
-plus the 80-byte header per section, so the file is roughly 2–4 MB depending on
-section layout and optional arrays.
+For ELP82B: 37 872 terms; the committed SoA bank costs `8 bytes per f64 column
+element` plus the 80-byte header per section and measures 1 931 936 B. The
+schema-6 revision-2 staging container (36 sections, 37 872 terms, no metadata)
+is 1 460 224 B: three multi-argument banks (2 645 terms) with
+`A`/`B`/`m`/`coefs`/`cal.b`/`cal.partials` planes and 33 linear per-term banks
+(35 227 terms) with four `f64` planes each. Every bank is 64-byte aligned.
 
 For the planetary families, schema 6 stores `S`, `C` and the `u32` index
 (20 bytes) plus one 16-byte argument per distinct `(phi0, phi1)` pair of each

@@ -40,7 +40,7 @@ commands:
   check                   verify raw hashes and byte-for-byte reproducibility
   dump <file.octant>      print the header and section table
   package                 build dist/octant-data-v1.tar.zst
-  elp82b <command>        ELP2000-82B converter (convert, check, dump)
+  elp82b <command>        ELP2000-82B converter (convert, check, convert6, check6, dump)
   planetary <command>     VSOP/TOP converter (convert, check, dump)
   vsop87 <command>        VSOP87 schema-6 rev2 converter (convert6, check6)
 

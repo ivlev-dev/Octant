@@ -592,7 +592,7 @@ pub enum TermSchema {
 |---:|---|---|
 | `1` | AoS, 24 B: `A`, `B`, `C` f64 | legacy; reader принимает, writer не пишет |
 | `3` | SoA bank: 80-байтный header + колонки | ELP2000-82B (`elp82b.octant`) |
-| `6` | `OCTBANK3`: revision 1 (128 B) / revision 2 (192 B) linear-phase | VSOP87 A–E (rev2 per-term), VSOP2013/2010 и TOP2013/2010 (rev2 shared) |
+| `6` | `OCTBANK3`: revision 1 (128 B) / revision 2 (192 B) linear-phase или multi-argument | VSOP87 A–E (rev2 per-term), VSOP2013/2010 и TOP2013/2010 (rev2 shared), ELP82B staging (rev2 multi-arg + per-term) |
 
 - `term_schema = 2` и `term_schema = 5` (ранние прототипы) удалены; контейнер
   с таким значением отвергается как `UnsupportedTermSchema`.
@@ -602,8 +602,12 @@ pub enum TermSchema {
   `data/vsop87/octant/`. `cargo xtask convert`/`check` — это алиасы
   `vsop87 convert6`/`check6`; `check6` проверяет байт-в-байт
   воспроизводимость и побитовый parity термов.
-- План: ELP2000-82B переводится на schema 6 (multi-argument `bank_mode = 3`
-  для main problem, linear `bank_mode = 1` для возмущений).
+- Сделано: ELP2000-82B staging-конвертер `cargo xtask elp82b convert6/check6`
+  пишет schema 6 rev2: main problem — multi-argument `bank_mode = 3`,
+  возмущения — linear per-term `bank_mode = 2` (`time_unit = 2`), 36 секций,
+  37 872 терма. Коммитится по-прежнему schema-3 контейнер: evaluator
+  (`octant-elp2000`) не менялся; staging-файл живёт вне репозитория
+  (`--out` обязателен).
 - Schema-6 revision 1 читается до финального перехода, но `xtask` её не пишет.
 
 #### v2 section — 112 байт
@@ -1376,9 +1380,11 @@ CI: `cargo bench --no-run`.
   - `validity` по документации теории;
   - `term_schema = 6` revision 2 (реализовано, v0.3): 192-байтный `OCTBANK3`
     с одной таблицей `(φ0, φ1)` на тело.
-- ELP использует v2 container с `term_schema=3` (SoA bank, §5.7); план —
+- ELP использует v2 container с `term_schema=3` (SoA bank, §5.7); staging —
   schema 6 revision 2: main problem в multi-argument `bank_mode = 3`,
-  возмущения — в linear `bank_mode = 1`.
+  возмущения — в linear per-term `bank_mode = 2` (`phi0 = B + Σ m_j·c_j0`,
+  `phi1 = Σ m_j·c_j1`, период не хранится). Файл вне репозитория;
+  evaluator-крейт пока читает schema 3.
 - VSOP87 в поставляемых данных — schema-6 revision 2 linear per-term
   (`bank_mode = 2`, `time_unit = 1`); конвертер `xtask vsop87
   convert6/check6`, он же `cargo xtask convert/check`, пишет

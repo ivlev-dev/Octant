@@ -52,6 +52,10 @@ cargo xtask check
 cargo xtask elp82b convert
 cargo xtask elp82b check
 
+# ELP2000-82B schema-6 rev2 staging container (not committed)
+cargo xtask elp82b convert6 --out /tmp/opencode/elp82b-schema6
+cargo xtask elp82b check6  --out /tmp/opencode/elp82b-schema6
+
 # The same VSOP87 pipeline, spelled explicitly
 cargo xtask vsop87 convert6
 cargo xtask vsop87 check6
@@ -79,6 +83,14 @@ record layouts A/B/C, 37 872 terms, one v2 container with 36 sections.
 schema-6 revision-2 containers in `data/vsop87/octant/`. `check6` checks raw
 SHA-256, byte-for-byte reproducibility, container structure and bit-for-bit term
 parity (`S=0`, `C=A`, `phi0=B`, `phi1=C`, `alpha`).
+
+`cargo xtask elp82b convert6`/`check6` are the staging counterparts for the Moon
+and **require `--out`**, which keeps the schema-6 revision-2 ELP container out of
+the repository (the committed `data/elp82b/octant/` is still schema 3 and is
+what `octant-elp2000` reads). `check6` verifies raw hashes, deterministic
+rebuild, structural parsing, per-section layout/flags and term parity against
+both the raw parser and the in-memory schema-3 converter. The staging file has
+36 sections and 37 872 terms; see §4.
 
 The raw-format details, anomalies and per-file hashes are in
 [`elp2000.md`](elp2000.md) and `data/*/PROVENANCE.md`.
@@ -132,6 +144,16 @@ the full anomaly list and verification report.
   arcsec + km). Main-problem sections carry calibration (`cal_kind = 1`,
   five partials); perturbation sections carry 4..11 arguments and optionally a
   period. `series_id` is the ELP file number 1..36.
+- The committed ELP container is `term_schema = 3` (SoA bank) because the
+  evaluator reads that schema. The schema-6 revision-2 staging converter uses
+  `time_unit = 2` (Julian century), multi-argument banks for ELP1–3
+  (`bank_mode = 3`; `A`, `B`, `m`, six `B1..B6` coefficients, `cal.b` and five
+  partials) and linear per-term banks for ELP4–36 (`bank_mode = 2`;
+  `S = A`, `C = 0`, `phi0 = B + Σ m_j·c_j0`, `phi1 = Σ m_j·c_j1`). The raw
+  period column is audit-only and is not stored in the linear bank. Its
+  measured size is 1 460 224 B, SHA-256
+  `49d86e24c338c24efe39bec4e42b9b90147c97a425c0e462a102b5711aa3f34c`
+  (payload `372fecb68badb3c7484a6442c659fff63ab5a17c90f4504f06e76814137eae5d`).
 - `A` for VSOP87 is written as `sqrt(S² + K²)` for bit-for-bit determinism;
   ELP amplitudes are stored raw and calibrated by the evaluator.
 - Empty series are absent; the evaluator contributes zero. Validity windows are
@@ -150,7 +172,10 @@ Each generated directory has its own `manifest.toml`:
   sections, counts, whole-file and payload SHA-256, and the sorted source file
   list;
 - ELP2000-82B: `format_version = 2`, one dataset, 36 `[[source]]` entries and
-  the calibration block.
+  the calibration block. The schema-6 staging manifest additionally records
+  `term_schema = 6`, `bank_version = 2`, per-section `bank_layout`,
+  `time_unit`, `bank_mode`, flags and plane offsets, and the phase-reduction
+  rule.
 
 Both are generated; never edit them by hand. `cargo xtask check` and
 `cargo xtask elp82b check` regenerate and compare them.

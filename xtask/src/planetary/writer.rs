@@ -215,6 +215,7 @@ pub fn build_with(
             arg_max_power: theory::container::ARG_MAX_POWER,
             cal_kind: 0,
             cal_count: 0,
+            cal_param_ids: [0; 8],
             has_period: false,
         });
         terms.push(

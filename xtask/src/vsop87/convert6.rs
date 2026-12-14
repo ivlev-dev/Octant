@@ -166,6 +166,7 @@ fn build_variant(data: &VariantData) -> Result<container6::BuiltContainer, Strin
             arg_max_power: 0,
             cal_kind: 0,
             cal_count: 0,
+            cal_param_ids: [0; 8],
             has_period: false,
         });
     }

@@ -1,4 +1,4 @@
-//! `dump`: print the header, section table and linear terms of a `.octant` file.
+//! `dump`: print the header, section table and schema-6 terms of a `.octant` file.
 
 use std::fs;
 use std::path::Path;
@@ -46,6 +46,40 @@ pub fn run(path: &Path, terms_section: Option<usize>) -> Result<String, String> 
                 "section {index} has term_schema {}; only schema 6 is dumped",
                 section.term_schema
             ));
+        }
+        if section.layout.is_multi_arg() {
+            let planes = container6::read_multi_arg(&bytes, section);
+            let count = planes.amplitudes.len();
+            let arg_count = usize::from(section.arg_count);
+            out.push_str(&format!(
+                "\nmulti-argument terms of section {index} (body {}, coord {}, alpha {}):\n",
+                section.body_id, section.coordinate, section.alpha
+            ));
+            out.push_str("  index                A                B");
+            for argument in 0..arg_count {
+                out.push_str(&format!("  m{argument:>2}"));
+            }
+            out.push_str("            cal.b");
+            if !planes.periods.is_empty() {
+                out.push_str("           period");
+            }
+            out.push('\n');
+            for term in 0..count {
+                out.push_str(&format!(
+                    "  {term:>5} {:>16.11e} {:>16.11e}",
+                    planes.amplitudes[term], planes.phases[term]
+                ));
+                for argument in 0..arg_count {
+                    out.push_str(&format!(" {:>4}", planes.multiplier(term, argument, count)));
+                }
+                let bias = planes.cal_bias.get(term).copied().unwrap_or(0.0);
+                out.push_str(&format!(" {:>16.11e}", bias));
+                if let Some(&period) = planes.periods.get(term) {
+                    out.push_str(&format!(" {:>16.11e}", period));
+                }
+                out.push('\n');
+            }
+            return Ok(out);
         }
         let bank = section.bank;
         let start = usize::try_from(section.term_offset)

@@ -12,7 +12,8 @@
 //!               `bank_version = 2`, revision 1 keeps the legacy 128-byte
 //!               header (read and written only for compatibility),
 //!               optional per-body shared phi0/phi1 table,
-//!               S, C, optional phi0/phi1 or u32 index planes
+//!               S, C, optional phi0/phi1 or u32 index planes, or the
+//!               multi-argument A/B/i16-m planes with optional coefs/cal/period
 //! metadata      optional UTF-8 JSON, 8-byte aligned, last
 //! ```
 //!
@@ -43,19 +44,26 @@ pub const SCHEMA6_BANK_VERSION: u16 = 2;
 /// Bank flag: linear `S`/`C` terms.
 pub const BANK_FLAG_LINEAR: u64 = 1 << 0;
 /// Bank flag: multi-argument `A`/`B`/`m` terms.
-#[allow(dead_code)]
 pub const BANK_FLAG_MULTI_ARG: u64 = 1 << 1;
 /// Bank flag: body-level shared `(phi0, phi1)` table.
 pub const BANK_FLAG_SHARED_TABLE: u64 = 1 << 2;
 /// Bank flag: per-term `phi0`/`phi1` planes.
 pub const BANK_FLAG_PER_TERM_PHI: u64 = 1 << 3;
+/// Bank flag: multi-argument source coefficient plane present.
+pub const BANK_FLAG_HAS_COEFS: u64 = 1 << 4;
+/// Bank flag: multi-argument calibration planes present.
+pub const BANK_FLAG_HAS_CAL: u64 = 1 << 5;
+/// Bank flag: multi-argument period plane present.
+pub const BANK_FLAG_HAS_PERIOD: u64 = 1 << 6;
 /// Section `time_unit`: Julian millennium.
 pub const TIME_UNIT_MILLENNIUM: u8 = 1;
+/// Section `time_unit`: Julian century.
+pub const TIME_UNIT_CENTURY: u8 = 2;
 /// Section `bank_mode`: linear with a shared body table.
 pub const BANK_MODE_LINEAR_SHARED: u8 = 1;
 /// Section `bank_mode`: linear with per-term phases.
 pub const BANK_MODE_LINEAR_PER_TERM: u8 = 2;
-/// Section `bank_mode`: multi-argument terms (not written here).
+/// Section `bank_mode`: multi-argument terms.
 pub const BANK_MODE_MULTI_ARG: u8 = 3;
 
 /// Bank header revision.
@@ -93,6 +101,8 @@ pub enum BankLayout {
     Rev2LinearShared,
     /// Revision 2: linear terms with per-term phases.
     Rev2LinearPerTerm,
+    /// Revision 2: multi-argument terms.
+    Rev2MultiArg,
 }
 
 impl BankLayout {
@@ -101,7 +111,9 @@ impl BankLayout {
     pub const fn header_len(self) -> usize {
         match self {
             Self::Rev1LinearShared => SHARED_BANK_HEADER_LEN,
-            Self::Rev2LinearShared | Self::Rev2LinearPerTerm => SCHEMA6_BANK_HEADER_LEN,
+            Self::Rev2LinearShared | Self::Rev2LinearPerTerm | Self::Rev2MultiArg => {
+                SCHEMA6_BANK_HEADER_LEN
+            }
         }
     }
 
@@ -111,7 +123,9 @@ impl BankLayout {
     pub const fn revision(self) -> BankRevision {
         match self {
             Self::Rev1LinearShared => BankRevision::Rev1,
-            Self::Rev2LinearShared | Self::Rev2LinearPerTerm => BankRevision::Rev2,
+            Self::Rev2LinearShared | Self::Rev2LinearPerTerm | Self::Rev2MultiArg => {
+                BankRevision::Rev2
+            }
         }
     }
 
@@ -126,6 +140,12 @@ impl BankLayout {
     pub const fn is_per_term(self) -> bool {
         matches!(self, Self::Rev2LinearPerTerm)
     }
+
+    /// True for a multi-argument bank.
+    #[must_use]
+    pub const fn is_multi_arg(self) -> bool {
+        matches!(self, Self::Rev2MultiArg)
+    }
 }
 
 /// One linear term: `S*sin(phi0 + phi1*T) + C*cos(phi0 + phi1*T)`.
@@ -139,6 +159,43 @@ pub struct LinearTerm {
     pub phi0: f64,
     /// Phase rate per time unit, radians.
     pub phi1: f64,
+}
+
+/// Flat columns of one multi-argument bank.
+///
+/// Every plane uses the on-wire SoA order: `m[j*count + i]` for argument `j`
+/// and term `i`, `coefs[j*count + i]`, `partials[k*count + i]`. `count` is
+/// [`MultiArgBank::amplitudes`]`.len()`.
+#[derive(Clone, Copy, Debug)]
+pub struct MultiArgBank<'a> {
+    /// Raw amplitude `A` per term.
+    pub amplitudes: &'a [f64],
+    /// Phase `B` per term, radians.
+    pub phases: &'a [f64],
+    /// `arg_count * count` multipliers, `m[j*count + i]`.
+    pub multipliers: &'a [i16],
+    /// `coef_count * count` source coefficients, `coefs[j*count + i]`.
+    pub coefficients: &'a [f64],
+    /// `count` calibration biases; `None` when `cal_count == 0`.
+    pub cal_bias: Option<&'a [f64]>,
+    /// `cal_count * count` calibration partials; `None` when `cal_count == 0`.
+    pub cal_partials: Option<&'a [f64]>,
+    /// `count` periods in years; `None` when the section has no period.
+    pub periods: Option<&'a [f64]>,
+    /// Number of fundamental arguments per term.
+    pub arg_count: u8,
+    /// Number of source coefficients per term.
+    pub coef_count: u8,
+    /// Number of calibration partials per term.
+    pub cal_count: u8,
+}
+
+impl MultiArgBank<'_> {
+    /// Number of terms.
+    #[must_use]
+    pub fn term_count(&self) -> usize {
+        self.amplitudes.len()
+    }
 }
 
 /// Term payload of one section.
@@ -162,6 +219,8 @@ pub enum BankData<'a> {
         /// Terms with their own phases.
         terms: &'a [LinearTerm],
     },
+    /// Multi-argument bank with `A`/`B`/`m` and optional coefs/cal/period.
+    MultiArg(MultiArgBank<'a>),
 }
 
 impl BankData<'_> {
@@ -170,6 +229,7 @@ impl BankData<'_> {
     pub fn term_count(&self) -> usize {
         match self {
             Self::LinearShared { terms, .. } | Self::LinearPerTerm { terms } => terms.len(),
+            Self::MultiArg(bank) => bank.amplitudes.len(),
         }
     }
 }
@@ -219,6 +279,8 @@ pub struct SectionSpec {
     pub cal_kind: u8,
     /// Calibration parameter count.
     pub cal_count: u8,
+    /// Calibration partial-derivative identifiers (`cal_param_ids`).
+    pub cal_param_ids: [u8; 8],
     /// Whether a period plane is stored.
     pub has_period: bool,
 }
@@ -410,6 +472,27 @@ pub fn build(
         }
 
         cursor = align(cursor, 64);
+        let mode_ok = match (&input.bank, input.revision) {
+            (BankData::LinearShared { .. }, BankRevision::Rev1) => {
+                input.spec.bank_mode == 0 && input.spec.time_unit == 0
+            }
+            (BankData::LinearShared { .. }, BankRevision::Rev2) => {
+                input.spec.bank_mode == BANK_MODE_LINEAR_SHARED
+            }
+            (BankData::LinearPerTerm { .. }, BankRevision::Rev2) => {
+                input.spec.bank_mode == BANK_MODE_LINEAR_PER_TERM
+            }
+            (BankData::MultiArg(_), BankRevision::Rev2) => {
+                input.spec.bank_mode == BANK_MODE_MULTI_ARG
+            }
+            _ => false,
+        };
+        if !mode_ok {
+            return Err(format!(
+                "section {index}: bank payload does not match bank_mode {} / time_unit {}",
+                input.spec.bank_mode, input.spec.time_unit
+            ));
+        }
         let (length, args) = match (&input.bank, input.revision) {
             (
                 BankData::LinearShared {
@@ -483,6 +566,15 @@ pub fn build(
             (BankData::LinearPerTerm { .. }, BankRevision::Rev1) => {
                 return Err(format!(
                     "section {index}: revision 1 has no per-term phase layout"
+                ));
+            }
+            (BankData::MultiArg(bank), BankRevision::Rev2) => {
+                validate_multi_arg_bank(index, input.spec, bank)?;
+                (bank_len_multi_arg(bank), None)
+            }
+            (BankData::MultiArg(_), BankRevision::Rev1) => {
+                return Err(format!(
+                    "section {index}: revision 1 has no multi-argument layout"
                 ));
             }
         };
@@ -600,16 +692,74 @@ fn validate_spec(spec: &SectionSpec) -> Result<(), String> {
     if spec.arg_count as usize > 17 {
         return Err(format!("arg_count {} exceeds 17", spec.arg_count));
     }
-    if spec.coef_count != 0 || spec.cal_kind != 0 || spec.cal_count != 0 || spec.has_period {
-        return Err(
-            "linear schema-6 banks cannot carry coefficients, calibration or a period".to_string(),
-        );
+    match (spec.time_unit, spec.bank_mode) {
+        (0, 0) => {}
+        (
+            TIME_UNIT_MILLENNIUM | TIME_UNIT_CENTURY,
+            BANK_MODE_LINEAR_SHARED | BANK_MODE_LINEAR_PER_TERM | BANK_MODE_MULTI_ARG,
+        ) => {}
+        (time_unit, bank_mode) => {
+            return Err(format!(
+                "unsupported time_unit {time_unit}/bank_mode {bank_mode}"
+            ));
+        }
+    }
+    if spec.coef_count > 6 {
+        return Err(format!("coef_count {} exceeds 6", spec.coef_count));
+    }
+    if spec.cal_kind > 1 {
+        return Err(format!("cal_kind {} is unknown", spec.cal_kind));
+    }
+    if spec.cal_count > 8 {
+        return Err(format!("cal_count {} exceeds 8", spec.cal_count));
+    }
+    if (spec.cal_count != 0) != (spec.cal_kind != 0) {
+        return Err("cal_kind and cal_count disagree".to_string());
+    }
+    let used_cal = usize::from(spec.cal_count);
+    for (index, &id) in spec.cal_param_ids.iter().enumerate() {
+        if index < used_cal {
+            if id >= 5 {
+                return Err(format!("calibration parameter id {id} is unknown"));
+            }
+        } else if id != 0 {
+            return Err("unused calibration parameter id must be zero".to_string());
+        }
     }
     if spec.arg_max_power > 4 {
         return Err(format!("arg_max_power {} exceeds 4", spec.arg_max_power));
     }
     if spec.arg_set > 6 || spec.param_set > 6 {
         return Err("argument/parameter set id is unknown".to_string());
+    }
+    match spec.bank_mode {
+        BANK_MODE_MULTI_ARG => {
+            if spec.arg_count == 0 {
+                return Err("a multi-argument bank needs at least one argument".to_string());
+            }
+            if !matches!(spec.kind, 2 | 3) {
+                return Err(format!(
+                    "a multi-argument bank needs kind 2 or 3, found {}",
+                    spec.kind
+                ));
+            }
+        }
+        BANK_MODE_LINEAR_SHARED | BANK_MODE_LINEAR_PER_TERM | 0 => {
+            if spec.coef_count != 0 || spec.cal_kind != 0 || spec.cal_count != 0 || spec.has_period
+            {
+                return Err(
+                    "linear schema-6 banks cannot carry coefficients, calibration or a period"
+                        .to_string(),
+                );
+            }
+            if spec.kind != 2 {
+                return Err(format!(
+                    "a linear schema-6 bank needs kind 2, found {}",
+                    spec.kind
+                ));
+            }
+        }
+        bank_mode => return Err(format!("unknown bank_mode {bank_mode}")),
     }
     let used = usize::from(spec.arg_count);
     for (index, &id) in spec.arg_ids.iter().enumerate() {
@@ -688,7 +838,7 @@ fn write_section(
     bytes[extension + 22] = spec.cal_kind;
     bytes[extension + 23] = spec.cal_count;
     bytes[extension + 24] = u8::from(spec.has_period);
-    bytes[extension + 25..extension + 33].fill(0);
+    bytes[extension + 25..extension + 33].copy_from_slice(&spec.cal_param_ids);
     write_u16(bytes, table + 97, spec.series_id);
     bytes[table + 99] = spec.time_unit;
     bytes[table + 100] = spec.bank_mode;
@@ -778,6 +928,128 @@ pub fn bank_len_per_term(count: usize) -> usize {
     align(length, 64)
 }
 
+/// Bank length for a multi-argument bank (revision 2 only).
+#[must_use]
+pub fn bank_len_multi_arg(bank: &MultiArgBank<'_>) -> usize {
+    let count = bank.term_count();
+    let mut length = SCHEMA6_BANK_HEADER_LEN;
+    let mut plane = |items: usize, size: usize| {
+        length = align(length, 64);
+        length += items * size;
+    };
+    plane(count, 8); // A
+    plane(count, 8); // B
+    plane(usize::from(bank.arg_count) * count, 2); // m
+    if bank.coef_count > 0 {
+        plane(usize::from(bank.coef_count) * count, 8);
+    }
+    if bank.cal_count > 0 {
+        plane(count, 8); // cal.b
+        plane(usize::from(bank.cal_count) * count, 8);
+    }
+    if bank.periods.is_some() {
+        plane(count, 8);
+    }
+    align(length, 64)
+}
+
+fn validate_multi_arg_bank(
+    index: usize,
+    spec: &SectionSpec,
+    bank: &MultiArgBank<'_>,
+) -> Result<(), String> {
+    let count = bank.term_count();
+    if count == 0 {
+        return Err(format!("section {index}: multi-argument bank has no terms"));
+    }
+    if bank.phases.len() != count {
+        return Err(format!(
+            "section {index}: {} amplitudes but {} phases",
+            count,
+            bank.phases.len()
+        ));
+    }
+    if bank.arg_count == 0 || bank.arg_count != spec.arg_count {
+        return Err(format!(
+            "section {index}: bank arg_count {} does not match the section ({})",
+            bank.arg_count, spec.arg_count
+        ));
+    }
+    let expected_multipliers = usize::from(bank.arg_count)
+        .checked_mul(count)
+        .ok_or_else(|| format!("section {index}: multiplier count overflow"))?;
+    if bank.multipliers.len() != expected_multipliers {
+        return Err(format!(
+            "section {index}: {} multipliers, expected {expected_multipliers}",
+            bank.multipliers.len()
+        ));
+    }
+    if bank.coef_count != spec.coef_count {
+        return Err(format!(
+            "section {index}: bank coef_count {} does not match the section ({})",
+            bank.coef_count, spec.coef_count
+        ));
+    }
+    let expected_coefficients = usize::from(bank.coef_count)
+        .checked_mul(count)
+        .ok_or_else(|| format!("section {index}: coefficient count overflow"))?;
+    if bank.coefficients.len() != expected_coefficients {
+        return Err(format!(
+            "section {index}: {} coefficients, expected {expected_coefficients}",
+            bank.coefficients.len()
+        ));
+    }
+    if bank.cal_count != spec.cal_count {
+        return Err(format!(
+            "section {index}: bank cal_count {} does not match the section ({})",
+            bank.cal_count, spec.cal_count
+        ));
+    }
+    match (bank.cal_bias, bank.cal_partials) {
+        (None, None) if bank.cal_count == 0 => {}
+        (Some(bias), Some(partials)) if bank.cal_count > 0 => {
+            if bias.len() != count {
+                return Err(format!(
+                    "section {index}: {} calibration biases, expected {count}",
+                    bias.len()
+                ));
+            }
+            let expected_partials = usize::from(bank.cal_count)
+                .checked_mul(count)
+                .ok_or_else(|| format!("section {index}: partial count overflow"))?;
+            if partials.len() != expected_partials {
+                return Err(format!(
+                    "section {index}: {} calibration partials, expected {expected_partials}",
+                    partials.len()
+                ));
+            }
+        }
+        _ => {
+            return Err(format!(
+                "section {index}: calibration planes disagree with cal_count {}",
+                bank.cal_count
+            ));
+        }
+    }
+    match bank.periods {
+        Some(periods) if spec.has_period => {
+            if periods.len() != count {
+                return Err(format!(
+                    "section {index}: {} periods, expected {count}",
+                    periods.len()
+                ));
+            }
+        }
+        None if !spec.has_period => {}
+        _ => {
+            return Err(format!(
+                "section {index}: period plane disagrees with has_period"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn write_bank(buffer: &mut [u8], input: &SectionInput<'_>, plan: &BankPlan) -> Result<(), String> {
     let expected = match input.revision {
         BankRevision::Rev1 => match &input.bank {
@@ -787,12 +1059,16 @@ fn write_bank(buffer: &mut [u8], input: &SectionInput<'_>, plan: &BankPlan) -> R
             BankData::LinearPerTerm { .. } => {
                 return Err("revision 1 cannot store per-term phases".to_string());
             }
+            BankData::MultiArg(_) => {
+                return Err("revision 1 cannot store multi-argument terms".to_string());
+            }
         },
         BankRevision::Rev2 => match &input.bank {
             BankData::LinearShared { terms, table, .. } => {
                 bank_len_linear(terms.len(), table.map(<[(f64, f64)]>::len), input.revision)
             }
             BankData::LinearPerTerm { terms } => bank_len_per_term(terms.len()),
+            BankData::MultiArg(bank) => bank_len_multi_arg(bank),
         },
     };
     if buffer.len() != expected {
@@ -853,6 +1129,7 @@ fn write_bank(buffer: &mut [u8], input: &SectionInput<'_>, plan: &BankPlan) -> R
                 Some((args_offset, args_count)),
                 Some((s_off, c_off, idx_off)),
                 None,
+                None,
             );
         }
         BankData::LinearPerTerm { terms } => {
@@ -887,6 +1164,121 @@ fn write_bank(buffer: &mut [u8], input: &SectionInput<'_>, plan: &BankPlan) -> R
                 None,
                 Some((s_off, c_off, 0)),
                 Some((phi0_off, phi1_off)),
+                None,
+            );
+        }
+        BankData::MultiArg(bank) => {
+            let count = bank.term_count();
+            let arg_count = usize::from(bank.arg_count);
+            let coef_count = usize::from(bank.coef_count);
+            let cal_count = usize::from(bank.cal_count);
+            let mut plane = |bytes: usize| -> usize {
+                cursor = align(cursor, 64);
+                let start = cursor;
+                cursor += bytes;
+                start
+            };
+            let a_off = plane(count * 8);
+            let b_off = plane(count * 8);
+            let m_off = plane(arg_count * count * 2);
+            let coef_off = if coef_count > 0 {
+                plane(coef_count * count * 8)
+            } else {
+                0
+            };
+            let (cal_b_off, cal_partials_off) = if cal_count > 0 {
+                (plane(count * 8), plane(cal_count * count * 8))
+            } else {
+                (0, 0)
+            };
+            let period_off = if bank.periods.is_some() {
+                plane(count * 8)
+            } else {
+                0
+            };
+
+            for slot in 0..count {
+                if !bank.amplitudes[slot].is_finite() || !bank.phases[slot].is_finite() {
+                    return Err("non-finite multi-argument term".to_string());
+                }
+                write_f64(buffer, a_off + slot * 8, bank.amplitudes[slot]);
+                write_f64(buffer, b_off + slot * 8, bank.phases[slot]);
+            }
+            for argument in 0..arg_count {
+                for slot in 0..count {
+                    write_i16(
+                        buffer,
+                        m_off + (argument * count + slot) * 2,
+                        bank.multipliers[argument * count + slot],
+                    );
+                }
+            }
+            for coefficient in 0..coef_count {
+                for slot in 0..count {
+                    let value = bank.coefficients[coefficient * count + slot];
+                    if !value.is_finite() {
+                        return Err("non-finite multi-argument coefficient".to_string());
+                    }
+                    write_f64(buffer, coef_off + (coefficient * count + slot) * 8, value);
+                }
+            }
+            if let (Some(bias), Some(partials)) = (bank.cal_bias, bank.cal_partials) {
+                for (slot, &value) in bias.iter().enumerate() {
+                    if !value.is_finite() {
+                        return Err("non-finite calibration bias".to_string());
+                    }
+                    write_f64(buffer, cal_b_off + slot * 8, value);
+                }
+                for partial in 0..cal_count {
+                    for slot in 0..count {
+                        let value = partials[partial * count + slot];
+                        if !value.is_finite() {
+                            return Err("non-finite calibration partial".to_string());
+                        }
+                        write_f64(
+                            buffer,
+                            cal_partials_off + (partial * count + slot) * 8,
+                            value,
+                        );
+                    }
+                }
+            }
+            if let Some(periods) = bank.periods {
+                for (slot, &value) in periods.iter().enumerate() {
+                    if !value.is_finite() {
+                        return Err("non-finite period".to_string());
+                    }
+                    write_f64(buffer, period_off + slot * 8, value);
+                }
+            }
+
+            let mut flags = BANK_FLAG_MULTI_ARG;
+            if coef_count > 0 {
+                flags |= BANK_FLAG_HAS_COEFS;
+            }
+            if cal_count > 0 {
+                flags |= BANK_FLAG_HAS_CAL;
+            }
+            if period_off != 0 {
+                flags |= BANK_FLAG_HAS_PERIOD;
+            }
+            write_bank_header(
+                buffer,
+                input.revision,
+                flags,
+                count,
+                None,
+                None,
+                None,
+                Some(MultiOffsets {
+                    a: a_off,
+                    b: b_off,
+                    m: m_off,
+                    coefs: coef_off,
+                    cal_b: cal_b_off,
+                    cal_partials: cal_partials_off,
+                    period: period_off,
+                }),
             );
         }
     }
@@ -905,6 +1297,19 @@ fn write_bank(buffer: &mut [u8], input: &SectionInput<'_>, plan: &BankPlan) -> R
     Ok(())
 }
 
+/// Relative offsets of the planes of a multi-argument bank.
+#[derive(Clone, Copy, Debug)]
+struct MultiOffsets {
+    a: usize,
+    b: usize,
+    m: usize,
+    coefs: usize,
+    cal_b: usize,
+    cal_partials: usize,
+    period: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_bank_header(
     buffer: &mut [u8],
     revision: BankRevision,
@@ -913,6 +1318,7 @@ fn write_bank_header(
     args: Option<(u64, usize)>,
     linear: Option<(usize, usize, usize)>,
     phases: Option<(usize, usize)>,
+    multi: Option<MultiOffsets>,
 ) {
     buffer[0..8].copy_from_slice(&SHARED_BANK_MAGIC);
     let count = u64::try_from(count).unwrap_or(0);
@@ -945,6 +1351,15 @@ fn write_bank_header(
             write_u64(buffer, 64, phi0 as u64);
             write_u64(buffer, 72, phi1 as u64);
         }
+        if let Some(multi) = multi {
+            write_u64(buffer, 80, multi.a as u64);
+            write_u64(buffer, 88, multi.b as u64);
+            write_u64(buffer, 96, multi.m as u64);
+            write_u64(buffer, 104, multi.coefs as u64);
+            write_u64(buffer, 112, multi.cal_b as u64);
+            write_u64(buffer, 120, multi.cal_partials as u64);
+            write_u64(buffer, 128, multi.period as u64);
+        }
     }
 }
 
@@ -966,6 +1381,10 @@ pub(crate) fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
 
 pub(crate) fn write_f64(bytes: &mut [u8], offset: usize, value: f64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+pub(crate) fn write_i16(bytes: &mut [u8], offset: usize, value: i16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
 
 pub(crate) fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
@@ -1026,6 +1445,20 @@ pub struct BankView {
     pub phi0: u64,
     /// Offset of the per-term `phi1` plane relative to the bank.
     pub phi1: u64,
+    /// Offset of the multi-argument `A` plane relative to the bank.
+    pub a: u64,
+    /// Offset of the multi-argument `B`/phase plane relative to the bank.
+    pub b: u64,
+    /// Offset of the `i16` multiplier plane relative to the bank.
+    pub m: u64,
+    /// Offset of the source coefficient plane relative to the bank.
+    pub coefs: u64,
+    /// Offset of the calibration bias plane relative to the bank.
+    pub cal_b: u64,
+    /// Offset of the calibration partial plane relative to the bank.
+    pub cal_partials: u64,
+    /// Offset of the period plane relative to the bank.
+    pub period: u64,
     /// Absolute offset of the body argument table (zero when absent).
     pub args_offset: u64,
     /// Number of distinct arguments in the body table (zero when absent).
@@ -1081,6 +1514,8 @@ pub struct SectionView {
     pub cal_kind: u8,
     /// Calibration count.
     pub cal_count: u8,
+    /// Calibration parameter identifiers.
+    pub cal_param_ids: [u8; 8],
     /// Period flag.
     pub has_period: u8,
     /// Series id.
@@ -1197,6 +1632,8 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
         };
         let mut arg_ids = [0_u8; 17];
         arg_ids.copy_from_slice(&raw[68..85]);
+        let mut cal_param_ids = [0_u8; 8];
+        cal_param_ids.copy_from_slice(&raw[89..97]);
         let mut section = SectionView {
             body_id: read_u16(raw, 0).ok_or("truncated section")?,
             frame: raw[2],
@@ -1221,6 +1658,7 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
             arg_max_power: raw[85],
             cal_kind: raw[86],
             cal_count: raw[87],
+            cal_param_ids,
             has_period: raw[88],
             series_id: read_u16(raw, 97).ok_or("truncated section")?,
             time_unit: raw[99],
@@ -1234,6 +1672,13 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
                 idx: 0,
                 phi0: 0,
                 phi1: 0,
+                a: 0,
+                b: 0,
+                m: 0,
+                coefs: 0,
+                cal_b: 0,
+                cal_partials: 0,
+                period: 0,
                 args_offset: 0,
                 arg_table_count: 0,
             },
@@ -1335,6 +1780,7 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
                 }
             }
             BankLayout::Rev2LinearPerTerm => {}
+            BankLayout::Rev2MultiArg => {}
         }
         sections.push(section);
     }
@@ -1367,10 +1813,14 @@ struct SectionWindow {
 fn resolve_layout(time_unit: u8, bank_mode: u8, kind: u8) -> Result<BankLayout, String> {
     match (time_unit, bank_mode) {
         (0, 0) => Ok(BankLayout::Rev1LinearShared),
-        (TIME_UNIT_MILLENNIUM, BANK_MODE_LINEAR_SHARED) => Ok(BankLayout::Rev2LinearShared),
-        (TIME_UNIT_MILLENNIUM, BANK_MODE_LINEAR_PER_TERM) => Ok(BankLayout::Rev2LinearPerTerm),
-        (TIME_UNIT_MILLENNIUM, BANK_MODE_MULTI_ARG) => {
-            Err("schema-6 multi-argument banks are not supported by this reader".to_string())
+        (TIME_UNIT_MILLENNIUM | TIME_UNIT_CENTURY, BANK_MODE_LINEAR_SHARED) => {
+            Ok(BankLayout::Rev2LinearShared)
+        }
+        (TIME_UNIT_MILLENNIUM | TIME_UNIT_CENTURY, BANK_MODE_LINEAR_PER_TERM) => {
+            Ok(BankLayout::Rev2LinearPerTerm)
+        }
+        (TIME_UNIT_MILLENNIUM | TIME_UNIT_CENTURY, BANK_MODE_MULTI_ARG) => {
+            Ok(BankLayout::Rev2MultiArg)
         }
         (time_unit, bank_mode) => Err(format!(
             "unsupported schema-6 time_unit {time_unit}/bank_mode {bank_mode} (kind {kind})"
@@ -1400,14 +1850,18 @@ fn validate_section(section: &SectionView) -> Result<(), String> {
     if section.term_schema != TERM_SCHEMA {
         return Err(format!("unexpected term_schema {}", section.term_schema));
     }
+    if section.term_size != 0 {
+        return Err("term_size must be zero for a term bank".to_string());
+    }
     if !matches!(section.kind, 1..=3) {
         return Err(format!("unexpected kind {}", section.kind));
     }
-    if section.layout.is_per_term() && section.kind != 2 {
-        return Err("a linear per-term bank requires kind 2".to_string());
-    }
-    if section.term_size != 0 {
-        return Err("term_size must be zero for a term bank".to_string());
+    if section.layout.is_multi_arg() {
+        if !matches!(section.kind, 2 | 3) {
+            return Err("a multi-argument bank requires kind 2 or 3".to_string());
+        }
+    } else if section.kind != 2 {
+        return Err("a linear schema-6 bank requires kind 2".to_string());
     }
     if section.coordinate == 0 || section.coordinate > 6 {
         return Err(format!("coordinate {} is out of 1..=6", section.coordinate));
@@ -1427,12 +1881,40 @@ fn validate_section(section: &SectionView) -> Result<(), String> {
     if section.term_offset % 8 != 0 {
         return Err("bank offset is not 8-aligned".to_string());
     }
-    if section.coef_count != 0
+    if section.coef_count > 6 {
+        return Err(format!("coef_count {} exceeds 6", section.coef_count));
+    }
+    if section.cal_kind > 1 {
+        return Err(format!("cal_kind {} is unknown", section.cal_kind));
+    }
+    if section.cal_count > 8 {
+        return Err(format!("cal_count {} exceeds 8", section.cal_count));
+    }
+    if (section.cal_count != 0) != (section.cal_kind != 0) {
+        return Err("cal_kind and cal_count disagree".to_string());
+    }
+    let used_cal = usize::from(section.cal_count);
+    for (index, &id) in section.cal_param_ids.iter().enumerate() {
+        if index < used_cal {
+            if id >= 5 {
+                return Err(format!("calibration parameter id {id} is unknown"));
+            }
+        } else if id != 0 {
+            return Err("unused calibration parameter id must be zero".to_string());
+        }
+    }
+    if section.layout.is_multi_arg() {
+        if section.arg_count == 0 {
+            return Err("a multi-argument bank needs at least one argument".to_string());
+        }
+    } else if section.coef_count != 0
         || section.cal_kind != 0
         || section.cal_count != 0
         || section.has_period != 0
     {
-        return Err("linear schema-6 section carries calibration or coefficients".to_string());
+        return Err(
+            "linear schema-6 section carries coefficients, calibration or a period".to_string(),
+        );
     }
     if section.arg_count as usize > 17 {
         return Err(format!("arg_count {}", section.arg_count));
@@ -1497,7 +1979,11 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
         let s = read_u64(bank, 32).ok_or("truncated bank")?;
         let c = read_u64(bank, 40).ok_or("truncated bank")?;
         let idx = read_u64(bank, 48).ok_or("truncated bank")?;
-        validate_planes(bank, &section.layout, count, [s, c, idx, 0, 0])?;
+        validate_plane_ranges(
+            bank,
+            &section.layout,
+            &[(s, count, 8), (c, count, 8), (idx, count, 4)],
+        )?;
         validate_shared_args(args_offset, arg_table_count)?;
         return Ok(BankView {
             count: section.term_count,
@@ -1507,6 +1993,13 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
             idx,
             phi0: 0,
             phi1: 0,
+            a: 0,
+            b: 0,
+            m: 0,
+            coefs: 0,
+            cal_b: 0,
+            cal_partials: 0,
+            period: 0,
             args_offset,
             arg_table_count,
         });
@@ -1522,17 +2015,38 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
         return Err("schema 6 bank count does not match the section".to_string());
     }
     let flags = read_u64(bank, 8).ok_or("truncated bank")?;
-    let known = BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE | BANK_FLAG_PER_TERM_PHI;
-    if flags & !known != 0 || flags & BANK_FLAG_LINEAR == 0 {
+    let known = BANK_FLAG_LINEAR
+        | BANK_FLAG_MULTI_ARG
+        | BANK_FLAG_SHARED_TABLE
+        | BANK_FLAG_PER_TERM_PHI
+        | BANK_FLAG_HAS_COEFS
+        | BANK_FLAG_HAS_CAL
+        | BANK_FLAG_HAS_PERIOD;
+    if flags & !known != 0 {
         return Err(format!("unexpected schema 6 bank flags {flags:#x}"));
+    }
+    let linear = flags & BANK_FLAG_LINEAR != 0;
+    let multi = flags & BANK_FLAG_MULTI_ARG != 0;
+    if linear == multi {
+        return Err(format!(
+            "schema 6 bank must set exactly one of LINEAR/MULTI_ARG, flags {flags:#x}"
+        ));
+    }
+    if multi != section.layout.is_multi_arg() {
+        return Err("bank mode does not match the section flags".to_string());
     }
     let len = read_u64(bank, 136).ok_or("truncated bank")?;
     if usize::try_from(len).ok() != Some(bank.len()) {
         return Err("schema 6 bank length does not match the section".to_string());
     }
+
+    if multi {
+        return parse_multi_arg_bank(bank, section, flags, count);
+    }
+
     for offset in [80_usize, 88, 96, 104, 112, 120, 128] {
         if read_u64(bank, offset) != Some(0) {
-            return Err("reserved schema 6 bank plane pointer is not zero".to_string());
+            return Err("linear schema 6 bank carries multi-argument planes".to_string());
         }
     }
     let s = read_u64(bank, 40).ok_or("truncated bank")?;
@@ -1550,7 +2064,16 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
         }
         let phi0 = read_u64(bank, 64).ok_or("truncated bank")?;
         let phi1 = read_u64(bank, 72).ok_or("truncated bank")?;
-        validate_planes(bank, &section.layout, count, [s, c, 0, phi0, phi1])?;
+        validate_plane_ranges(
+            bank,
+            &section.layout,
+            &[
+                (s, count, 8),
+                (c, count, 8),
+                (phi0, count, 8),
+                (phi1, count, 8),
+            ],
+        )?;
         return Ok(BankView {
             count: section.term_count,
             s,
@@ -1559,6 +2082,13 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
             idx: 0,
             phi0,
             phi1,
+            a: 0,
+            b: 0,
+            m: 0,
+            coefs: 0,
+            cal_b: 0,
+            cal_partials: 0,
+            period: 0,
             args_offset: 0,
             arg_table_count: 0,
         });
@@ -1571,7 +2101,11 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
     }
     let args_offset = read_u64(bank, 24).ok_or("truncated bank")?;
     let arg_table_count = read_u64(bank, 32).ok_or("truncated bank")?;
-    validate_planes(bank, &section.layout, count, [s, c, idx, 0, 0])?;
+    validate_plane_ranges(
+        bank,
+        &section.layout,
+        &[(s, count, 8), (c, count, 8), (idx, count, 4)],
+    )?;
     validate_shared_args(args_offset, arg_table_count)?;
     if idx == 0 {
         return Err("shared bank has no index plane".to_string());
@@ -1591,22 +2125,107 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
         idx,
         phi0: 0,
         phi1: 0,
+        a: 0,
+        b: 0,
+        m: 0,
+        coefs: 0,
+        cal_b: 0,
+        cal_partials: 0,
+        period: 0,
         args_offset,
         arg_table_count,
     })
 }
 
-fn validate_planes(
+fn parse_multi_arg_bank(
+    bank: &[u8],
+    section: &SectionView,
+    flags: u64,
+    count: usize,
+) -> Result<BankView, String> {
+    if flags & (BANK_FLAG_SHARED_TABLE | BANK_FLAG_PER_TERM_PHI) != 0 {
+        return Err("multi-argument bank carries linear phase flags".to_string());
+    }
+    for offset in [24_usize, 32, 56, 64, 72] {
+        if read_u64(bank, offset) != Some(0) {
+            return Err("multi-argument bank carries linear planes".to_string());
+        }
+    }
+    let a = read_u64(bank, 80).ok_or("truncated bank")?;
+    let b = read_u64(bank, 88).ok_or("truncated bank")?;
+    let m = read_u64(bank, 96).ok_or("truncated bank")?;
+    let coefs = read_u64(bank, 104).ok_or("truncated bank")?;
+    let cal_b = read_u64(bank, 112).ok_or("truncated bank")?;
+    let cal_partials = read_u64(bank, 120).ok_or("truncated bank")?;
+    let period = read_u64(bank, 128).ok_or("truncated bank")?;
+
+    let arg_count = usize::from(section.arg_count);
+    if arg_count == 0 {
+        return Err("multi-argument bank has arg_count 0".to_string());
+    }
+    let has_coefs = flags & BANK_FLAG_HAS_COEFS != 0;
+    if has_coefs != (section.coef_count != 0) || (coefs == 0) != !has_coefs {
+        return Err("multi-argument coefficient plane disagrees with the section".to_string());
+    }
+    let has_cal = flags & BANK_FLAG_HAS_CAL != 0;
+    if has_cal != (section.cal_count != 0)
+        || has_cal != (section.cal_kind != 0)
+        || ((cal_b == 0) != !has_cal)
+        || ((cal_partials == 0) != !has_cal)
+    {
+        return Err("multi-argument calibration planes disagree with the section".to_string());
+    }
+    let has_period = flags & BANK_FLAG_HAS_PERIOD != 0;
+    if has_period != (section.has_period != 0) || (period == 0) != !has_period {
+        return Err("multi-argument period plane disagrees with the section".to_string());
+    }
+
+    let mut planes = vec![(a, count, 8), (b, count, 8), (m, arg_count * count, 2)];
+    if has_coefs {
+        planes.push((coefs, usize::from(section.coef_count) * count, 8));
+    }
+    if has_cal {
+        planes.push((cal_b, count, 8));
+        planes.push((cal_partials, usize::from(section.cal_count) * count, 8));
+    }
+    if has_period {
+        planes.push((period, count, 8));
+    }
+    validate_plane_ranges(bank, &section.layout, &planes)?;
+
+    Ok(BankView {
+        count: section.term_count,
+        s: 0,
+        c: 0,
+        flags,
+        idx: 0,
+        phi0: 0,
+        phi1: 0,
+        a,
+        b,
+        m,
+        coefs,
+        cal_b,
+        cal_partials,
+        period,
+        args_offset: 0,
+        arg_table_count: 0,
+    })
+}
+
+fn validate_plane_ranges(
     bank: &[u8],
     layout: &BankLayout,
-    count: usize,
-    [s, c, idx, phi0, phi1]: [u64; 5],
+    planes: &[(u64, usize, usize)],
 ) -> Result<(), String> {
     let header_len = layout.header_len();
-    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(5);
-    let mut plane = |offset: u64, items: usize, item_size: usize| -> Result<(), String> {
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(planes.len());
+    for &(offset, items, item_size) in planes {
         if offset == 0 && items == 0 {
-            return Ok(());
+            continue;
+        }
+        if offset == 0 {
+            return Err("required plane offset is zero".to_string());
         }
         let start = usize::try_from(offset).map_err(|_| "plane offset too large")?;
         if start % 8 != 0 || start < header_len {
@@ -1619,16 +2238,6 @@ fn validate_planes(
             return Err("plane is out of bounds".to_string());
         }
         ranges.push((start, end));
-        Ok(())
-    };
-    plane(s, count, 8)?;
-    plane(c, count, 8)?;
-    if idx != 0 {
-        plane(idx, count, 4)?;
-    }
-    if phi0 != 0 || phi1 != 0 {
-        plane(phi0, count, 8)?;
-        plane(phi1, count, 8)?;
     }
     ranges.sort_unstable();
     for pair in ranges.windows(2) {
@@ -1659,6 +2268,9 @@ fn validate_shared_args(args_offset: u64, args_count: u64) -> Result<(), String>
 /// one phase pair per term.
 #[must_use]
 pub fn read_planes(bytes: &[u8], section: &SectionView) -> [Vec<f64>; 4] {
+    if section.layout.is_multi_arg() {
+        return [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    }
     let start = section.term_offset as usize;
     let bank = &bytes[start..start + section.term_len as usize];
     let count = section.bank.count as usize;
@@ -1719,6 +2331,100 @@ pub fn read_shared(bytes: &[u8], section: &SectionView) -> (Vec<f64>, Vec<f64>, 
     (table0, table1, index)
 }
 
+/// Decoded planes of one multi-argument bank.
+#[derive(Clone, Debug, Default)]
+pub struct MultiArgPlanes {
+    /// Raw amplitudes `A`.
+    pub amplitudes: Vec<f64>,
+    /// Phases `B`.
+    pub phases: Vec<f64>,
+    /// `arg_count * count` multipliers, `m[j*count + i]`.
+    pub multipliers: Vec<i16>,
+    /// `coef_count * count` coefficients, `coefs[j*count + i]`.
+    pub coefficients: Vec<f64>,
+    /// `count` calibration biases.
+    pub cal_bias: Vec<f64>,
+    /// `cal_count * count` calibration partials, `partials[k*count + i]`.
+    pub cal_partials: Vec<f64>,
+    /// `count` periods in years.
+    pub periods: Vec<f64>,
+}
+
+impl MultiArgPlanes {
+    /// Returns the scale-1 amplitude of term `index`.
+    #[must_use]
+    pub fn amplitude(&self, index: usize) -> f64 {
+        self.amplitudes[index]
+    }
+
+    /// Returns multiplier `arg` of term `index`.
+    #[must_use]
+    pub fn multiplier(&self, index: usize, arg: usize, count: usize) -> i16 {
+        self.multipliers[arg * count + index]
+    }
+}
+
+/// Decodes every plane of a multi-argument bank.
+///
+/// Returns empty vectors for a linear bank. Vector layout matches
+/// [`MultiArgBank`]: `m[j*count + i]`, `coefs[j*count + i]`,
+/// `partials[k*count + i]`.
+#[must_use]
+pub fn read_multi_arg(bytes: &[u8], section: &SectionView) -> MultiArgPlanes {
+    if !section.layout.is_multi_arg() {
+        return MultiArgPlanes::default();
+    }
+    let start = section.term_offset as usize;
+    let bank = &bytes[start..start + section.term_len as usize];
+    let count = section.bank.count as usize;
+    let read = |offset: u64, items: usize| -> Vec<f64> {
+        let offset = offset as usize;
+        (0..items)
+            .map(|index| {
+                let at = offset + index * 8;
+                f64::from_le_bytes(bank[at..at + 8].try_into().unwrap_or([0; 8]))
+            })
+            .collect()
+    };
+    let read_m = |offset: u64, items: usize| -> Vec<i16> {
+        let offset = offset as usize;
+        (0..items)
+            .map(|index| {
+                let at = offset + index * 2;
+                i16::from_le_bytes(bank[at..at + 2].try_into().unwrap_or([0; 2]))
+            })
+            .collect()
+    };
+    let arg_count = usize::from(section.arg_count);
+    let coef_count = usize::from(section.coef_count);
+    let cal_count = usize::from(section.cal_count);
+    MultiArgPlanes {
+        amplitudes: read(section.bank.a, count),
+        phases: read(section.bank.b, count),
+        multipliers: read_m(section.bank.m, arg_count * count),
+        coefficients: if coef_count > 0 {
+            read(section.bank.coefs, coef_count * count)
+        } else {
+            Vec::new()
+        },
+        cal_bias: if cal_count > 0 {
+            read(section.bank.cal_b, count)
+        } else {
+            Vec::new()
+        },
+        cal_partials: if cal_count > 0 {
+            read(section.bank.cal_partials, cal_count * count)
+        } else {
+            Vec::new()
+        },
+        periods: if section.has_period != 0 {
+            read(section.bank.period, count)
+        } else {
+            Vec::new()
+        },
+    }
+}
+
 /// Resolves the bank layout of every section, rejecting a mixed container.
 pub fn detect_layout(bytes: &[u8]) -> Result<BankLayout, String> {
     let section_count = read_u32(bytes, 48).ok_or("truncated header")?;
@@ -1775,7 +2481,11 @@ mod tests {
             validity_start: 2_400_000.0,
             validity_end: 2_500_000.0,
             series_id: 0,
-            time_unit: if bank_mode == 0 { 0 } else { 1 },
+            time_unit: match bank_mode {
+                0 => 0,
+                BANK_MODE_MULTI_ARG => TIME_UNIT_CENTURY,
+                _ => TIME_UNIT_MILLENNIUM,
+            },
             bank_mode,
             arg_count: 0,
             coef_count: 0,
@@ -1785,6 +2495,7 @@ mod tests {
             arg_max_power: 0,
             cal_kind: 0,
             cal_count: 0,
+            cal_param_ids: [0; 8],
             has_period: false,
         }
     }
@@ -1930,6 +2641,314 @@ mod tests {
         assert_eq!(
             detect_layout(&built.bytes).expect("layout"),
             BankLayout::Rev1LinearShared
+        );
+    }
+
+    fn multi_spec(bank_mode: u8) -> SectionSpec {
+        let mut spec = spec(1, 1, 0, bank_mode);
+        spec.kind = 3;
+        spec.arg_count = 2;
+        spec.coef_count = 6;
+        spec.arg_set = 1;
+        spec.param_set = 1;
+        spec.arg_ids[0] = 0;
+        spec.arg_ids[1] = 3;
+        spec.arg_max_power = 4;
+        spec.cal_kind = 1;
+        spec.cal_count = 5;
+        spec.cal_param_ids = [0, 1, 2, 3, 4, 0, 0, 0];
+        spec.has_period = true;
+        spec
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn multi_bank<'a>(
+        amplitudes: &'a [f64],
+        phases: &'a [f64],
+        multipliers: &'a [i16],
+        coefficients: &'a [f64],
+        cal_bias: &'a [f64],
+        cal_partials: &'a [f64],
+        periods: &'a [f64],
+        arg_count: u8,
+        coef_count: u8,
+        cal_count: u8,
+    ) -> MultiArgBank<'a> {
+        MultiArgBank {
+            amplitudes,
+            phases,
+            multipliers,
+            coefficients,
+            cal_bias: Some(cal_bias),
+            cal_partials: Some(cal_partials),
+            periods: Some(periods),
+            arg_count,
+            coef_count,
+            cal_count,
+        }
+    }
+
+    #[test]
+    fn multi_arg_round_trips() {
+        let amplitudes = [22_639.55, -20_905.322_06, 0.25];
+        let phases = [0.0, core::f64::consts::PI, 0.5];
+        // m[j*count + i]: D = [1, 0, -2], F = [0, 1, 3].
+        let multipliers = [1, 0, -2, 0, 1, 3];
+        let coefficients: Vec<f64> = (0..18).map(|index| index as f64 * 0.5).collect();
+        let cal_bias = [0.0, 0.25, -0.5];
+        let cal_partials: Vec<f64> = (0..15).map(|index| index as f64 * 1.25).collect();
+        let periods = [6_798.383, 3_399.191, 1_234.5];
+        let spec = multi_spec(BANK_MODE_MULTI_ARG);
+        let bank = multi_bank(
+            &amplitudes,
+            &phases,
+            &multipliers,
+            &coefficients,
+            &cal_bias,
+            &cal_partials,
+            &periods,
+            2,
+            6,
+            5,
+        );
+        let input = SectionInput {
+            spec: &spec,
+            revision: BankRevision::Rev2,
+            bank: BankData::MultiArg(bank),
+        };
+        let built = build(10, "", &[input]).expect("build");
+        let again = build(10, "", &[input]).expect("build");
+        assert_eq!(
+            built.bytes, again.bytes,
+            "multi-argument build is not deterministic"
+        );
+
+        let view = parse(&built.bytes).expect("parse");
+        let section = &view.sections[0];
+        assert_eq!(section.layout, BankLayout::Rev2MultiArg);
+        assert_eq!(section.time_unit, TIME_UNIT_CENTURY);
+        assert_eq!(section.bank_mode, BANK_MODE_MULTI_ARG);
+        assert_eq!(
+            section.bank.flags,
+            BANK_FLAG_MULTI_ARG | BANK_FLAG_HAS_COEFS | BANK_FLAG_HAS_CAL | BANK_FLAG_HAS_PERIOD
+        );
+        assert_eq!(section.cal_param_ids, [0, 1, 2, 3, 4, 0, 0, 0]);
+        assert_eq!(section.bank.a, SCHEMA6_BANK_HEADER_LEN as u64);
+        assert_eq!(section.bank.a % 64, 0);
+        assert_eq!(section.bank.b % 64, 0);
+        assert_eq!(section.bank.m % 64, 0);
+        assert_eq!(section.bank.coefs % 64, 0);
+        assert_eq!(section.bank.cal_b % 64, 0);
+        assert_eq!(section.bank.cal_partials % 64, 0);
+        assert_eq!(section.bank.period % 64, 0);
+
+        let planes = read_multi_arg(&built.bytes, section);
+        for (index, expected) in amplitudes.iter().enumerate() {
+            assert_eq!(planes.amplitudes[index].to_bits(), expected.to_bits());
+            assert_eq!(planes.phases[index].to_bits(), phases[index].to_bits());
+            assert_eq!(planes.cal_bias[index].to_bits(), cal_bias[index].to_bits());
+            assert_eq!(planes.periods[index].to_bits(), periods[index].to_bits());
+        }
+        for argument in 0..2 {
+            for index in 0..3 {
+                assert_eq!(
+                    planes.multiplier(index, argument, 3),
+                    multipliers[argument * 3 + index]
+                );
+            }
+        }
+        for coefficient in 0..6 {
+            for index in 0..3 {
+                let at = coefficient * 3 + index;
+                assert_eq!(
+                    planes.coefficients[at].to_bits(),
+                    coefficients[at].to_bits()
+                );
+            }
+        }
+        for partial in 0..5 {
+            for index in 0..3 {
+                let at = partial * 3 + index;
+                assert_eq!(
+                    planes.cal_partials[at].to_bits(),
+                    cal_partials[at].to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multi_arg_without_optional_planes_round_trips() {
+        let amplitudes = [1.0, 2.0];
+        let phases = [0.0, 1.0];
+        let multipliers = [1, 2]; // one argument
+        let spec = {
+            let mut spec = spec(1, 1, 0, BANK_MODE_MULTI_ARG);
+            spec.arg_count = 1;
+            spec.arg_ids[0] = 0;
+            spec.arg_max_power = 4;
+            spec
+        };
+        let bank = MultiArgBank {
+            amplitudes: &amplitudes,
+            phases: &phases,
+            multipliers: &multipliers,
+            coefficients: &[],
+            cal_bias: None,
+            cal_partials: None,
+            periods: None,
+            arg_count: 1,
+            coef_count: 0,
+            cal_count: 0,
+        };
+        let input = SectionInput {
+            spec: &spec,
+            revision: BankRevision::Rev2,
+            bank: BankData::MultiArg(bank),
+        };
+        let built = build(10, "", &[input]).expect("build");
+        let view = parse(&built.bytes).expect("parse");
+        assert_eq!(view.sections[0].bank.flags, BANK_FLAG_MULTI_ARG);
+        assert_eq!(view.sections[0].bank.coefs, 0);
+        assert_eq!(view.sections[0].bank.cal_b, 0);
+        assert_eq!(view.sections[0].bank.cal_partials, 0);
+        assert_eq!(view.sections[0].bank.period, 0);
+        let planes = read_multi_arg(&built.bytes, &view.sections[0]);
+        assert!(planes.coefficients.is_empty());
+        assert!(planes.periods.is_empty());
+    }
+
+    #[test]
+    fn multi_arg_and_linear_sections_mix() {
+        let amplitudes = [1.0];
+        let phases = [0.0];
+        let multipliers = [1];
+        let periods = [12.0];
+        let mut spec = spec(12, 1, 0, BANK_MODE_MULTI_ARG);
+        spec.arg_count = 1;
+        spec.arg_ids[0] = 0;
+        spec.arg_max_power = 4;
+        spec.has_period = true;
+        let bank = MultiArgBank {
+            amplitudes: &amplitudes,
+            phases: &phases,
+            multipliers: &multipliers,
+            coefficients: &[],
+            cal_bias: None,
+            cal_partials: None,
+            periods: Some(&periods),
+            arg_count: 1,
+            coef_count: 0,
+            cal_count: 0,
+        };
+        let linear_terms = [LinearTerm {
+            s: 2.0,
+            c: 0.0,
+            phi0: 0.5,
+            phi1: 1.5,
+        }];
+        let mut linear = spec.clone();
+        linear.series_id = 2;
+        linear.kind = 2;
+        linear.bank_mode = BANK_MODE_LINEAR_PER_TERM;
+        linear.arg_count = 0;
+        linear.arg_ids = [0; 17];
+        linear.arg_max_power = 1;
+        linear.has_period = false;
+        let inputs = [
+            SectionInput {
+                spec: &spec,
+                revision: BankRevision::Rev2,
+                bank: BankData::MultiArg(bank),
+            },
+            SectionInput {
+                spec: &linear,
+                revision: BankRevision::Rev2,
+                bank: BankData::LinearPerTerm {
+                    terms: &linear_terms,
+                },
+            },
+        ];
+        let built = build(10, "", &inputs).expect("build");
+        let view = parse(&built.bytes).expect("parse mixed container");
+        assert_eq!(view.sections[0].layout, BankLayout::Rev2MultiArg);
+        assert_eq!(view.sections[1].layout, BankLayout::Rev2LinearPerTerm);
+        assert!(
+            detect_layout(&built.bytes).is_err(),
+            "detect_layout stays a uniform-layout helper"
+        );
+    }
+
+    #[test]
+    fn bank_payload_must_match_bank_mode() {
+        let terms = [LinearTerm {
+            s: 1.0,
+            c: 0.0,
+            phi0: 0.0,
+            phi1: 1.0,
+        }];
+        let spec = multi_spec(BANK_MODE_MULTI_ARG);
+        let input = SectionInput {
+            spec: &spec,
+            revision: BankRevision::Rev2,
+            bank: BankData::LinearPerTerm { terms: &terms },
+        };
+        let error = build(10, "", &[input]).unwrap_err();
+        assert!(error.contains("bank_mode"), "{error}");
+    }
+
+    #[test]
+    fn multi_arg_bank_field_mismatches_are_rejected() {
+        let amplitudes = [1.0];
+        let phases = [0.0];
+        let multipliers = [1, 2];
+        let coefficients = [0.0; 6];
+        let cal_bias = [0.0];
+        let cal_partials = [0.0; 5];
+        let periods = [1.0];
+        let spec = multi_spec(BANK_MODE_MULTI_ARG);
+
+        let bank = multi_bank(
+            &amplitudes,
+            &phases,
+            &multipliers,
+            &coefficients,
+            &cal_bias,
+            &cal_partials,
+            &periods,
+            2,
+            6,
+            5,
+        );
+        let missing_period = MultiArgBank {
+            periods: None,
+            ..bank
+        };
+        let input_missing_period = SectionInput {
+            spec: &spec,
+            revision: BankRevision::Rev2,
+            bank: BankData::MultiArg(missing_period),
+        };
+        assert!(
+            build(10, "", &[input_missing_period])
+                .unwrap_err()
+                .contains("period plane")
+        );
+
+        let short_coefficients = &coefficients[..5];
+        let wrong_coefs = MultiArgBank {
+            coefficients: short_coefficients,
+            ..bank
+        };
+        let input_short_coefs = SectionInput {
+            spec: &spec,
+            revision: BankRevision::Rev2,
+            bank: BankData::MultiArg(wrong_coefs),
+        };
+        assert!(
+            build(10, "", &[input_short_coefs])
+                .unwrap_err()
+                .contains("coefficients")
         );
     }
 }
