@@ -1,9 +1,10 @@
 #![no_main]
-//! v2 target: the input is an edit script applied to `elp82b.octant`.
+//! ELP82B target: the input is an edit script applied to `elp82b.octant`.
 //!
-//! The ELP82B container covers 112-byte v2 section records, the 80-byte
-//! `OCTBANK` SoA header, per-section bank offsets, 4..11 arguments, six source
-//! coefficients, calibration fields and the optional period plane.
+//! The ELP82B container covers 112-byte section records, the 192-byte
+//! `OCTBANK3` schema-6 revision-2 header, per-section bank offsets, 4..11
+//! arguments, six source coefficients, calibration fields and the linear
+//! per-term perturbation banks.
 
 mod common;
 

@@ -7,21 +7,21 @@ would still be a correctness and availability bug (a panic, an out-of-bounds
 slice, an infinite loop) or a way to make the evaluator consume non-finite
 coefficients. These targets exist to keep that boundary honest.
 
-Nothing here changes the parser. `crates/**` is untouched.
+Nothing here changes the parser. `crates/**` is untouched. The only accepted
+wire format is `format_version = 2`, `term_schema = 6` with the revision-2
+192-byte `OCTBANK3` bank; there are no legacy schema-1/3/5 targets or seeds.
 
 ## Layout
 
 ```text
 fuzz/
 ├── Cargo.toml                 cargo-fuzz workspace (libfuzzer-sys)
-├── octant.dict                libFuzzer dictionary: magics, versions, sizes
+├── octant.dict                libFuzzer dictionary: magics, versions, flags
 ├── fuzz_targets/
 │   ├── common.rs              parse + walk every accessor, edit-script helper
-│   ├── container.rs           arbitrary bytes, all versions and schemas
-│   ├── container_v1.rs        edit script over vsop87a.octant (v1, schema 1)
-│   └── container_v2.rs        edit script over elp82b.octant (v2, schema 3)
-├── seeds/                     two legacy schema-5 containers (committed)
-├── scripts/make-corpus.py     deterministic corpus and fixture generator
+│   ├── container.rs           arbitrary bytes, current schema-6 rev2 layout
+│   └── container_v2.rs        edit script over elp82b.octant (schema-6 rev2)
+├── scripts/make-corpus.py     deterministic prefix corpus generator
 ├── fuzz_like/                 standalone harness used when cargo-fuzz is absent
 └── run-fuzz-like.sh           one-command fallback runner
 ```
@@ -30,17 +30,19 @@ fuzz/
 
 | Input class | Target | Boundary exercised |
 |---|---|---|
-| arbitrary bytes | `container` | magic, version, endianness, truncation |
-| v1 prefix / field edits | `container_v1`, `container` | 128-byte header, 64-byte section records, 24-byte terms, payload SHA |
-| v2 prefix / field edits | `container_v2`, `container` | 112-byte section records, v2 extension, calibration and period fields |
-| schema 3 bank | `container_v2` | `OCTBANK` header, `a/b/c/m/coef/cal/period` offsets, overlap rejection |
-| removed schemas 2 and 5 | `container` | the parser rejects them with `UnsupportedTermSchema` |
+| arbitrary bytes | `container` | magic, format version, endianness, truncation |
+| ELP82B prefix / field edits | `container_v2`, `container` | 112-byte section records, schema-6 rev2 bank header, calibration/period/linear planes, payload SHA |
 | every truncation | corpus prefixes + `edit_seed` | short reads, mmap length changes, `total_len` mismatch |
+| unsupported legacy ids | `container` | `format_version != 2` and `term_schema != 6` are rejected with a typed error |
 
 The corpus generator writes prefixes at every structural boundary: 0..128 and
-the header fields, the end of the section table, the first term, the last byte
-and every 8 KiB. Prefix seeds are intentionally invalid; the property is that
-they produce a typed `DataError`, never a panic.
+the header fields, the end of the section table, the schema-6 bank header, the
+last byte and every 8 KiB. Prefix seeds are intentionally invalid; the property
+is that they produce a typed `DataError`, never a panic.
+
+The committed `vsop87a..e.octant` and `elp82b.octant` files are the only seeds.
+They use the schema-6 revision-2 layout, so no synthetic legacy containers are
+committed or generated.
 
 ## With cargo-fuzz (recommended)
 
@@ -51,17 +53,16 @@ rustup toolchain install nightly
 cargo install cargo-fuzz          # network access needed
 python3 fuzz/scripts/make-corpus.py
 
-cargo +nightly fuzz run container        -- -dict=fuzz/octant.dict -max_total_time=300
-cargo +nightly fuzz run container_v1     -- -dict=fuzz/octant.dict -max_total_time=300
-cargo +nightly fuzz run container_v2     -- -dict=fuzz/octant.dict -max_total_time=300
+cargo +nightly fuzz run container    -- -dict=fuzz/octant.dict -max_total_time=300
+cargo +nightly fuzz run container_v2 -- -dict=fuzz/octant.dict -max_total_time=300
 ```
 
 The per-target corpus directories are `fuzz/corpus/<target>`. The generator
-creates `v1`, `v2` and `schema5`; point each target at its directory if you
-prefer explicit corpora:
+creates `vsop87` and `elp82b`; point `container_v2` at the ELP group if you
+prefer an explicit corpus:
 
 ```bash
-cargo +nightly fuzz run container_v2 fuzz/corpus/v2 -- -dict=fuzz/octant.dict
+cargo +nightly fuzz run container_v2 fuzz/corpus/elp82b -- -dict=fuzz/octant.dict
 ```
 
 Crashes are written to `fuzz/artifacts/<target>/`. A crash is a release
@@ -70,8 +71,8 @@ the validator before shipping. Do not silence it by loosening the check.
 
 ## Without cargo-fuzz
 
-`cargo-fuzz` is not installed in the current environment. `fuzz_like` builds the
-real parser (default features off, release mode) and runs the same corpus with a
+`cargo-fuzz` is not installed in every environment. `fuzz_like` builds the real
+parser (default features off, release mode) and runs the same corpus with a
 deterministic mutation schedule derived from file content, so a failure is
 reproducible from the same tree:
 
@@ -94,13 +95,12 @@ absence of bugs.
 
 ## Seeds and reproducibility
 
-`fuzz/scripts/make-corpus.py` copies the committed containers byte-for-byte and
-generates the two legacy schema-5 fixtures. The VSOP2013/VSOP2010/TOP2013/TOP2010
-series are **not** used: they are fetch-only under IMCCE conditions and must
-never be committed, not even as fuzz seeds. See `docs/licenses.md`. The parser
-no longer supports schema 5, so those fixtures now only exercise the
-`UnsupportedTermSchema` rejection path.
+`fuzz/scripts/make-corpus.py` copies the committed schema-6 revision-2
+containers byte-for-byte and generates prefixes. The
+VSOP2013/VSOP2010/TOP2013/TOP2010 series are **not** used: they are fetch-only
+under IMCCE conditions and must never be committed, not even as fuzz seeds. See
+`docs/licenses.md`.
 
-Generated corpora are ignored by git; the two schema-5 fixtures under
-`fuzz/seeds/` are committed so the cargo-fuzz targets build from a fresh clone
-without running the generator.
+Generated corpora are ignored by git. The cargo-fuzz targets embed the
+committed containers with `include_bytes!`, so a fresh clone builds without
+running the generator.

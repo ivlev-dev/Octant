@@ -11,8 +11,6 @@ pub struct Config {
     pub raw_dir: PathBuf,
     /// Generated container directory (default `data/vsop87/octant`).
     pub out_dir: PathBuf,
-    /// Release artifact directory (default `dist`).
-    pub dist_dir: PathBuf,
 }
 
 impl Default for Config {
@@ -21,7 +19,6 @@ impl Default for Config {
         Self {
             raw_dir: root.join("data").join("vsop87"),
             out_dir: root.join("data").join("vsop87").join("octant"),
-            dist_dir: root.join("dist"),
             root,
         }
     }
@@ -35,11 +32,9 @@ impl Config {
                 self.root = PathBuf::from(value);
                 self.raw_dir = self.root.join("data").join("vsop87");
                 self.out_dir = self.root.join("data").join("vsop87").join("octant");
-                self.dist_dir = self.root.join("dist");
             }
             "--raw" => self.raw_dir = PathBuf::from(value),
             "--out" => self.out_dir = PathBuf::from(value),
-            "--dist" => self.dist_dir = PathBuf::from(value),
             _ => return Ok(false),
         }
         Ok(true)

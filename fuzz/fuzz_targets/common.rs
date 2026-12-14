@@ -41,77 +41,14 @@ fn walk_container(container: &Container<'_>) {
         if let Ok(view) = section.terms_view() {
             walk_terms(&view);
         }
-        // A second, independent entry point into schema 3; a corrupt bank must
+        // A second, independent entry point into schema 6; a corrupt bank must
         // be rejected here too.
-        let _ = section.term_bank();
+        let _ = section.schema6_bank();
     }
 }
 
 fn walk_terms(view: &TermView<'_>) {
     match view {
-        TermView::Aos(bytes) => {
-            let _ = bytes.len();
-        }
-        TermView::Bank(bank) => {
-            let arg_count = usize::from(bank.arg_count());
-            let coef_count = usize::from(bank.coefficient_count());
-            let cal_count = usize::from(bank.calibration_count());
-            for plane in [
-                bank.amplitudes(),
-                bank.phases(),
-                bank.linear_coefficients(),
-                bank.coefficients(),
-                bank.calibration_biases(),
-                bank.calibration_partials(),
-                bank.periods(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                for index in 0..=plane.len() {
-                    let _ = plane.get(index);
-                }
-                for value in plane {
-                    let _ = value;
-                }
-            }
-            for index in 0..=bank.len() {
-                let _ = bank.amplitude(index);
-                let _ = bank.phase(index);
-                let _ = bank.linear_coefficient(index);
-                let _ = bank.calibration_bias(index);
-                let _ = bank.period(index);
-                for argument in 0..=arg_count {
-                    let _ = bank.multiplier(index, argument);
-                }
-                for coef in 0..=coef_count {
-                    let _ = bank.coefficient(index, coef);
-                }
-                for partial in 0..=cal_count {
-                    let _ = bank.calibration_partial(index, partial);
-                }
-            }
-        }
-        TermView::SharedLinearPhase(bank) => {
-            let indices = bank.index_plane();
-            for index in 0..=indices.len() {
-                let _ = indices.get(index);
-            }
-            for plane in [bank.sine_plane(), bank.cosine_plane()] {
-                for index in 0..=plane.len() {
-                    let _ = plane.get(index);
-                }
-            }
-            for index in 0..=bank.len() {
-                let _ = bank.sine(index);
-                let _ = bank.cosine(index);
-                let _ = bank.argument_index(index);
-                let _ = bank.term(index);
-            }
-            for argument in 0..=bank.argument_count() {
-                let _ = bank.argument(argument);
-            }
-        }
         TermView::Schema6(bank) => {
             let _ = bank.revision();
             let _ = bank.is_multi_arg();
@@ -183,6 +120,7 @@ fn walk_terms(view: &TermView<'_>) {
 /// of `(offset: u32, op: u8)` edits applied in order. This keeps the fuzzer on
 /// structurally plausible inputs while still letting it corrupt any field,
 /// including the bank offsets, section table and header counts.
+#[allow(dead_code)] // each bin compiles `common` separately; `container` has no seed
 pub fn edit_seed(seed: &[u8], data: &[u8]) -> Vec<u8> {
     let mut output = seed.to_vec();
     if data.is_empty() {

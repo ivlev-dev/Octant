@@ -1,6 +1,6 @@
 #![no_main]
-//! Generic container target: every format version and term schema is reachable
-//! from the seed corpus, including the schema-5 fixtures in `fuzz/seeds`.
+//! Generic container target: arbitrary bytes, with every accepted input on the
+//! single supported layout (`format_version = 2`, `term_schema = 6` revision 2).
 
 mod common;
 

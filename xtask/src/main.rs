@@ -5,7 +5,6 @@
 //! - `convert` — raw VSOP87 → schema-6 rev2 `.octant` + `manifest.toml` + `SHA256SUMS`;
 //! - `check`   — verify raw hashes and byte-for-byte reproducibility;
 //! - `dump`    — inspect a generated container;
-//! - `package` — build the deterministic data release archive;
 //! - `elp82b`  — ELP2000-82B converter;
 //! - `planetary` — VSOP2013/2010 and TOP2013/2010 converters.
 //!
@@ -19,7 +18,6 @@ mod container6;
 mod dump;
 mod elp82b;
 mod inputs;
-mod package;
 mod parse;
 mod planetary;
 mod sha256;
@@ -39,7 +37,6 @@ commands:
   convert                 convert raw VSOP87 data into schema-6 rev2 containers
   check                   verify raw hashes and byte-for-byte reproducibility
   dump <file.octant>      print the header and section table
-  package                 build dist/octant-data-v1.tar.zst
   elp82b <command>        ELP2000-82B converter (convert, check, convert6, check6, dump)
   planetary <command>     VSOP/TOP converter (convert, check, dump)
   vsop87 <command>        VSOP87 schema-6 rev2 converter (convert6, check6)
@@ -48,7 +45,6 @@ options:
   --root <dir>            repository root (default: .)
   --raw <dir>             raw data directory (default: <root>/data/vsop87)
   --out <dir>             generated container directory (default: <root>/data/vsop87/octant)
-  --dist <dir>            release artifact directory (default: <root>/dist)
   --terms <index>         dump the terms of one section (dump only)
   -h, --help              print this help
 ";
@@ -154,10 +150,6 @@ fn run() -> Result<(), String> {
                 _ => return Err("dump accepts exactly one container path".to_string()),
             };
             print!("{}", dump::run(&file, terms_section)?);
-        }
-        "package" => {
-            ensure_no_positional(&positional)?;
-            println!("{}", package::run(&config)?);
         }
         other => return Err(format!("unknown command '{other}'\n\n{USAGE}")),
     }

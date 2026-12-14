@@ -2,9 +2,10 @@
 
 Octant ships two analytical theories as a separate, deterministic data archive:
 
-- **VSOP87** (Mercury…Neptune, EMB/Sun) in container format **v2** (schema-6
-  revision-2 linear per-term), five files;
-- **ELP2000-82B** (the Moon) in container format **v2**, one file.
+- **VSOP87** (Mercury…Neptune, EMB/Sun) in container format `format_version = 2`
+  with `term_schema = 6` revision-2 linear per-term banks, five files;
+- **ELP2000-82B** (the Moon) in container format `format_version = 2` with
+  `term_schema = 6` revision-2 banks, one file.
 
 The planetary theories **VSOP2013/VSOP2010/TOP2013/TOP2010 are fetch-only** and
 are never committed, packaged or redistributed; see §8.
@@ -23,7 +24,7 @@ data/vsop87/
 ├── SHA256SUMS                        # raw files (45 entries)
 ├── VSOP87A.ear … VSOP87E.sun         # 42 raw series files
 └── octant/                           # generated, committed
-    ├── vsop87a.octant … vsop87e.octant   # v2, schema-6 linear per-term
+    ├── vsop87a.octant … vsop87e.octant   # v2, schema-6 rev2 linear per-term
     ├── manifest.toml
     └── SHA256SUMS                    # containers + manifest
 
@@ -128,16 +129,16 @@ the full anomaly list and verification report.
 
 ## 4. Conversion decisions
 
-- VSOP87 containers are **v2** (`format_version = 2`, `term_schema = 6`,
-  `time_unit = 1`, `bank_mode = 2`, 192-byte `OCTBANK3` with `S`, `C`, `phi0`,
-  `phi1` planes, no shared table). The v1 AoS layout is rejected by
-  `octant-vsop87`. The five files store 208 823 terms in 726 sections and total
-  6 987 840 B. The VSOP87, planetary and future ELP converters share
-  `xtask/src/container6.rs`.
-- `elp82b.octant` is **v2** (`theory_id = 10`, geocentric ecliptic J2000, LBR,
-  arcsec + km). Main-problem sections carry calibration (`cal_kind = 1`,
-  five partials); perturbation sections carry 4..11 arguments and optionally a
-  period. `series_id` is the ELP file number 1..36.
+- VSOP87 containers use `format_version = 2`, `term_schema = 6`,
+  `time_unit = 1`, `bank_mode = 2` and a 192-byte `OCTBANK3` bank
+  (`bank_version = 2`) with `S`, `C`, `phi0`, `phi1` planes and no shared
+  table. The five files store 208 823 terms in 726 sections and total
+  6 987 840 B. The VSOP87, planetary and lunar converters share
+  `xtask/src/container6.rs`; this is the only layout the reader accepts.
+- `elp82b.octant` uses `format_version = 2` (`theory_id = 10`, geocentric
+  ecliptic J2000, LBR, arcsec + km). Main-problem sections carry calibration
+  (`cal_kind = 1`, five partials); perturbation sections carry 4..11 arguments
+  and optionally a period. `series_id` is the ELP file number 1..36.
 - The committed ELP container is `term_schema = 6`, `bank_version = 2` with
   `time_unit = 2` (Julian century): multi-argument banks for ELP1–3
   (`bank_mode = 3`; `A`, `B`, `m`, six `B1..B6` coefficients, `cal.b` and five
@@ -204,14 +205,14 @@ Contents (fixed ASCII order, flat, no directories):
 | `NOTICE` | code and data attribution, risk acceptance |
 | `PROVENANCE-vsop87.md` | VSOP87 source, hashes, verification |
 | `PROVENANCE-elp82b.md` | ELP2000-82B source, hashes, verification |
-| `SHA256SUMS` | digests of the seven containers and three manifests |
+| `SHA256SUMS` | digests of the six containers and three manifests |
 | `manifest.toml` | merged index of the six datasets (theory, format, size, SHA-256) |
 | `manifest-vsop87.toml` | generated VSOP87 metadata |
 | `manifest-elp82b.toml` | generated ELP2000-82B metadata |
-| `vsop87a.octant` … `vsop87e.octant` | container v2, schema-6 linear per-term |
-| `elp82b.octant` | container v2 |
+| `vsop87a.octant` … `vsop87e.octant` | v2, schema-6 rev2 linear per-term |
+| `elp82b.octant` | v2, schema-6 rev2 (multi-arg + linear) |
 
-That is 13 files. `SHA256SUMS` covers the ten payload files (seven containers,
+That is 13 files. `SHA256SUMS` covers the nine payload files (six containers,
 three manifests); `NOTICE`, the two `PROVENANCE` files and `SHA256SUMS` itself
 are not listed, matching the archive convention.
 
@@ -225,10 +226,12 @@ checksums are always verified. No network access is used.
 After building, the script verifies `dist/SHA256SUMS`, then runs
 `scripts/verify-data.sh --quiet`, which independently checks the member
 allowlist, deterministic metadata, the internal checksums, every container
-header and the merged index. The current release archive is
-`octant-data-v2.tar.zst`; `dist/SHA256SUMS` covers only that archive. The
-`cargo xtask package` command packages the same staged files under its legacy
-`octant-data-v1.tar.zst` name.
+header (format version 2, `term_schema = 6`, `bank_version = 2`), the exact
+container sizes and both the merged and theory manifests. The current release
+archive is `octant-data-v2.tar.zst` (2 978 728 bytes, SHA-256
+`f0985d5481857892a1da3fe7d5e89d554779e211cf2877ed42cdfb65804682d0`);
+`dist/SHA256SUMS` covers only that archive. The archive name keeps the `v2`
+suffix because it is the container `format_version`, not a schema revision.
 
 ### Verify
 
@@ -277,10 +280,10 @@ The archive is **not** embedded in any `.crate`;
   boundary is the path allowlist plus the checksum. The largest containers
   (VSOP2013 57.64 MB and VSOP2010 55.84 MB) fit well inside it. Special files,
   empty files and symlinks are rejected.
-- Planetary containers must be schema-6 revision 2. Schema 5 and schema-6
-  revision 1 are legacy: `octant-planetary` rejects them with
-  `UnsupportedTermSchema` and `UnsupportedBankVersion` respectively when it
-  builds the dataset.
+- Every shipped container must be `format_version = 2`, `term_schema = 6`
+  revision 2. Any other format version, term schema or bank revision is
+  rejected with `UnsupportedVersion`, `UnsupportedTermSchema` or
+  `UnsupportedBankVersion` when the dataset is built.
 - Treat the data directory as immutable. Truncating a file after `mmap` can
   raise `SIGBUS`; this is a documented residual risk. Use the `copy-fallback`
   feature or a read-only mount if that matters.
@@ -301,19 +304,18 @@ cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant
 # point OCTANT_DATA_DIR or OCTANT_PLANETARY_FILE at the chosen directory
 ```
 
-`convert` writes the unified revision-2 `OCTBANK3` bank (`bank_version = 2`): a
-192-byte header, `time_unit = 1` (Julian millennium), `bank_mode = 1`
-(linear-shared), the deduplicated `(φ0, φ1)` table once per body and `S`, `C`
-plus a `u32` index per term (20 bytes per term). The four containers total
-121.04 MiB (126.93 MB): VSOP2013 57.64 MB, VSOP2010 55.84 MB, TOP2013 7.43 MB,
-TOP2010 6.02 MB (the legacy 32-byte layout was 176.0 MiB). The series are
-unchanged from the legacy layout.
-`cargo xtask planetary check` rejects a legacy schema-6 revision-1 container and
-asks for a rebuild, so it always verifies revision 2. `dump <file>` prints the
-`term_schema` and, with `--terms`, the size of a section's shared table.
+`convert` writes the unified schema-6 revision-2 `OCTBANK3` bank
+(`bank_version = 2`): a 192-byte header, `time_unit = 1` (Julian millennium),
+`bank_mode = 1` (linear-shared), the deduplicated `(φ0, φ1)` table once per body
+and `S`, `C` plus a `u32` index per term (20 bytes per term). The four
+containers total 121.04 MiB (126.93 MB): VSOP2013 57.64 MB, VSOP2010 55.84 MB,
+TOP2013 7.43 MB, TOP2010 6.02 MB.
+`cargo xtask planetary check` verifies that layout and rejects any other.
+`dump <file>` prints the `term_schema` and, with `--terms`, the size of a
+section's shared table.
 
-Schema 5 and schema-6 revision 1 are legacy and not written any more:
-`octant-planetary` rejects both layouts at load time.
+Every dataset loader accepts only `format_version = 2`, `term_schema = 6`
+revision 2; older layouts are rejected at load time.
 Tests and benchmarks use `OCTANT_PLANETARY_DIR` and default to
 `/tmp/opencode/planetary-schema6rv2`; the scheduled workflow converts to
 revision 2 under `/tmp` as well.
@@ -380,9 +382,9 @@ elsewhere. The `.ctl` files are read from `OCTANT_PLANETARY_DATA` (default
 ./scripts/check-crate-contents.sh # no data in published crates
 ```
 
-The fuzz corpus is generated from the committed containers and two legacy
-schema-5 fixtures that exercise the `UnsupportedTermSchema` rejection path; it
-never uses fetch-only data. Details and the cargo-fuzz targets are in
+The fuzz corpus is generated from the committed schema-6 revision-2 containers
+(five VSOP87 files and `elp82b.octant`); it never uses fetch-only data or legacy
+fixtures. Details and the cargo-fuzz targets are in
 [`../fuzz/README.md`](../fuzz/README.md).
 
 ## 10. Licensing

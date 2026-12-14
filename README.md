@@ -46,7 +46,7 @@ data are **fetch-only** (IMCCE conditions of use); see
 | `octant-planetary` | VSOP2013/2010 and TOP2013/2010 planetary theories (heliocentric J2000). |
 | `octant` | Facade that re-exports the stable API. |
 | `octant-tests` | Cross-crate integration tests. |
-| `xtask` | Standalone data converter/checker/packager (not published). |
+| `xtask` | Standalone data converter/checker (not published). |
 
 ## Build
 
@@ -66,15 +66,15 @@ In a checkout the generated containers are already present:
 
 ```bash
 cargo xtask check            # VSOP87 schema-6 rev2 containers
-cargo xtask elp82b check     # ELP2000-82B v2 container
+cargo xtask elp82b check     # ELP2000-82B schema-6 rev2 container
 export OCTANT_DATA_DIR="$PWD/data/vsop87/octant"
 export OCTANT_ELP82B_FILE="$PWD/data/elp82b/octant/elp82b.octant"
 ```
 
 The VSOP87 files are `data/vsop87/octant/vsop87a.octant` … `vsop87e.octant`
-(container format v2, schema-6 revision-2 linear per-term banks); the Moon is
-`data/elp82b/octant/elp82b.octant` (container format v2, schema-6 revision-2:
-3 multi-argument + 33 linear sections, 37 872 terms, 1 460 224 B).
+(format version 2, schema-6 revision-2 linear per-term banks; 6 987 840 B);
+the Moon is `data/elp82b/octant/elp82b.octant` (format version 2, schema-6
+revision 2: 3 multi-argument + 33 linear sections, 37 872 terms, 1 460 224 B).
 
 The planetary data are **not vendored** (IMCCE conditions of use). Fetch and
 convert them into a scratch directory:
@@ -99,7 +99,11 @@ tar --zstd -xf octant-data-v2.tar.zst -C "$HOME/.local/share/octant"
 export OCTANT_DATA_DIR="$HOME/.local/share/octant"
 ```
 
-The v2 archive contains 13 files: six containers (`vsop87a.octant` …
+The current archive is 2 978 728 bytes with SHA-256
+`f0985d5481857892a1da3fe7d5e89d554779e211cf2877ed42cdfb65804682d0`; the `v2`
+suffix is the container `format_version`.
+
+The archive contains 13 files: six containers (`vsop87a.octant` …
 `vsop87e.octant`, `elp82b.octant`), the two theory manifests
 (`manifest-vsop87.toml`, `manifest-elp82b.toml`), the merged `manifest.toml`
 index, `NOTICE`, both `PROVENANCE` files and `SHA256SUMS`. It never contains
@@ -166,7 +170,7 @@ let mut states = vec![dataset.state(bodies[0], time)?; bodies.len()];
 dataset.states_for_bodies_into(&bodies, time, &mut states)?;
 ```
 
-The Moon uses the same loader and the v2 container:
+The Moon uses the same loader and container format:
 
 ```rust
 use octant::elp2000::File;

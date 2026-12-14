@@ -9,11 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `octant-series`: `TripleSoa` — the `term_schema` 1 (`A`, `B`, `C`) bank as
-  three `f64` columns — with `KernelSet::triple_soa_epochs1`,
-  `triple_soa_cosine1` and `triple_soa_epochs4`. AVX2 256-bit loads the columns
-  in place (no 3×4 transpose), SSE4.1 runs two terms per vector, and the
-  portable kernel stays available in `no_std`. Same accuracy as the AoS bank.
 - `octant-vsop87`: opt-in `prepared` feature (default). `Dataset::prepare` and
   `File::prepared` copy every term into three `f64` columns once (24 bytes per
   term) and return a `PreparedDataset` with `position`, `state`, `states_into`
@@ -32,6 +27,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `octant-data` now accepts exactly one wire format: `format_version = 2`,
+  `term_schema = 6` with the revision-2 192-byte `OCTBANK3` bank
+  (`bank_version = 2`). Legacy schema readers, the `v1` AoS layout and the
+  schema-3 SoA bank were removed from the parser, the converters and the
+  fixtures.
+- The data release is one deterministic schema-6 rev2 archive
+  (`dist/octant-data-v2.tar.zst`): `scripts/package-data.sh` checks the exact
+  container sizes and calls `xtask vsop87 check6` / `xtask elp82b check6`, and
+  `scripts/verify-data.sh` validates format version, term schema, bank version,
+  member set, sizes and the merged/theory manifests.
+- `fuzz/`: the schema-1 `container_v1` target and the legacy schema-5 fixtures
+  were removed. `container` and `container_v2` now exercise only the schema-6
+  revision-2 parser; the corpus generator copies the five VSOP87 containers and
+  `elp82b.octant` and emits structural prefixes.
 - `octant-vsop87`, `octant-elp2000` and `octant-planetary` evaluate `sin`/`cos`
   through `octant-series`; their duplicated kernels and `x86` modules are gone
   and all three are now `#![forbid(unsafe_code)]`. The workspace therefore has
@@ -43,12 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `KernelKind`, `Strategy` and the batch signatures keep their shape.
 - `octant-elp2000` reads the committed schema-6 revision-2 `elp82b.octant`
   (main problem: multi-argument banks; perturbations: linear per-term banks)
-  and no longer carries the schema-3 `TermBank`/`SeriesView`/`LinearCache`
-  path. The `linear-phase` feature is gone: the perturbation phases are already
+  and no longer carries the legacy `TermBank`/`SeriesView`/`LinearCache` path.
+  The `linear-phase` feature is gone: the perturbation phases are already
   reduced in the container, so `Elp82b::from_bytes` only materialises the
   calibrated main-problem amplitudes. `cargo xtask elp82b convert/check` now
-  owns the committed data; the staging `--out` workflow and the schema-3
-  `xtask` converter were removed.
+  owns the committed data; the staging `--out` workflow and the legacy `xtask`
+  converter were removed.
 
 ### Performance
 
@@ -67,9 +76,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added (earlier)
 
-- `octant-planetary`: VSOP2013, VSOP2010, TOP2013 and TOP2010 from the schema-5
-  `LinearPhaseBank`, 9 bodies (VSOP) and 5 (TOP), 5 745 234 terms over the four
-  containers. Heliocentric ecliptic-J2000 states (au, au/day) and elliptic
+- `octant-planetary`: VSOP2013, VSOP2010, TOP2013 and TOP2010 from the
+  schema-6 revision-2 linear bank, 9 bodies (VSOP) and 5 (TOP), 5 745 234 terms
+  over the four containers. Heliocentric ecliptic-J2000 states (au, au/day) and elliptic
   elements, ICRF rotation, `state`, `state_xyz`, `state_batch` (date-major,
   rayon with `parallel`), `with_extrapolation`, `validity` **from the container
   sections** with the documented calendar-year window as a debug cross-check.
@@ -114,10 +123,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Workspace skeleton: `octant-core`, `octant-data`, `octant-vsop87`, `octant`
   and `octant-tests`.
 - `xtask` converter from the official fixed-width VSOP87 files to the
-  self-describing `.octant` container, with strict validation, reproducible
-  `check`, and `package` commands.
-- Data packaging script producing `octant-data-v1.tar.zst` with manifest,
-  checksums, NOTICE and provenance.
+  self-describing `.octant` container, with strict validation and reproducible
+  `check`.
+- Data packaging script producing a deterministic archive with manifest,
+  checksums, NOTICE and provenance (the current name and layout are documented
+  in `docs/data.md` §6).
 - CI: formatting, clippy, tests, docs, data reproducibility, feature matrix,
   `no_std` build and crate-content checks; the unsafe audit now pins three
   sites (mmap, VSOP87 SIMD, ELP SIMD).

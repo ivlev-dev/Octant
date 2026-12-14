@@ -1,14 +1,22 @@
 # libFuzzer dictionary for `.octant` containers.
 #
-# Tokens are kept short on purpose: libFuzzer inserts them into mutated inputs
-# and the parser dispatches on exact magic and small integer enums.
+# The parser accepts exactly one layout: `format_version = 2`,
+# `term_schema = 6`, a 112-byte section record and the 192-byte `OCTBANK3`
+# bank header with `bank_version = 2`. Tokens are kept short on purpose:
+# libFuzzer inserts them into mutated inputs and the parser dispatches on exact
+# magic and small integer enums.
 
 "OCTANT\x00\x00"
-"OCTBANK\x00"
-"OCTBANK2"
-"\x01\x00"      # format_version 1 / common u16 enum value
-"\x02\x00"      # format_version 2
+"OCTBANK3"
+"\x02\x00"      # format_version 2 / common u16 enum value
+"\x06\x00"      # term_schema 6
+"\x01\x00"      # time_unit 1 (millennium)
+"\x02\x00"      # time_unit 2 (century), bank_version 2
 "\x04\x03\x02\x01"  # endianness marker 0x01020304
-"\x80\x00\x00\x00\x00\x00\x00\x00"  # header_len 128 as u64
+"\x00\x01\x00\x00\x00\x00\x00\x00"  # bank flags LINEAR
+"\x02\x00\x00\x00\x00\x00\x00\x00"  # bank flags MULTI_ARG
+"\x01\x00\x00\x00\x00\x00\x00\x00"  # bank flags SHARED_TABLE
+"\x08\x00\x00\x00\x00\x00\x00\x00"  # bank flags PER_TERM_PHI
+"\x80\x00\x00\x00\x00\x00\x00\x00"  # header_len 128 as u64 / bank offset start
 "\x70\x00\x00\x00\x00\x00\x00\x00"  # section record 112 as u64
-"\x40\x00\x00\x00\x00\x00\x00\x00"  # section record 64 as u64
+"\xc0\x00\x00\x00\x00\x00\x00\x00"  # bank header 192 as u64

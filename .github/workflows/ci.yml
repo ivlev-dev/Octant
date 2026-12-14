@@ -85,9 +85,9 @@ jobs:
       - run: ./scripts/package-data.sh --no-check
       - uses: actions/upload-artifact@v4
         with:
-          name: octant-data-v1
+          name: octant-data-v2
           path: |
-            dist/octant-data-v1.tar.zst
+            dist/octant-data-v2.tar.zst
             dist/SHA256SUMS
 
   feature-matrix:

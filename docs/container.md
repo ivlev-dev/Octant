@@ -1,25 +1,16 @@
-# `.octant` container format, versions 1 and 2
+# `.octant` container format
 
-Status: VSOP87 A–E shipped version 1 in v0.1 and now ships version 2 with
-schema-6 revision-2 linear per-term banks. Version 2 is the multi-argument
-extension introduced for ELP2000-82B (and later ELP/MPP02,
-VSOP2013/TOP2013). Term schema 6 has two bank revisions: revision 1 is the
-128-byte shared-argument bank shipped for the planetary theories, revision 2 is
-the unified 192-byte bank that also covers per-term phases and ELP-style
-multi-argument terms. Both revisions remain readable during the migration;
-section schema id `6` is unchanged. The reader accepts term schemas `1` (AoS),
-`3` (SoA bank) and `6` (revision 1 or 2); any other id is rejected with
-`UnsupportedTermSchema`. Version 1 is unchanged: every v1 file keeps
-parsing exactly as before, and a v2 reader also accepts v1 files. The committed
-ELP82B container is schema-6 revision 2 (§10); the schema-3 parser remains in
-`octant-data` for compatibility until the final cleanup.
+Status: the shipped format is `format_version = 2` with `term_schema = 6` and
+the revision-2 192-byte `OCTBANK3` bank (`bank_version = 2`). It is the only
+layout the reader accepts; the converter (`cargo xtask`) writes nothing else.
+VSOP87 A–E and ELP2000-82B are committed in this format, and the fetch-only
+planetary theories (VSOP2013/VSOP2010/TOP2013/TOP2010) are converted to it.
 
 The container is a self-describing, mmap-friendly, little-endian binary file.
 One file represents one theory variant (for example `vsop87a.octant` or
 `elp82b.octant`) and contains many sections. A section is one series of one
 body and one coordinate component, identified by
-`(body_id, coordinate, series_id, alpha)` in v2 and by
-`(body_id, coordinate, alpha)` in v1.
+`(body_id, coordinate, series_id, alpha)`.
 
 All multi-byte values are little-endian. All offsets are absolute byte offsets
 from the beginning of the file. The file must be readable without alignment
@@ -31,27 +22,27 @@ assumptions: decoders use `from_le_bytes` on byte slices.
 |---|---|
 | container | one `.octant` file |
 | section | terms of one body, one coordinate component, one series and one time exponent |
-| term | one additive contribution of a series (see §4–§6) |
+| term | one additive contribution of a series |
 | `T` | theory time argument from J2000 (VSOP87: Julian millennia, ELP: Julian centuries) |
 | payload | every byte after the 128-byte header |
 
 The coordinate component index (`1..3`) is stored in the section record. The
 coordinate *kind* (XYZ or LBR) is stored per section as `coordinate_system`.
 
-## 2. Header (128 bytes, identical in v1 and v2)
+## 2. Header (128 bytes)
 
 | Offset | Size | Field | Value / meaning |
 |---:|---:|---|---|
 | 0 | 8 | `magic` | `OCTANT\0\0` |
-| 8 | 2 | `format_version` | `1` or `2` |
+| 8 | 2 | `format_version` | `2` |
 | 10 | 2 | `header_len` | `128` |
 | 12 | 4 | `endianness` | `0x01020304` |
 | 16 | 4 | `flags` | `0`; bit 0 signals a metadata blob |
-| 20 | 2 | `theory_id` | see §9 |
+| 20 | 2 | `theory_id` | non-zero; see §9 |
 | 22 | 2 | reserved | zero |
 | 24 | 8 | `total_len` | file length, multiple of 8 |
 | 32 | 8 | `section_table_offset` | `128` |
-| 40 | 8 | `section_table_len` | `64 * section_count` (v1) or `112 * section_count` (v2) |
+| 40 | 8 | `section_table_len` | `112 * section_count` |
 | 48 | 4 | `section_count` | `> 0` |
 | 52 | 4 | reserved | zero |
 | 56 | 32 | `payload_sha256` | SHA-256 of `bytes[128..total_len]` |
@@ -61,60 +52,43 @@ coordinate *kind* (XYZ or LBR) is stored per section as `coordinate_system`.
 
 Invariants:
 
-- `header_len == 128`, `section_table_offset == 128`;
-- `section_table_len == record_size * section_count`, `section_count > 0`,
-  where `record_size` is 64 for v1 and 112 for v2;
+- `header_len == 128`, `section_table_offset == 128`,
+  `section_table_len == 112 * section_count`, `section_count > 0`;
 - `total_len == file length`, `total_len % 8 == 0`;
 - `terms_start = 128 + section_table_len`;
 - every `term_offset >= terms_start`, is 8-aligned, and
   `term_offset + term_len <= metadata_offset` (or `<= total_len` without
   metadata);
 - `metadata_offset == 0` if and only if `metadata_len == 0`; metadata is
-  8-aligned, follows the terms and ends exactly at `total_len`;
+  8-aligned, follows the terms, ends at `total_len` within less than 8 bytes of
+  zero padding, and its flag bit agrees with `metadata_len != 0`;
 - the header itself is not covered by `payload_sha256`; its fields are
   validated structurally. The SHA-256 of the complete file is recorded only in
   the external `SHA256SUMS`.
 
-The reader dispatches on `format_version`: `1` selects 64-byte section
-records, `2` selects 112-byte records. Any other version is rejected with
-`DataError::UnsupportedVersion`. Relabelling a v1 file as v2 (or the reverse)
-fails the section-table length invariant.
+Any other `format_version` is rejected with `DataError::UnsupportedVersion`.
 
-## 3. Section table
-
-### 3.1 Common part (first 64 bytes)
+## 3. Section table (112 bytes per section)
 
 | Offset | Size | Field |
 |---:|---:|---|
 | 0 | 2 | `body_id` |
 | 2 | 1 | `frame` |
-| 3 | 1 | `coordinate_system` (1 = XYZ, 2 = LBR) |
+| 3 | 1 | `coordinate_system` (1 = XYZ, 2 = LBR, 3 = elements) |
 | 4 | 2 | `units` |
 | 6 | 1 | `time_scale` |
 | 7 | 1 | `kind` |
-| 8 | 2 | `term_schema` |
+| 8 | 2 | `term_schema` (always `6`) |
 | 10 | 1 | `alpha` (`t_power`) |
-| 11 | 1 | `coordinate` (component index `1..3`) |
-| 12 | 2 | `term_size` (bytes per term; `0` for the SoA banks, schemas 3 and 6) |
-| 14 | 1 | reserved (zero in both versions) |
-| 15 | 1 | `coordinate_fallback` (legacy axis slot; zero in writers) |
+| 11 | 1 | `coordinate` (component index `1..3`, or `1..6` for elements) |
+| 12 | 2 | `term_size` (always `0`: terms live in a bank) |
+| 14 | 2 | reserved |
 | 16 | 8 | `validity_start` (JD in `time_scale`) |
 | 24 | 8 | `validity_end` |
-| 32 | 8 | `term_offset` |
-| 40 | 8 | `term_len` |
+| 32 | 8 | `term_offset` (absolute) |
+| 40 | 8 | `term_len` (bank length in bytes) |
 | 48 | 8 | `term_count` |
-| 56 | 8 | reserved (zero) |
-
-v1 stores the component at offset 11 (formerly reserved); readers accept a zero
-there by falling back to offset 15, where early containers placed it. Writers
-always write offset 11 and zero at offset 15. The same rule applies to v2.
-`arg_set` and `param_set` live in the v2 extension at offsets 66 and 67, not in
-this common part.
-
-### 3.2 Version 2 extension (offsets 64..112)
-
-| Offset | Size | Field |
-|---:|---:|---|
+| 56 | 8 | reserved |
 | 64 | 1 | `arg_count` (`0..=17`) |
 | 65 | 1 | `coef_count` (`0..=6`) |
 | 66 | 1 | `arg_set` (`0` custom, `1..=6` theory catalogs) |
@@ -126,18 +100,27 @@ this common part.
 | 88 | 1 | `has_period` (`0`/`1`) |
 | 89 | 8 | `cal_param_ids: [u8; 8]` |
 | 97 | 2 | `series_id` |
-| 99 | 1 | `time_unit` (`0` for schema-6 revision 1; `1` millennium, `2` century) |
-| 100 | 1 | `bank_mode` (`0` for revision 1; `1` linear-shared, `2` linear per-term, `3` multi-argument) |
+| 99 | 1 | `time_unit` (`1` millennium, `2` century) |
+| 100 | 1 | `bank_mode` (`1` linear-shared, `2` linear per-term, `3` multi-argument) |
 | 101 | 11 | reserved (zero) |
 
-`series_id` identifies independent series of one body. ELP82B uses the ELP file
-number (`1..36`); single-series data (including every v1 file and a VSOP87 SoA
-container) uses `0`.
+Rules:
 
-`time_unit` and `bank_mode` belong to term schema 6. A schema-6 section whose
-both bytes are zero is **revision 1**: a 128-byte shared-argument bank with no
-`time_unit`. A schema-6 revision-2 section stores both bytes and a 192-byte bank
-(§6). Every other schema, and revision 1, must leave offsets 99..112 zero.
+- `body_id != 0`; `frame`, `coordinate_system`, `units`, `time_scale`, `kind`,
+  `term_schema`, `time_unit` and `bank_mode` are known identifiers;
+- `term_schema == 6`, `term_size == 0`, `term_count > 0`, `term_len > 0`;
+- `term_offset` is 8-aligned and every term range lies inside the file;
+  section term ranges are disjoint and ascending in table order;
+- `alpha` is `0..=20`; `validity_start`/`validity_end` are finite and
+  `start <= end`;
+- sections are sorted by `(body_id, coordinate, series_id, alpha)` and the key
+  strictly increases; bodies appear in non-decreasing order;
+- all sections of one `body_id` share `frame`, `coordinate_system`, `units`,
+  `time_scale` and the exact validity interval, but may mix series, bank modes,
+  counts and kinds.
+
+`series_id` identifies independent series of one body. ELP82B uses the ELP file
+number (`1..36`); VSOP87 and the planetary theories use `0`.
 
 `arg_ids` names the fundamental arguments used by the terms, in the order in
 which the terms store their multipliers:
@@ -162,7 +145,6 @@ which the terms store their multipliers:
 | 15 | Bamberga mean longitude |
 | 16 | Ceres mean longitude |
 | 17 | Pallas mean longitude |
-| 18 | `μ`, the Jupiter–Saturn beat frequency |
 
 Only the first `arg_count` identifiers are used; the rest must be zero.
 Identifiers must be known and unique among the used entries.
@@ -180,130 +162,26 @@ Identifiers must be known and unique among the used entries.
 Only the first `cal_count` identifiers are used. `cal_count > 0` requires
 `cal_kind != 0`, and `cal_count == 0` requires `cal_kind == 0`.
 
-The extension is validated for every v2 section regardless of `term_schema`.
-Schema 1 does not encode arguments, calibration or periods, so it must leave
-`arg_count`, `coef_count`, `cal_count` and `has_period` at zero; a non-zero
-value is rejected instead of silently dropping data. Schema 3 encodes every
-field. The linear revision-2 schema 6 uses `arg_count` and `arg_max_power` but
-no coefficients, calibration or periods. A multi-argument schema-6 bank uses
-all of them.
-
 Numeric identifiers:
 
 | Field | Values |
 |---|---|
-| `frame` | 1 heliocentric ecliptic J2000; 2 heliocentric ecliptic of date; 3 barycentric ecliptic J2000; 4 geocentric ecliptic J2000 (v2) |
-| `coordinate_system` | 1 XYZ; 2 LBR; 3 elliptic elements (VSOP2013/TOP2013), 6 components |
-| `coordinate` | 1..3 for XYZ/LBR; 1..6 for elements |
+| `frame` | 1 heliocentric ecliptic J2000; 2 heliocentric ecliptic of date; 3 barycentric ecliptic J2000; 4 geocentric ecliptic J2000 |
+| `coordinate_system` | 1 XYZ; 2 LBR; 3 elliptic elements (6 components) |
 | `units` | 1 AU + rad; 2 AU + rad + dimensionless; 3 km + rad; 4 arcsec + km (ELP) |
 | `time_scale` | 1 TDB; 2 TT; 3 UTC |
-| `kind` | 1 single-argument cosine; 2 multi-argument sine, or `S·sin(F)+C·cos(F)` for schema 6; 3 multi-argument cosine |
-| `term_schema` | 1, 3, 6 (see §4–§6) |
-| `time_unit` | 0 revision-1 schema 6; 1 Julian millennium; 2 Julian century |
-| `bank_mode` | 0 revision-1 schema 6; 1 linear-shared; 2 linear per-term; 3 multi-argument |
+| `kind` | 1 single-argument cosine; 2 multi-argument sine, or `S·sin(F)+C·cos(F)` for a linear bank; 3 multi-argument cosine |
+| `term_schema` | `6` only |
+| `time_unit` | 1 Julian millennium; 2 Julian century |
+| `bank_mode` | 1 linear-shared; 2 linear per-term; 3 multi-argument |
 | `arg_set` | 0 custom; 1 ELP82B; 2 ELP/MPP02; 3 VSOP2013; 4 VSOP2010; 5 TOP2013; 6 TOP2010 |
 | `param_set` | 0 theory default; 1 ELP82B DE200; 2..4 ELP/MPP02 models; 5 INPOP10a masses; 6 DE405 masses |
 
-Frame identifier 4 belongs to the v2 wire format. `octant-core` does not expose
-a matching `Frame` variant yet; the container accepts the identifier and the
-lunar theory crate owns its interpretation.
+## 4. Term schema 6 — unified term bank
 
-### 3.3 Key, order and consistency
-
-- v1 key: `(body_id, coordinate, alpha)`.
-- v2 key: `(body_id, coordinate, series_id, alpha)`.
-- Sections are sorted by key and the key strictly increases. A duplicate or
-  out-of-order section is rejected with `DataError::InvalidIndex`.
-- `term_offset` must not decrease: section term ranges are disjoint and
-  ascending in table order (`DataError::SectionOverlap`).
-- All sections of one `body_id` share `frame`, `coordinate_system`, `units`,
-  `time_scale` and the validity interval
-  (`DataError::InconsistentValidity`). v1 additionally requires identical
-  `kind`, `term_schema` and `term_size`. v2 deliberately allows one body to mix
-  schemas, kinds, bank modes and schema-6 revisions: ELP82B stores the main
-  problem, planetary and tidal series as separate sections with different
-  `arg_count`, `coef_count`, `kind` and bank layouts.
-- `alpha` (`t_power`) is `0..=20`; ELP82B uses `0..=2`, ELP/MPP02 `0..=3`.
-- `validity_start`/`validity_end` are finite and `start <= end`.
-- `term_count > 0`, `term_len > 0`.
-
-## 4. Term schema 1 — v1 AoS (24 bytes)
-
-| Offset | Size | Field |
-|---:|---:|---|
-| 0 | 8 | `A: f64` (AU or rad) |
-| 8 | 8 | `B: f64` (rad) |
-| 16 | 8 | `C: f64` (rad per Julian millennium) |
-
-Contribution: `A * cos(B + C*T) * T^alpha`. `term_size == 24`,
-`term_len == term_count * 24`, `kind == 1`. This is the only schema allowed in
-a v1 container; v2 accepts it for compatibility but converters emit the SoA
-bank instead.
-
-`A` is recomputed as `sqrt(S^2 + K^2)` during conversion (bit-for-bit
-deterministic, unlike some `hypot` implementations); `B` and `C` are taken
-from the source. `S`, `K` and the twelve integer multipliers are validated
-during conversion and not stored.
-
-## 5. Term schema 3 — SoA term bank
-
-`term_size == 0`. `term_offset` points at a *term bank*; `term_len` is the
-complete bank size and `term_count` is the number of terms.
-
-Bank header (80 bytes, relative to the bank start):
-
-| Offset | Size | Field |
-|---:|---:|---|
-| 0 | 8 | magic `OCTBANK\0` |
-| 8 | 8 | `a_off` — `count` × `f64` amplitudes |
-| 16 | 8 | `b_off` — `count` × `f64` phases |
-| 24 | 8 | `c_off` — `count` × `f64` linear coefficients (VSOP87; `0` for ELP) |
-| 32 | 8 | `m_off` — `arg_count * count` × `i16` multipliers |
-| 40 | 8 | `coef_off` — `coef_count * count` × `f64` source coefficients |
-| 48 | 8 | `cal_b_off` — `count` × `f64` calibration biases |
-| 56 | 8 | `cal_partials_off` — `cal_count * count` × `f64` partials |
-| 64 | 8 | `period_off` — `count` × `f64` periods, years |
-| 72 | 8 | flags/reserved (zero) |
-
-Rules:
-
-- every offset is relative to the bank start, 8-aligned and `>= 80`;
-- `offset == 0` means the array is absent. `a_off`/`b_off` are always required;
-  `c_off` is optional (ELP leaves it zero); the other arrays are required
-  exactly when the corresponding count is non-zero;
-- array sizes follow from `term_count`, `arg_count`, `coef_count`, `cal_count`
-  and `has_period`; a non-zero offset with the wrong size is corrupt;
-- arrays must not overlap and must lie inside `term_len`; optional 8-byte
-  padding may separate arrays, and up to 7 bytes of trailing padding are
-  accepted (so `term_len` need not fall exactly on an array end);
-- all `f64` values must be finite.
-
-Arrays are SoA, so four consecutive terms of one column are contiguous:
-
-```text
-multipliers:  m[j*count + i]        (j = argument, i = term)
-coefficients: coefs[j*count + i]
-partials:     partials[k*count + i]
-```
-
-The contribution of term `i` is `T^alpha * A_eff * sin_or_cos(B + Σ m_j*arg_j)`
-with `kind` 2 for sine and 3 for cosine; `A_eff = A` when calibration is
-absent and `A_eff = A + cal.b + Σ cal.partials[k] * Δparam[k]` otherwise.
-`c_off` supplies the `C` term of a VSOP87-style single-argument cosine
-(`A * cos(B + C*T) * T^alpha`).
-
-## 6. Term schema 6 — unified term bank
-
-`term_size == 0`; the section points at one bank. Two revisions share the
-schema id, the section layout and the evaluation rules; they differ only in the
-bank header and in which modes are available. The reader dispatches on the
-section's `time_unit`/`bank_mode` bytes: both zero means revision 1, both set
-means revision 2 (§3.2).
-
-| revision | header | modes |
-|---|---:|---|
-| 1 | 128-byte `OCTBANK3` | linear, shared argument table |
-| 2 | 192-byte `OCTBANK3`, `bank_version = 2` | linear shared, linear per-term, multi-argument |
+`term_size == 0`; the section points at one `OCTBANK3` bank of `term_len`
+bytes. The bank header is 192 bytes and is identical for every mode; the flags
+select a linear bank (shared or per-term phases) or a multi-argument bank.
 
 Contribution of a **linear** term `i`, multiplied by the section's `T^alpha`:
 
@@ -314,7 +192,7 @@ value_i = S_i*sin(F_i) + C_i*cos(F_i)
 ```
 
 VSOP87 stores `S = 0`, `C = A`, `phi0 = B`, `phi1 = C`, `time_unit = 1`,
-`alpha = 0..=5`. Planetary series (VSOP/TOP) store the official `S`/`C` with
+`alpha = 0..=5`. Planetary series store the official `S`/`C` with
 `time_unit = 1`, `alpha = 0..=20`. ELP82B perturbations store `S = A`, `C = 0`,
 `time_unit = 2`, `alpha = 0..=2`.
 
@@ -331,34 +209,7 @@ value_i = T^alpha * A_eff * sin_or_cos(F_i)
 `coef_count = 6`, `cal_kind = 1`, `cal_count = 5`, optional period.
 `arg_count` and `arg_max_power` are shared by every term of the section.
 
-### 6.1 Revision 1 — shared-argument linear bank
-
-Bank header (128 bytes, relative to the bank start):
-
-| Offset | Size | Field |
-|---:|---:|---|
-| 0 | 8 | magic `OCTBANK3` |
-| 8 | 8 | `count`, must equal `term_count` |
-| 16 | 8 | `args_off` — absolute file offset of the body argument table |
-| 24 | 4 | `arg_table_count` (`u32`, `>= 1`) |
-| 28 | 4 | reserved (zero) |
-| 32 | 8 | `s_off` — `count` × `f64` |
-| 40 | 8 | `c_off` — `count` × `f64` |
-| 48 | 8 | `idx_off` — `count` × `u32` |
-| 56 | 8 | flags (zero) |
-| 64 | 8 | `bank_len`, must equal `term_len` |
-| 72 | 56 | reserved (zero) |
-
-The argument table is at `args_off`: two contiguous `f64` planes of
-`arg_table_count` entries, `phi0[0..n]` then `phi1[0..n]`, so exactly `16*n`
-bytes. `idx[i]` must be `< arg_table_count`. Term `i` costs 20 bytes plus one
-16-byte table entry per distinct `(phi0, phi1)` pair of the body, so the
-official VSOP2013 container shrinks from 79.8 to 54.9 MiB with no change in
-evaluation.
-
-### 6.2 Revision 2 — unified bank (`bank_version = 2`)
-
-Bank header (192 bytes):
+### 4.1 Bank header (192 bytes)
 
 | Offset | Size | Field |
 |---:|---:|---|
@@ -396,96 +247,56 @@ Flags:
 | 6 | `HAS_PERIOD` | `period_off` is valid |
 | 7.. | reserved | must be zero |
 
-`bank_mode` in the section must match the flags: `1` with
-`LINEAR|SHARED_TABLE`, `2` with `LINEAR|PER_TERM_PHI`, `3` with `MULTI_ARG`.
-The invariants of each mode:
+Exactly one of `LINEAR` and `MULTI_ARG` is set. `bank_mode` in the section must
+match: `1` with `LINEAR|SHARED_TABLE`, `2` with `LINEAR|PER_TERM_PHI`, `3`
+with `MULTI_ARG`.
 
-- linear: exactly one of `SHARED_TABLE`/`PER_TERM_PHI`; `S` and `C` present;
-  `a/b/m/coefs/cal/period` absent; `kind = 2`;
-- multi-argument: `A`, `B` and `m` present, `arg_count >= 1`;
-  `s/c/idx/args/phi` absent; `HAS_COEFS` ⇔ `coef_count > 0`, `HAS_CAL` ⇔
-  `cal_count > 0`, `HAS_PERIOD` ⇔ `has_period`; `kind` 2 or 3.
+- **Linear:** exactly one of `SHARED_TABLE`/`PER_TERM_PHI`; `S` and `C` are
+  present; `a/b/m/coefs/cal/period` offsets are zero and the section's
+  `coef_count`, `cal_count` and `has_period` are zero; `kind = 2`.
+- **Multi-argument:** `A`, `B` and `m` are present, `arg_count >= 1`;
+  `s/c/idx/args/phi` offsets are zero; `HAS_COEFS` ⇔ `coef_count > 0`,
+  `HAS_CAL` ⇔ `cal_count > 0`, `HAS_PERIOD` ⇔ `has_period`; `kind` is 2 or 3.
+  The writer leaves the shared-table/per-term flag bits clear.
 
-A reader exposes the same evaluation API for both revisions; revision 1 is a
-linear shared bank with no `time_unit`. The converters write revision 2: the
-planetary containers use `time_unit = 1`, `bank_mode = 1` (shared table), while
-VSOP87 uses `time_unit = 1`, `bank_mode = 2` (`LINEAR|PER_TERM_PHI`, no
-shared table). Revision-1 containers remain readable
-so that they can be rebuilt byte-for-byte.
+### 4.2 Shared argument table
 
-The ELP82B converter (`cargo xtask elp82b convert`) writes a mixed
-revision-2 container: ELP1–ELP3 use multi-argument banks and ELP4–ELP36 use
-linear per-term banks, all with `time_unit = 2` (Julian century). Per-body
-metadata (frame, coordinate system, units, time scale, validity) is shared;
-the layout may differ per section. `container6::detect_layout` remains a
-uniform-layout helper for the single-layout theories, while `parse` resolves
-the layout of each section.
+`args_off` is an absolute file offset, 8-aligned, inside the owning bank after
+the 192-byte header. It points at two contiguous `f64` planes of `args_count`
+entries: `phi0[0..n]` then `phi1[0..n]`, so exactly `16*n` bytes. Every index in
+`idx_off` must be `< args_count`.
 
-The VSOP87 schema-6 rev2 layout is a direct re-encoding of the v1 terms:
+The table is **per body**, stored in the bank of the first linear-shared
+section of that body in table order. Every other linear-shared section of the
+body repeats the same absolute `args_off` and `args_count`; the reader rejects a
+body that splices two different tables. Per-term and multi-argument sections
+have no table and do not participate in the equality check.
 
-| term field | value |
-|---|---|
-| `S` | `0` |
-| `C` | `A` (recomputed `sqrt(S^2 + K^2)`) |
-| `phi0` | `B` |
-| `phi1` | `C` |
-| `time_unit` | `1` (Julian millennium) |
-| `bank_mode` | `2` (linear per-term) |
-| `flags` | `LINEAR` + `PER_TERM_PHI` |
-| section | `term_schema = 6`, `term_size = 0`, `kind = 2`, `alpha = 0..=5`, `series_id = 0` |
+### 4.3 Planes, alignment and checksum
 
-No shared table, coefficients, calibration or period planes are written.
-`xtask/src/container6.rs` owns the common header, section table, bank and
-checksum machinery used by the planetary, VSOP87 and ELP82B converters.
-The committed `data/vsop87/octant/` files use this layout.
-
-### 6.3 One table per body, owned by its first bank
-
-The linear shared table is **per body**: not per section and not per file.
-
-- No `(phi0, phi1)` pair repeats inside one section: measured on the four
-  official theories, `distinct == term_count` in every section. A per-section
-  table would therefore cost 16 + 20 = 36 bytes per term.
-- A per-file table would share another 4% (187 797 distinct arguments for
-  VSOP2013 instead of 327 677) at the cost of a file-level region, a header
-  change and cross-body indexing. The evaluator's unit is a body, with its own
-  validity window and GM, so the per-body table is also the natural zero-copy
-  unit.
-- Measured per-body sharing is 7.96x (VSOP2013) and 12.36x (TOP2010).
-
-The table is stored inside the bank of the **first** linear-shared section of
-the body in table order (the lowest key), and every other shared section of that
-body repeats the same absolute `args_off` and `args_count`. The reader validates
-that equality, so a body cannot splice two different tables, and a reader never
-has to search for the owner. Per-term and multi-argument sections have no table
-and do not participate in the equality check.
-
-### 6.4 Alignment, padding and checksum
-
-- every plane offset is relative to the bank start, 8-aligned and
-  `>= 128` (revision 1) or `>= 192` (revision 2); the reference converter aligns
-  planes to 64 bytes, so absolute plane addresses are 64-aligned as well;
-- every `u32` index must be `< args_count`; `m` stores little-endian `i16`
-  values laid out as `m[j*count + i]`, coefficients as `coefs[j*count + i]` and
-  calibration partials as `partials[k*count + i]`;
-- the bank is padded to 64 bytes, so up to 63 bytes of trailing zero padding are
+- every plane offset is relative to the bank start, 8-aligned and `>= 192`; the
+  reference converter aligns planes to 64 bytes, so absolute plane addresses are
+  also 64-aligned;
+- planes must not overlap; a plane size follows from `count`, `arg_count`,
+  `coef_count`, `cal_count` and `has_period`;
+- `m` stores little-endian `i16` values as `m[j*count + i]`, coefficients as
+  `coefs[j*count + i]` and calibration partials as `partials[k*count + i]`;
+- the bank is padded to 64 bytes, so 0..63 bytes of trailing zero padding are
   accepted;
-- all `f64` planes and the shared table must be finite;
-- `args_count` is not bounded by the section `term_count`: the owning section of
-  a body carries the whole body table, which is usually larger than its own
-  series;
-- there is no per-bank checksum, exactly as for schemas 3 and 6: the header
-  `payload_sha256` covers the section table, the argument tables and every bank,
-  and the external `SHA256SUMS` covers the whole file.
+- every `f64` plane and the shared table must be finite;
+- `args_count` is not bounded by the section `term_count`: the owning section
+  of a body carries the whole body table;
+- there is no per-bank checksum: the header `payload_sha256` covers the section
+  table, the shared tables and every bank, and the external `SHA256SUMS` covers
+  the whole file.
 
-Reading a schema-6 bank is allocation-free: `args_off` is resolved to the shared
-table once at parse time, and every plane is addressed in place. Revision 2 is
-exposed through `octant_data::Schema6Bank` → `Schema6View::Linear` /
-`Schema6View::MultiArg`; revision 1 keeps the
-`octant_data::SharedLinearPhaseBank` view for compatibility, and
-`Section::schema6_bank()` returns the unified bank for both revisions.
+Reading a bank is allocation-free: the shared table is resolved once at parse
+time and every plane is addressed in place. The typed views are
+`octant_data::Schema6Bank` → `Schema6View::Linear` / `Schema6View::MultiArg`;
+`Section::schema6_bank()` returns the bank and `Section::terms_view()` returns
+the same view.
 
-## 7. Calibration and provenance fields
+## 5. Calibration and provenance fields
 
 `cal.b`/`cal.partials` and `period_years` are stored for provenance and for the
 theory evaluator; the container never applies them. For ELP82B the raw
@@ -494,7 +305,7 @@ series usually carry `cal_count = 0`. The third numeric column of the official
 ELP files is a period in years that the reference Fortran does not read; it is
 stored only when `has_period = 1`.
 
-## 8. Body identifiers
+## 6. Body identifiers
 
 | `body_id` | Body |
 |---:|---|
@@ -514,7 +325,7 @@ stored only when `has_period = 1`.
 The official VSOP87 body code `9` maps to EMB in version A and to the Sun in
 version E. B/C/D have no code 9.
 
-## 9. Theory identifiers
+## 7. Theory identifiers
 
 | `theory_id` | File | Frame | Coordinates | Bodies |
 |---:|---|---|---|---|
@@ -536,11 +347,32 @@ Mercury/Venus/Earth/Mars ±4000, Jupiter/Saturn ±2000, Uranus/Neptune ±6000,
 EMB ±4000, Sun ±4000. EMB and the Sun have no published `p0`; the conservative
 value is documented rather than invented.
 
-## 10. ELP2000-82B in a v2 container
+## 8. Shipped instances
+
+### VSOP87
+
+- `format_version = 2`, `term_schema = 6`, five files;
+- `time_unit = 1`, `bank_mode = 2` (`LINEAR|PER_TERM_PHI`), 192-byte header,
+  four `f64` planes (`S`, `C`, `phi0`, `phi1`), no shared table;
+- section `kind = 2`, `alpha = 0..=5`, `series_id = 0`;
+- term mapping: `S = 0`, `C = A` (recomputed `sqrt(S² + K²)`), `phi0 = B`,
+  `phi1 = C`;
+- 726 sections, 208 823 terms.
+
+| file | sections | terms | bytes |
+|---|---:|---:|---:|
+| `vsop87a.octant` | 154 | 42 520 | 1 426 048 |
+| `vsop87b.octant` | 135 | 35 080 | 1 180 160 |
+| `vsop87c.octant` | 143 | 47 766 | 1 586 048 |
+| `vsop87d.octant` | 140 | 31 577 | 1 070 272 |
+| `vsop87e.octant` | 154 | 51 880 | 1 725 312 |
+| **total** | **726** | **208 823** | **6 987 840** |
+
+### ELP2000-82B
 
 - `theory_id = 10`, `body_id = 12` (Moon), `frame = 4`,
   `coordinate_system = 2` (LBR), `units = 4` (arcsec + km), `time_scale = 1`;
-- `arg_set = 1`, `param_set = 1` (DE200/LE200 constants);
+- `arg_set = 1`, `param_set = 1` (DE200/LE200 constants), `time_unit = 2`;
 - one section per `(coordinate, series_id, t_power)`, `series_id` = ELP file
   number `1..36`;
 - main problem (ELP1–3): `arg_ids = [D, lp, l, F]`, `arg_count = 4`,
@@ -548,14 +380,9 @@ value is documented rather than invented.
   `kind = 2` for longitude/latitude and `kind = 3` for the radius;
 - perturbations: `arg_count` 4–11 depending on the file, `coef_count = 0`,
   `arg_max_power = 1`, no calibration, optional period;
-- `t_power` 0 or 1 for perturbations and `2` for the solar-eccentricity files;
-  ELP82B has no `t^3`.
+- `t_power` 0 or 1 for perturbations and `2` for the solar-eccentricity files.
 
-The committed layout is schema-6 revision 2: ELP1–3 are one multi-argument bank
-per section and ELP4–36 are linear per-term banks. Raw amplitudes are stored;
-calibration is applied by the evaluator.
-
-The implemented layout (`cargo xtask elp82b convert`) is:
+Layouts:
 
 | series | layout | flags | planes |
 |---|---|---|---|
@@ -565,75 +392,40 @@ The implemented layout (`cargo xtask elp82b convert`) is:
 Perturbations use `S = A`, `C = 0`, `phi0 = B + Σ m_j·c_j0` and
 `phi1 = Σ m_j·c_j1`, where `c_j0`/`c_j1` are the constant and linear
 coefficients of the official argument polynomials and `t` is in Julian
-centuries. The raw period column is *not* stored: a linear revision-2 bank
-cannot carry a period, and the official Fortran does not read it. The period is
-an audit value; `cargo xtask elp82b check` verifies that `2π/|phi1|` reproduces
-it for short-period terms (long and near-cancelling periods are audit-only).
-`data/elp82b/octant/elp82b.octant` is this schema-6 revision-2 container.
+centuries. The raw period column is *not* stored in the linear bank; the
+converter audits `2π/|phi1|` against it. The container is 1 460 224 B with
+36 sections and 37 872 terms (2 645 multi-argument, 35 227 linear).
 
-## 11. Size
+### Planetary theories (fetch-only)
 
-For VSOP87 v0.1:
+The planetary containers are not committed. `cargo xtask planetary convert`
+writes the same 192-byte revision-2 header with `time_unit = 1`,
+`bank_mode = 1` (`LINEAR|SHARED_TABLE`): the deduplicated `(φ0, φ1)` table once
+per body and `S`, `C` plus a `u32` index per term (20 bytes per term). Measured
+sizes:
 
-The shipped VSOP87 schema-6 revision-2 containers (linear per-term, 726
-sections, 208 823 terms, no metadata) total 6 987 840 B:
-
-| file | sections | terms | bytes |
+| file | terms | distinct args | bytes |
 |---|---:|---:|---:|
-| `vsop87a.octant` | 154 | 42 520 | 1 426 048 |
-| `vsop87b.octant` | 135 | 35 080 | 1 180 160 |
-| `vsop87c.octant` | 143 | 47 766 | 1 586 048 |
-| `vsop87d.octant` | 140 | 31 577 | 1 070 272 |
-| `vsop87e.octant` | 154 | 51 880 | 1 725 312 |
+| `vsop2013` | 2 607 947 | 327 677 | 57 598 656 (54.9 MiB) |
+| `vsop2010` | 2 525 121 | 318 609 | 55 798 720 (53.2 MiB) |
+| `top2013` | 336 428 | 34 538 | 7 405 488 (7.1 MiB) |
+| `top2010` | 275 738 | 22 303 | 5 994 928 (5.7 MiB) |
+| **total** | 5 745 234 | | 126 797 792 (120.9 MiB) |
 
-Each bank has a 192-byte header and four 64-byte-aligned `f64` planes (`S`, `C`,
-`phi0`, `phi1`), i.e. 32 bytes per term plus padding. The former v1 files
-(5 058 856 B total) are no longer shipped; the reader still accepts v1.
-
-For ELP82B: 37 872 terms; the committed schema-6 revision-2 container
-(36 sections, 37 872 terms, no metadata) is 1 460 224 B: three multi-argument
-banks (2 645 terms) with `A`/`B`/`m`/`coefs`/`cal.b`/`cal.partials` planes and
-33 linear per-term banks (35 227 terms) with four `f64` planes each. Every bank
-is 64-byte aligned. The former schema-3 SoA container (1 931 936 B) is no longer
-shipped; the reader accepts it for compatibility.
-
-For the planetary families, schema 6 stores `S`, `C` and the `u32` index
-(20 bytes) plus one 16-byte argument per distinct `(phi0, phi1)` pair of each
-body. Measured containers:
-
-| file | terms | distinct args | schema 6 |
-|---|---:|---:|---:|
-| `vsop2013` | 2 607 947 | 327 677 | 57 598 656 B (54.9 MiB) |
-| `vsop2010` | 2 525 121 | 318 609 | 55 798 720 B (53.2 MiB) |
-| `top2013` | 336 428 | 34 538 | 7 405 488 B (7.1 MiB) |
-| `top2010` | 275 738 | 22 303 | 5 994 928 B (5.7 MiB) |
-| **total** | 5 745 234 | | 126 797 792 B (120.9 MiB) |
-
-The legacy 32-byte schema-5 prototype layout is no longer readable: a container
-that declares `term_schema = 5` is rejected with `UnsupportedTermSchema`.
-
-Revision 2 keeps the same linear planes and adds 64 bytes to each bank header.
-Its multi-argument mode stores, per term, `2*arg_count + 16` bytes plus
-`8*coef_count`, `8*cal_count`, 8 bytes of `cal.b` and 8 bytes of period where
-present, in separate planes; the ELP82B main problem is the only multi-argument
-series.
-
-## 12. Validation
+## 9. Validation
 
 A reader must validate, in order:
 
-1. minimum length, magic, format version, endianness, header length;
+1. minimum length, magic, `format_version = 2`, endianness, header length;
 2. `total_len == bytes.len()`, alignment, section-table bounds, no overflow;
-3. each section: enums, `body_id`, `coordinate` (offset 11, fallback 15),
-   `alpha`, validity, term bounds/alignment, non-overlap;
-4. v2: the section extension (`arg_count`, `coef_count`, `arg_set`,
-   `param_set`, `arg_ids`, `arg_max_power`, calibration, `has_period`,
-   `series_id`, `time_unit`/`bank_mode` and reserved bytes);
-5. term layout for the schema: `term_size` and
-   `term_len == term_count*term_size` for schema 1; bank header, `bank_version`,
-   flags and planes for schemas 3 and 6; the schema-6 argument-table
-   ownership/equality rule and every `u32` index (`0 <= idx < args_count`); and
-   finiteness of every `f64` value;
+3. each section: enums, `body_id`, `coordinate`, `alpha`, validity, term
+   bounds/alignment, non-overlap;
+4. the section extension (`arg_count`, `coef_count`, `arg_set`, `param_set`,
+   `arg_ids`, `arg_max_power`, calibration, `has_period`, `series_id`,
+   `time_unit`/`bank_mode` and reserved bytes);
+5. the schema-6 bank: magic, `bank_version = 2`, known flags, `bank_len`,
+   mode-specific plane offsets, non-overlap, the shared-table
+   ownership/equality rule, every `u32` index and finiteness of every `f64`;
 6. key ordering and per-body consistency;
 7. `payload_sha256`;
 8. metadata bounds.
@@ -651,34 +443,15 @@ a panic. The relevant `DataError` variants are `InvalidMagic`,
 `UnsupportedParamSet`, `InvalidIndex`, `SectionOverlap`, `Unaligned`,
 `InconsistentValidity`, `NonFiniteTerm`, `Truncated` and `ChecksumMismatch`.
 
-## 13. Compatibility notes
+## 10. Compatibility notes
 
-- A v1 file is never rewritten; v1 layout, key and validity rules are frozen.
-- A v2 reader accepts v1 files by dispatching on `format_version`; a v1-only
-  reader rejects v2 with `UnsupportedVersion`.
-- `series_id = 0` makes the v2 key equivalent to the v1 key for single-series
-  data, so `Container::find(body, coordinate, alpha)` keeps working; v2 callers
-  use `Container::find_series(body, coordinate, series_id, alpha)`.
-- Where the v2 specification left a choice, this document fixes it explicitly:
-  - schema 6 revision 1 is a 128-byte `OCTBANK3` bank with `S`, `C` and `u32`
-    index planes plus one `phi0`/`phi1` table per body, owned by the body's
-    first schema-6 section; every other section of the body repeats the same
-    absolute `args_off` and `args_count`. Revision 2 is a 192-byte `OCTBANK3`
-    bank (`bank_version = 2`) that keeps the revision-1 linear planes and adds
-    per-term phases and a multi-argument mode; the section `time_unit` and
-    `bank_mode` select the layout. Revisions 1 and 2 evaluate identically, so
-    the layout is a storage choice, not an accuracy choice;
-  - revision-2 `bank_mode` values are `1` linear-shared, `2` linear per-term
-    and `3` multi-argument; the architecture note that used `2` for
-    multi-argument is superseded by this document; VSOP87 uses the per-term
-    mode, planetary theories use linear-shared;
-  - v2 sections of one body may mix schemas, kinds, counts and schema-6
-    revisions, but must share frame, coordinate system, units, time scale and
-    validity. The planetary theory crate requires all sections of a body to use
-    schema 6; revision 2 is the migration target;
-  - a schema-3 bank may carry under 8 bytes of trailing padding; schema-6
-    banks are padded to 64 bytes, so under 64 bytes are accepted;
-  - schema 1 (inside a v2 container) must zero the extension counts;
-  - unused `arg_ids`, the revision-1 reserved tail and the revision-2 tail after
-    offset 101 must be zero;
-  - `arg_set`/`param_set` accept the values used by the prototype: 0..=6.
+- One layout exists. A container that declares another format version, term
+  schema or bank revision is rejected; there is no fallback reader.
+- `series_id = 0` makes the key equivalent to a single-series key, so
+  `Container::find(body, coordinate, alpha)` keeps working; callers that need a
+  specific ELP series use
+  `Container::find_series(body, coordinate, series_id, alpha)`.
+- `arg_set`/`param_set` accept the values used by the shipped and fetch-only
+  converters: `0..=6`.
+- The archive name `octant-data-v2.tar.zst` refers to this container
+  `format_version = 2`; it does not encode a term schema revision.
