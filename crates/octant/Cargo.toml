@@ -29,6 +29,7 @@ default = [
     "elp2000",
     "planetary",
     "system",
+    "parallel",
 ]
 std = ["octant-data/std", "octant-vsop87/std", "octant-elp2000?/std", "octant-planetary?/std"]
 mmap = ["std", "octant-vsop87/mmap", "octant-elp2000?/mmap", "octant-planetary?/mmap"]
