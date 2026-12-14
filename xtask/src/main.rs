@@ -17,6 +17,7 @@
 mod check;
 mod config;
 mod container;
+mod container6;
 mod convert;
 mod dump;
 mod elp82b;
@@ -29,6 +30,7 @@ mod sha256;
 mod spec;
 mod sums;
 mod validate;
+mod vsop87;
 
 use std::path::PathBuf;
 
@@ -44,6 +46,7 @@ commands:
   package                 build dist/octant-data-v1.tar.zst
   elp82b <command>        ELP2000-82B converter (convert, check, dump)
   planetary <command>     VSOP/TOP converter (convert, check, dump)
+  vsop87 <command>        VSOP87 schema-6 rev2 converter (convert6, check6)
 
 options:
   --root <dir>            repository root (default: .)
@@ -76,6 +79,12 @@ fn run() -> Result<(), String> {
 
     if arguments.first().map(String::as_str) == Some("planetary") {
         let report = planetary::run_cli(&arguments[1..])?;
+        print!("{report}");
+        return Ok(());
+    }
+
+    if arguments.first().map(String::as_str) == Some("vsop87") {
+        let report = vsop87::run_cli(&arguments[1..])?;
         print!("{report}");
         return Ok(());
     }

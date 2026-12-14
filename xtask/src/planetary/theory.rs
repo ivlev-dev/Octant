@@ -101,12 +101,8 @@ pub mod arg_id {
     pub const MU: u8 = 18;
 }
 
-/// Container constants for `term_schema = 5`.
+/// Container constants for `term_schema = 6`.
 pub mod container {
-    /// `format_version` (v2: 112-byte sections).
-    pub const FORMAT_VERSION: u16 = 2;
-    /// Section record length.
-    pub const SECTION_LEN: usize = 112;
     /// `term_schema` identifier of the shared-argument layout.
     pub const TERM_SCHEMA_SHARED: u16 = 6;
     /// `coordinate_system` identifier (elliptic elements).

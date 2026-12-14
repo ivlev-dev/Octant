@@ -139,11 +139,12 @@ Octant/
 ├── xtask/
 │   ├── Cargo.toml                       # publish = false
 │   └── src/
-│       ├── main.rs, config.rs, container.rs, convert.rs, dump.rs
+│       ├── main.rs, config.rs, container.rs, container6.rs, convert.rs, dump.rs
 │       ├── inputs.rs, manifest_out.rs, package.rs, parse.rs
 │       ├── sha256.rs, spec.rs, sums.rs, validate.rs
 │       ├── elp82b/{mod,calibration,check,container,convert,dump,inputs,manifest_out,parse,reference,spec}.rs
-│       └── planetary/{mod,check,convert,dump,eval,inputs,manifest_out,parse,theory,writer}.rs
+│       ├── planetary/{mod,check,convert,dump,eval,inputs,manifest_out,parse,theory,writer}.rs
+│       └── vsop87/{mod,convert6,check6,manifest_out}.rs
 ├── fuzz/                                # cargo-fuzz targets + fuzz_like fallback
 └── docs/
     ├── architecture.md
@@ -594,7 +595,14 @@ pub enum TermSchema {
   с таким значением отвергается как `UnsupportedTermSchema`.
 - План: ELP2000-82B переводится на schema 6 (multi-argument `bank_mode = 3`
   для main problem, linear `bank_mode = 1` для возмущений), VSOP87 остаётся
-  на schema 1 (linear-phase форма — возможная будущая миграция).
+  на schema 1 в поставляемых данных.
+- Эксперимент Stage 2a: `cargo xtask vsop87 convert6` пишет пять контейнеров
+  VSOP87 в schema-6 revision 2 linear per-term (`time_unit = 1`,
+  `bank_mode = 2`, `LINEAR|PER_TERM_PHI`, `S = 0`, `C = A`, `phi0 = B`,
+  `phi1 = C`, без shared table) только в `/tmp/opencode/vsop87-schema6`;
+  `check6` проверяет байт-в-байт воспроизводимость и побитовый parity термов.
+  Общая обвязка header/section/bank/checksum вынесена в
+  `xtask/src/container6.rs` и используется также planetary-конвертером.
 - Schema-6 revision 1 читается до финального перехода, но `xtask` её не пишет.
 
 #### v2 section — 112 байт
@@ -1038,6 +1046,8 @@ cargo xtask check            # VSOP87: raw hashes + воспроизводимо
 cargo xtask elp82b convert   # ELP2000-82B -> elp82b.octant + manifest.toml
 cargo xtask elp82b check     # ELP2000-82B: hashes + воспроизводимость
 cargo xtask planetary ...    # VSOP/TOP, только вне репозитория (fetch-only)
+cargo xtask vsop87 convert6  # экспериментальный VSOP87 schema-6 rev2 в /tmp
+cargo xtask vsop87 check6    # raw hashes + byte-for-byte + term parity
 cargo xtask package          # legacy octant-data-v1.tar.zst
 ```
 
@@ -1403,8 +1413,10 @@ CI: `cargo bench --no-run`.
 - ELP использует v2 container с `term_schema=3` (SoA bank, §5.7); план —
   schema 6 revision 2: main problem в multi-argument `bank_mode = 3`,
   возмущения — в linear `bank_mode = 1`.
-- VSOP87 остаётся на `term_schema = 1` (A/B/C/alpha); перевод на schema 6 —
-  возможная будущая оптимизация, не требование.
+- VSOP87 в поставляемых данных остаётся на `term_schema = 1` (A/B/C/alpha);
+  schema-6 revision 2 linear per-term (`bank_mode = 2`) реализован как
+  экспериментальный конвертер `xtask vsop87 convert6/check6` с выводом в
+  `/tmp/opencode/vsop87-schema6`; перевод поставляемых файлов не выполнялся.
 - `term_schema`/`term_size` — extension point; неизвестная схема → `DataError::UnsupportedTermSchema`.
 - **B9:** спецификация парсинга официальных `.dat` VSOP2013/TOP2013 — **v0.3**, VSOP2010/TOP2010 — **v0.4**. В v0.2 — только ELP82B; в v0.1 — только VSOP87.
 

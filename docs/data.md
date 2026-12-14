@@ -50,6 +50,10 @@ cargo xtask check
 # ELP2000-82B raw -> data/elp82b/octant + manifest + checksums
 cargo xtask elp82b convert
 cargo xtask elp82b check
+
+# Experimental VSOP87 schema-6 rev2 (linear per-term); output stays in /tmp
+cargo xtask vsop87 convert6
+cargo xtask vsop87 check6
 ```
 
 `cargo xtask check` performs, in order:
@@ -68,6 +72,13 @@ cargo xtask elp82b check
 `cargo xtask elp82b check` is the analogous pass for ELP2000-82B: 36 raw files,
 record layouts A/B/C, 37 872 terms, one v2 container with 36 sections.
 `convert` writes atomically (temporary file + rename).
+
+`cargo xtask vsop87 convert6`/`check6` emit and verify an experimental
+schema-6 revision-2 copy of VSOP87 A–E under `/tmp/opencode/vsop87-schema6`
+(override with `--out`; `convert6` refuses an output directory inside a git
+repository). The committed v1 files in `data/vsop87/octant/` are not modified.
+`check6` checks raw SHA-256, byte-for-byte reproducibility, container structure
+and bit-for-bit term parity (`S=0`, `C=A`, `phi0=B`, `phi1=C`, `alpha`).
 
 The raw-format details, anomalies and per-file hashes are in
 [`elp2000.md`](elp2000.md) and `data/*/PROVENANCE.md`.
@@ -112,7 +123,12 @@ the full anomaly list and verification report.
 ## 4. Conversion decisions
 
 - VSOP87 containers are **v1** (`term_schema = 1`, 24-byte `A`, `B`, `C`
-  records) and are frozen; a v2 reader accepts them unchanged.
+  records) and are frozen; a v2 reader accepts them unchanged. The schema-6
+  revision-2 experiment (`term_schema = 6`, `time_unit = 1`, `bank_mode = 2`,
+  192-byte `OCTBANK3` with `S`, `C`, `phi0`, `phi1` planes, no shared table)
+  is generated only under `/tmp` and is not part of the repository or archive.
+  It stores the same 208 823 terms in 726 sections; five files total
+  6 987 840 B. Both converters share `xtask/src/container6.rs`.
 - `elp82b.octant` is **v2** (`theory_id = 10`, geocentric ecliptic J2000, LBR,
   arcsec + km). Main-problem sections carry calibration (`cal_kind = 1`,
   five partials); perturbation sections carry 4..11 arguments and optionally a

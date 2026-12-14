@@ -1,53 +1,17 @@
 //! Writer and reader for `.octant` v2 containers with planetary term banks.
 //!
-//! Layout (little-endian, `docs/container.md`):
-//!
-//! ```text
-//! header        128 B, format_version = 2
-//! section table 112 B * N
-//! banks         64-byte aligned, each a schema-6 ("OCTBANK3") bank:
-//!                 revision 2 is 192 B with `bank_version = 2` (written),
-//!                 revision 1 is 128 B (read only, legacy);
-//!                 optional shared phi0/phi1 table (one per body),
-//!                 s[], c[] f64 * count, idx[] u32 * count
-//! metadata      UTF-8 JSON, 8-byte aligned, last
-//! ```
-//!
-//! The writer is deterministic: the same dataset always produces the same
-//! bytes.
+//! The container machinery (header, section table, schema-6 banks, checksums)
+//! lives in [`crate::container6`]; this module maps the planetary theory data
+//! onto it and keeps the historical layout selector.
 
-use crate::planetary::parse::{BodyData, Term};
+use crate::container6::{self, BankData, BankRevision, LinearTerm, SectionInput, SectionSpec};
+use crate::planetary::parse::BodyData;
 use crate::planetary::theory::{self, Theory};
-use crate::sha256;
 
-/// Container magic.
-pub const MAGIC: [u8; 8] = *b"OCTANT\0\0";
-/// Header length.
-pub const HEADER_LEN: usize = 128;
-/// Section record length.
-pub const SECTION_LEN: usize = theory::container::SECTION_LEN;
-/// Shared-argument bank magic (schema 6).
-pub const SHARED_BANK_MAGIC: [u8; 8] = *b"OCTBANK3";
-/// Schema-6 revision-1 bank header length.
-pub const SHARED_BANK_HEADER_LEN: usize = 128;
-/// Schema-6 revision-2 bank header length.
-pub const SCHEMA6_BANK_HEADER_LEN: usize = 192;
-/// Schema-6 revision-2 `bank_version`.
-pub const SCHEMA6_BANK_VERSION: u16 = 2;
-/// Bank flag: linear `S`/`C` terms.
-pub const BANK_FLAG_LINEAR: u64 = 1 << 0;
-/// Bank flag: multi-argument `A`/`B`/`m` terms.
-pub const BANK_FLAG_MULTI_ARG: u64 = 1 << 1;
-/// Bank flag: body-level shared `(phi0, phi1)` table.
-pub const BANK_FLAG_SHARED_TABLE: u64 = 1 << 2;
-/// Bank flag: per-term `phi0`/`phi1` planes.
-pub const BANK_FLAG_PER_TERM_PHI: u64 = 1 << 3;
-/// Section `time_unit` of a planetary schema-6 bank (Julian millennium).
-pub const TIME_UNIT_MILLENNIUM: u8 = 1;
-/// Section `bank_mode` of a linear shared schema-6 bank.
-pub const BANK_MODE_LINEAR_SHARED: u8 = 1;
-/// Endianness marker.
-pub const ENDIANNESS_MARKER: u32 = 0x0102_0304;
+pub use crate::container6::{
+    BANK_MODE_LINEAR_SHARED, BuiltContainer, ContainerView, HEADER_LEN, SCHEMA6_BANK_HEADER_LEN,
+    SHARED_BANK_HEADER_LEN, SectionView, TIME_UNIT_MILLENNIUM,
+};
 
 /// Term layout of a container bank.
 ///
@@ -76,6 +40,7 @@ impl Layout {
     ///
     /// Schema 6 resolves to the canonical revision 2; use [`detect_layout`] on
     /// a container to tell revision 2 from the legacy revision 1.
+    #[allow(dead_code)]
     #[must_use]
     pub const fn from_schema(schema: u16) -> Option<Self> {
         match schema {
@@ -108,110 +73,13 @@ impl Layout {
             Self::Schema6Rev1 => "schema6 rev1",
         }
     }
-}
 
-/// Metadata of one written section.
-#[derive(Clone, Debug)]
-pub struct SectionInfo {
-    /// Global body id.
-    pub body_id: u16,
-    /// Coordinate component 1..=6.
-    pub coord: u8,
-    /// Time power.
-    pub alpha: u8,
-    /// Number of terms.
-    pub term_count: u64,
-    /// Absolute bank offset.
-    pub term_offset: u64,
-    /// Bank length.
-    pub term_len: u64,
-    /// Validity start (JD TDB).
-    pub validity_start: f64,
-    /// Validity end (JD TDB).
-    pub validity_end: f64,
-}
-
-/// A built container.
-#[derive(Debug)]
-pub struct BuiltContainer {
-    /// Complete file bytes.
-    pub bytes: Vec<u8>,
-    /// Section table as written.
-    pub sections: Vec<SectionInfo>,
-    /// SHA-256 of the complete file.
-    pub file_sha256: [u8; 32],
-    /// SHA-256 of the payload (`bytes[128..]`).
-    pub payload_sha256: [u8; 32],
-}
-
-impl BuiltContainer {
-    /// Lowercase hex digest of the whole file.
-    #[must_use]
-    pub fn file_hash_hex(&self) -> String {
-        sha256::to_hex(&self.file_sha256)
-    }
-
-    /// Lowercase hex digest of the payload.
-    #[must_use]
-    pub fn payload_hash_hex(&self) -> String {
-        sha256::to_hex(&self.payload_sha256)
-    }
-
-    /// Number of terms over all sections.
-    #[must_use]
-    pub fn term_count(&self) -> u64 {
-        self.sections.iter().map(|section| section.term_count).sum()
-    }
-
-    /// Groups the section table by body, in body-id order.
-    #[must_use]
-    pub fn summaries(&self) -> Vec<BodySummary> {
-        let mut out: Vec<BodySummary> = Vec::new();
-        for section in &self.sections {
-            match out
-                .iter_mut()
-                .find(|entry| entry.body_id == section.body_id)
-            {
-                Some(entry) => {
-                    entry.sections += 1;
-                    entry.terms += section.term_count;
-                    entry.max_alpha = entry.max_alpha.max(section.alpha);
-                    if !entry.coordinates.contains(&section.coord) {
-                        entry.coordinates.push(section.coord);
-                    }
-                }
-                None => out.push(BodySummary {
-                    body_id: section.body_id,
-                    sections: 1,
-                    terms: section.term_count,
-                    max_alpha: section.alpha,
-                    coordinates: vec![section.coord],
-                    validity_start: section.validity_start,
-                    validity_end: section.validity_end,
-                }),
-            }
+    const fn revision(self) -> BankRevision {
+        match self {
+            Self::Schema6 => BankRevision::Rev2,
+            Self::Schema6Rev1 => BankRevision::Rev1,
         }
-        out
     }
-}
-
-/// Per-body aggregate of a built container.
-#[derive(Clone, Debug)]
-pub struct BodySummary {
-    /// Global body id.
-    pub body_id: u16,
-    /// Number of sections.
-    pub sections: usize,
-    /// Number of terms.
-    pub terms: u64,
-    /// Highest time power.
-    pub max_alpha: u8,
-    /// Coordinate components present.
-    pub coordinates: Vec<u8>,
-    /// Validity start (JD TDB).
-    pub validity_start: f64,
-    /// Validity end (JD TDB).
-    pub validity_end: f64,
 }
 
 /// Builds the container for one theory with the canonical revision-2 layout.
@@ -261,19 +129,6 @@ fn build_body_tables(planned: &[(u16, &crate::planetary::parse::Series)]) -> Bod
     BodyTables { bodies, indices }
 }
 
-/// One bank layout decision.
-#[derive(Clone, Copy, Debug)]
-struct BankPlan {
-    /// Absolute bank offset.
-    offset: usize,
-    /// Bank length.
-    length: usize,
-    /// Absolute argument-table offset (schema 6 only; zero otherwise).
-    args_offset: u64,
-    /// Number of distinct arguments (schema 6 only; zero otherwise).
-    arg_count: usize,
-}
-
 /// Builds the container for one theory with an explicit term layout.
 pub fn build_with(
     theory: &Theory,
@@ -312,64 +167,6 @@ pub fn build_with(
     }
     let tables = build_body_tables(&planned);
 
-    let section_count = planned.len();
-    let table_len = section_count
-        .checked_mul(SECTION_LEN)
-        .ok_or_else(|| "section table length overflow".to_string())?;
-    let mut cursor = HEADER_LEN
-        .checked_add(table_len)
-        .ok_or_else(|| "section table offset overflow".to_string())?;
-
-    // `(body_id, absolute argument-table offset, argument count)`.
-    let mut body_args: Vec<(u16, u64, usize)> = Vec::with_capacity(theory.planets.len());
-    let mut layouts = Vec::with_capacity(section_count);
-    for (body_id, series) in &planned {
-        cursor = align(cursor, 64);
-        let length = {
-            let owned = body_args.last().map(|entry| entry.0) != Some(*body_id);
-            if owned {
-                let arguments = tables
-                    .bodies
-                    .iter()
-                    .find(|entry| entry.0 == *body_id)
-                    .map(|entry| entry.1.len())
-                    .ok_or_else(|| format!("no argument table for body {body_id}"))?;
-                if arguments == 0 {
-                    return Err(format!("body {body_id}: empty argument table"));
-                }
-                let args_offset = u64::try_from(cursor + layout.bank_header_len())
-                    .map_err(|_| "argument table offset overflow".to_string())?;
-                body_args.push((*body_id, args_offset, arguments));
-                bank_len6(series.terms.len(), Some(arguments), layout)
-            } else {
-                bank_len6(series.terms.len(), None, layout)
-            }
-        };
-        let entry = body_args
-            .iter()
-            .find(|entry| entry.0 == *body_id)
-            .ok_or_else(|| format!("no argument table for body {body_id}"))?;
-        let (args_offset, arg_count) = (entry.1, entry.2);
-        layouts.push(BankPlan {
-            offset: cursor,
-            length,
-            args_offset,
-            arg_count,
-        });
-        cursor = cursor
-            .checked_add(length)
-            .ok_or_else(|| "term bank length overflow".to_string())?;
-    }
-
-    let metadata_offset = align(cursor, 8);
-    let metadata_len = align(metadata.len(), 8);
-    let total_len = metadata_offset
-        .checked_add(metadata_len)
-        .ok_or_else(|| "container length overflow".to_string())?;
-    if total_len % 8 != 0 {
-        return Err(format!("container length {total_len} is not 8-aligned"));
-    }
-
     // Bodies are validated in one pass so that every section of a body shares
     // the same validity window.
     let mut windows = Vec::with_capacity(theory.planets.len());
@@ -379,600 +176,112 @@ pub fn build_with(
         }
     }
 
-    let mut bytes = vec![0_u8; total_len];
-    write_header(
-        &mut bytes,
-        theory,
-        section_count,
-        total_len,
-        table_len,
-        metadata_offset,
-        metadata_len,
-    )?;
-
-    let mut sections = Vec::with_capacity(section_count);
-    for (index, (body_id, series)) in planned.iter().enumerate() {
-        let plan = layouts[index];
-        let table = HEADER_LEN + index * SECTION_LEN;
+    let revision = layout.revision();
+    let mut specs = Vec::with_capacity(planned.len());
+    let mut terms: Vec<Vec<LinearTerm>> = Vec::with_capacity(planned.len());
+    for (body_id, series) in &planned {
         let (start, end) = windows
             .iter()
             .find(|(id, _)| id == body_id)
             .map(|(_, window)| *window)
             .ok_or_else(|| format!("no validity window for body {body_id}"))?;
-        let term_count = u64::try_from(series.terms.len())
-            .map_err(|_| "term count does not fit in u64".to_string())?;
-
-        write_u16(&mut bytes, table, *body_id);
-        bytes[table + 2] = theory::container::FRAME;
-        bytes[table + 3] = theory::container::COORDINATE_SYSTEM;
-        write_u16(&mut bytes, table + 4, theory::container::UNITS);
-        bytes[table + 6] = theory::container::TIME_SCALE;
-        bytes[table + 7] = theory::container::KIND;
-        write_u16(&mut bytes, table + 8, layout.schema());
-        bytes[table + 10] = series.alpha;
-        bytes[table + 11] = series.coord;
-        // term_size stays zero for the SoA bank.
-        write_u16(&mut bytes, table + 12, 0);
-        bytes[table + 14] = 0;
-        bytes[table + 15] = 0;
-        write_f64(&mut bytes, table + 16, start);
-        write_f64(&mut bytes, table + 24, end);
-        write_u64(
-            &mut bytes,
-            table + 32,
-            u64::try_from(plan.offset).unwrap_or(0),
+        specs.push(SectionSpec {
+            body_id: *body_id,
+            frame: theory::container::FRAME,
+            coordinate_system: theory::container::COORDINATE_SYSTEM,
+            units: theory::container::UNITS,
+            time_scale: theory::container::TIME_SCALE,
+            kind: theory::container::KIND,
+            alpha: series.alpha,
+            coordinate: series.coord,
+            validity_start: start,
+            validity_end: end,
+            series_id: theory::container::SERIES_ID,
+            time_unit: if layout.is_rev1() {
+                0
+            } else {
+                TIME_UNIT_MILLENNIUM
+            },
+            bank_mode: if layout.is_rev1() {
+                0
+            } else {
+                BANK_MODE_LINEAR_SHARED
+            },
+            arg_count: theory.arg_count,
+            coef_count: 0,
+            arg_set: theory.arg_set,
+            param_set: theory.param_set,
+            arg_ids: theory.arg_ids,
+            arg_max_power: theory::container::ARG_MAX_POWER,
+            cal_kind: 0,
+            cal_count: 0,
+            has_period: false,
+        });
+        terms.push(
+            series
+                .terms
+                .iter()
+                .map(|term| LinearTerm {
+                    s: term.s,
+                    c: term.c,
+                    phi0: term.phi0,
+                    phi1: term.phi1,
+                })
+                .collect(),
         );
-        write_u64(
-            &mut bytes,
-            table + 40,
-            u64::try_from(plan.length).unwrap_or(0),
-        );
-        write_u64(&mut bytes, table + 48, term_count);
+    }
 
-        let extension = table + 64;
-        bytes[extension] = theory.arg_count;
-        bytes[extension + 1] = 0;
-        bytes[extension + 2] = theory.arg_set;
-        bytes[extension + 3] = theory.param_set;
-        bytes[extension + 4..extension + 21].copy_from_slice(&theory.arg_ids);
-        bytes[extension + 21] = theory::container::ARG_MAX_POWER;
-        bytes[extension + 22] = 0;
-        bytes[extension + 23] = 0;
-        bytes[extension + 24] = 0;
-        bytes[extension + 25..extension + 33].fill(0);
-        write_u16(&mut bytes, table + 97, theory::container::SERIES_ID);
-        if !layout.is_rev1() {
-            // Revision 2 records the independent-variable unit and the bank
-            // mode; the reserved tail 101..112 stays zero.
-            bytes[table + 99] = TIME_UNIT_MILLENNIUM;
-            bytes[table + 100] = BANK_MODE_LINEAR_SHARED;
-        }
-
-        let buffer = &mut bytes[plan.offset..plan.offset + plan.length];
-        // The first planned section of a body owns the argument table;
-        // every following section points back at the same absolute offset.
-        let owner = planned[..index].iter().all(|(id, _)| id != body_id);
-        let table_slice = if owner {
-            Some(
+    let inputs: Vec<SectionInput<'_>> = planned
+        .iter()
+        .enumerate()
+        .map(|(index, (body_id, _))| {
+            let owner = planned[..index].iter().all(|(id, _)| id != body_id);
+            let table = if owner {
                 tables
                     .bodies
                     .iter()
                     .find(|entry| entry.0 == *body_id)
                     .map(|entry| entry.1.as_slice())
-                    .ok_or_else(|| format!("no argument table for body {body_id}"))?,
-            )
-        } else {
-            None
-        };
-        write_bank6(
-            buffer,
-            &series.terms,
-            table_slice,
-            &tables.indices[index],
-            plan.args_offset,
-            plan.arg_count,
-            layout,
-        )?;
-
-        sections.push(SectionInfo {
-            body_id: *body_id,
-            coord: series.coord,
-            alpha: series.alpha,
-            term_count,
-            term_offset: u64::try_from(plan.offset).unwrap_or(0),
-            term_len: u64::try_from(plan.length).unwrap_or(0),
-            validity_start: start,
-            validity_end: end,
-        });
-    }
-
-    let bank_end = sections
-        .last()
-        .map(|section| section.term_offset + section.term_len)
-        .ok_or_else(|| "container has no sections".to_string())?;
-    if bank_end != metadata_offset as u64 {
-        return Err(format!(
-            "internal error: banks end at {bank_end}, metadata starts at {metadata_offset}"
-        ));
-    }
-
-    bytes[metadata_offset..metadata_offset + metadata.len()].copy_from_slice(metadata.as_bytes());
-
-    let payload_sha256 = sha256::hash(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&payload_sha256);
-    let file_sha256 = sha256::hash(&bytes);
-
-    Ok(BuiltContainer {
-        bytes,
-        sections,
-        file_sha256,
-        payload_sha256,
-    })
+            } else {
+                None
+            };
+            SectionInput {
+                spec: &specs[index],
+                revision,
+                bank: BankData::LinearShared {
+                    terms: &terms[index],
+                    index: &tables.indices[index],
+                    table,
+                },
+            }
+        })
+        .collect();
+    container6::build(theory.theory_id, metadata, &inputs)
 }
 
 /// Bank length for a schema-6 bank, including padding to 64 bytes.
 ///
 /// `arguments` is `Some(n)` for the section that owns the body argument table
 /// and `None` for every other section of that body.
+#[cfg(test)]
 #[must_use]
 pub fn bank_len6(count: usize, arguments: Option<usize>, layout: Layout) -> usize {
-    let mut length = layout.bank_header_len();
-    if let Some(arguments) = arguments {
-        length += arguments * 16;
-    }
-    for size in [8_usize, 8, 4] {
-        length = align(length, 64);
-        length += count * size;
-    }
-    align(length, 64)
-}
-
-fn write_bank6(
-    buffer: &mut [u8],
-    terms: &[Term],
-    table: Option<&[(f64, f64)]>,
-    index: &[u32],
-    args_offset: u64,
-    arg_count: usize,
-    layout: Layout,
-) -> Result<(), String> {
-    let count = terms.len();
-    if index.len() != count {
-        return Err(format!(
-            "bank has {count} terms but {} argument indices",
-            index.len()
-        ));
-    }
-    if arg_count == 0 {
-        return Err("schema 6 bank has an empty argument table".to_string());
-    }
-    if index.iter().any(|&slot| slot as usize >= arg_count) {
-        return Err("argument index is outside the body table".to_string());
-    }
-    if table.is_some() && table.map_or(0, <[(f64, f64)]>::len) != arg_count {
-        return Err("owned argument table length does not match arg_count".to_string());
-    }
-    if buffer.len() != bank_len6(count, table.map(<[(f64, f64)]>::len), layout) {
-        return Err("schema 6 bank buffer has the wrong length".to_string());
-    }
-
-    let header_len = layout.bank_header_len();
-    let mut cursor = header_len;
-    if let Some(table) = table {
-        for (slot, &(phase0, phase1)) in table.iter().enumerate() {
-            write_f64(buffer, cursor + slot * 8, phase0);
-            write_f64(buffer, cursor + arg_count * 8 + slot * 8, phase1);
-        }
-        cursor += arg_count * 16;
-    }
-    let mut plane = |bytes: usize| -> usize {
-        cursor = align(cursor, 64);
-        let start = cursor;
-        cursor += bytes;
-        start
-    };
-    let s_off = plane(count * 8);
-    let c_off = plane(count * 8);
-    let idx_off = plane(count * 4);
-
-    buffer[0..8].copy_from_slice(&SHARED_BANK_MAGIC);
-    write_u64(buffer, 8, u64::try_from(count).unwrap_or(0));
-    if layout.is_rev1() {
-        write_u64(buffer, 16, args_offset);
-        write_u32(buffer, 24, u32::try_from(arg_count).unwrap_or(0));
-        write_u64(buffer, 32, u64::try_from(s_off).unwrap_or(0));
-        write_u64(buffer, 40, u64::try_from(c_off).unwrap_or(0));
-        write_u64(buffer, 48, u64::try_from(idx_off).unwrap_or(0));
-        write_u64(buffer, 64, u64::try_from(buffer.len()).unwrap_or(0));
-    } else {
-        // Revision 2: `OCTBANK3`, 192-byte header, `bank_version = 2`.
-        write_u64(buffer, 8, BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE);
-        write_u64(buffer, 16, u64::try_from(count).unwrap_or(0));
-        write_u64(buffer, 24, args_offset);
-        write_u64(buffer, 32, u64::try_from(arg_count).unwrap_or(0));
-        write_u64(buffer, 40, u64::try_from(s_off).unwrap_or(0));
-        write_u64(buffer, 48, u64::try_from(c_off).unwrap_or(0));
-        write_u64(buffer, 56, u64::try_from(idx_off).unwrap_or(0));
-        write_u64(buffer, 136, u64::try_from(buffer.len()).unwrap_or(0));
-        write_u16(buffer, 144, SCHEMA6_BANK_VERSION);
-    }
-
-    for (slot, term) in terms.iter().enumerate() {
-        write_f64(buffer, s_off + slot * 8, term.s);
-        write_f64(buffer, c_off + slot * 8, term.c);
-        let at = idx_off + slot * 4;
-        buffer[at..at + 4].copy_from_slice(&index[slot].to_le_bytes());
-    }
-    Ok(())
-}
-
-fn write_header(
-    bytes: &mut [u8],
-    theory: &Theory,
-    section_count: usize,
-    total_len: usize,
-    table_len: usize,
-    metadata_offset: usize,
-    metadata_len: usize,
-) -> Result<(), String> {
-    bytes[0..8].copy_from_slice(&MAGIC);
-    write_u16(bytes, 8, theory::container::FORMAT_VERSION);
-    write_u16(bytes, 10, u16::try_from(HEADER_LEN).unwrap_or(0));
-    write_u32(bytes, 12, ENDIANNESS_MARKER);
-    write_u32(bytes, 16, if metadata_len == 0 { 0 } else { 1 });
-    write_u16(bytes, 20, theory.theory_id);
-    write_u64(
-        bytes,
-        24,
-        u64::try_from(total_len).map_err(|_| "container length overflow".to_string())?,
-    );
-    write_u64(bytes, 32, u64::try_from(HEADER_LEN).unwrap_or(0));
-    write_u64(
-        bytes,
-        40,
-        u64::try_from(table_len).map_err(|_| "section table length overflow".to_string())?,
-    );
-    write_u32(
-        bytes,
-        48,
-        u32::try_from(section_count).map_err(|_| "too many sections".to_string())?,
-    );
-    write_u64(
-        bytes,
-        88,
-        u64::try_from(metadata_offset).map_err(|_| "metadata offset overflow".to_string())?,
-    );
-    write_u64(
-        bytes,
-        96,
-        u64::try_from(metadata_len).map_err(|_| "metadata length overflow".to_string())?,
-    );
-    Ok(())
-}
-
-/// Parsed header of a container.
-#[derive(Clone, Debug)]
-pub struct HeaderView {
-    /// `format_version`.
-    pub format_version: u16,
-    /// `theory_id`.
-    pub theory_id: u16,
-    /// Total length.
-    pub total_len: u64,
-    /// Number of sections.
-    pub section_count: u32,
-    /// Payload digest stored in the header.
-    pub payload_sha256: [u8; 32],
-    /// Metadata offset (0 when absent).
-    pub metadata_offset: u64,
-    /// Metadata length.
-    pub metadata_len: u64,
-}
-
-/// Parsed bank.
-#[derive(Clone, Copy, Debug)]
-pub struct BankView {
-    /// Number of terms.
-    pub count: u64,
-    /// Offset of the sine plane relative to the bank.
-    pub s: u64,
-    /// Offset of the cosine plane relative to the bank.
-    pub c: u64,
-    /// Bank flags (bit 0: `LINEAR`; bit 2: shared argument table).
-    pub flags: u64,
-    /// Offset of the `u32` argument-index plane relative to the bank.
-    pub idx: u64,
-    /// Absolute offset of the body argument table (zero when absent).
-    pub args_offset: u64,
-    /// Number of distinct arguments in the body table (zero when absent).
-    pub arg_table_count: u64,
-}
-
-/// Parsed section.
-#[derive(Clone, Debug)]
-pub struct SectionView {
-    /// Body id.
-    pub body_id: u16,
-    /// Frame id.
-    pub frame: u8,
-    /// Coordinate system id.
-    pub coordinate_system: u8,
-    /// Coordinate component.
-    pub coordinate: u8,
-    /// Units id.
-    pub units: u16,
-    /// Time scale id.
-    pub time_scale: u8,
-    /// Series kind id.
-    pub kind: u8,
-    /// Term schema id.
-    pub term_schema: u16,
-    /// Time power.
-    pub alpha: u8,
-    /// Term record size (zero for banks).
-    pub term_size: u16,
-    /// Validity start.
-    pub validity_start: f64,
-    /// Validity end.
-    pub validity_end: f64,
-    /// Bank offset.
-    pub term_offset: u64,
-    /// Bank length.
-    pub term_len: u64,
-    /// Term count.
-    pub term_count: u64,
-    /// Argument count.
-    pub arg_count: u8,
-    /// Coefficient count.
-    pub coef_count: u8,
-    /// Argument set id.
-    pub arg_set: u8,
-    /// Parameter set id.
-    pub param_set: u8,
-    /// Argument identifiers.
-    pub arg_ids: [u8; 17],
-    /// Highest argument power.
-    pub arg_max_power: u8,
-    /// Calibration kind.
-    pub cal_kind: u8,
-    /// Calibration parameter count.
-    pub cal_count: u8,
-    /// Period flag.
-    pub has_period: u8,
-    /// Series id.
-    pub series_id: u16,
-    /// Independent-variable unit (schema-6 revision 2; zero otherwise).
-    pub time_unit: u8,
-    /// Schema-6 bank mode (revision 2; zero otherwise).
-    pub bank_mode: u8,
-    /// Bank layout.
-    pub bank: BankView,
-}
-
-/// Parsed container.
-#[derive(Debug)]
-pub struct ContainerView {
-    /// Header fields.
-    pub header: HeaderView,
-    /// Sections in file order.
-    pub sections: Vec<SectionView>,
+    container6::bank_len_linear(count, arguments, layout.revision())
 }
 
 /// Parses and structurally validates a container.
 ///
 /// The checks mirror `octant-data`'s v2 reader so that a container accepted
-/// here is accepted by the library.
+/// here is accepted by the library, plus the planetary constants.
 pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
-    if bytes.len() < HEADER_LEN {
-        return Err("file is shorter than the header".to_string());
+    let view = container6::parse(bytes)?;
+    for (index, section) in view.sections.iter().enumerate() {
+        validate_section(section).map_err(|error| format!("section {index}: {error}"))?;
     }
-    if bytes[0..8] != MAGIC {
-        return Err("bad magic".to_string());
-    }
-    let format_version = read_u16(bytes, 8).ok_or("truncated header")?;
-    if format_version != theory::container::FORMAT_VERSION {
-        return Err(format!("unsupported format_version {format_version}"));
-    }
-    let header_len = read_u16(bytes, 10).ok_or("truncated header")?;
-    if usize::from(header_len) != HEADER_LEN {
-        return Err(format!("header_len is {header_len}"));
-    }
-    if read_u32(bytes, 12) != Some(ENDIANNESS_MARKER) {
-        return Err("bad endianness marker".to_string());
-    }
-    let theory_id = read_u16(bytes, 20).ok_or("truncated header")?;
-    let total_len = read_u64(bytes, 24).ok_or("truncated header")?;
-    if usize::try_from(total_len).ok() != Some(bytes.len()) {
-        return Err(format!("total_len {total_len} does not match the file"));
-    }
-    if read_u64(bytes, 32) != Some(HEADER_LEN as u64) {
-        return Err("section_table_offset is not 128".to_string());
-    }
-    let table_len = read_u64(bytes, 40).ok_or("truncated header")?;
-    let section_count = read_u32(bytes, 48).ok_or("truncated header")?;
-    if section_count == 0 {
-        return Err("container has no sections".to_string());
-    }
-    let expected_table = u64::from(section_count)
-        .checked_mul(SECTION_LEN as u64)
-        .ok_or("section table length overflow")?;
-    if table_len != expected_table {
-        return Err(format!(
-            "section_table_len {table_len} does not match {section_count} sections"
-        ));
-    }
-    let mut payload_sha256 = [0_u8; 32];
-    payload_sha256.copy_from_slice(&bytes[56..88]);
-    let metadata_offset = read_u64(bytes, 88).ok_or("truncated header")?;
-    let metadata_len = read_u64(bytes, 96).ok_or("truncated header")?;
-
-    let terms_start = HEADER_LEN + usize::try_from(table_len).map_err(|_| "table too large")?;
-    let terms_end = if metadata_offset == 0 {
-        bytes.len()
-    } else {
-        usize::try_from(metadata_offset).map_err(|_| "metadata offset too large")?
-    };
-    if terms_end > bytes.len() {
-        return Err("metadata offset is beyond the file".to_string());
-    }
-    if metadata_offset != 0 {
-        if metadata_offset % 8 != 0 {
-            return Err("metadata offset is not 8-aligned".to_string());
-        }
-        let end = usize::try_from(metadata_offset + metadata_len)
-            .map_err(|_| "metadata length overflow")?;
-        if end != bytes.len() {
-            return Err("metadata does not end at the end of the file".to_string());
-        }
-    } else if metadata_len != 0 {
-        return Err("metadata length set without a metadata offset".to_string());
-    }
-
-    let mut sections = Vec::with_capacity(section_count as usize);
-    let mut previous_key: Option<(u16, u8, u8)> = None;
-    let mut previous_end = terms_start;
-    // Argument table of the current body: `(args_offset, arg_table_count)`.
-    let mut shared_table: Option<(u64, u64)> = None;
-    let mut shared_body: Option<u16> = None;
-    let mut container_layout: Option<Layout> = None;
-    for index in 0..section_count as usize {
-        let offset = HEADER_LEN + index * SECTION_LEN;
-        let raw = bytes
-            .get(offset..offset + SECTION_LEN)
-            .ok_or("section table is truncated")?;
-        let coordinate = match raw[11] {
-            0 => raw[15],
-            value => value,
-        };
-        let mut arg_ids = [0_u8; 17];
-        arg_ids.copy_from_slice(&raw[68..85]);
-        let section = SectionView {
-            body_id: read_u16(raw, 0).ok_or("truncated section")?,
-            frame: raw[2],
-            coordinate_system: raw[3],
-            units: read_u16(raw, 4).ok_or("truncated section")?,
-            time_scale: raw[6],
-            kind: raw[7],
-            term_schema: read_u16(raw, 8).ok_or("truncated section")?,
-            alpha: raw[10],
-            coordinate,
-            term_size: read_u16(raw, 12).ok_or("truncated section")?,
-            validity_start: read_f64(raw, 16).ok_or("truncated section")?,
-            validity_end: read_f64(raw, 24).ok_or("truncated section")?,
-            term_offset: read_u64(raw, 32).ok_or("truncated section")?,
-            term_len: read_u64(raw, 40).ok_or("truncated section")?,
-            term_count: read_u64(raw, 48).ok_or("truncated section")?,
-            arg_count: raw[64],
-            coef_count: raw[65],
-            arg_set: raw[66],
-            param_set: raw[67],
-            arg_ids,
-            arg_max_power: raw[85],
-            cal_kind: raw[86],
-            cal_count: raw[87],
-            has_period: raw[88],
-            series_id: read_u16(raw, 97).ok_or("truncated section")?,
-            time_unit: raw[99],
-            bank_mode: raw[100],
-            bank: BankView {
-                count: 0,
-                s: 0,
-                c: 0,
-                flags: 0,
-                idx: 0,
-                args_offset: 0,
-                arg_table_count: 0,
-            },
-        };
-        validate_section(&section, bytes.len())?;
-        let section_layout = section_layout(&section)?;
-        // Reserved section tail: revision 1 keeps 99..112 zero, revision 2
-        // keeps 101..112 zero beyond `time_unit`/`bank_mode`.
-        let tail = if section_layout.is_rev1() { 99 } else { 101 };
-        if raw[tail..].iter().any(|&byte| byte != 0) {
-            return Err(format!("section {index}: reserved bytes are not zero"));
-        }
-        match container_layout {
-            None => container_layout = Some(section_layout),
-            Some(previous) if previous != section_layout => {
-                return Err(format!(
-                    "section {index}: {} differs from the container's {}",
-                    section_layout.name(),
-                    previous.name()
-                ));
-            }
-            Some(_) => {}
-        }
-        if shared_body != Some(section.body_id) {
-            shared_body = Some(section.body_id);
-            shared_table = None;
-        }
-
-        let start = usize::try_from(section.term_offset).map_err(|_| "bank offset too large")?;
-        let length = usize::try_from(section.term_len).map_err(|_| "bank length too large")?;
-        if start < previous_end {
-            return Err(format!("section {index} overlaps the previous one"));
-        }
-        if start + length > terms_end {
-            return Err(format!("section {index} extends past the term region"));
-        }
-        let key = (section.body_id, section.coordinate, section.alpha);
-        if let Some(previous) = previous_key {
-            if key <= previous {
-                return Err(format!("section key {key:?} is not increasing"));
-            }
-        }
-        previous_key = Some(key);
-        previous_end = start + length;
-
-        let bank = &bytes[start..start + length];
-        let bank_view = parse_bank6(bank, section.term_count, section_layout)?;
-        let entry = (bank_view.args_offset, bank_view.arg_table_count);
-        match shared_table {
-            None => {
-                let header_end = section.term_offset + section_layout.bank_header_len() as u64;
-                let table_end = entry.0 + entry.1 * 16;
-                if entry.0 % 8 != 0
-                    || entry.0 < header_end
-                    || table_end > section.term_offset + length as u64
-                {
-                    return Err(format!(
-                        "section {index}: argument table is outside its bank"
-                    ));
-                }
-                shared_table = Some(entry);
-            }
-            Some(owner) if owner != entry => {
-                return Err(format!(
-                    "section {index}: argument table differs from the body's first bank"
-                ));
-            }
-            Some(_) => {}
-        }
-        sections.push(SectionView {
-            bank: bank_view,
-            ..section
-        });
-    }
-
-    Ok(ContainerView {
-        header: HeaderView {
-            format_version,
-            theory_id,
-            total_len,
-            section_count,
-            payload_sha256,
-            metadata_offset,
-            metadata_len,
-        },
-        sections,
-    })
+    Ok(view)
 }
 
-fn validate_section(section: &SectionView, file_len: usize) -> Result<(), String> {
-    if section.body_id == 0 {
-        return Err("section has body_id 0".to_string());
-    }
+fn validate_section(section: &SectionView) -> Result<(), String> {
     if section.frame != theory::container::FRAME {
         return Err(format!("unexpected frame {}", section.frame));
     }
@@ -991,363 +300,41 @@ fn validate_section(section: &SectionView, file_len: usize) -> Result<(), String
     if section.kind != theory::container::KIND {
         return Err(format!("unexpected kind {}", section.kind));
     }
-    let layout = section_layout(section)?;
-    if layout.is_rev1() && (section.time_unit != 0 || section.bank_mode != 0) {
-        return Err("schema-6 revision 1 banks must not set time_unit/bank_mode".to_string());
-    }
-    if section.term_size != 0 {
-        return Err("term_size must be zero for a term bank".to_string());
-    }
-    if section.coordinate == 0 || section.coordinate > 6 {
-        return Err(format!("coordinate {} is out of 1..=6", section.coordinate));
-    }
-    if section.alpha > 20 {
-        return Err(format!("alpha {} is out of 0..=20", section.alpha));
-    }
-    if !section.validity_start.is_finite()
-        || !section.validity_end.is_finite()
-        || section.validity_start > section.validity_end
-    {
-        return Err("invalid validity window".to_string());
-    }
-    if section.term_count == 0 || section.term_len == 0 {
-        return Err("empty section".to_string());
-    }
-    if section.term_offset % 8 != 0 {
-        return Err("bank offset is not 8-aligned".to_string());
-    }
-    if section.term_offset.saturating_add(section.term_len) > file_len as u64 {
-        return Err("bank is out of bounds".to_string());
-    }
-    if section.coef_count != 0 {
-        return Err("coef_count must be zero".to_string());
-    }
-    if section.arg_max_power > 4 {
-        return Err(format!("arg_max_power {}", section.arg_max_power));
-    }
-    if section.arg_set > 6 {
-        return Err(format!("arg_set {}", section.arg_set));
-    }
-    if section.param_set > 6 {
-        return Err(format!("param_set {}", section.param_set));
-    }
-    if section.cal_kind != 0 || section.cal_count != 0 {
-        return Err("calibration must be absent".to_string());
-    }
-    if section.has_period != 0 {
-        return Err("period field must be absent".to_string());
-    }
     if section.series_id != theory::container::SERIES_ID {
         return Err(format!("unexpected series_id {}", section.series_id));
     }
-    let used = usize::from(section.arg_count);
-    if used > 17 {
-        return Err(format!("arg_count {}", section.arg_count));
-    }
-    for (index, &id) in section.arg_ids.iter().enumerate() {
-        if index < used {
-            if id >= 19 {
-                return Err(format!("argument id {id} is unknown"));
-            }
-            if section.arg_ids[..index].contains(&id) {
-                return Err(format!("duplicate argument id {id}"));
-            }
-        } else if id != 0 {
-            return Err("unused argument id must be zero".to_string());
-        }
+    if section.layout.is_rev1() && (section.time_unit != 0 || section.bank_mode != 0) {
+        return Err("schema-6 revision 1 banks must not set time_unit/bank_mode".to_string());
     }
     Ok(())
 }
 
-fn section_layout(section: &SectionView) -> Result<Layout, String> {
-    if section.term_schema != theory::container::TERM_SCHEMA_SHARED {
-        return Err(format!("unexpected term_schema {}", section.term_schema));
-    }
-    match (section.time_unit, section.bank_mode) {
-        (0, 0) => Ok(Layout::Schema6Rev1),
-        (TIME_UNIT_MILLENNIUM, BANK_MODE_LINEAR_SHARED) => Ok(Layout::Schema6),
-        (time_unit, bank_mode) => Err(format!(
-            "unsupported schema-6 time_unit {time_unit}/bank_mode {bank_mode}"
-        )),
-    }
-}
-
-fn parse_bank6(bank: &[u8], term_count: u64, layout: Layout) -> Result<BankView, String> {
-    let header_len = layout.bank_header_len();
-    if bank.len() < header_len {
-        return Err("schema 6 bank is shorter than its header".to_string());
-    }
-    if bank[0..8] != SHARED_BANK_MAGIC {
-        return Err("bad schema 6 bank magic".to_string());
-    }
-    if bank.len() % 8 != 0 {
-        return Err("schema 6 bank length is not 8-aligned".to_string());
-    }
-    let count = usize::try_from(term_count).map_err(|_| "term count too large")?;
-    let (args_offset, arg_table_count, s, c, idx, flags) = if layout.is_rev1() {
-        if read_u64(bank, 8) != Some(term_count) {
-            return Err("schema 6 bank count does not match the section".to_string());
-        }
-        if read_u64(bank, 56) != Some(0) {
-            return Err("schema 6 bank flags must be zero".to_string());
-        }
-        let len = read_u64(bank, 64).ok_or("truncated bank")?;
-        if usize::try_from(len).ok() != Some(bank.len()) {
-            return Err("schema 6 bank length does not match the section".to_string());
-        }
-        if bank[72..header_len].iter().any(|&byte| byte != 0) {
-            return Err("reserved schema 6 bank header bytes are not zero".to_string());
-        }
-        let args_offset = read_u64(bank, 16).ok_or("truncated bank")?;
-        let arg_table_count = u64::from(read_u32(bank, 24).ok_or("truncated bank")?);
-        if read_u32(bank, 28) != Some(0) {
-            return Err("reserved schema 6 bank field is not zero".to_string());
-        }
-        (
-            args_offset,
-            arg_table_count,
-            read_u64(bank, 32).ok_or("truncated bank")?,
-            read_u64(bank, 40).ok_or("truncated bank")?,
-            read_u64(bank, 48).ok_or("truncated bank")?,
-            0,
-        )
-    } else {
-        // Revision 2: 192-byte header, `bank_version = 2`.
-        if read_u16(bank, 144) != Some(SCHEMA6_BANK_VERSION) {
-            return Err("bad schema 6 bank version".to_string());
-        }
-        if bank[146..header_len].iter().any(|&byte| byte != 0) {
-            return Err("reserved schema 6 bank header bytes are not zero".to_string());
-        }
-        if read_u64(bank, 16) != Some(term_count) {
-            return Err("schema 6 bank count does not match the section".to_string());
-        }
-        let flags = read_u64(bank, 8).ok_or("truncated bank")?;
-        let known = BANK_FLAG_LINEAR
-            | BANK_FLAG_SHARED_TABLE
-            | BANK_FLAG_MULTI_ARG
-            | BANK_FLAG_PER_TERM_PHI;
-        if flags & !known != 0
-            || flags & BANK_FLAG_LINEAR == 0
-            || flags & BANK_FLAG_SHARED_TABLE == 0
-        {
-            return Err(format!("unexpected schema 6 bank flags {flags:#x}"));
-        }
-        let len = read_u64(bank, 136).ok_or("truncated bank")?;
-        if usize::try_from(len).ok() != Some(bank.len()) {
-            return Err("schema 6 bank length does not match the section".to_string());
-        }
-        for offset in [64_usize, 72, 80, 88, 96, 104, 112, 120, 128] {
-            if read_u64(bank, offset) != Some(0) {
-                return Err("reserved schema 6 bank plane pointer is not zero".to_string());
-            }
-        }
-        let args_offset = read_u64(bank, 24).ok_or("truncated bank")?;
-        let arg_table_count = read_u64(bank, 32).ok_or("truncated bank")?;
-        (
-            args_offset,
-            arg_table_count,
-            read_u64(bank, 40).ok_or("truncated bank")?,
-            read_u64(bank, 48).ok_or("truncated bank")?,
-            read_u64(bank, 56).ok_or("truncated bank")?,
-            flags,
-        )
-    };
-    let arg_count = usize::try_from(arg_table_count).map_err(|_| "argument count too large")?;
-    if arg_count == 0 {
-        return Err("schema 6 argument count is zero".to_string());
-    }
-
-    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(4);
-    let mut plane = |offset: u64, items: usize, item_size: usize| -> Result<(), String> {
-        let start = usize::try_from(offset).map_err(|_| "plane offset too large")?;
-        if start % 8 != 0 || start < header_len {
-            return Err("plane offset is not 8-aligned".to_string());
-        }
-        let end = start
-            .checked_add(items.checked_mul(item_size).ok_or("plane size overflow")?)
-            .ok_or("plane end overflow")?;
-        if end > bank.len() {
-            return Err("plane is out of bounds".to_string());
-        }
-        ranges.push((start, end));
-        Ok(())
-    };
-
-    plane(s, count, 8)?;
-    plane(c, count, 8)?;
-    plane(idx, count, 4)?;
-
-    ranges.sort_unstable();
-    for pair in ranges.windows(2) {
-        if pair[0].1 > pair[1].0 {
-            return Err("planes overlap".to_string());
-        }
-    }
-    let end = ranges.last().map_or(header_len, |range| range.1);
-    if bank.len() - end >= 64 {
-        return Err("bank has more than 63 bytes of trailing padding".to_string());
-    }
-
-    // Every index must address the body table.
-    let start = usize::try_from(idx).map_err(|_| "index plane offset too large")?;
-    for slot in 0..count {
-        let at = start + slot * 4;
-        let value = read_u32(bank, at).ok_or("truncated index plane")?;
-        if value as usize >= arg_count {
-            return Err("argument index is outside the body table".to_string());
-        }
-    }
-
-    Ok(BankView {
-        count: term_count,
-        s,
-        c,
-        flags,
-        idx,
-        args_offset,
-        arg_table_count,
-    })
-}
-
-/// Decodes the four planes of a bank.
-///
-/// The `phi0`/`phi1` planes are expanded from the body argument table through
-/// the `u32` index plane, so callers see one phase per term.
+/// Decodes the four planes of a bank as `[phi0, phi1, S, C]`.
 #[must_use]
 pub fn read_planes(bytes: &[u8], section: &SectionView) -> [Vec<f64>; 4] {
-    let start = section.term_offset as usize;
-    let bank = &bytes[start..start + section.term_len as usize];
-    let count = section.bank.count as usize;
-    let read = |offset: u64| -> Vec<f64> {
-        let offset = offset as usize;
-        (0..count)
-            .map(|index| {
-                let at = offset + index * 8;
-                f64::from_le_bytes(bank[at..at + 8].try_into().unwrap_or([0; 8]))
-            })
-            .collect()
-    };
-    let (table0, table1, index) = read_shared(bytes, section);
-    let mut phi0 = Vec::with_capacity(count);
-    let mut phi1 = Vec::with_capacity(count);
-    for slot in index {
-        let slot = slot as usize;
-        phi0.push(table0.get(slot).copied().unwrap_or(0.0));
-        phi1.push(table1.get(slot).copied().unwrap_or(0.0));
-    }
-    [phi0, phi1, read(section.bank.s), read(section.bank.c)]
-}
-
-/// Decodes the shared argument table and the per-term index of a schema-6
-/// section: `(phi0, phi1, index)`.
-#[must_use]
-pub fn read_shared(bytes: &[u8], section: &SectionView) -> (Vec<f64>, Vec<f64>, Vec<u32>) {
-    let args = section.bank.args_offset as usize;
-    let arguments = section.bank.arg_table_count as usize;
-    let read = |index: usize| -> f64 {
-        let at = args + index * 8;
-        f64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]))
-    };
-    let table0: Vec<f64> = (0..arguments).map(read).collect();
-    let table1: Vec<f64> = (0..arguments)
-        .map(|index| read(arguments + index))
-        .collect();
-    let bank =
-        &bytes[section.term_offset as usize..(section.term_offset + section.term_len) as usize];
-    let count = section.bank.count as usize;
-    let idx_off = section.bank.idx as usize;
-    let index = (0..count)
-        .map(|slot| {
-            let at = idx_off + slot * 4;
-            u32::from_le_bytes(bank[at..at + 4].try_into().unwrap_or([0; 4]))
-        })
-        .collect();
-    (table0, table1, index)
+    container6::read_planes(bytes, section)
 }
 
 /// Resolves the term layout of an on-disk container.
 ///
-/// Every section must agree; a container that mixes the two schema-6
-/// revisions is rejected instead of guessing which one it is.
+/// Every section must agree; a container that mixes schema-6 revisions or
+/// layouts is rejected instead of guessing which one it is.
 pub fn detect_layout(bytes: &[u8]) -> Result<Layout, String> {
-    let section_count = read_u32(bytes, 48).ok_or("truncated header")?;
-    if section_count == 0 {
-        return Err("container has no sections".to_string());
-    }
-    let mut layout: Option<Layout> = None;
-    for index in 0..section_count as usize {
-        let table = HEADER_LEN + index * SECTION_LEN;
-        let schema = read_u16(bytes, table + 8).ok_or("truncated section")?;
-        if Layout::from_schema(schema).is_none() {
-            return Err(format!("section {index}: unsupported term_schema {schema}"));
-        }
-        let found = match (bytes[table + 99], bytes[table + 100]) {
-            (0, 0) => Layout::Schema6Rev1,
-            (TIME_UNIT_MILLENNIUM, BANK_MODE_LINEAR_SHARED) => Layout::Schema6,
-            (time_unit, bank_mode) => {
-                return Err(format!(
-                    "section {index}: unsupported schema-6 time_unit \
-                     {time_unit}/bank_mode {bank_mode}"
-                ));
-            }
-        };
-        match layout {
-            None => layout = Some(found),
-            Some(previous) if previous != found => {
-                return Err(format!(
-                    "container mixes {} and {}; rebuild it with one layout",
-                    previous.name(),
-                    found.name()
-                ));
-            }
-            Some(_) => {}
-        }
-    }
-    layout.ok_or_else(|| "container has no sections".to_string())
-}
-
-#[must_use]
-fn align(value: usize, alignment: usize) -> usize {
-    value.div_ceil(alignment) * alignment
-}
-
-fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {
-    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
-}
-fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
-    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-}
-fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-}
-fn write_f64(bytes: &mut [u8], offset: usize, value: f64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
-    bytes
-        .get(offset..offset + 2)
-        .map(|slice| u16::from_le_bytes([slice[0], slice[1]]))
-}
-fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    bytes
-        .get(offset..offset + 4)
-        .map(|slice| u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
-    let slice = bytes.get(offset..offset + 8)?;
-    Some(u64::from_le_bytes(slice.try_into().ok()?))
-}
-fn read_f64(bytes: &[u8], offset: usize) -> Option<f64> {
-    let slice = bytes.get(offset..offset + 8)?;
-    Some(f64::from_le_bytes(slice.try_into().ok()?))
+    let layout = container6::detect_layout(bytes)?;
+    Ok(if layout.is_rev1() {
+        Layout::Schema6Rev1
+    } else {
+        Layout::Schema6
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::planetary::parse::Series;
+    use crate::container6::{BANK_FLAG_LINEAR, BANK_FLAG_SHARED_TABLE, SCHEMA6_BANK_VERSION};
+    use crate::container6::{read_u16, read_u64};
+    use crate::planetary::parse::{Series, Term};
+    use crate::sha256;
 
     fn term() -> Term {
         Term {
@@ -1587,11 +574,7 @@ mod tests {
         let mut built = build(theory, &bodies, "{}").expect("build");
         let last = built.bytes.len() - 1;
         built.bytes[last] ^= 0xff;
-        // Structure still parses; the payload digest is the caller's check.
-        let view = parse(&built.bytes).expect("parse");
-        assert_ne!(
-            view.header.payload_sha256,
-            sha256::hash(&built.bytes[HEADER_LEN..])
-        );
+        let error = parse(&built.bytes).expect_err("corrupted payload");
+        assert!(error.contains("payload SHA-256"), "{error}");
     }
 }

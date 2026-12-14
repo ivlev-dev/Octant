@@ -403,9 +403,29 @@ The invariants of each mode:
   `cal_count > 0`, `HAS_PERIOD` ⇔ `has_period`; `kind` 2 or 3.
 
 A reader exposes the same evaluation API for both revisions; revision 1 is a
-linear shared bank with no `time_unit`. The converter writes revision 2 for the
-planetary containers (`time_unit = 1`, `bank_mode = 1`); revision-1 containers
-remain readable so that they can be rebuilt byte-for-byte.
+linear shared bank with no `time_unit`. The converters write revision 2: the
+planetary containers use `time_unit = 1`, `bank_mode = 1` (shared table), while
+the VSOP87 schema-6 experiment uses `time_unit = 1`, `bank_mode = 2`
+(`LINEAR|PER_TERM_PHI`, no shared table). Revision-1 containers remain readable
+so that they can be rebuilt byte-for-byte.
+
+The VSOP87 schema-6 rev2 layout is a direct re-encoding of the v1 terms:
+
+| term field | value |
+|---|---|
+| `S` | `0` |
+| `C` | `A` (recomputed `sqrt(S^2 + K^2)`) |
+| `phi0` | `B` |
+| `phi1` | `C` |
+| `time_unit` | `1` (Julian millennium) |
+| `bank_mode` | `2` (linear per-term) |
+| `flags` | `LINEAR` + `PER_TERM_PHI` |
+| section | `term_schema = 6`, `term_size = 0`, `kind = 2`, `alpha = 0..=5`, `series_id = 0` |
+
+No shared table, coefficients, calibration or period planes are written.
+`xtask/src/container6.rs` owns the common header, section table, bank and
+checksum machinery used by both the planetary and VSOP87 converters; the
+committed `data/vsop87/octant/` files remain untouched in v1.
 
 ### 6.3 One table per body, owned by its first bank
 
@@ -533,6 +553,21 @@ For VSOP87 v0.1:
 - headers: `5 * 128 = 640` bytes;
 - total: `5_058_856` bytes across the five files (≈ 4.82 MiB), no metadata.
 
+For the VSOP87 schema-6 revision-2 experiment (linear per-term, 726 sections,
+208 823 terms, no metadata), the five containers total 6 987 840 B:
+
+| file | sections | terms | bytes |
+|---|---:|---:|---:|
+| `vsop87a.octant` | 154 | 42 520 | 1 426 048 |
+| `vsop87b.octant` | 135 | 35 080 | 1 180 160 |
+| `vsop87c.octant` | 143 | 47 766 | 1 586 048 |
+| `vsop87d.octant` | 140 | 31 577 | 1 070 272 |
+| `vsop87e.octant` | 154 | 51 880 | 1 725 312 |
+
+Each bank has a 192-byte header and four 64-byte-aligned `f64` planes (`S`, `C`,
+`phi0`, `phi1`), i.e. 32 bytes per term plus padding. The v1 files
+(5 058 856 B total) remain the shipped layout.
+
 For ELP82B: 37 872 terms; the SoA bank costs `8 bytes per f64 column element`
 plus the 80-byte header per section, so the file is roughly 2–4 MB depending on
 section layout and optional arrays.
@@ -610,7 +645,8 @@ a panic. The relevant `DataError` variants are `InvalidMagic`,
     the layout is a storage choice, not an accuracy choice;
   - revision-2 `bank_mode` values are `1` linear-shared, `2` linear per-term
     and `3` multi-argument; the architecture note that used `2` for
-    multi-argument is superseded by this document;
+    multi-argument is superseded by this document; VSOP87 uses the per-term
+    mode for its schema-6 experiment, planetary theories use linear-shared;
   - v2 sections of one body may mix schemas, kinds, counts and schema-6
     revisions, but must share frame, coordinate system, units, time scale and
     validity. The planetary theory crate requires all sections of a body to use
