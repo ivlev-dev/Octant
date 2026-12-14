@@ -166,12 +166,17 @@ while the prepared columns are plain `f64` slices.
 | Venus `state`, 1 date | 88.1 µs | 44.9 µs | **+49 %** |
 | Saturn `state`, 1 date | 287.7 µs | 146.6 µs | **+49 %** |
 
-### Planetary series (VSOP2013, schema 5)
+### Planetary series (VSOP2013, schema-6 revision 2)
 
 `cargo bench -p octant-planetary` with the containers in
-`OCTANT_PLANETARY_DIR` (default `/tmp/opencode/planetary-out`). All nine bodies
-at one date, 11 dates of the `.ctl` grid, 2 607 947 terms, 327 677 distinct
-arguments (7.96× reuse):
+`OCTANT_PLANETARY_DIR` (default `/tmp/opencode/planetary-schema6rv2`). All nine
+bodies at one date, 11 dates of the `.ctl` grid, 2 607 947 terms, 327 677
+distinct arguments (7.96× reuse).
+
+**The figures below are a pre-rev2 baseline**, measured on schema-5 containers.
+Revision 2 keeps the same evaluation loop and only relocates the shared
+`(φ0, φ1)` table into the container, so the hot path is expected to stay within
+run-to-run noise. A dedicated rev2 run will publish the final numbers.
 
 | Path | ns/term | µs per date | Speed-up |
 |---|---:|---:|---:|
@@ -190,10 +195,12 @@ a rayon pool; on this 8-thread container the batch is memory-bound and reaches
 about 2.4× (2.3 ns/term for VSOP2013; TOP2013 reaches 0.9 ns/term because the
 336 k-term container stays in cache).
 
-Load time for the 83 MB VSOP2013 container is ≈230 ms: 84 ms of payload
-SHA-256, 16 ms of structural validation and ≈128 ms building the shared argument
-table (`BTreeMap` of 327 k entries). The table can be built lazily if that cost
-ever matters.
+Load time is not comparable across revisions. The pre-rev2 figure decomposed
+into ≈84 ms of payload SHA-256, ≈16 ms of structural validation and ≈128 ms
+building the shared argument table in a `BTreeMap` of 327 k entries. Revision 2
+reads that table zero-copy from the container — the third component is gone —
+and the container is 57.64 MB instead of ≈83 MB. A rev2 load measurement is
+pending and will be recorded separately.
 
 ### Composite system (VSOP2013 + TOP2013 + ELP2000-82B)
 
@@ -201,13 +208,19 @@ ever matters.
 `octant::system::System`: five targets in one call, namely VSOP2013 EMB
 (294 426 terms) and Mars (309 140), TOP2013 Uranus (81 272) and Neptune
 (41 026), and the ELP2000-82B Moon (37 872), 763 736 terms per date. The
-planetary containers are read from `OCTANT_PLANETARY_DIR` (default
-`/tmp/opencode/planetary-out`, the same directory as the planetary bench) and
-the Moon from `data/elp82b/octant/elp82b.octant`. When a file is absent the
-bench prints the missing path and exits successfully. The bench uses
+planetary containers are read from `OCTANT_PLANETARY_DIR`; set it explicitly
+when both benches run against the same conversion. The `system` bench defaults
+to `/tmp/opencode/planetary-out`, while the planetary bench defaults to
+`/tmp/opencode/planetary-schema6rv2`; the Moon comes from
+`data/elp82b/octant/elp82b.octant`. When a file is absent the bench prints the
+missing path and exits successfully. The bench uses
 `DataRoot::with_max_file_size` (256 MiB) and passes the files through
 `File::open_path`, so it does not depend on the default 128 MiB cap or on which
 names the bundled-data allowlist carries.
+
+These composite numbers were also recorded with schema-5 containers and are a
+**pre-rev2 baseline**. The evaluation path is unchanged, so they are expected to
+hold within the run-to-run spread, but the final rev2 measurement is separate.
 
 The output matrix is allocated once and reused; each row is the minimum over
 short bursts (run-to-run spread on this laptop is ±10–15 %, so read the ratios).
@@ -314,6 +327,10 @@ run-to-run spread on this laptop is ±5 %):
 | Planetary TOP2013 all bodies (shared) | 4.16 ns/term | 4.17 ns/term | +0.2 % |
 | Planetary VSOP2013 all bodies (dense, test-only) | 16.3 ns/term | 19.6 ns/term | +20 % |
 | ELP2000 `state` | 375 µs | 533 µs | **+42 %** |
+
+The planetary rows are pre-rev2 (schema-5) baselines. The container
+revision changes only where the shared argument table comes from, not the
+shared-kernel comparison, so the delta is expected to remain within noise.
 
 Why ELP2000 regresses: its phase accumulation multiplies 13 fundamental
 arguments into both the phase and the rate for every term — about 26 multiply-add

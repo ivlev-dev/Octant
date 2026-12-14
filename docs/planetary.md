@@ -1,8 +1,12 @@
 # `octant-planetary`: VSOP2013, VSOP2010, TOP2013, TOP2010
 
 The crate evaluates the official IMCCE analytical planetary theories of
-Mercury..Pluto from a schema-5 or schema-6 `.octant` container and converts the
+Mercury..Pluto from a schema-6 revision-2 `.octant` container and converts the
 elliptic elements to heliocentric states with the reference `ELLXYZ` algorithm.
+
+Schema-6 revision 2 is the only layout `octant-planetary` loads.
+`cargo xtask planetary convert` writes it by default; schema 5 and schema-6
+revision 1 are legacy layouts and are rejected when the dataset is built.
 
 | theory | fitted to | bodies | container |
 |---|---|---|---|
@@ -88,7 +92,8 @@ only *when* the check happens.
 ## Units, frame and time
 
 * **Time**: `JulianDate<Tdb>`; the internal variable is
-  `t = (JD − 2451545)/365250` Julian millennia.
+  `t = (JD − 2451545)/365250` Julian millennia. Every section declares
+  `time_unit = 1` (millennium); any other unit is rejected at load time.
 * **Frame**: heliocentric ecliptic J2000, the frame the theories are defined in.
   `state_icrf` applies the rotation the official `.ctl` files use
   (`ε = 23°26′21.41136″`, `φ = −0.05188″`; TOP2010 uses `21.40960″`/`−0.05028″`).
@@ -97,7 +102,7 @@ only *when* the check happens.
 
 ## Series, strategies and kernels
 
-A schema-5 section stores each term as
+A schema-6 revision-2 section stores each term as
 
 ```
 S·sin(φ0 + φ1·t) + C·cos(φ0 + φ1·t)
@@ -107,12 +112,30 @@ and an element is `Σ_α t^α · Σ_terms(...)`. The same `(φ0, φ1)` appears i
 to six coordinates and several powers: measured reuse is **7.96×** for VSOP2013
 and **12.36×** for TOP2010.
 
-Schema 6 stores the same series, but the `(φ0, φ1)` pairs are deduplicated in
-the file: one table per body plus a `u32` index per term
-(`cargo xtask planetary convert --schema6`). The loader reads that table
+The `(φ0, φ1)` pairs are deduplicated in the file: one table per body plus a
+`u32` index per term. The bank is the 192-byte `OCTBANK3` header
+(`bank_version = 2`, `time_unit = 1` for Julian millennia,
+`bank_mode = 1` linear-shared) with `S`, `C` and the index per term, i.e.
+20 bytes per term instead of 32 in schema 5. The loader reads the table
 zero-copy instead of rebuilding it, and the evaluated values are
-**bit-identical** to schema 5 (see `tests/schema6.rs`). The container shrinks
-from 176.0 to 120.9 MiB for the four theories (VSOP2013: 79.8 → 54.9 MiB).
+**bit-identical** to schema 5 (see `tests/schema6.rs`).
+
+Schema 5 and schema-6 revision 1 are legacy layouts and `octant-planetary` does
+not load them: `Planetary::from_bytes`/`File::dataset` fail with
+`DataError::UnsupportedTermSchema` or `DataError::UnsupportedBankVersion`.
+`cargo xtask planetary convert --schema5` exists only to rebuild a legacy
+container for archival comparison; it is not a supported input format.
+
+| theory | terms | shared args | schema 5 | schema-6 rev 2 |
+|---|---:|---:|---:|---:|
+| `vsop2013` | 2 607 947 | 327 677 | 83.67 MB | 57.64 MB |
+| `vsop2010` | 2 525 121 | 318 609 | 81.02 MB | 55.84 MB |
+| `top2013` | 336 428 | 34 538 | 10.90 MB | 7.43 MB |
+| `top2010` | 275 738 | 22 303 | 8.96 MB | 6.02 MB |
+| **total** | 5 745 234 | | 184.54 MB (176.0 MiB) | 126.93 MB (121.04 MiB) |
+
+Sizes are decimal MB except where MiB is stated. Revision 2 is about 31%
+smaller than schema 5 for the four theories.
 
 * `Strategy::Shared` (default) evaluates `sin`/`cos` once per distinct argument
   and gathers the value for every term.
@@ -158,8 +181,10 @@ dates each, elements + ecliptic XYZ and velocities + ICRF XYZ and velocities):
 | TOP2013 | 55 records | 4.998×10⁻¹¹ |
 | TOP2010 | 55 records | 4.998×10⁻¹¹ |
 
-These are at the print precision of the reference files (ten decimals), i.e.
-indistinguishable from exact. Against the 245 Chebyshev state vectors of
+Revision 2 reproduces the same worst difference (5.198×10⁻¹¹), because its
+evaluated values are bit-identical to schema 5. These are at the print precision
+of the reference files (ten decimals), i.e. indistinguishable from exact.
+Against the 245 Chebyshev state vectors of
 `VSOP2013_ctl.txt` (−4500…+4500) the worst position difference is
 **1.280×10⁻⁹ au** (Neptune) and 4.814×10⁻⁹ au for Pluto, which is the
 Chebyshev fit itself; the series evaluation is far more accurate.
@@ -169,12 +194,20 @@ pull-request CI. It runs in the weekly/manual `planetary-reference` workflow;
 see [Data](#data-fetch-only-do-not-redistribute).
 
 The pull-request gate is data-free: `tests/structural.rs` covers the container
-parser and validation, and `tests/reference_synthetic.rs` evaluates a schema-5
-container with fixed coefficients (four shared arguments over 18 terms, all six
-elements and two time powers) against a hand-summed element table and an
-independent classical Kepler solution.
+parser, the revision-2 bank and rejection of legacy layouts, and
+`tests/reference_synthetic.rs` evaluates a schema-6 revision-2 container with
+fixed coefficients (four shared arguments over 18 terms, all six elements and
+two time powers) against a hand-summed element table and an independent
+classical Kepler solution.
 
 ## Performance
+
+**Pre-rev2 baseline.** The measurements below were taken with schema-5
+containers. Revision 2 changes only where the shared `(φ0, φ1)` table lives —
+the loader now maps it from the container instead of rebuilding it — so the
+evaluation loop is unchanged and the hot-path figures are expected to stay
+within run-to-run noise. They are not presented as revision-2 measurements; a
+separate rev2 run will record the final numbers.
 
 VSOP2013, all nine bodies at one date, 11 dates of the `.ctl` grid, Ryzen 5
 3500U (development container, clock-scaled):
@@ -191,8 +224,9 @@ TOP2013 is 4.0 ns/term (≈1 380 µs per date) and 0.9 ns/term for a 512-date
 parallel batch. With the `parallel` feature and 128+ dates the batch runs on a
 rayon pool.
 
-Load time of the 80 MiB VSOP2013 container (release build, warm page cache, best
-of three, one `open` + `dataset` per repetition):
+Load time of the schema-5 VSOP2013 container (79.8 MiB; **pre-rev2 baseline**,
+release build, warm page cache, best of three, one `open` + `dataset` per
+repetition; schema 5 also rebuilt the shared argument table):
 
 | path | load | note |
 |---|---:|---|
@@ -200,14 +234,18 @@ of three, one `open` + `dataset` per repetition):
 | `Verify::HeaderOnly` | 69.6 ms | structural parse only; checksum unchecked |
 | deferred `verify_payload()` | 66.7 ms | after the dataset is built (same SHA-256) |
 
-So the opt-in path halves the start-up cost and the deferred check can run on a
-worker thread. Reproduce with:
+Revision 2 is 57.64 MB and no longer rebuilds the argument table, so these three
+figures do not describe a revision-2 load; a rev2 measurement will be recorded
+separately. `Verify::HeaderOnly` still removes the payload digest and
+`verify_payload()` still moves it off the start-up path, but the measured split
+will change once the table build is gone, so no ratio is claimed here. Reproduce
+the load measurement with:
 
 ```bash
 cargo test -p octant-planetary --release --test file_verify -- --ignored --nocapture
 ```
 
-Reproduce with:
+Reproduce the throughput figures with:
 
 ```bash
 cargo bench -p octant-planetary
@@ -225,25 +263,31 @@ cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant
 export OCTANT_DATA_DIR=/tmp/octant-planetary-out
 ```
 
-`scripts/fetch-planetary-data.sh` pins every URL and SHA-256 and prints the
-conditions; `cargo xtask planetary convert` refuses to write inside a
-repository. See `NOTICE` for the attribution.
+`convert` writes schema-6 revision-2 containers by default. `--schema5` is a
+legacy escape hatch for rebuilding an old container: `octant-planetary` will
+not load the result. `scripts/fetch-planetary-data.sh` pins every URL and
+SHA-256 and prints the conditions; `cargo xtask planetary convert` refuses to
+write inside a repository. See `NOTICE` for the attribution.
+
+Tests and benchmarks read `OCTANT_PLANETARY_DIR` and default to
+`/tmp/opencode/planetary-schema6rv2` when it is unset; point it at the
+directory you converted if you used a different `--out`.
 
 ### CI: data-free in pull requests, official in the scheduled run
 
-Pull-request CI never downloads the series. It runs `tests/structural.rs` and
-`tests/reference_synthetic.rs`: the latter builds a schema-5 container with
-known coefficients (four shared arguments over 18 terms, all six elements and
-both time powers), checks the elements against a hand sum and the state against
-an independent Kepler solution. `tests/reference.rs` compiles but is a no-op
-when the data are absent.
+Pull-request CI never downloads the series. It runs `tests/structural.rs`,
+`tests/schema6.rs` and `tests/reference_synthetic.rs`: the last builds a
+schema-6 revision-2 container with known coefficients (four shared arguments
+over 18 terms, all six elements and both time powers), checks the elements
+against a hand sum and the state against an independent Kepler solution.
+`tests/reference.rs` compiles but is a no-op when the data are absent.
 
 The official `.ctl` comparison runs in
 `.github/workflows/planetary-reference.yml`, scheduled weekly and available via
-*Run workflow*. It fetches and converts under `/tmp`, then runs
-`tests/reference` against the `.ctl` grids and the long-range Chebyshev vectors.
-Nothing is committed, cached or uploaded, because the IMCCE conditions forbid
-redistribution.
+*Run workflow*. It fetches the raw series and converts them into schema-6
+revision-2 containers under `/tmp`, then runs `tests/reference` against the
+`.ctl` grids and the long-range Chebyshev vectors. Nothing is committed, cached
+or uploaded, because the IMCCE conditions forbid redistribution.
 
 Local equivalent:
 
@@ -257,16 +301,16 @@ OCTANT_PLANETARY_DATA=/tmp/octant-planetary-data \
   cargo test -p octant-planetary --release --test reference -- --nocapture
 
 # data-free pull-request suites
-cargo test -p octant-planetary --test structural --test reference_synthetic
+cargo test -p octant-planetary --test structural --test reference_synthetic --test schema6
 ```
 
 The four container names are on the `DataRoot` name allowlist
 (`octant_data::path::ALLOWED_FILE_NAMES`), so `File::open`/`open_from_env` find
 them in `OCTANT_DATA_DIR` exactly like an explicit `OCTANT_PLANETARY_FILE`.
 `DataRoot::new` allows up to 128 MiB per file — a resource limit, not a security
-boundary — which covers every container: TOP2010/TOP2013 (~9 and 11 MB),
-VSOP2010 (~77 MB) and VSOP2013 (~80 MB). Use `DataRoot::with_max_file_size` only
-if you want a tighter bound.
+boundary — which covers every revision-2 container: TOP2010/TOP2013 (6.02 and
+7.43 MB), VSOP2010 (55.84 MB) and VSOP2013 (57.64 MB). Use
+`DataRoot::with_max_file_size` only if you want a tighter bound.
 
 ## Features
 
