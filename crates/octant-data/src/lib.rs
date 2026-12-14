@@ -15,7 +15,12 @@
 //! * `DataRoot` (feature `std`) canonicalises a data directory, enforces a
 //!   path allowlist and opens files read-only.
 //! * `MmapStore` (feature `mmap`, default) maps a file read-only with
-//!   `memmap2`. This is the only `unsafe` site in the workspace.
+//!   `memmap2`.
+//!
+//! The crate has two `unsafe` sites: the read-only map and
+//! [`F64Array::as_slice`], which reinterprets an aligned little-endian byte
+//! column as native `f64` values for the shared kernels. See the workspace
+//! architecture document for the full list.
 //! * `CopyStore` (feature `copy-fallback`, off by default) reads a file into a
 //!   `Vec<u8>` for platforms without usable memory maps.
 //!

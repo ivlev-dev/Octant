@@ -383,239 +383,6 @@ macro_rules! define_vsop87_variant {
                 }
             }
 
-            /// Prepares a SoA copy of the dataset.
-            ///
-            /// The default [`Dataset`] stays zero-copy; this is the opt-in
-            /// variant for callers that evaluate the same body many times.
-            #[cfg(feature = "prepared")]
-            impl<'a> Dataset<'a> {
-                /// Copies every term into three `f64` columns.
-                ///
-                /// The copy costs 24 bytes per term — the same as the
-                /// container's `AoS` records — plus one small plan vector per
-                /// body, and is made once. The returned dataset keeps borrowing
-                /// the container for metadata and validity intervals.
-                ///
-                /// Evaluation matches [`Dataset::position`], [`Dataset::state`]
-                /// and the two batch calls to the last bits: the terms are
-                /// summed in file order with the same `T^alpha` bookkeeping.
-                #[must_use]
-                pub fn prepare(&self) -> PreparedDataset<'a> {
-                    PreparedDataset {
-                        dataset: *self,
-                        columns: crate::prepared::Columns::build(&self.container),
-                    }
-                }
-            }
-
-            /// A VSOP87 dataset with every term copied into `SoA` columns.
-            ///
-            /// Obtained from [`Dataset::prepare`] or [`File::prepared`]. It
-            /// stores the same metadata and validity intervals as the borrowed
-            /// [`Dataset`] and answers the same queries; only the term storage
-            /// differs, so the AVX2 kernel loads `A`, `B` and `C` directly
-            /// instead of transposing four `(A, B, C)` records per vector.
-            #[cfg(feature = "prepared")]
-            #[derive(Clone, Debug)]
-            pub struct PreparedDataset<'a> {
-                dataset: Dataset<'a>,
-                columns: crate::prepared::Columns,
-            }
-
-            #[cfg(feature = "prepared")]
-            impl<'a> PreparedDataset<'a> {
-                /// Returns the underlying validated container.
-                #[must_use]
-                pub fn container(&self) -> &Container<'a> {
-                    self.dataset.container()
-                }
-
-                /// Name of the kernel used by this dataset.
-                ///
-                /// See [`Dataset::kernel_name`].
-                #[must_use]
-                pub fn kernel_name(&self) -> &'static str {
-                    self.dataset.kernel_name()
-                }
-
-                /// Number of terms copied into the columns.
-                #[must_use]
-                pub fn term_count(&self) -> usize {
-                    self.columns.term_count()
-                }
-
-                /// Bytes held by the three `A`, `B`, `C` columns.
-                #[must_use]
-                pub fn column_bytes(&self) -> usize {
-                    self.columns.column_bytes()
-                }
-
-                /// Evaluates the position of `body` at `time`.
-                ///
-                /// # Errors
-                ///
-                /// Returns [`crate::EvalError::OutOfRange`] when `time` lies
-                /// outside the body's validity interval.
-                pub fn position(
-                    &self,
-                    body: Body,
-                    time: JulianDate<Tdb>,
-                ) -> Result<$position, crate::EvalError> {
-                    let body_id = body.body_id();
-                    self.columns.ensure_in_range(body_id, time.to_jd())?;
-                    let position = self.columns.position(
-                        self.dataset.kernel,
-                        body_id,
-                        crate::dataset::time_argument(time),
-                    );
-                    Ok(<$position>::new(position[0], position[1], position[2]))
-                }
-
-                /// Evaluates position and analytical velocity of `body`.
-                ///
-                /// # Errors
-                ///
-                /// Returns [`crate::EvalError::OutOfRange`] when `time` lies
-                /// outside the body's validity interval.
-                pub fn state(
-                    &self,
-                    body: Body,
-                    time: JulianDate<Tdb>,
-                ) -> Result<State<$position>, crate::EvalError> {
-                    let body_id = body.body_id();
-                    self.columns.ensure_in_range(body_id, time.to_jd())?;
-                    let (position, velocity) = self.columns.state(
-                        self.dataset.kernel,
-                        body_id,
-                        crate::dataset::time_argument(time),
-                    );
-                    Ok(State::new(
-                        <$position>::new(position[0], position[1], position[2]),
-                        <$position>::new(velocity[0], velocity[1], velocity[2]),
-                    ))
-                }
-
-                /// Evaluates position and velocity of one body for many times.
-                ///
-                /// Same contract as [`Dataset::states_into`]: every time is
-                /// validated before anything is written, and four times are
-                /// evaluated per pass on x86-64 with AVX2.
-                ///
-                /// # Errors
-                ///
-                /// Returns [`crate::EvalError::LengthMismatch`] and
-                /// [`crate::EvalError::OutOfRange`] under the same conditions as
-                /// [`Dataset::states_into`].
-                pub fn states_into(
-                    &self,
-                    body: Body,
-                    times: &[JulianDate<Tdb>],
-                    out: &mut [State<$position>],
-                ) -> Result<(), crate::EvalError> {
-                    if times.len() != out.len() {
-                        return Err(crate::EvalError::LengthMismatch {
-                            expected: times.len(),
-                            found: out.len(),
-                        });
-                    }
-                    let body_id = body.body_id();
-                    for time in times {
-                        self.columns.ensure_in_range(body_id, time.to_jd())?;
-                    }
-
-                    let mut index = 0;
-                    while index + 4 <= times.len() {
-                        let ts = [
-                            crate::dataset::time_argument(times[index]),
-                            crate::dataset::time_argument(times[index + 1]),
-                            crate::dataset::time_argument(times[index + 2]),
-                            crate::dataset::time_argument(times[index + 3]),
-                        ];
-                        let states = self.columns.state4(self.dataset.kernel, body_id, ts);
-                        for (lane, (position, velocity)) in states.iter().enumerate() {
-                            out[index + lane] = State::new(
-                                <$position>::new(position[0], position[1], position[2]),
-                                <$position>::new(velocity[0], velocity[1], velocity[2]),
-                            );
-                        }
-                        index += 4;
-                    }
-                    while index < times.len() {
-                        let (position, velocity) = self.columns.state(
-                            self.dataset.kernel,
-                            body_id,
-                            crate::dataset::time_argument(times[index]),
-                        );
-                        out[index] = State::new(
-                            <$position>::new(position[0], position[1], position[2]),
-                            <$position>::new(velocity[0], velocity[1], velocity[2]),
-                        );
-                        index += 1;
-                    }
-                    Ok(())
-                }
-
-                /// Evaluates position and velocity of many bodies at one time.
-                ///
-                /// Same contract as [`Dataset::states_for_bodies_into`],
-                /// including the `parallel` feature.
-                ///
-                /// # Errors
-                ///
-                /// Returns [`crate::EvalError::LengthMismatch`] and
-                /// [`crate::EvalError::OutOfRange`] under the same conditions as
-                /// [`Dataset::states_for_bodies_into`].
-                pub fn states_for_bodies_into(
-                    &self,
-                    bodies: &[Body],
-                    time: JulianDate<Tdb>,
-                    out: &mut [State<$position>],
-                ) -> Result<(), crate::EvalError> {
-                    if bodies.len() != out.len() {
-                        return Err(crate::EvalError::LengthMismatch {
-                            expected: bodies.len(),
-                            found: out.len(),
-                        });
-                    }
-                    let jd = time.to_jd();
-                    for body in bodies {
-                        self.columns.ensure_in_range(body.body_id(), jd)?;
-                    }
-                    let t = crate::dataset::time_argument(time);
-
-                    #[cfg(feature = "parallel")]
-                    {
-                        use rayon::prelude::*;
-                        out.par_iter_mut()
-                            .zip(bodies.par_iter())
-                            .for_each(|(slot, body)| {
-                                let (position, velocity) = self.columns.state(
-                                    self.dataset.kernel,
-                                    body.body_id(),
-                                    t,
-                                );
-                                *slot = State::new(
-                                    <$position>::new(position[0], position[1], position[2]),
-                                    <$position>::new(velocity[0], velocity[1], velocity[2]),
-                                );
-                            });
-                    }
-                    #[cfg(not(feature = "parallel"))]
-                    for (slot, body) in out.iter_mut().zip(bodies) {
-                        let (position, velocity) = self.columns.state(
-                            self.dataset.kernel,
-                            body.body_id(),
-                            t,
-                        );
-                        *slot = State::new(
-                            <$position>::new(position[0], position[1], position[2]),
-                            <$position>::new(velocity[0], velocity[1], velocity[2]),
-                        );
-                    }
-                    Ok(())
-                }
-            }
-
             /// Explicitly extrapolating view over a [`Dataset`].
             ///
             /// Obtained from [`Dataset::extrapolate`]; no validity checks are
@@ -762,20 +529,6 @@ macro_rules! define_vsop87_variant {
                     self.data.ensure_verified()?;
                     Dataset::from_verified_bytes(self.data.as_bytes())
                 }
-
-                /// Parses the loaded file and prepares a SoA copy.
-                ///
-                /// Equivalent to [`File::dataset`] followed by
-                /// [`Dataset::prepare`]; the payload checksum is verified once
-                /// per [`File`].
-                ///
-                /// # Errors
-                ///
-                /// See [`File::dataset`].
-                #[cfg(feature = "prepared")]
-                pub fn prepared(&self) -> Result<PreparedDataset<'_>, DataError> {
-                    Ok(self.dataset()?.prepare())
-                }
             }
 
             #[cfg(all(test, feature = "std"))]
@@ -915,6 +668,44 @@ macro_rules! define_vsop87_variant {
                 }
 
                 #[test]
+                fn rejects_non_schema6_layouts() {
+                    use octant_data::HEADER_LEN;
+
+                    fn refresh(bytes: &mut [u8]) {
+                        let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
+                        bytes[56..88].copy_from_slice(&digest);
+                    }
+
+                    let base = HEADER_LEN;
+                    let cases: [(&str, usize, u8); 5] = [
+                        ("kind", base + 7, 1),
+                        ("schema-low", base + 8, 1),
+                        ("time-unit", base + 99, 2),
+                        ("bank-mode", base + 100, 1),
+                        ("alpha", base + 10, 6),
+                    ];
+                    for (name, offset, value) in cases {
+                        let mut bytes = basic_bytes();
+                        bytes[offset] = value;
+                        refresh(&mut bytes);
+                        let error = Dataset::from_bytes(&bytes)
+                            .expect_err(&format!("{name} mutation was accepted"));
+                        assert!(
+                            matches!(
+                                error,
+                                DataError::UnsupportedSeriesKind { .. }
+                                    | DataError::UnsupportedTermSchema { .. }
+                                    | DataError::BadTimeUnit { .. }
+                                    | DataError::BadBankMode { .. }
+                                    | DataError::InvalidSection
+                                    | DataError::CorruptSection
+                            ),
+                            "{name}: unexpected {error:?}"
+                        );
+                    }
+                }
+
+                #[test]
                 fn evaluates_alpha_one_velocity() {
                     let mut sections = fixture::basic_sections(BODY_IDS, VALIDITY);
                     sections.push(SectionSpec::new(
@@ -922,7 +713,7 @@ macro_rules! define_vsop87_variant {
                         1,
                         1,
                         VALIDITY,
-                        vec![(1.0, 0.0, 0.0)],
+                        vec![(0.0, 0.0, 1.0)],
                     ));
                     let bytes =
                         fixture::build(THEORY_ID, FRAME.id(), COORDINATES.id(), sections);

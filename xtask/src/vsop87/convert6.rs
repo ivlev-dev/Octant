@@ -183,14 +183,12 @@ fn build_variant(data: &VariantData) -> Result<container6::BuiltContainer, Strin
 }
 
 mod container {
-    //! Numeric ids shared with the v1 writer.
-
-    use crate::container as v1;
+    //! Numeric ids used by the schema-6 writer.
 
     /// Units: AU and radians.
-    pub const UNITS_AU_RAD: u16 = v1::UNITS_AU_RAD;
+    pub const UNITS_AU_RAD: u16 = 1;
     /// Time scale: TDB.
-    pub const TIME_SCALE_TDB: u8 = v1::TIME_SCALE_TDB;
+    pub const TIME_SCALE_TDB: u8 = 1;
     /// `kind = 2`: `S*sin(F) + C*cos(F)` for a schema-6 linear bank.
     pub const KIND_SCHEMA6_LINEAR: u8 = 2;
 }
@@ -239,7 +237,7 @@ pub fn run(config: &Config) -> Result<String, String> {
     )?;
 
     let mut report = String::new();
-    report.push_str("vsop87 schema-6 rev2 data (experimental; not committed):\n");
+    report.push_str("vsop87 schema-6 rev2 data (shipped containers):\n");
     report.push_str(&format!(
         "  layout: linear per-term, term_schema {}  bank_mode {BANK_MODE}  time_unit {TIME_UNIT}\n",
         container6::TERM_SCHEMA

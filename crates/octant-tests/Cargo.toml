@@ -17,11 +17,9 @@ octant-data = { workspace = true }
 octant-vsop87 = { workspace = true }
 
 [features]
-default = ["bench-kernels", "prepared"]
+default = ["bench-kernels"]
 # Cross-kernel benchmarks and accuracy tests (see docs/benchmarks.md).
 bench-kernels = ["octant-vsop87/bench-kernels"]
-# The opt-in SoA prepared dataset (`Dataset::prepare`).
-prepared = ["octant-vsop87/prepared"]
 parallel = ["octant-vsop87/parallel"]
 force-scalar = ["octant-vsop87/force-scalar"]
 
@@ -36,11 +34,6 @@ harness = false
 [[bench]]
 name = "system"
 harness = false
-
-[[bench]]
-name = "prepared"
-harness = false
-required-features = ["prepared"]
 
 [lints]
 workspace = true

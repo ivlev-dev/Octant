@@ -1217,6 +1217,32 @@ impl<'a> F64Array<'a> {
         self.bytes
     }
 
+    /// Returns the column as native `f64` values when that is zero-copy safe.
+    ///
+    /// A `Some` slice requires little-endian native encoding, a length that is
+    /// a whole number of `f64`s and `f64` alignment. Otherwise the caller must
+    /// decode with [`F64Array::get`] or [`F64Array::iter`].
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub fn as_slice(&self) -> Option<&'a [f64]> {
+        if cfg!(target_endian = "big")
+            || self.bytes.len() % core::mem::size_of::<f64>() != 0
+            || self.bytes.as_ptr() as usize % core::mem::align_of::<f64>() != 0
+        {
+            return None;
+        }
+        // SAFETY: the length is a multiple of 8, the pointer is aligned for
+        // `f64`, the container is little-endian like the target, and every bit
+        // pattern is a valid `f64`. The slice borrows the same buffer with the
+        // same lifetime.
+        Some(unsafe {
+            core::slice::from_raw_parts(
+                self.bytes.as_ptr().cast::<f64>(),
+                self.bytes.len() / core::mem::size_of::<f64>(),
+            )
+        })
+    }
+
     /// Returns the element at `index`, or `None` when out of bounds.
     #[must_use]
     pub fn get(&self, index: usize) -> Option<f64> {
@@ -1295,6 +1321,32 @@ impl<'a> I16Array<'a> {
     #[must_use]
     pub const fn as_bytes(&self) -> &'a [u8] {
         self.bytes
+    }
+
+    /// Returns the column as native `f64` values when that is zero-copy safe.
+    ///
+    /// A `Some` slice requires little-endian native encoding, a length that is
+    /// a whole number of `f64`s and `f64` alignment. Otherwise the caller must
+    /// decode with [`F64Array::get`] or [`F64Array::iter`].
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub fn as_slice(&self) -> Option<&'a [f64]> {
+        if cfg!(target_endian = "big")
+            || self.bytes.len() % core::mem::size_of::<f64>() != 0
+            || self.bytes.as_ptr() as usize % core::mem::align_of::<f64>() != 0
+        {
+            return None;
+        }
+        // SAFETY: the length is a multiple of 8, the pointer is aligned for
+        // `f64`, the container is little-endian like the target, and every bit
+        // pattern is a valid `f64`. The slice borrows the same buffer with the
+        // same lifetime.
+        Some(unsafe {
+            core::slice::from_raw_parts(
+                self.bytes.as_ptr().cast::<f64>(),
+                self.bytes.len() / core::mem::size_of::<f64>(),
+            )
+        })
     }
 
     /// Returns the element at `index`, or `None` when out of bounds.
@@ -1386,6 +1438,32 @@ impl<'a> U32Array<'a> {
     #[must_use]
     pub const fn as_bytes(&self) -> &'a [u8] {
         self.bytes
+    }
+
+    /// Returns the column as native `f64` values when that is zero-copy safe.
+    ///
+    /// A `Some` slice requires little-endian native encoding, a length that is
+    /// a whole number of `f64`s and `f64` alignment. Otherwise the caller must
+    /// decode with [`F64Array::get`] or [`F64Array::iter`].
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub fn as_slice(&self) -> Option<&'a [f64]> {
+        if cfg!(target_endian = "big")
+            || self.bytes.len() % core::mem::size_of::<f64>() != 0
+            || self.bytes.as_ptr() as usize % core::mem::align_of::<f64>() != 0
+        {
+            return None;
+        }
+        // SAFETY: the length is a multiple of 8, the pointer is aligned for
+        // `f64`, the container is little-endian like the target, and every bit
+        // pattern is a valid `f64`. The slice borrows the same buffer with the
+        // same lifetime.
+        Some(unsafe {
+            core::slice::from_raw_parts(
+                self.bytes.as_ptr().cast::<f64>(),
+                self.bytes.len() / core::mem::size_of::<f64>(),
+            )
+        })
     }
 
     /// Returns the element at `index`, or `None` when out of bounds.

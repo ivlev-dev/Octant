@@ -177,15 +177,11 @@ fn position_error(
 }
 
 macro_rules! check_variant {
-    ($chk:expr, $variant:expr, $module:ident, $map:path, $errors:expr $(, $prepared:ident)?) => {{
+    ($chk:expr, $variant:expr, $module:ident, $map:path, $errors:expr) => {{
         let variant = $variant;
         let bytes = load_bytes(variant);
         let dataset = $module::Dataset::from_bytes(&bytes)
             .unwrap_or_else(|error| panic!("cannot parse {}: {error}", variant.file_name()));
-        $(
-            let $prepared = dataset.prepare();
-            let dataset = &$prepared;
-        )?
 
         for record in $chk.records_for(variant) {
             assert!(
@@ -342,26 +338,6 @@ fn oracle_positions_and_velocities_match_all_420_records() {
     check_variant!(parsed, Variant::C, c, body_c, errors);
     check_variant!(parsed, Variant::D, d, body_d, errors);
     check_variant!(parsed, Variant::E, e, body_e, errors);
-
-    errors.report();
-    assert_within_tolerances(&parsed, &errors);
-}
-
-/// The same 420 records through the opt-in SoA prepared dataset.
-///
-/// `Dataset::prepare` copies the terms once and then evaluates the columns in
-/// place; the oracle must not notice the difference.
-#[test]
-#[cfg(feature = "prepared")]
-fn prepared_oracle_positions_and_velocities_match_all_420_records() {
-    let parsed = ChkFile::parse(&chk_bytes()).expect("vsop87.chk parses");
-    let mut errors = MaxErrors::default();
-
-    check_variant!(parsed, Variant::A, a, body_a, errors, prepared);
-    check_variant!(parsed, Variant::B, b, body_b, errors, prepared);
-    check_variant!(parsed, Variant::C, c, body_c, errors, prepared);
-    check_variant!(parsed, Variant::D, d, body_d, errors, prepared);
-    check_variant!(parsed, Variant::E, e, body_e, errors, prepared);
 
     errors.report();
     assert_within_tolerances(&parsed, &errors);

@@ -7,22 +7,19 @@
 //! cargo xtask vsop87 check6   [--raw <dir>] [--out <dir>]
 //! ```
 //!
-//! The v1 converter (`cargo xtask convert`) is frozen. These commands emit a
-//! parallel set of five containers in the unified schema-6 revision-2 linear
-//! per-term layout: `S = 0`, `C = A`, `phi0 = B`, `phi1 = C`,
-//! `time_unit = millennium`, `bank_mode = 2` and no shared argument table.
-//!
-//! Generated containers must stay outside the repository; the default output
-//! directory is `/tmp/opencode/vsop87-schema6`.
+//! These commands emit the five shipped containers in the unified schema-6
+//! revision-2 linear per-term layout: `S = 0`, `C = A`, `phi0 = B`,
+//! `phi1 = C`, `time_unit = millennium`, `bank_mode = 2` and no shared
+//! argument table. The default output directory is `data/vsop87/octant`.
 
 pub mod check6;
 pub mod convert6;
 pub mod manifest_out;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-/// Default output directory for the schema-6 experiment.
-pub const DEFAULT_OUT_DIR: &str = "/tmp/opencode/vsop87-schema6";
+/// Default output directory for the shipped VSOP87 containers.
+pub const DEFAULT_OUT_DIR: &str = "data/vsop87/octant";
 
 /// Paths used by the `vsop87` commands.
 #[derive(Clone, Debug)]
@@ -51,13 +48,13 @@ commands:
 
 options:
   --raw <dir>             raw VSOP87 directory (default: data/vsop87)
-  --out <dir>             output directory (default: /tmp/opencode/vsop87-schema6)
+  --out <dir>             output directory (default: data/vsop87/octant)
   -h, --help              print this help
 
 The containers use term_schema 6, bank_mode 2 (linear per-term phases) and
-time_unit 1 (Julian millennium). The v1 converter and its files are unchanged.
-Generated data must not be committed; `convert6` refuses an output directory
-inside a git repository.
+time_unit 1 (Julian millennium). `convert` and `check` are aliases for
+`vsop87 convert6` and `vsop87 check6`; the generated files are committed under
+data/vsop87/octant.
 ";
 
 /// Runs the `vsop87` command group. `arguments` excludes the `vsop87` token.
@@ -101,10 +98,7 @@ pub fn run_cli(arguments: &[String]) -> Result<String, String> {
         return Err(format!("unexpected argument '{}'", positional[0]));
     }
     match command.as_str() {
-        "convert6" => {
-            guard_outside_repository(&config.out_dir)?;
-            convert6::run(&config)
-        }
+        "convert6" => convert6::run(&config),
         "check6" => check6::run(&config),
         other => Err(format!("unknown command '{other}'\n\n{USAGE}")),
     }
@@ -119,26 +113,4 @@ fn require_value<'a>(
         .get(index)
         .map(String::as_str)
         .ok_or_else(|| format!("{option} requires a value"))
-}
-
-/// Rejects an output directory inside a git repository.
-fn guard_outside_repository(out_dir: &Path) -> Result<(), String> {
-    let current = std::env::current_dir().map_err(|error| format!("cwd: {error}"))?;
-    let mut probe = Some(out_dir.to_path_buf());
-    if !out_dir.is_absolute() {
-        probe = Some(current.join(out_dir));
-    }
-    let mut probe = probe.as_deref();
-    while let Some(path) = probe {
-        if path.join(".git").exists() {
-            return Err(format!(
-                "refusing to write schema-6 data inside a repository ({});\n\
-                 use --out /tmp/opencode/vsop87-schema6 — the experiment must not \
-                 be committed",
-                out_dir.display()
-            ));
-        }
-        probe = path.parent();
-    }
-    Ok(())
 }

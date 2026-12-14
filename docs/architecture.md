@@ -444,7 +444,7 @@ pub enum SeriesKind { Cosine = 1 } // A*cos(B+C*T)*T^alpha
 
 #[non_exhaustive]
 pub enum TermSchema {
-    V1 = 1,                // A, B, C f64 (24 B, AoS) — VSOP87
+    V1 = 1,                // A, B, C f64 (24 B, AoS) — legacy, читается
     Bank = 3,              // 80-byte header + SoA column planes — ELP2000-82B
     SharedLinearPhase = 6, // OCTBANK3, revision 1 (128 B) / revision 2 (192 B)
 }
@@ -558,10 +558,13 @@ pub enum TermSchema {
 
 ### 5.5. Размер VSOP87
 
-- 208 823 × 24 = 5 011 752 B.
-- Секции: 726 × 64 = 46 464 B.
-- Header 128 B.
-- Итого ~5 058 344 B (≈5.06 MB, 4.82 MiB) плюс metadata. Оценка «~4 MB» была для ~150k термов; при 208 823 и f64 LE — ~5 MB. Уменьшение до ~4 MB потребует f32/квантования/сжатия и меняет точность/random-access.
+- Schema-6 revision 2 linear per-term: 192 B header + четыре 64-выровненных
+  `f64`-плоскости (`S`, `C`, `phi0`, `phi1`) на секцию, то есть 32 B на терм
+  плюс выравнивание.
+- 208 823 терма, 726 секций, пять файлов: **6 987 840 B** (≈6.66 MiB), без
+  metadata.
+- Прежняя v1 AoS раскладка занимала 5 058 856 B; reader её по-прежнему
+  принимает, но writer не пишет.
 
 ### 5.6. Валидация контейнера
 
@@ -587,22 +590,20 @@ pub enum TermSchema {
 
 | id | раскладка | используется |
 |---:|---|---|
-| `1` | AoS, 24 B: `A`, `B`, `C` f64 | VSOP87 A–E (`format_version = 1`) |
+| `1` | AoS, 24 B: `A`, `B`, `C` f64 | legacy; reader принимает, writer не пишет |
 | `3` | SoA bank: 80-байтный header + колонки | ELP2000-82B (`elp82b.octant`) |
-| `6` | `OCTBANK3`: revision 1 (128 B) / revision 2 (192 B) shared linear-phase | VSOP2013/2010 и TOP2013/2010 — **revision 2 каноническая** |
+| `6` | `OCTBANK3`: revision 1 (128 B) / revision 2 (192 B) linear-phase | VSOP87 A–E (rev2 per-term), VSOP2013/2010 и TOP2013/2010 (rev2 shared) |
 
 - `term_schema = 2` и `term_schema = 5` (ранние прототипы) удалены; контейнер
   с таким значением отвергается как `UnsupportedTermSchema`.
+- Поставляемые VSOP87 A–E — schema-6 revision 2 linear per-term
+  (`time_unit = 1`, `bank_mode = 2`, `LINEAR|PER_TERM_PHI`, `S = 0`, `C = A`,
+  `phi0 = B`, `phi1 = C`, без shared table), пять файлов в
+  `data/vsop87/octant/`. `cargo xtask convert`/`check` — это алиасы
+  `vsop87 convert6`/`check6`; `check6` проверяет байт-в-байт
+  воспроизводимость и побитовый parity термов.
 - План: ELP2000-82B переводится на schema 6 (multi-argument `bank_mode = 3`
-  для main problem, linear `bank_mode = 1` для возмущений), VSOP87 остаётся
-  на schema 1 в поставляемых данных.
-- Эксперимент Stage 2a: `cargo xtask vsop87 convert6` пишет пять контейнеров
-  VSOP87 в schema-6 revision 2 linear per-term (`time_unit = 1`,
-  `bank_mode = 2`, `LINEAR|PER_TERM_PHI`, `S = 0`, `C = A`, `phi0 = B`,
-  `phi1 = C`, без shared table) только в `/tmp/opencode/vsop87-schema6`;
-  `check6` проверяет байт-в-байт воспроизводимость и побитовый parity термов.
-  Общая обвязка header/section/bank/checksum вынесена в
-  `xtask/src/container6.rs` и используется также planetary-конвертером.
+  для main problem, linear `bank_mode = 1` для возмущений).
 - Schema-6 revision 1 читается до финального перехода, но `xtask` её не пишет.
 
 #### v2 section — 112 байт
@@ -765,28 +766,6 @@ pub mod a {
                                       out: &mut [State<Cartesian>]) -> Result<(), EvalError>;
 
         pub fn extrapolate(&self) -> Extrapolating<'_>;
-
-        /// Opt-in: один раз копирует термы в SoA-колонки (feature `prepared`).
-        #[cfg(feature = "prepared")]
-        pub fn prepare(&self) -> PreparedDataset<'a>;
-    }
-
-    /// Датасет с термами в трёх колонках `f64`; тот же API запросов.
-    #[cfg(feature = "prepared")]
-    pub struct PreparedDataset<'a> { /* Dataset<'a> + SoA-колонки */ }
-    impl PreparedDataset<'_> {
-        pub fn container(&self) -> &Container<'_>;
-        pub fn kernel_name(&self) -> &'static str;
-        pub fn term_count(&self) -> usize;
-        pub fn column_bytes(&self) -> usize;
-        pub fn position(&self, body: Body, time: JulianDate<Tdb>)
-            -> Result<Cartesian, EvalError>;
-        pub fn state(&self, body: Body, time: JulianDate<Tdb>)
-            -> Result<State<Cartesian>, EvalError>;
-        pub fn states_into(&self, body: Body, times: &[JulianDate<Tdb>],
-                           out: &mut [State<Cartesian>]) -> Result<(), EvalError>;
-        pub fn states_for_bodies_into(&self, bodies: &[Body], time: JulianDate<Tdb>,
-                                      out: &mut [State<Cartesian>]) -> Result<(), EvalError>;
     }
 
     pub struct Extrapolating<'a> { dataset: &'a Dataset<'a> }
@@ -812,10 +791,6 @@ pub mod a {
         pub fn open_from_env() -> Result<Self, LoadError>;
 
         pub fn dataset(&self) -> Result<Dataset<'_>, DataError>;
-
-        /// `dataset()` + `prepare()` одним вызовом.
-        #[cfg(feature = "prepared")]
-        pub fn prepared(&self) -> Result<PreparedDataset<'_>, DataError>;
     }
 }
 ```
@@ -844,7 +819,8 @@ pub enum EvalError {
   - frame/coordinate/units/time_scale;
   - обязательные `body_id` присутствуют (включая EMB/Sun для A/E);
   - все секции тела имеют одинаковые metadata/validity;
-  - `term_schema`/`term_size` поддерживаются.
+  - `term_schema = 6`, revision 2, `bank_mode = 2`, `time_unit = millennium`,
+    per-term `phi0`/`phi1`, `S = 0`; v1 и прочие раскладки отвергаются.
 - Батчи (`states_into`, `states_for_bodies_into`):
   - пишут в срез вызывающего, ничего не аллоцируют, работают в no_std;
   - **сначала** валидируют все входы, потом пишут: при ошибке `out` не изменён;
@@ -862,17 +838,19 @@ pub enum EvalError {
 коэффициенты, редукция и runtime-dispatch (`sincos/{mod,coeffs,portable,reference,x86}.rs`).
 
 ```rust
-pub(crate) fn position_terms(k: &Kernels, terms: &[u8], t: f64, alpha: u8) -> f64;
-pub(crate) fn state_terms(k: &Kernels, terms: &[u8], t: f64, alpha: u8) -> (f64, f64);
-pub(crate) fn state_terms4(k: &Kernels, terms: &[u8], ts: [f64; 4], alpha: u8)
+pub(crate) fn position_terms(k: KernelSet, view: &LinearView<'_>, t: f64, alpha: u8) -> f64;
+pub(crate) fn state_terms(k: KernelSet, view: &LinearView<'_>, t: f64, alpha: u8) -> (f64, f64);
+pub(crate) fn state_terms4(k: KernelSet, view: &LinearView<'_>, ts: [f64; 4], alpha: u8)
     -> ([f64; 4], [f64; 4]);
 ```
 
-- `terms.len() % 24 == 0` гарантировано контейнером; внутри `chunks_exact(24)` + `from_le_bytes`
-  (скалярные ядра) либо прямая загрузка `f64` (x86, little-endian).
-- `P(T) = Σ_{α=0..5} T^α Σ_i A_i cos(B_i + C_i T)`, `V(T) = dP/dT / 365250`.
-- `T^α` и производная считаются один раз на секцию (`apply_alpha`), ядро отдаёт только
-  суммы `Σ A cos` и `Σ A C sin`.
+- `LinearView` — zero-copy view одной schema-6 revision-2 секции: плоскости
+  `S`, `C`, `phi0`, `phi1`, `u64` count, per-term phases.
+- `P(T) = Σ_{α=0..5} T^α Σ_i C_i cos(phi0_i + phi1_i T)`, `V(T) = dP/dT / 365250`;
+  `S = 0` проверяется при загрузке, поэтому достаточно одного прохода
+  `KernelSet::linear_phase` с `cosine = true`.
+- `T^α` и производная считаются один раз на секцию (`apply_alpha`), ядро отдаёт
+  суммы `Σ C cos` и `−Σ C phi1 sin`.
 - Нет allocations, нет паник на валидных данных.
 
 #### 6.3.1. Ядра и dispatch
@@ -931,36 +909,27 @@ pub(crate) fn state_terms4(k: &Kernels, terms: &[u8], ts: [f64; 4], alpha: u8)
 | `avx2` / `sse4.1` | ≤ 5.7e-14 (A/C/E); ≤ 1.6e-10 абс. на компоненте `L ≈ 9e4` рад в B/D (1.7e-15 отн.) | ≤ 2.1e-16 |
 | `scalar` (без FMA) | ≤ 7.3e-12 | ≤ 2.3e-13 |
 
-#### 6.3.3. Prepared (SoA) dataset
+#### 6.3.3. Schema-6 plane access
 
-Обычный `Dataset` читает термы из контейнера как есть: `term_schema v1` —
-24-байтовые `(A, B, C)` записи, и AVX2-ядро каждый шаг транспонирует четыре
-записи в три 256-битных вектора (`load_triples4`: 6 загрузок, 6 `shuffle`,
-3 `insertf128`). Плюс на каждый вызов `position/state` заново декодируются
-секции тела.
+`Dataset` держит `Container` и выбранный `KernelSet`; он не копирует термы.
+Каждая секция — schema-6 revision-2 linear per-term bank. `F64Array::as_slice`
+возвращает `&[f64]` без копирования, когда данные little-endian и `f64`-
+выровнены (поставляемые mmap/файлы всегда такие). Эти срезы напрямую
+передаются в `KernelSet::linear_phase` — AVX2 обрабатывает четыре терма за
+вектор, SSE4.1 — два, scalar — один.
 
-`Dataset::prepare()` (feature `prepared`, требует `std`) один раз:
+Если контейнер лежит по невыровненному адресу (например, вложен в больший
+буфер) или target big-endian, `as_slice` возвращает `None`, и evaluator
+декодирует плоскости чанками по 64 терма в стековые массивы. Оба пути
+считают одну и ту же серию; различия — только в порядке свёртки последних
+битов.
 
-- копирует все термы в три общих `Vec<f64>` (`a`, `b`, `c`), по элементу на
-  терм — те же 24 байта на терм, что и в контейнере; диапазон секции —
-  `Range<usize>` в план-векторе;
-- строит план: на тело — `validity`, на секцию — `coordinate`, `alpha`,
-  диапазон колонок. Метаданные, frame/units/time_scale и валидность остаются
-  контейнерными.
-
-Оценка: `KernelSet::triple_soa_epochs1/4` в `octant-series` (`TripleSoa`):
-AVX2 256-bit (4 терма на вектор без транспонирования), SSE4.1 128-bit
-(2 терма; четырёхэпоховая форма — четыре однопроходных вызова), scalar для
-`no_std`/`force-scalar`. Точность: однопроходное скалярное и AVX2-ядро
-**бит-идентичны** AoS-ядру той же стратегии; четырёхэпоховая SoA-форма
-отличается от AoS-формы только порядком свёртки хвоста (последние биты).
-
-Что это даёт (Ryzen 5 3500U, release, AVX2+FMA): `state` на одну дату
-**+15 %** (Earth 16 %, Venus 15 %, Saturn 13–18 % по прогонам); батч на 64 даты
-— **±2 %**: там транспонирования нет (четыре эпохи лежат в четырёх линиях), и SoA
-нечего убрать из горячего цикла. С `force-scalar` prepared быстрее в 1.5–2×
-(скалярное ядро декодирует `f64` побайтно, а колонки — готовые срезы `f64`).
-Default `Dataset` — zero-copy, без аллокатора — не меняется.
+`Dataset::prepare`/`PreparedDataset`/feature `prepared` удалены: planes уже
+лежат отдельными колонками, и горячий цикл читает их на месте. Замер на
+Ryzen 5 3500U (release, AVX2+FMA, вариант A): `state` на J2000 — Earth
+17.9 µs против 20.5 µs у прежнего v1 AoS-пути, Venus 13.1 против 14.0,
+Saturn 33.4 против 40.4, Mercury 29.1 против 35.2; батч 64 даты и батч всех
+тел — в пределах ±2 %. Память контейнера выросла с 5.06 MB до 6.66 MB.
 
 ### 6.4. Features
 
@@ -978,7 +947,7 @@ copy-fallback = ["std"]
 
 ```toml
 [features]
-default = ["std", "mmap", "simd", "prepared", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
+default = ["std", "mmap", "simd", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
 std = ["octant-data/std"]
 mmap = ["std", "octant-data/mmap"]
 copy-fallback = ["std", "octant-data/copy-fallback"]
@@ -986,7 +955,6 @@ libm = ["dep:libm"]
 simd = ["std"]              # AVX2 primary + SSE4.1/scalar fallback, runtime dispatch
 force-scalar = []           # never select SIMD (code stays compiled and linted)
 parallel = ["std", "dep:rayon"]
-prepared = []               # opt-in SoA prepared dataset; needs an allocator
 bench-kernels = []          # measurement hooks for benches/tests, not stable API
 vsop87a = []
 vsop87b = []
@@ -999,7 +967,7 @@ vsop87e = []
 
 ```toml
 [features]
-default = ["std", "mmap", "simd", "prepared", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
+default = ["std", "mmap", "simd", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
 std = ["octant-vsop87/std"]
 mmap = ["octant-vsop87/mmap"]
 copy-fallback = ["octant-vsop87/copy-fallback"]
@@ -1007,7 +975,6 @@ libm = ["octant-vsop87/libm"]
 simd = ["std", "octant-vsop87/simd"]
 force-scalar = ["octant-vsop87/force-scalar"]
 parallel = ["std", "octant-vsop87/parallel"]
-prepared = ["octant-vsop87/prepared"]
 bench-kernels = ["octant-vsop87/bench-kernels"]
 vsop87a = ["octant-vsop87/vsop87a"]
 vsop87b = ["octant-vsop87/vsop87b"]
@@ -1022,10 +989,6 @@ vsop87e = ["octant-vsop87/vsop87e"]
   в runtime-выборе, поэтому `--all-features` остаётся валидной конфигурацией.
 - `parallel` — `rayon` для `states_for_bodies_into`; результат бит-идентичен
   однопоточному, т.к. партиционирование идёт по телам.
-- `prepared` (default) — `Dataset::prepare()`/`File::prepared()`: opt-in
-  SoA-копия термов (§6.3.3). Копия 24 байта на терм; нужен аллокатор (`std` или
-  `no_std` + `alloc`). Default `Dataset` остаётся zero-copy и работает без
-  аллокатора.
 - `mmap` — default loader; `copy-fallback` — opt-in, не default.
 - no_std: `default-features = false, features = ["libm", "vsop87a"]` + `&[u8]`.
 - std без mmap: `features = ["std", "vsop87a"]` + `Dataset::from_bytes`/`from_store`; `File` mmap-методы недоступны.
@@ -1041,14 +1004,14 @@ fixed-width parser и ustar writer); `publish = false`.
 ### 7.1. Команды
 
 ```bash
-cargo xtask convert          # VSOP87 raw -> vsop87{a..e}.octant + manifest.toml
+cargo xtask convert          # VSOP87 raw -> schema-6 rev2 vsop87{a..e}.octant
 cargo xtask check            # VSOP87: raw hashes + воспроизводимость + validation
 cargo xtask elp82b convert   # ELP2000-82B -> elp82b.octant + manifest.toml
 cargo xtask elp82b check     # ELP2000-82B: hashes + воспроизводимость
 cargo xtask planetary ...    # VSOP/TOP, только вне репозитория (fetch-only)
-cargo xtask vsop87 convert6  # экспериментальный VSOP87 schema-6 rev2 в /tmp
+cargo xtask vsop87 convert6  # то же, явная форма команды
 cargo xtask vsop87 check6    # raw hashes + byte-for-byte + term parity
-cargo xtask package          # legacy octant-data-v1.tar.zst
+cargo xtask package          # legacy-имя octant-data-v1.tar.zst
 ```
 
 `check` — CI; release-архив v2 собирает `scripts/package-data.sh` (два
@@ -1292,16 +1255,17 @@ term_offset = 128+...
 - EMB (A) не имеет пары в B/C/D; проверяется oracle/собственной выборкой.
 - Допуск `1e-9`.
 
-### 10.3a. Prepared dataset (`tests/prepared.rs`)
+### 10.3a. Schema-6 plane access (`tests/batch.rs`, `boundaries.rs`)
 
-- `Dataset::prepare()` против `Dataset` для всех вариантов/тел/эпох: позиция,
-  скорость, `position`-only — допуск `1e-12` (фактически бит-идентично).
-- Метаданные, `theory_id`, validity и `kernel_name` совпадают; `term_count` и
-  `column_bytes` = 24 байта на терм.
-- `OutOfRange` совпадает; `states_into` (длины 1..=9) и
-  `states_for_bodies_into` совпадают с одиночными вызовами (второй —
-  бит-идентичен), в том числе с `--features parallel`.
-- Те же 420 записей `vsop87.chk` через prepared (`oracle.rs`).
+- `Dataset::from_bytes` отвергает v1 AoS, non-per-term banks, `S != 0`,
+  `time_unit != millennium` и чужой `bank_mode`.
+- `F64Array::as_slice` fast path (выровненные little-endian данные) и
+  стековый decode (невыровненный контейнер) дают одну серию; тест
+  `unaligned_container_matches_aligned` сверяет их с допуском `1e-12` AU /
+  `1e-14` AU/сут.
+- `boundaries.rs` вычисляет `alpha = 0` сумму при `T = 0` прямо из плоскостей
+  `C`/`phi0`, независимо от evaluator.
+- Prepared dataset/`prepared` feature больше не существуют.
 
 ### 10.4. Производная (`tests/derivative.rs`)
 
@@ -1325,7 +1289,9 @@ term_offset = 128+...
 - `File::open` (mmap) и `File::open_copy` (optional copy-fallback) дают одинаковые результаты.
 - Copy fallback (feature) — те же результаты; off by default.
 - `OutOfRange` на границах и вне; `extrapolate()` явно.
-- `unsafe` audit: ровно два allow — `octant-data/src/mmap.rs` и `octant-series/src/sincos/x86.rs`.
+- `unsafe` audit: три allow — `octant-data/src/mmap.rs`,
+  `octant-data/src/container.rs` (`F64Array::as_slice`, выровненный
+  little-endian срез) и `octant-series/src/sincos/x86.rs`.
 - SIGBUS не тестируется разрушающе; документирован.
 
 ### 10.7. Feature matrix / no_std
@@ -1339,7 +1305,7 @@ term_offset = 128+...
 - Каждый вариант отдельно.
 - `-p octant-data --no-default-features`.
 - `cargo test -p octant-vsop87 --no-default-features --features libm,vsop87a --test oracle`.
-- MSRV 1.82.
+- MSRV 1.85.
 
 ### 10.8. Docs
 
@@ -1362,8 +1328,8 @@ term_offset = 128+...
 - `black_box`.
 - mmap vs optional copy load; SHA256 cost.
 - no_std/libm — опционально.
-- `benches/prepared.rs` — prepared (SoA) против borrowed на 1 дату и 64 даты
-  (Earth/Venus/Saturn); группы `prepared/one-date`, `prepared/dates-64`.
+- `benches/eval.rs` читает schema-6 плоскости на месте; отдельного prepared
+  бенча нет.
 
 CI: `cargo bench --no-run`.
 
@@ -1378,11 +1344,11 @@ CI: `cargo bench --no-run`.
 5. `test-libm` — oracle на libm-пути.
 6. `no-std` — `thumbv7em-none-eabihf` с `libm,vsop87a`, отдельно `octant-elp2000` с `libm,linear-phase`.
 7. `feature-matrix` — каждый вариант, std без mmap, mmap, copy-fallback, без вариантов.
-8. `msrv` — 1.82.
+8. `msrv` — 1.85.
 9. `docs` — rustdoc `-D warnings`.
 10. `bench-build` — `cargo bench --no-run`.
 11. `package-size` — `cargo package --list`/размер; raw/`.octant` не в `.crate`.
-12. `unsafe-audit` — `unsafe` только в `octant-data/src/mmap.rs` и `octant-series/src/sincos/x86.rs`, по одному `#[allow(unsafe_code)]`.
+12. `unsafe-audit` — `unsafe` только в `octant-data/src/mmap.rs`, `octant-data/src/container.rs` (`F64Array::as_slice`) и `octant-series/src/sincos/x86.rs`, по одному `#[allow(unsafe_code)]`.
 
 ---
 
@@ -1413,10 +1379,10 @@ CI: `cargo bench --no-run`.
 - ELP использует v2 container с `term_schema=3` (SoA bank, §5.7); план —
   schema 6 revision 2: main problem в multi-argument `bank_mode = 3`,
   возмущения — в linear `bank_mode = 1`.
-- VSOP87 в поставляемых данных остаётся на `term_schema = 1` (A/B/C/alpha);
-  schema-6 revision 2 linear per-term (`bank_mode = 2`) реализован как
-  экспериментальный конвертер `xtask vsop87 convert6/check6` с выводом в
-  `/tmp/opencode/vsop87-schema6`; перевод поставляемых файлов не выполнялся.
+- VSOP87 в поставляемых данных — schema-6 revision 2 linear per-term
+  (`bank_mode = 2`, `time_unit = 1`); конвертер `xtask vsop87
+  convert6/check6`, он же `cargo xtask convert/check`, пишет
+  `data/vsop87/octant/`.
 - `term_schema`/`term_size` — extension point; неизвестная схема → `DataError::UnsupportedTermSchema`.
 - **B9:** спецификация парсинга официальных `.dat` VSOP2013/TOP2013 — **v0.3**, VSOP2010/TOP2010 — **v0.4**. В v0.2 — только ELP82B; в v0.1 — только VSOP87.
 

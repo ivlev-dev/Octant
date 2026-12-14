@@ -151,7 +151,33 @@ macro_rules! batch_tests {
                 for body in $module::Body::ALL {
                     let expected = aligned.state(body, JulianDate::J2000).expect("state");
                     let actual = unaligned.state(body, JulianDate::J2000).expect("state");
-                    assert_eq!(actual, expected, "{body:?}: state differs");
+                    // The aligned fast path reads native `f64` planes; the
+                    // unaligned path decodes chunks onto the stack, so the
+                    // summation groups differ in the last bits.
+                    for (got, want) in actual
+                        .position
+                        .to_array()
+                        .iter()
+                        .zip(expected.position.to_array())
+                    {
+                        assert!(
+                            (got - want).abs() <= BATCH_POSITION_TOLERANCE,
+                            "{body:?}: unaligned position differs by {:.3e}",
+                            (got - want).abs()
+                        );
+                    }
+                    for (got, want) in actual
+                        .velocity
+                        .to_array()
+                        .iter()
+                        .zip(expected.velocity.to_array())
+                    {
+                        assert!(
+                            (got - want).abs() <= BATCH_VELOCITY_TOLERANCE,
+                            "{body:?}: unaligned velocity differs by {:.3e}",
+                            (got - want).abs()
+                        );
+                    }
                 }
 
                 // The batch-by-date kernel is the one that used to assume alignment.
@@ -165,7 +191,24 @@ macro_rules! batch_tests {
                 unaligned
                     .states_into($module::Body::Earth, &times, &mut actual)
                     .expect("batch");
-                assert_eq!(actual, expected, "batch results differ");
+                for (lane, (got, want)) in actual.iter().zip(&expected).enumerate() {
+                    for (got, want) in got.position.to_array().iter().zip(want.position.to_array())
+                    {
+                        assert!(
+                            (got - want).abs() <= BATCH_POSITION_TOLERANCE,
+                            "lane {lane}: unaligned batch position differs by {:.3e}",
+                            (got - want).abs()
+                        );
+                    }
+                    for (got, want) in got.velocity.to_array().iter().zip(want.velocity.to_array())
+                    {
+                        assert!(
+                            (got - want).abs() <= BATCH_VELOCITY_TOLERANCE,
+                            "lane {lane}: unaligned batch velocity differs by {:.3e}",
+                            (got - want).abs()
+                        );
+                    }
+                }
             }
 
             #[test]

@@ -2,7 +2,8 @@
 
 Octant ships two analytical theories as a separate, deterministic data archive:
 
-- **VSOP87** (Mercury…Neptune, EMB/Sun) in container format **v1**, five files;
+- **VSOP87** (Mercury…Neptune, EMB/Sun) in container format **v2** (schema-6
+  revision-2 linear per-term), five files;
 - **ELP2000-82B** (the Moon) in container format **v2**, one file.
 
 The planetary theories **VSOP2013/VSOP2010/TOP2013/TOP2010 are fetch-only** and
@@ -22,7 +23,7 @@ data/vsop87/
 ├── SHA256SUMS                        # raw files (45 entries)
 ├── VSOP87A.ear … VSOP87E.sun         # 42 raw series files
 └── octant/                           # generated, committed
-    ├── vsop87a.octant … vsop87e.octant   # container v1
+    ├── vsop87a.octant … vsop87e.octant   # v2, schema-6 linear per-term
     ├── manifest.toml
     └── SHA256SUMS                    # containers + manifest
 
@@ -51,7 +52,7 @@ cargo xtask check
 cargo xtask elp82b convert
 cargo xtask elp82b check
 
-# Experimental VSOP87 schema-6 rev2 (linear per-term); output stays in /tmp
+# The same VSOP87 pipeline, spelled explicitly
 cargo xtask vsop87 convert6
 cargo xtask vsop87 check6
 ```
@@ -73,12 +74,11 @@ cargo xtask vsop87 check6
 record layouts A/B/C, 37 872 terms, one v2 container with 36 sections.
 `convert` writes atomically (temporary file + rename).
 
-`cargo xtask vsop87 convert6`/`check6` emit and verify an experimental
-schema-6 revision-2 copy of VSOP87 A–E under `/tmp/opencode/vsop87-schema6`
-(override with `--out`; `convert6` refuses an output directory inside a git
-repository). The committed v1 files in `data/vsop87/octant/` are not modified.
-`check6` checks raw SHA-256, byte-for-byte reproducibility, container structure
-and bit-for-bit term parity (`S=0`, `C=A`, `phi0=B`, `phi1=C`, `alpha`).
+`cargo xtask convert` and `cargo xtask check` are aliases for
+`cargo xtask vsop87 convert6`/`check6`. They emit and verify the committed
+schema-6 revision-2 containers in `data/vsop87/octant/`. `check6` checks raw
+SHA-256, byte-for-byte reproducibility, container structure and bit-for-bit term
+parity (`S=0`, `C=A`, `phi0=B`, `phi1=C`, `alpha`).
 
 The raw-format details, anomalies and per-file hashes are in
 [`elp2000.md`](elp2000.md) and `data/*/PROVENANCE.md`.
@@ -122,13 +122,12 @@ the full anomaly list and verification report.
 
 ## 4. Conversion decisions
 
-- VSOP87 containers are **v1** (`term_schema = 1`, 24-byte `A`, `B`, `C`
-  records) and are frozen; a v2 reader accepts them unchanged. The schema-6
-  revision-2 experiment (`term_schema = 6`, `time_unit = 1`, `bank_mode = 2`,
-  192-byte `OCTBANK3` with `S`, `C`, `phi0`, `phi1` planes, no shared table)
-  is generated only under `/tmp` and is not part of the repository or archive.
-  It stores the same 208 823 terms in 726 sections; five files total
-  6 987 840 B. Both converters share `xtask/src/container6.rs`.
+- VSOP87 containers are **v2** (`format_version = 2`, `term_schema = 6`,
+  `time_unit = 1`, `bank_mode = 2`, 192-byte `OCTBANK3` with `S`, `C`, `phi0`,
+  `phi1` planes, no shared table). The v1 AoS layout is rejected by
+  `octant-vsop87`. The five files store 208 823 terms in 726 sections and total
+  6 987 840 B. The VSOP87, planetary and future ELP converters share
+  `xtask/src/container6.rs`.
 - `elp82b.octant` is **v2** (`theory_id = 10`, geocentric ecliptic J2000, LBR,
   arcsec + km). Main-problem sections carry calibration (`cal_kind = 1`,
   five partials); perturbation sections carry 4..11 arguments and optionally a
@@ -146,9 +145,10 @@ the full anomaly list and verification report.
 
 Each generated directory has its own `manifest.toml`:
 
-- VSOP87: `format_version = 1`, five `[[dataset]]` blocks (one per variant),
-  each with sections, counts, whole-file and payload SHA-256, and the sorted
-  source file list;
+- VSOP87: `format_version = 2`, five `[[dataset]]` blocks (one per variant),
+  each with `term_schema = 6`, `time_unit = "millennium"`, `bank_mode = 2`,
+  sections, counts, whole-file and payload SHA-256, and the sorted source file
+  list;
 - ELP2000-82B: `format_version = 2`, one dataset, 36 `[[source]]` entries and
   the calibration block.
 
@@ -191,12 +191,12 @@ Contents (fixed ASCII order, flat, no directories):
 | `manifest.toml` | merged index of the six datasets (theory, format, size, SHA-256) |
 | `manifest-vsop87.toml` | generated VSOP87 metadata |
 | `manifest-elp82b.toml` | generated ELP2000-82B metadata |
-| `vsop87a.octant` … `vsop87e.octant` | container v1 |
+| `vsop87a.octant` … `vsop87e.octant` | container v2, schema-6 linear per-term |
 | `elp82b.octant` | container v2 |
 
 That is 13 files. `SHA256SUMS` covers the ten payload files (seven containers,
 three manifests); `NOTICE`, the two `PROVENANCE` files and `SHA256SUMS` itself
-are not listed, matching the v1 archive convention.
+are not listed, matching the archive convention.
 
 Determinism: entries are written in fixed order with mode 0644, uid/gid 0,
 mtime 0 and empty owner names (ustar), then compressed with single-threaded
@@ -208,10 +208,10 @@ checksums are always verified. No network access is used.
 After building, the script verifies `dist/SHA256SUMS`, then runs
 `scripts/verify-data.sh --quiet`, which independently checks the member
 allowlist, deterministic metadata, the internal checksums, every container
-header and the merged index. The v1 archive is legacy: `package-data.sh` no
-longer produces `octant-data-v1.tar.zst`, and `dist/SHA256SUMS` covers the
-current v2 archive only. The old `cargo xtask package` command still builds the
-v1 archive for legacy consumers.
+header and the merged index. The current release archive is
+`octant-data-v2.tar.zst`; `dist/SHA256SUMS` covers only that archive. The
+`cargo xtask package` command packages the same staged files under its legacy
+`octant-data-v1.tar.zst` name.
 
 ### Verify
 

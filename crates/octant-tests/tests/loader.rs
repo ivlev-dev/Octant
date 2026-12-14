@@ -1,11 +1,11 @@
 //! Loader robustness: truncated, empty, huge, misaligned and otherwise
 //! corrupted containers must produce typed errors, never panics.
 //!
-//! The in-memory checks mutate a real VSOP87A container. Mutations that touch
-//! the payload (section table or terms) recompute the payload SHA-256 so that
-//! the intended structural error is the one that fires. Mutations in the
-//! 128-byte header do not need a recomputation: the header is not covered by
-//! the payload digest.
+//! The in-memory checks mutate a real VSOP87A schema-6 revision-2 container.
+//! Mutations that touch the payload (section table or banks) recompute the
+//! payload SHA-256 so that the intended structural error is the one that fires.
+//! Mutations in the 128-byte header do not need a recomputation: the header is
+//! not covered by the payload digest.
 //!
 //! File-system checks use a private temporary directory and exercise the
 //! `DataRoot` allowlist, symlink rejection, non-regular files and the size
@@ -16,11 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use octant_data::{
-    Container, DataError, DataRoot, HEADER_LEN, LoadError, SECTION_LEN, Verify, sha256,
+    Container, DataError, DataRoot, HEADER_LEN, LoadError, SECTION_LEN_V2, Verify, sha256,
 };
 use octant_tests::{Variant, a, data_root as bundled_root, load_bytes};
-
-const TERM_SIZE: usize = 24;
 
 fn set_u16(bytes: &mut [u8], offset: usize, value: u16) {
     bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
@@ -38,18 +36,25 @@ fn set_f64(bytes: &mut [u8], offset: usize, value: f64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn section_offset(index: usize) -> usize {
-    HEADER_LEN + index * SECTION_LEN
+fn read_u64(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("8 bytes"))
 }
 
-fn first_term_offset(bytes: &[u8]) -> usize {
+fn section_offset(index: usize) -> usize {
+    HEADER_LEN + index * SECTION_LEN_V2
+}
+
+fn first_bank_offset(bytes: &[u8]) -> usize {
     let container = Container::parse(bytes, Verify::HeaderOnly).expect("valid container");
     usize::try_from(container.section(0).expect("section").term_offset).expect("fits usize")
 }
 
-fn term_count(bytes: &[u8]) -> u64 {
-    let container = Container::parse(bytes, Verify::HeaderOnly).expect("valid container");
-    container.section(0).expect("section").term_count
+/// Absolute offset of a plane of the first bank (`40` = S, `48` = C, `64` =
+/// `phi0`, `72` = `phi1` in the bank header).
+fn first_plane_offset(bytes: &[u8], field: usize) -> usize {
+    let bank = first_bank_offset(bytes);
+    let relative = usize::try_from(read_u64(bytes, bank + field)).expect("fits usize");
+    bank + relative
 }
 
 fn refresh_checksum(bytes: &mut [u8]) {
@@ -78,7 +83,7 @@ fn empty_and_truncated_containers_are_rejected() {
         HEADER_LEN - 1,
         HEADER_LEN,
         HEADER_LEN + 1,
-        HEADER_LEN + SECTION_LEN - 1,
+        HEADER_LEN + SECTION_LEN_V2 - 1,
         valid.len() / 2,
         valid.len() - 1,
         valid.len() - 8,
@@ -106,11 +111,10 @@ fn bad_header_fields_are_rejected() {
     bytes[..8].copy_from_slice(b"BADMAGIC");
     assert!(matches!(expect_error(&bytes), DataError::InvalidMagic));
 
-    // Format version 2 is supported by the reader, so relabelling a v1 header
-    // is a structural error (the section table would be 112 bytes per section)
-    // rather than an unsupported version.
+    // Relabelling the v2 file as v1 makes the reader parse 64-byte section
+    // records, which is a structural error.
     let mut bytes = valid.clone();
-    set_u16(&mut bytes, 8, 2);
+    set_u16(&mut bytes, 8, 1);
     assert!(matches!(expect_error(&bytes), DataError::InvalidHeader));
 
     let mut bytes = valid.clone();
@@ -173,15 +177,16 @@ fn bad_header_fields_are_rejected() {
 fn payload_and_section_corruption_are_rejected() {
     let valid = load_bytes(Variant::A);
     let base = section_offset(0);
-    let first_term = first_term_offset(&valid);
+    let first_bank = first_bank_offset(&valid);
 
     // A single flipped payload byte is caught by the SHA-256 digest.
     let mut bytes = valid.clone();
-    bytes[first_term] ^= 0x01;
-    assert!(matches!(
-        expect_error(&bytes),
-        DataError::ChecksumMismatch { .. }
-    ));
+    bytes[first_bank + 200] ^= 0x01;
+    let error = expect_error(&bytes);
+    assert!(
+        matches!(error, DataError::ChecksumMismatch { .. }),
+        "{error:?}"
+    );
 
     // Invalid enums and schema values, with a refreshed digest.
     fn set_frame(bytes: &mut [u8], base: usize) {
@@ -200,7 +205,7 @@ fn payload_and_section_corruption_are_rejected() {
         bytes[base + 7] = 99;
     }
     fn set_schema(bytes: &mut [u8], base: usize) {
-        set_u16(bytes, base + 8, 2);
+        set_u16(bytes, base + 8, 1);
     }
     fn set_size(bytes: &mut [u8], base: usize) {
         set_u16(bytes, base + 12, 16);
@@ -208,8 +213,17 @@ fn payload_and_section_corruption_are_rejected() {
     fn set_alpha(bytes: &mut [u8], base: usize) {
         bytes[base + 10] = 21;
     }
+    fn set_time_unit(bytes: &mut [u8], base: usize) {
+        bytes[base + 99] = 2;
+    }
+    fn set_bank_mode(bytes: &mut [u8], base: usize) {
+        bytes[base + 100] = 1;
+    }
+    fn set_series(bytes: &mut [u8], base: usize) {
+        set_u16(bytes, base + 97, 7);
+    }
     type Mutation = (&'static str, fn(&mut [u8], usize));
-    let mutations: [Mutation; 8] = [
+    let mutations: [Mutation; 11] = [
         ("frame", set_frame),
         ("coordinate_system", set_coordinate_system),
         ("units", set_units),
@@ -218,6 +232,9 @@ fn payload_and_section_corruption_are_rejected() {
         ("term_schema", set_schema),
         ("term_size", set_size),
         ("alpha", set_alpha),
+        ("time_unit", set_time_unit),
+        ("bank_mode", set_bank_mode),
+        ("series_id", set_series),
     ];
     for (name, mutate) in mutations {
         let mut bytes = valid.clone();
@@ -234,7 +251,11 @@ fn payload_and_section_corruption_are_rejected() {
                     | DataError::UnsupportedSeriesKind { .. }
                     | DataError::UnsupportedTermSchema { .. }
                     | DataError::UnsupportedTermSize { .. }
+                    | DataError::BadTimeUnit { .. }
+                    | DataError::BadBankMode { .. }
                     | DataError::InvalidSection
+                    | DataError::InvalidIndex
+                    | DataError::CorruptSection
             ),
             "mutation {name} produced {error:?}"
         );
@@ -246,21 +267,24 @@ fn payload_and_section_corruption_are_rejected() {
     refresh_checksum(&mut bytes);
     assert!(matches!(expect_error(&bytes), DataError::InvalidSection));
 
-    // Zero term count, inconsistent term length and a misaligned offset.
+    // Zero term count and an inconsistent bank length.
     let mut bytes = valid.clone();
     set_u64(&mut bytes, base + 48, 0);
-    set_u64(&mut bytes, base + 40, 0);
     refresh_checksum(&mut bytes);
-    assert!(matches!(expect_error(&bytes), DataError::InvalidSection));
+    assert!(matches!(
+        expect_error(&bytes),
+        DataError::InvalidSection | DataError::CorruptSection
+    ));
 
     let mut bytes = valid.clone();
     set_u64(&mut bytes, base + 40, 8);
     refresh_checksum(&mut bytes);
     assert!(matches!(expect_error(&bytes), DataError::InvalidSection));
 
+    // A misaligned bank offset.
     let mut bytes = valid.clone();
     let offset = base + 32;
-    let value = u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("8 bytes"));
+    let value = read_u64(&bytes, offset);
     set_u64(&mut bytes, offset, value + 1);
     refresh_checksum(&mut bytes);
     assert!(matches!(expect_error(&bytes), DataError::Unaligned));
@@ -268,10 +292,13 @@ fn payload_and_section_corruption_are_rejected() {
     // Overlapping section ranges.
     let mut bytes = valid.clone();
     let second = section_offset(1);
-    let first_offset = u64::from_le_bytes(bytes[base + 32..base + 40].try_into().expect("8 bytes"));
+    let first_offset = read_u64(&bytes, base + 32);
     set_u64(&mut bytes, second + 32, first_offset);
     refresh_checksum(&mut bytes);
-    assert!(matches!(expect_error(&bytes), DataError::SectionOverlap));
+    assert!(matches!(
+        expect_error(&bytes),
+        DataError::SectionOverlap | DataError::CorruptSection
+    ));
 
     // A foreign body identifier: turn the trailing EMB (id 9) into the Sun
     // (id 10), which is not part of VSOP87A. The trailing position keeps the
@@ -290,22 +317,24 @@ fn payload_and_section_corruption_are_rejected() {
         "unexpected error: {error:?}"
     );
 
-    // Non-finite coefficients in each of the three term fields.
-    for field in 0..3 {
+    // Non-finite values in each of the four linear planes.
+    for field in [40_usize, 48, 64, 72] {
         let mut bytes = valid.clone();
-        set_f64(&mut bytes, first_term + field * 8, f64::NAN);
+        let plane = first_plane_offset(&bytes, field);
+        set_f64(&mut bytes, plane, f64::NAN);
         refresh_checksum(&mut bytes);
         assert!(
             matches!(expect_error(&bytes), DataError::NonFiniteTerm { .. }),
-            "NaN in term field {field} was accepted"
+            "NaN in plane field {field} was accepted"
         );
 
         let mut bytes = valid.clone();
-        set_f64(&mut bytes, first_term + field * 8, f64::INFINITY);
+        let plane = first_plane_offset(&bytes, field);
+        set_f64(&mut bytes, plane, f64::INFINITY);
         refresh_checksum(&mut bytes);
         assert!(
             matches!(expect_error(&bytes), DataError::NonFiniteTerm { .. }),
-            "infinity in term field {field} was accepted"
+            "infinity in plane field {field} was accepted"
         );
     }
 }
@@ -426,7 +455,7 @@ fn data_root_rejects_empty_truncated_and_corrupt_files() {
     fs::remove_file(directory.path().join("vsop87a.octant")).expect("remove");
 
     let mut corrupt = valid.clone();
-    let offset = first_term_offset(&corrupt);
+    let offset = first_bank_offset(&corrupt) + 200;
     corrupt[offset] ^= 0x01;
     write_container(directory.path(), "vsop87a.octant", &corrupt);
     let file = a::File::open(&root).expect("mmap corrupt file");
@@ -516,9 +545,13 @@ fn data_root_rejects_symlinks_and_fifos() {
 }
 
 #[test]
-fn term_size_constant_matches_the_format() {
-    assert_eq!(TERM_SIZE, octant_data::TERM_SIZE);
-    assert_eq!(TERM_SIZE, 24);
+fn schema6_bank_header_matches_the_format() {
+    assert_eq!(octant_data::SCHEMA6_BANK_HEADER_LEN, 192);
+    assert_eq!(octant_data::SCHEMA6_BANK_VERSION, 2);
     let valid = load_bytes(Variant::A);
-    assert!(term_count(&valid) > 1000);
+    let container = Container::parse(&valid, Verify::HeaderOnly).expect("valid");
+    let section = container.section(0).expect("section");
+    let bank = section.schema6_bank().expect("schema-6 bank");
+    assert_eq!(bank.revision(), 2);
+    assert!(bank.len() > 1000);
 }

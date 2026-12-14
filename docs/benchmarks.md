@@ -15,7 +15,6 @@ cargo bench -p octant-tests -- a/j2000/state/Earth            # one case
 cargo bench -p octant-tests -- 'A/(kernels|batch)'            # new groups only
 cargo bench -p octant-tests --no-default-features             # portable kernels only
 cargo bench -p octant-tests --bench system                    # composite System (needs planetary + ELP data)
-cargo bench -p octant-tests --bench prepared                  # prepared (SoA) vs borrowed dataset
 ```
 
 `-p octant-vsop87` has no bench target and runs nothing; use `octant-tests`.
@@ -117,54 +116,31 @@ Against the v0.1 per-body baseline (~2.0 ms for the nine bodies, from
 **15.6×**. Four threads scale 2.95× on this 15 W APU; the AVX2 kernels are
 latency-bound enough for SMT to add ~10 % more.
 
-The date batch runs four epochs per pass: it loads each `A`, `B`, `C` once and
-keeps the four epochs in the four lanes, so it needs no 3×4 transpose. It reaches
-138 Mterm/s versus 113 Mterm/s for the single-epoch kernel.
+The date batch keeps four epochs in one call and decodes each schema-6 plane
+chunk once, but the shared `linear_phase` kernel sums one epoch per pass. It
+reaches about the same throughput as the single-epoch kernel; the remaining
+difference is cache reuse of the four planes.
 
-### Prepared (SoA) dataset (variant A)
+### Schema-6 plane access (variant A)
 
-`crates/octant-tests/benches/prepared.rs` compares `Dataset::state` and
-`Dataset::states_into` against the opt-in `PreparedDataset` from
-`Dataset::prepare`:
+The shipped containers store per-term linear banks (`S`, `C`, `phi0`, `phi1`).
+`F64Array::as_slice` exposes the aligned little-endian planes as `&[f64]`, so
+`KernelSet::linear_phase` reads them in place. There is no `prepare` copy and no
+`AoS -> SoA` transpose. Short local comparison against the former v1 AoS build
+(same machine and data, release, AVX2+FMA, one date at J2000):
 
-```bash
-cargo bench -p octant-tests --bench prepared
-cargo bench -p octant-tests --bench prepared -- --sample-size 40 --measurement-time 2.5
-```
-
-`prepare` copies every term into three `f64` columns once (24 bytes per term,
-~1 MiB for ~43 000 terms) and removes both the per-call section decode and the
-per-vector `AoS -> SoA` transpose. Same machine and build as above; ratios are
-the stable part, the absolute times move with the governor.
-
-| Case | borrowed (AoS) | prepared (SoA) | delta |
+| Case | v1 AoS | schema-6 planes | delta |
 |---|---:|---:|---:|
-| Earth `state`, 1 date (3 538 terms) | 24.2 µs | 20.3 µs | **+16.0 %** |
-| Venus `state`, 1 date (2 357 terms) | 16.0 µs | 13.6 µs | **+14.5 %** |
-| Saturn `state`, 1 date (7 512 terms) | 47.2 µs | 41.0 µs | **+13.1 %** |
-| Earth `states_into`, 64 dates | 1.141 ms | 1.167 ms | −2 % |
-| Venus `states_into`, 64 dates | 807 µs | 795 µs | +1 % |
-| Saturn `states_into`, 64 dates | 2.476 ms | 2.499 ms | −1 % |
+| Earth `state` | 20.5 µs | 17.9 µs | **−13 %** |
+| Venus `state` | 14.0 µs | 13.1 µs | **−6 %** |
+| Saturn `state` | 40.4 µs | 33.4 µs | **−17 %** |
+| Mercury `state` | 35.2 µs | 29.1 µs | **−17 %** |
+| Earth `states_into`, 64 dates | 0.993 ms | 0.990 ms | ±0 |
+| all 9 bodies, one date | 114 µs | 105 µs | **−8 %** |
 
-The single-date gain is the transpose the kernel no longer performs: on this
-Zen+ APU the polynomial dominates the loop, so ~15 % is what a transpose costs
-there (a desktop Zen 2+ splits 256-bit ops differently and the share can grow).
-Repeat runs move Saturn between 13 % and 18 %; the three-body average stays at
-**~15 %**. The 64-date batch is **neutral by construction**: it already keeps
-four epochs in the four lanes, so there was never a transpose to remove — only
-the section decode, which is small next to the `sin`/`cos` work and is offset by
-the plan indirection. The batch therefore stays a wash, not a win; do not expect
-the single-date number there.
-
-`--features force-scalar` is where the copy pays the most: on the portable kernel
-each term is decoded byte by byte (`f64::from_le_bytes` from eight `u8` loads),
-while the prepared columns are plain `f64` slices.
-
-| Case, `force-scalar` | borrowed | prepared | delta |
-|---|---:|---:|---:|
-| Earth `state`, 1 date | 122.7 µs | 79.3 µs | **+35 %** |
-| Venus `state`, 1 date | 88.1 µs | 44.9 µs | **+49 %** |
-| Saturn `state`, 1 date | 287.7 µs | 146.6 µs | **+49 %** |
+These are short best-of runs, not Criterion medians; treat them as a
+no-regression check. An unaligned container falls back to a stack decode and
+stays within `1e-12` AU of the aligned path.
 
 ### Planetary series (VSOP2013, schema-6 revision 2)
 

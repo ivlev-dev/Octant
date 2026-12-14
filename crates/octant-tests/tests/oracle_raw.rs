@@ -20,7 +20,6 @@
 use octant_core::{DAYS_PER_JULIAN_MILLENNIUM, JD_J2000, JulianDate};
 use octant_tests::{ChkBody, ChkFile, Variant, b, chk_bytes, raw_dir};
 
-const TERM_SIZE: usize = 24;
 const FILE_NAME: &str = "VSOP87B.mer";
 const VARIABLE: usize = 1; // L, the longitude component
 const EPOCH_JD: f64 = 2_378_495.0;
@@ -178,10 +177,15 @@ fn raw_mercury_velocity_explains_the_single_tolerance_exceedance() {
         "the amplitude convention should explain a difference above print rounding"
     );
 
-    // The raw term bytes in the container are exactly 24 bytes per term.
+    // The container stores the raw terms as a schema-6 per-term linear bank.
     let container = dataset.container();
     let section = container
         .find(b::Body::Mercury.body_id(), 1, 0)
         .expect("Mercury L alpha=0");
-    assert_eq!(section.terms.len() % TERM_SIZE, 0);
+    let bank = section.schema6_bank().expect("schema-6 bank");
+    let octant_data::Schema6View::Linear(view) = bank.view() else {
+        panic!("expected a linear bank");
+    };
+    assert!(view.has_per_term_phases());
+    assert_eq!(view.len() as u64, section.term_count);
 }

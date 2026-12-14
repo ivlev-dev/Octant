@@ -89,15 +89,14 @@ macro_rules! kernel_tests {
                             continue;
                         };
                         let mut max_argument = 0.0_f64;
+                        let t = (jd - JD_J2000) / DAYS_PER_JULIAN_MILLENNIUM;
                         for section in dataset.container().sections_for_body(body.body_id()) {
-                            let t = (jd - JD_J2000) / DAYS_PER_JULIAN_MILLENNIUM;
-                            for term in section.terms.chunks_exact(24) {
-                                let read = |offset: usize| {
-                                    let mut bytes = [0_u8; 8];
-                                    bytes.copy_from_slice(&term[offset..offset + 8]);
-                                    f64::from_le_bytes(bytes)
-                                };
-                                let argument = read(8) + read(16) * t;
+                            let bank = section.schema6_bank().expect("schema-6 bank");
+                            let octant_data::Schema6View::Linear(view) = bank.view() else {
+                                panic!("expected a linear bank");
+                            };
+                            for term in view.iter() {
+                                let argument = term.phase0 + term.phase1 * t;
                                 max_argument = max_argument.max(argument.abs());
                             }
                         }

@@ -2,7 +2,7 @@
 //!
 //! Commands:
 //!
-//! - `convert` — raw VSOP87 → `.octant` + `manifest.toml` + `SHA256SUMS`;
+//! - `convert` — raw VSOP87 → schema-6 rev2 `.octant` + `manifest.toml` + `SHA256SUMS`;
 //! - `check`   — verify raw hashes and byte-for-byte reproducibility;
 //! - `dump`    — inspect a generated container;
 //! - `package` — build the deterministic data release archive;
@@ -14,15 +14,11 @@
 
 #![forbid(unsafe_code)]
 
-mod check;
 mod config;
-mod container;
 mod container6;
-mod convert;
 mod dump;
 mod elp82b;
 mod inputs;
-mod manifest_out;
 mod package;
 mod parse;
 mod planetary;
@@ -40,7 +36,7 @@ const USAGE: &str = "\
 usage: cargo xtask <command> [options]
 
 commands:
-  convert                 convert raw VSOP87 data into .octant containers
+  convert                 convert raw VSOP87 data into schema-6 rev2 containers
   check                   verify raw hashes and byte-for-byte reproducibility
   dump <file.octant>      print the header and section table
   package                 build dist/octant-data-v1.tar.zst
@@ -137,11 +133,19 @@ fn run() -> Result<(), String> {
     match command.as_str() {
         "convert" => {
             ensure_no_positional(&positional)?;
-            println!("{}", convert::run(&config)?);
+            let vsop = vsop87::Config {
+                raw_dir: config.raw_dir.clone(),
+                out_dir: config.out_dir.clone(),
+            };
+            print!("{}", vsop87::convert6::run(&vsop)?);
         }
         "check" => {
             ensure_no_positional(&positional)?;
-            println!("{}", check::run(&config)?);
+            let vsop = vsop87::Config {
+                raw_dir: config.raw_dir.clone(),
+                out_dir: config.out_dir.clone(),
+            };
+            print!("{}", vsop87::check6::run(&vsop)?);
         }
         "dump" => {
             let file = match positional.as_slice() {

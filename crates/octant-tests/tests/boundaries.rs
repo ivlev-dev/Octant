@@ -9,19 +9,22 @@ use octant_core::{DAYS_PER_JULIAN_MILLENNIUM, JD_J2000, JulianDate, Tdb};
 use octant_tests::{Variant, a, b, c, d, e, load_bytes};
 use octant_vsop87::EvalError;
 
-const TERM_SIZE: usize = 24;
-
-fn read_f64(bytes: &[u8], offset: usize) -> f64 {
-    f64::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-        bytes[offset + 4],
-        bytes[offset + 5],
-        bytes[offset + 6],
-        bytes[offset + 7],
-    ])
+/// Sum of the `alpha = 0` cosine series at `T = 0`: `sum C*cos(phi0)`.
+fn alpha_zero_sum(container: &octant_data::Container<'_>, body_id: u16, coordinate: u8) -> f64 {
+    let mut expected = 0.0;
+    for section in container.sections_for_body(body_id) {
+        if section.coordinate != coordinate || section.alpha != 0 {
+            continue;
+        }
+        let bank = section.schema6_bank().expect("schema-6 bank");
+        let octant_data::Schema6View::Linear(view) = bank.view() else {
+            panic!("expected a linear schema-6 bank");
+        };
+        for term in view.iter() {
+            expected += term.c * term.phase0.cos();
+        }
+    }
+    expected
 }
 
 fn check_out_of_range(
@@ -183,12 +186,7 @@ macro_rules! boundary_variant {
             // equal the plain sum of the alpha = 0 cosine series.
             let position = state_j2000.position.to_array();
             for coordinate in 1_u8..=3 {
-                let mut expected = 0.0;
-                if let Some(section) = container.find(body_id, coordinate, 0) {
-                    for term in section.terms.chunks_exact(TERM_SIZE) {
-                        expected += read_f64(term, 0) * read_f64(term, 8).cos();
-                    }
-                }
+                let expected = alpha_zero_sum(container, body_id, coordinate);
                 let actual = position[usize::from(coordinate - 1)];
                 assert!(
                     (actual - expected).abs() <= 1e-12,

@@ -65,15 +65,16 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 In a checkout the generated containers are already present:
 
 ```bash
-cargo xtask check            # VSOP87 v1 containers
+cargo xtask check            # VSOP87 schema-6 rev2 containers
 cargo xtask elp82b check     # ELP2000-82B v2 container
 export OCTANT_DATA_DIR="$PWD/data/vsop87/octant"
 export OCTANT_ELP82B_FILE="$PWD/data/elp82b/octant/elp82b.octant"
 ```
 
 The VSOP87 files are `data/vsop87/octant/vsop87a.octant` … `vsop87e.octant`
-(container format v1); the Moon is `data/elp82b/octant/elp82b.octant`
-(container format v2, 36 sections, 37 872 terms).
+(container format v2, schema-6 revision-2 linear per-term banks); the Moon is
+`data/elp82b/octant/elp82b.octant` (container format v2, 36 sections,
+37 872 terms).
 
 The planetary data are **not vendored** (IMCCE conditions of use). Fetch and
 convert them into a scratch directory:
@@ -113,7 +114,7 @@ stay inside a data root. There is no implicit search and no network access.
 Regenerate and verify the data (requires the vendored raw files):
 
 ```bash
-cargo xtask convert          # writes data/vsop87/octant/
+cargo xtask convert          # writes schema-6 rev2 data/vsop87/octant/
 cargo xtask elp82b convert   # writes data/elp82b/octant/
 cargo xtask check            # VSOP87 hashes + byte-for-byte reproducibility
 cargo xtask elp82b check     # ELP2000-82B hashes + reproducibility

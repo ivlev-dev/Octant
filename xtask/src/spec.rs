@@ -169,12 +169,6 @@ pub const RAW_DOC_FILES: [&str; 3] = ["README", "vsop87.chk", "vsop87.doc"];
 /// checksummed upstream set.
 pub const RAW_EXTRA_FILES: [&str; 2] = ["PROVENANCE.md", "SHA256SUMS"];
 
-/// Total number of terms over all variants.
-pub const TOTAL_TERMS: usize = 208_823;
-
-/// Total number of sections over all variants.
-pub const TOTAL_SECTIONS: usize = 726;
-
 /// `JD_J2000`, see `docs/container.md`.
 pub const JD_J2000: f64 = 2_451_545.0;
 

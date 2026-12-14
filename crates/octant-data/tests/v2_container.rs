@@ -12,7 +12,7 @@ use octant_data::ids::{
 use octant_data::{
     BANK_HEADER_LEN, BANK_MAGIC, Container, DataError, FORMAT_VERSION, FORMAT_VERSION_V2,
     HEADER_LEN, SECTION_LEN, SECTION_LEN_V2, SHARED_ARGUMENT_LEN, SHARED_BANK_HEADER_LEN,
-    SHARED_BANK_MAGIC, TERM_SIZE, TermView, Verify,
+    SHARED_BANK_MAGIC, Schema6View, TERM_SIZE, TermView, Verify,
 };
 
 const BODY_MOON: u16 = 12;
@@ -1218,7 +1218,7 @@ fn data_path(relative: &str) -> PathBuf {
 }
 
 #[test]
-fn real_v1_containers_still_parse() {
+fn real_vsop87_schema6_containers_parse() {
     let dir = data_path("vsop87/octant");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         eprintln!("skipping: {} is absent", dir.display());
@@ -1231,14 +1231,14 @@ fn real_v1_containers_still_parse() {
             continue;
         }
         let bytes = std::fs::read(&path).expect("read container");
-        let container = Container::parse(&bytes, Verify::Payload).expect("valid v1 container");
-        assert_eq!(container.header().format_version, FORMAT_VERSION);
+        let container = Container::parse(&bytes, Verify::Payload).expect("valid container");
+        assert_eq!(container.header().format_version, FORMAT_VERSION_V2);
         for section in container.sections() {
-            assert_eq!(section.term_schema, TermSchema::V1.id());
-            assert_eq!(
-                section.terms.len() as u64,
-                section.term_count * TERM_SIZE as u64
-            );
+            assert_eq!(section.term_schema, TermSchema::SharedLinearPhase.id());
+            assert_eq!(section.term_size, 0);
+            let bank = section.schema6_bank().expect("schema-6 bank");
+            assert_eq!(bank.revision(), 2);
+            assert!(matches!(bank.view(), Schema6View::Linear(_)));
         }
         parsed += 1;
     }

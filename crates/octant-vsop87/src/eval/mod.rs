@@ -1,8 +1,10 @@
 //! Series evaluation: the `T^alpha` bookkeeping around the shared kernels.
 //!
-//! A section stores `A`, `B`, `C` triples as little-endian `f64` values. Its
-//! contribution is `A * cos(B + C*T) * T^alpha`; the analytical derivative with
-//! respect to `T` is
+//! A section stores a schema-6 revision-2 linear per-term bank. Term `i`
+//! contributes `S_i*sin(F_i) + C_i*cos(F_i)` with `F_i = phi0_i + phi1_i*T`;
+//! VSOP87 stores `S = 0`, `C = A`, `phi0 = B` and `phi1 = C`, so the whole
+//! section is `sum(A * cos(B + C*T))`. The analytical derivative with respect
+//! to `T` is
 //!
 //! ```text
 //! dP/dT = alpha * T^(alpha-1) * sum(A cos(...)) - T^alpha * sum(A C sin(...))
@@ -10,40 +12,62 @@
 //!
 //! and velocity in AU/day is `dP/dT / 365250`.
 //!
-//! The `sin`/`cos` calls and the SIMD dispatch come from [`octant_series`]; the
-//! term loop, the `T^alpha` factors and the argument-range guard are VSOP87's.
+//! The `sin`/`cos` work and the SIMD dispatch come from [`octant_series`]'s
+//! [`KernelSet::linear_phase`]; this module decodes the container's
+//! little-endian planes and applies the `T^alpha` factors. Planes are copied
+//! into fixed-size stack buffers once per chunk, so evaluation allocates
+//! nothing and works on unaligned container bytes.
+//!
 //! A dataset picks its [`KernelSet`] once, at load time, from the largest
 //! argument its terms can produce.
 
 use octant_core::{DAYS_PER_JULIAN_MILLENNIUM, JD_J2000};
-use octant_data::Container;
-use octant_series::{KernelSet, TripleBank};
+use octant_data::{Container, LinearView, Schema6View};
+use octant_series::KernelSet;
 
-#[cfg(feature = "prepared")]
-use octant_series::TripleSoa;
-
-/// Size of one term record in bytes for schema `V1` sections.
-pub(crate) const TERM_SIZE: usize = 24;
-
-/// Upper bound on `|B + C*T|` over every term of `container`.
+/// Number of terms decoded into the stack buffers per kernel call.
 ///
-/// The bound is `max|B| + max|C| * max|T|`: conservative, but it costs one pass
-/// over the term bytes, the same order as the structural validation that already
-/// reads every term.
+/// The buffers hold the three planes (`phi0`, `phi1`, `C`) plus the scalar tail
+/// of every section. 64 terms keep the working set at 1.5 KiB, well inside L1,
+/// and give the AVX2 kernel sixteen full vectors per call.
+const TERM_CHUNK: usize = 16;
+
+/// Returns the linear view of a schema-6 section.
+///
+/// The dataset validator rejects every other layout, so a failure here means
+/// the container was mutated after validation; an empty view keeps evaluation
+/// safe and deterministic.
+pub(crate) fn linear_view<'a>(section: &octant_data::Section<'a>) -> Option<LinearView<'a>> {
+    let bank = section.schema6_bank().ok()?;
+    match bank.view() {
+        Schema6View::Linear(view) => Some(view),
+        Schema6View::MultiArg(_) => None,
+    }
+}
+
+/// Upper bound on `|phi0 + phi1*T|` over every term of `container`.
+///
+/// The bound is `max|phi0| + max|phi1| * max|T|`: conservative, but it costs
+/// one pass over the phase planes, the same order as the structural validation
+/// that already reads every term.
 pub(crate) fn max_argument(container: &Container<'_>) -> f64 {
-    let mut max_b = 0.0_f64;
-    let mut max_c = 0.0_f64;
+    let mut max_phase0 = 0.0_f64;
+    let mut max_phase1 = 0.0_f64;
     let mut max_t = 0.0_f64;
     for section in container.sections() {
         max_t = max_t
             .max(millennia(section.validity_start))
             .max(millennia(section.validity_end));
-        for term in section.terms.chunks_exact(TERM_SIZE) {
-            max_b = max_b.max(read_term(term, 8).abs());
-            max_c = max_c.max(read_term(term, 16).abs());
+        if let Some(view) = linear_view(&section) {
+            for value in view.phase0_plane().iter() {
+                max_phase0 = max_phase0.max(value.abs());
+            }
+            for value in view.phase1_plane().iter() {
+                max_phase1 = max_phase1.max(value.abs());
+            }
         }
     }
-    max_b + max_c * max_t
+    max_phase0 + max_phase1 * max_t
 }
 
 /// `|T|` in Julian millennia for a Julian date.
@@ -51,18 +75,7 @@ fn millennia(jd: f64) -> f64 {
     ((jd - JD_J2000) / DAYS_PER_JULIAN_MILLENNIUM).abs()
 }
 
-/// Reads a little-endian `f64` from a term record.
-#[inline(always)]
-pub(crate) fn read_term(term: &[u8], offset: usize) -> f64 {
-    let mut bytes = [0_u8; 8];
-    bytes.copy_from_slice(&term[offset..offset + 8]);
-    f64::from_le_bytes(bytes)
-}
-
 /// Fused multiply-add when the target has it, plain arithmetic otherwise.
-///
-/// The shared crate keeps the same helper private to its kernels; the `T^alpha`
-/// bookkeeping is the only other place that benefits from it.
 #[inline(always)]
 fn fma(a: f64, b: f64, c: f64) -> f64 {
     #[cfg(all(feature = "std", target_feature = "fma"))]
@@ -75,91 +88,122 @@ fn fma(a: f64, b: f64, c: f64) -> f64 {
     }
 }
 
-/// Evaluates `sum A cos(B + C*T)` for one section.
+/// Evaluates `(sum C*cos(phi0 + phi1*T), -sum C*phi1*sin(phi0 + phi1*T))`.
+pub(crate) fn linear_sums(kernel: KernelSet, view: &LinearView<'_>, t: f64) -> (f64, f64) {
+    let phase0 = view.phase0_plane();
+    let phase1 = view.phase1_plane();
+    let cosine = view.cosine_plane();
+    let count = view.len();
+
+    // The shipped containers are 64-byte aligned little-endian data, so the
+    // shared kernel reads the planes in place. Unaligned or big-endian input
+    // (for example a container embedded in a larger buffer) takes the stack
+    // decode below.
+    if let (Some(p0), Some(p1), Some(c)) = (phase0.as_slice(), phase1.as_slice(), cosine.as_slice())
+    {
+        return kernel.linear_phase(p0, p1, c, true, t);
+    }
+
+    let mut p0 = [0.0_f64; TERM_CHUNK];
+    let mut p1 = [0.0_f64; TERM_CHUNK];
+    let mut c = [0.0_f64; TERM_CHUNK];
+    let mut value = 0.0;
+    let mut rate = 0.0;
+
+    let mut base = 0;
+    while base < count {
+        let len = TERM_CHUNK.min(count - base);
+        for index in 0..len {
+            let slot = base + index;
+            p0[index] = phase0.get(slot).unwrap_or(0.0);
+            p1[index] = phase1.get(slot).unwrap_or(0.0);
+            c[index] = cosine.get(slot).unwrap_or(0.0);
+        }
+        let (chunk_value, chunk_rate) =
+            kernel.linear_phase(&p0[..len], &p1[..len], &c[..len], true, t);
+        value += chunk_value;
+        rate += chunk_rate;
+        base += len;
+    }
+    (value, rate)
+}
+
+/// Evaluates [`linear_sums`] for four time arguments.
 ///
-/// The term loop is the shared `term_schema` 1 kernel: four terms per vector,
-/// the coefficients read once and the accumulators kept in registers.
-pub(crate) fn cosine_sum(kernel: KernelSet, terms: &[u8], t: f64) -> f64 {
-    kernel.triple_cosine1(&TripleBank { terms }, t)
+/// The planes are decoded once per chunk and reused by the four kernel calls.
+pub(crate) fn linear_sums4(
+    kernel: KernelSet,
+    view: &LinearView<'_>,
+    ts: [f64; 4],
+) -> [(f64, f64); 4] {
+    let phase0 = view.phase0_plane();
+    let phase1 = view.phase1_plane();
+    let cosine = view.cosine_plane();
+    let count = view.len();
+
+    if let (Some(p0), Some(p1), Some(c)) = (phase0.as_slice(), phase1.as_slice(), cosine.as_slice())
+    {
+        let mut sums = [(0.0, 0.0); 4];
+        for (lane, t) in ts.iter().enumerate() {
+            sums[lane] = kernel.linear_phase(p0, p1, c, true, *t);
+        }
+        return sums;
+    }
+
+    let mut p0 = [0.0_f64; TERM_CHUNK];
+    let mut p1 = [0.0_f64; TERM_CHUNK];
+    let mut c = [0.0_f64; TERM_CHUNK];
+    let mut sums = [(0.0, 0.0); 4];
+
+    let mut base = 0;
+    while base < count {
+        let len = TERM_CHUNK.min(count - base);
+        for index in 0..len {
+            let slot = base + index;
+            p0[index] = phase0.get(slot).unwrap_or(0.0);
+            p1[index] = phase1.get(slot).unwrap_or(0.0);
+            c[index] = cosine.get(slot).unwrap_or(0.0);
+        }
+        for (lane, t) in ts.iter().enumerate() {
+            let (value, rate) = kernel.linear_phase(&p0[..len], &p1[..len], &c[..len], true, *t);
+            sums[lane].0 += value;
+            sums[lane].1 += rate;
+        }
+        base += len;
+    }
+    sums
 }
 
-/// Evaluates `(sum A cos, sum A C sin)` for one section.
-pub(crate) fn sums(kernel: KernelSet, terms: &[u8], t: f64) -> (f64, f64) {
-    kernel.triple_epochs1(&TripleBank { terms }, t)
-}
-
-/// Evaluates `sum(A cos(B + C*T)) * T^alpha`.
-pub(crate) fn position_terms(kernel: KernelSet, terms: &[u8], t: f64, alpha: u8) -> f64 {
-    cosine_sum(kernel, terms, t) * integer_power(t, u32::from(alpha))
+/// Evaluates `sum(C*cos(phi0 + phi1*T)) * T^alpha`.
+pub(crate) fn position_terms(kernel: KernelSet, view: &LinearView<'_>, t: f64, alpha: u8) -> f64 {
+    linear_sums(kernel, view, t).0 * integer_power(t, u32::from(alpha))
 }
 
 /// Evaluates the position and its time derivative in AU/day.
 ///
 /// `alpha == 0` is handled without dividing by `T`, so `T = 0` is safe.
-pub(crate) fn state_terms(kernel: KernelSet, terms: &[u8], t: f64, alpha: u8) -> (f64, f64) {
-    let (cosine, sine) = sums(kernel, terms, t);
+pub(crate) fn state_terms(
+    kernel: KernelSet,
+    view: &LinearView<'_>,
+    t: f64,
+    alpha: u8,
+) -> (f64, f64) {
+    let (cosine, sine) = linear_sums(kernel, view, t);
     apply_alpha(cosine, sine, alpha, t)
 }
 
 /// Evaluates the position and derivative for four time arguments at once.
-///
-/// The term loop is the shared `term_schema` 1 four-epoch kernel: the
-/// coefficients are read once and reused for all four dates, four lanes per
-/// AVX2 vector.
 pub(crate) fn state_terms4(
     kernel: KernelSet,
-    terms: &[u8],
+    view: &LinearView<'_>,
     ts: [f64; 4],
     alpha: u8,
 ) -> ([f64; 4], [f64; 4]) {
-    let bank = TripleBank { terms };
-    let (cosine_sums, sine_sums) = kernel.triple_epochs4(&bank, ts);
+    let sums = linear_sums4(kernel, view, ts);
     let mut position = [0.0; 4];
     let mut velocity = [0.0; 4];
     for lane in 0..4 {
-        let (p, v) = apply_alpha(cosine_sums[lane], sine_sums[lane], alpha, ts[lane]);
-        position[lane] = p;
-        velocity[lane] = v;
-    }
-    (position, velocity)
-}
-
-/// Evaluates `sum(A cos(B + C*T)) * T^alpha` for a SoA section.
-#[cfg(feature = "prepared")]
-pub(crate) fn position_terms_soa(
-    kernel: KernelSet,
-    bank: &TripleSoa<'_>,
-    t: f64,
-    alpha: u8,
-) -> f64 {
-    kernel.triple_soa_cosine1(bank, t) * integer_power(t, u32::from(alpha))
-}
-
-/// Evaluates the position and its time derivative for a SoA section.
-#[cfg(feature = "prepared")]
-pub(crate) fn state_terms_soa(
-    kernel: KernelSet,
-    bank: &TripleSoa<'_>,
-    t: f64,
-    alpha: u8,
-) -> (f64, f64) {
-    let (cosine, sine) = kernel.triple_soa_epochs1(bank, t);
-    apply_alpha(cosine, sine, alpha, t)
-}
-
-/// Evaluates the position and derivative of a SoA section for four dates.
-#[cfg(feature = "prepared")]
-pub(crate) fn state_terms4_soa(
-    kernel: KernelSet,
-    bank: &TripleSoa<'_>,
-    ts: [f64; 4],
-    alpha: u8,
-) -> ([f64; 4], [f64; 4]) {
-    let (cosine_sums, sine_sums) = kernel.triple_soa_epochs4(bank, ts);
-    let mut position = [0.0; 4];
-    let mut velocity = [0.0; 4];
-    for lane in 0..4 {
-        let (p, v) = apply_alpha(cosine_sums[lane], sine_sums[lane], alpha, ts[lane]);
+        let (p, v) = apply_alpha(sums[lane].0, sums[lane].1, alpha, ts[lane]);
         position[lane] = p;
         velocity[lane] = v;
     }
@@ -171,10 +215,10 @@ fn apply_alpha(cosine_sum: f64, sine_sum: f64, alpha: u8, t: f64) -> (f64, f64) 
     let t_power = integer_power(t, u32::from(alpha));
     let position = cosine_sum * t_power;
     let derivative = if alpha == 0 {
-        -sine_sum
+        sine_sum
     } else {
         let lift = f64::from(alpha) * integer_power(t, u32::from(alpha) - 1);
-        fma(lift, cosine_sum, -(sine_sum * t_power))
+        fma(lift, cosine_sum, sine_sum * t_power)
     };
     (position, derivative / DAYS_PER_JULIAN_MILLENNIUM)
 }

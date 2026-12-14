@@ -1,13 +1,15 @@
-//! New containers store `coordinate_system` and `coordinate` explicitly.
+//! Shipped containers use the explicit schema-6 revision-2 layout.
 //!
-//! The v0.1 reader can infer a missing coordinate index from the section
-//! layout, but the regenerated containers must not rely on that fallback:
-//! offset 3 (`coordinate_system`) and offset 11 (`coordinate`) are populated
-//! and offset 15 (the legacy alternate slot) stays zero. This test inspects
-//! the raw section records, not the decoded `Section`, so an accidental
-//! fallback cannot hide.
+//! Every section is a linear per-term bank (`term_schema = 6`,
+//! `bank_mode = 2`, `time_unit = millennium`, `S = 0`, `C = A`,
+//! `phi0 = B`, `phi1 = C`). The checks inspect the raw section records as well
+//! as the decoded bank so that an accidental fallback to the v1 AoS layout
+//! cannot hide.
 
-use octant_data::{Container, HEADER_LEN, SECTION_LEN, TERM_SIZE, Verify};
+use octant_data::{
+    Container, HEADER_LEN, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2,
+    Schema6View, Verify,
+};
 use octant_tests::{Variant, a, b, c, d, e, load_bytes};
 
 struct Expected {
@@ -74,6 +76,7 @@ fn section_metadata_is_explicit_and_consistent() {
         let bytes = load_bytes(expected.variant);
         let container =
             Container::parse(&bytes, Verify::Payload).expect("container parses with checksum");
+        assert_eq!(container.header().format_version, 2);
         assert_eq!(container.header().theory_id, expected.theory_id);
         assert_eq!(container.section_count(), expected.section_count);
         assert_eq!(container.header().total_len as usize, bytes.len());
@@ -81,8 +84,8 @@ fn section_metadata_is_explicit_and_consistent() {
         let mut total_terms = 0_u64;
         let mut bodies = Vec::new();
         for (index, section) in container.sections().enumerate() {
-            let base = HEADER_LEN + index * SECTION_LEN;
-            let raw = &bytes[base..base + SECTION_LEN];
+            let base = HEADER_LEN + index * SECTION_LEN_V2;
+            let raw = &bytes[base..base + SECTION_LEN_V2];
 
             assert_ne!(
                 raw[3],
@@ -110,16 +113,35 @@ fn section_metadata_is_explicit_and_consistent() {
                 expected.variant.letter()
             );
 
-            // The decoded view must come from the explicit bytes.
             assert_eq!(section.coordinate_system, raw[3]);
             assert_eq!(section.coordinate, raw[11]);
             assert_eq!(section.frame, expected.frame);
             assert_eq!(section.units, 1);
             assert_eq!(section.time_scale, 1);
-            assert_eq!(section.kind, 1);
-            assert_eq!(section.term_schema, 1);
-            assert_eq!(usize::from(section.term_size), TERM_SIZE);
-            assert_eq!(section.term_len, section.term_count * TERM_SIZE as u64);
+            assert_eq!(section.kind, 2);
+            assert_eq!(section.term_schema, 6);
+            assert_eq!(section.term_size, 0);
+            assert_eq!(raw[99], 1, "time_unit is millennium");
+            assert_eq!(raw[100], 2, "bank_mode is linear per-term");
+            let plane_len = (section.term_count as usize * 8).next_multiple_of(64);
+            assert_eq!(
+                section.term_len,
+                (SCHEMA6_BANK_HEADER_LEN + 4 * plane_len) as u64,
+                "VSOP87{} section {index} bank length",
+                expected.variant.letter()
+            );
+
+            let bank = section.schema6_bank().expect("schema-6 bank");
+            assert_eq!(bank.revision(), SCHEMA6_BANK_VERSION);
+            let Schema6View::Linear(view) = bank.view() else {
+                panic!(
+                    "VSOP87{} section {index} is not linear",
+                    expected.variant.letter()
+                );
+            };
+            assert!(view.has_per_term_phases());
+            assert!(!view.has_shared_table());
+            assert_eq!(view.len() as u64, section.term_count);
 
             total_terms += section.term_count;
             if !bodies.contains(&section.body_id) {

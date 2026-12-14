@@ -3,14 +3,22 @@
 //! The engine validates theory-level invariants, checks validity intervals and
 //! sums the six `T^alpha` series of every coordinate. Variant modules wrap it
 //! with typed `Body` enums and coordinate types.
+//!
+//! A VSOP87 section is a schema-6 revision-2 linear per-term bank: the
+//! container stores one `(phi0, phi1)` pair and one cosine amplitude `C` per
+//! term, with the sine amplitude `S` explicitly zero. The converter maps the
+//! raw `A`, `B`, `C` columns to `S = 0`, `C = A`, `phi0 = B`, `phi1 = C`, and
+//! the time unit is the Julian millennium.
 
 use octant_core::{JulianDate, Tdb};
-use octant_data::ids::{SeriesKind, TermSchema};
-use octant_data::{Container, DataError, DataStore, Verify};
+use octant_data::ids::{BankMode, SeriesKind, TermSchema, TimeUnit};
+use octant_data::{
+    Container, DataError, DataStore, FORMAT_VERSION_V2, SCHEMA6_BANK_VERSION, Schema6View, Verify,
+};
 use octant_series::KernelSet;
 
 use crate::EvalError;
-use crate::eval::{self, TERM_SIZE};
+use crate::eval;
 
 /// Highest `T` power emitted by VSOP87.
 pub(crate) const ALPHA_MAX: u8 = 5;
@@ -56,6 +64,12 @@ where
 
 fn validate(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataError> {
     let header = container.header();
+    if header.format_version != FORMAT_VERSION_V2 {
+        return Err(DataError::UnsupportedVersion {
+            found: header.format_version,
+            supported: FORMAT_VERSION_V2,
+        });
+    }
     if header.theory_id != spec.theory_id {
         return Err(DataError::MissingTheory {
             expected: spec.theory_id,
@@ -84,32 +98,67 @@ fn validate(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataErro
                 found: section.time_scale,
             });
         }
-        if section.kind != SeriesKind::Cosine.id() {
+        if section.kind != SeriesKind::Sine.id() {
             return Err(DataError::UnsupportedSeriesKind {
                 found: section.kind,
             });
         }
-        // The evaluator reads `A, B, C` triples. v2 containers can carry other
-        // term schemas (multi-argument AoS, SoA banks, linear-phase banks) that
-        // a VSOP87 dataset must never use; reject them instead of reading the
-        // bytes as if they were v1 records.
-        if section.term_schema != TermSchema::V1.id() {
+        if section.term_schema != TermSchema::SharedLinearPhase.id() {
             return Err(DataError::UnsupportedTermSchema {
                 found: section.term_schema,
             });
         }
-        if usize::from(section.term_size) != TERM_SIZE {
+        if section.term_size != 0 {
             return Err(DataError::UnsupportedTermSize {
                 found: section.term_size,
+            });
+        }
+        if section.series_id != 0 {
+            return Err(DataError::InvalidSection);
+        }
+        if section.time_unit() != Some(TimeUnit::Millennium) {
+            return Err(DataError::BadTimeUnit {
+                found: section.time_unit_id(),
+            });
+        }
+        if section.bank_mode() != Some(BankMode::LinearPerTerm) {
+            return Err(DataError::BadBankMode {
+                found: section.bank_mode_id(),
             });
         }
         if section.alpha > ALPHA_MAX {
             return Err(DataError::InvalidSection);
         }
+        if !(1..=3).contains(&section.coordinate) {
+            return Err(DataError::BadCoordinate {
+                found: section.coordinate,
+            });
+        }
         if !spec.bodies.contains(&section.body_id) {
             return Err(DataError::UnsupportedBody {
                 found: section.body_id,
             });
+        }
+
+        let bank = section.schema6_bank()?;
+        if bank.revision() != SCHEMA6_BANK_VERSION {
+            return Err(DataError::UnsupportedBankVersion {
+                found: bank.revision(),
+            });
+        }
+        let Schema6View::Linear(view) = bank.view() else {
+            return Err(DataError::InvalidSection);
+        };
+        if !view.has_per_term_phases() || view.has_shared_table() {
+            return Err(DataError::InvalidSection);
+        }
+        if view.len() != usize::try_from(section.term_count).unwrap_or(usize::MAX) {
+            return Err(DataError::InvalidSection);
+        }
+        // The evaluator uses `KernelSet::linear_phase` with the cosine plane
+        // only; VSOP87 never emits a sine amplitude.
+        if view.sine_plane().iter().any(|value| value != 0.0) {
+            return Err(DataError::InvalidSection);
         }
     }
 
@@ -144,9 +193,6 @@ pub(crate) fn ensure_in_range(
 }
 
 /// Evaluates the three position components of a body.
-///
-/// Scans only the body's contiguous section run and accumulates all six
-/// `T^alpha` series in one pass.
 pub(crate) fn position(
     kernel: KernelSet,
     container: &Container<'_>,
@@ -156,16 +202,15 @@ pub(crate) fn position(
     let mut position = [0.0; 3];
     for section in container.sections_for_body(body_id) {
         if let Some(slot) = coordinate_slot(section.coordinate) {
-            position[slot] += eval::position_terms(kernel, section.terms, t, section.alpha);
+            if let Some(view) = eval::linear_view(&section) {
+                position[slot] += eval::position_terms(kernel, &view, t, section.alpha);
+            }
         }
     }
     position
 }
 
 /// Evaluates the three position and velocity components of a body.
-///
-/// Scans only the body's contiguous section run and accumulates position and
-/// analytical velocity in one pass.
 pub(crate) fn state(
     kernel: KernelSet,
     container: &Container<'_>,
@@ -176,18 +221,17 @@ pub(crate) fn state(
     let mut velocity = [0.0; 3];
     for section in container.sections_for_body(body_id) {
         if let Some(slot) = coordinate_slot(section.coordinate) {
-            let (p, v) = eval::state_terms(kernel, section.terms, t, section.alpha);
-            position[slot] += p;
-            velocity[slot] += v;
+            if let Some(view) = eval::linear_view(&section) {
+                let (p, v) = eval::state_terms(kernel, &view, t, section.alpha);
+                position[slot] += p;
+                velocity[slot] += v;
+            }
         }
     }
     (position, velocity)
 }
 
 /// Evaluates [`state`] for four time arguments at once.
-///
-/// Each lane is summed in the same term order as [`state`], so the result only
-/// differs from four separate calls by the last bits of the `sin`/`cos` kernel.
 pub(crate) fn state4(
     kernel: KernelSet,
     container: &Container<'_>,
@@ -198,10 +242,12 @@ pub(crate) fn state4(
     let mut velocity = [[0.0; 3]; 4];
     for section in container.sections_for_body(body_id) {
         if let Some(slot) = coordinate_slot(section.coordinate) {
-            let (p, v) = eval::state_terms4(kernel, section.terms, ts, section.alpha);
-            for lane in 0..4 {
-                position[lane][slot] += p[lane];
-                velocity[lane][slot] += v[lane];
+            if let Some(view) = eval::linear_view(&section) {
+                let (p, v) = eval::state_terms4(kernel, &view, ts, section.alpha);
+                for lane in 0..4 {
+                    position[lane][slot] += p[lane];
+                    velocity[lane][slot] += v[lane];
+                }
             }
         }
     }
@@ -223,10 +269,15 @@ pub(crate) fn time_argument(time: JulianDate<Tdb>) -> f64 {
 }
 
 /// Test fixture builder shared by the variant modules.
+///
+/// The builder writes the same schema-6 revision-2 linear per-term layout as
+/// `xtask vsop87 convert6`: one bank per section with `S = 0`, `C = A`,
+/// `phi0 = B`, `phi1 = C`, `time_unit = millennium` and `bank_mode = 2`.
 #[cfg(all(test, feature = "std"))]
 pub(crate) mod fixture {
     use octant_data::{
-        ENDIANNESS_MARKER, FORMAT_VERSION, HEADER_LEN, MAGIC, SECTION_LEN, TERM_SIZE, sha256,
+        BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, ENDIANNESS_MARKER, FORMAT_VERSION_V2, HEADER_LEN,
+        MAGIC, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2, sha256,
     };
 
     /// One synthetic section.
@@ -240,6 +291,7 @@ pub(crate) mod fixture {
         pub(crate) coordinate_system: u8,
         pub(crate) units: u16,
         pub(crate) time_scale: u8,
+        /// `(phi0, phi1, C)` per term; `S` is always zero.
         pub(crate) terms: Vec<(f64, f64, f64)>,
     }
 
@@ -276,7 +328,7 @@ pub(crate) mod fixture {
                     coordinate,
                     0,
                     validity,
-                    vec![(f64::from(coordinate), 0.0, 0.0)],
+                    vec![(0.0, 0.0, f64::from(coordinate))],
                 ));
             }
         }
@@ -299,6 +351,54 @@ pub(crate) mod fixture {
         bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
 
+    fn align64(value: usize) -> usize {
+        (value + 63) & !63
+    }
+
+    /// Appends a 64-aligned `f64` plane and returns the bank-relative offset.
+    fn push_f64(out: &mut Vec<u8>, values: &[f64]) -> u64 {
+        while out.len() % 64 != 0 {
+            out.push(0);
+        }
+        let offset = out.len();
+        for value in values {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        offset as u64
+    }
+
+    /// Serialises one revision-2 linear per-term bank.
+    fn bank(terms: &[(f64, f64, f64)]) -> Vec<u8> {
+        let mut out = vec![0_u8; SCHEMA6_BANK_HEADER_LEN];
+        let sine = push_f64(&mut out, &vec![0.0; terms.len()]);
+        let cosine = push_f64(
+            &mut out,
+            &terms.iter().map(|term| term.2).collect::<Vec<_>>(),
+        );
+        let phase0 = push_f64(
+            &mut out,
+            &terms.iter().map(|term| term.0).collect::<Vec<_>>(),
+        );
+        let phase1 = push_f64(
+            &mut out,
+            &terms.iter().map(|term| term.1).collect::<Vec<_>>(),
+        );
+        while out.len() % 64 != 0 {
+            out.push(0);
+        }
+        let bank_len = out.len() as u64;
+        out[..8].copy_from_slice(b"OCTBANK3");
+        write_u64(&mut out, 8, BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI);
+        write_u64(&mut out, 16, terms.len() as u64);
+        write_u64(&mut out, 40, sine);
+        write_u64(&mut out, 48, cosine);
+        write_u64(&mut out, 64, phase0);
+        write_u64(&mut out, 72, phase1);
+        write_u64(&mut out, 136, bank_len);
+        write_u16(&mut out, 144, SCHEMA6_BANK_VERSION);
+        out
+    }
+
     /// Serialises a container from the given sections.
     pub(crate) fn build(
         theory_id: u16,
@@ -312,17 +412,22 @@ pub(crate) mod fixture {
             section.coordinate_system = coordinate_system;
         }
 
-        let table_len = SECTION_LEN * sections.len();
-        let terms_start = HEADER_LEN + table_len;
-        let terms_len: usize = sections
-            .iter()
-            .map(|section| section.terms.len() * TERM_SIZE)
-            .sum();
-        let total_len = terms_start + terms_len;
-
+        let table_len = SECTION_LEN_V2 * sections.len();
+        let mut cursor = HEADER_LEN + table_len;
+        let mut banks = Vec::with_capacity(sections.len());
+        let mut offsets = Vec::with_capacity(sections.len());
+        for section in &sections {
+            cursor = align64(cursor);
+            offsets.push(cursor);
+            let payload = bank(&section.terms);
+            cursor += payload.len();
+            banks.push(payload);
+        }
+        let total_len = align64(cursor);
         let mut bytes = vec![0_u8; total_len];
+
         bytes[..8].copy_from_slice(&MAGIC);
-        write_u16(&mut bytes, 8, FORMAT_VERSION);
+        write_u16(&mut bytes, 8, FORMAT_VERSION_V2);
         write_u16(&mut bytes, 10, HEADER_LEN as u16);
         write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
         write_u16(&mut bytes, 20, theory_id);
@@ -331,34 +436,29 @@ pub(crate) mod fixture {
         write_u64(&mut bytes, 40, table_len as u64);
         write_u32(&mut bytes, 48, sections.len() as u32);
 
-        let mut cursor = terms_start;
         for (index, section) in sections.iter().enumerate() {
-            let base = HEADER_LEN + index * SECTION_LEN;
+            let base = HEADER_LEN + index * SECTION_LEN_V2;
             write_u16(&mut bytes, base, section.body_id);
             bytes[base + 2] = section.frame;
             bytes[base + 3] = section.coordinate_system;
             write_u16(&mut bytes, base + 4, section.units);
             bytes[base + 6] = section.time_scale;
-            bytes[base + 7] = 1;
-            write_u16(&mut bytes, base + 8, 1);
+            bytes[base + 7] = 2; // SeriesKind::Sine for a schema-6 linear bank.
+            write_u16(&mut bytes, base + 8, 6); // TermSchema::SharedLinearPhase.
             bytes[base + 10] = section.alpha;
             bytes[base + 11] = section.coordinate;
-            write_u16(&mut bytes, base + 12, TERM_SIZE as u16);
+            write_u16(&mut bytes, base + 12, 0); // term_size: bank layout.
             write_f64(&mut bytes, base + 16, section.validity.0);
             write_f64(&mut bytes, base + 24, section.validity.1);
-            write_u64(&mut bytes, base + 32, cursor as u64);
-            write_u64(
-                &mut bytes,
-                base + 40,
-                (section.terms.len() * TERM_SIZE) as u64,
-            );
+            write_u64(&mut bytes, base + 32, offsets[index] as u64);
+            write_u64(&mut bytes, base + 40, banks[index].len() as u64);
             write_u64(&mut bytes, base + 48, section.terms.len() as u64);
-            for (a, b, c) in &section.terms {
-                write_f64(&mut bytes, cursor, *a);
-                write_f64(&mut bytes, cursor + 8, *b);
-                write_f64(&mut bytes, cursor + 16, *c);
-                cursor += TERM_SIZE;
-            }
+            bytes[base + 99] = 1; // TimeUnit::Millennium.
+            bytes[base + 100] = 2; // BankMode::LinearPerTerm.
+        }
+
+        for (index, payload) in banks.iter().enumerate() {
+            bytes[offsets[index]..offsets[index] + payload.len()].copy_from_slice(payload);
         }
 
         let digest = sha256(&bytes[HEADER_LEN..]);
