@@ -6,6 +6,21 @@
 //! and the validity window, and this module is the cross-check.
 
 /// Supported analytical theories.
+///
+/// The enum is `#[non_exhaustive]`: a future release may add another IMCCE
+/// analytical theory without a breaking change. Match with a wildcard arm.
+///
+/// # Examples
+///
+/// ```
+/// use octant_planetary::Theory;
+///
+/// assert_eq!(Theory::Vsop2013.id(), 7);
+/// assert_eq!(Theory::Vsop2013.name(), "vsop2013");
+/// assert_eq!(Theory::Vsop2013.file_name(), "vsop2013.octant");
+/// assert_eq!(Theory::from_id(7), Some(Theory::Vsop2013));
+/// ```
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Theory {
     /// VSOP2013, fitted to INPOP10a.
@@ -130,7 +145,10 @@ impl Theory {
     /// that narrower window is used for both vintages.
     ///
     /// The container stores the same interval as Julian dates; this table is a
-    /// cross-check, not the source of truth.
+    /// cross-check, not the source of truth. At load time
+    /// [`Planetary::from_bytes`](crate::Planetary::from_bytes) rejects a stored
+    /// window more than 400 days away from [`Theory::validity_jd`] with
+    /// [`DataError::TheoryWindowMismatch`](octant_data::DataError::TheoryWindowMismatch).
     #[must_use]
     pub const fn validity_year(self, body: Body) -> (f64, f64) {
         if matches!(body, Body::Pluto) {
@@ -153,13 +171,41 @@ impl Theory {
 
 /// Converts a calendar year (astronomical numbering) to a Julian date.
 ///
-/// J2000.0 is the calendar year 2000, hence the `- 2000` term.
+/// J2000.0 is the calendar year 2000, hence the `- 2000` term. This is the
+/// conversion used by [`Theory::validity_year`]/[`Theory::validity_jd`] and
+/// matches the calendar-year windows printed in the IMCCE README tables; it is
+/// a linear approximation (365.25 days/year), not a full Gregorian calendar
+/// conversion.
+///
+/// # Examples
+///
+/// ```
+/// use octant_planetary::calendar_year_to_jd;
+///
+/// assert!((calendar_year_to_jd(2000.0) - 2_451_545.0).abs() < 1e-9);
+/// // VSOP2013/TOP2013 planets: -4000..+8000 calendar years.
+/// assert!((calendar_year_to_jd(-4000.0) - 260_045.0).abs() < 1e-6);
+/// ```
 #[must_use]
 pub fn calendar_year_to_jd(year: f64) -> f64 {
     2_451_545.0 + (year - 2_000.0) * 365.25
 }
 
 /// Planetary bodies.
+///
+/// The enum is `#[non_exhaustive]`: future theories may add bodies without a
+/// breaking change. Match with a wildcard arm.
+///
+/// # Examples
+///
+/// ```
+/// use octant_planetary::Body;
+///
+/// assert_eq!(Body::Mars.id(), 4);
+/// assert_eq!(Body::Mars.planet(), 4);
+/// assert_eq!(Body::Emb.name(), "EMB");
+/// ```
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Body {
     /// Mercury.

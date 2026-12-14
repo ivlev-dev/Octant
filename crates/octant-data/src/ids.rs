@@ -1,6 +1,33 @@
 //! Stable numeric identifiers used by the container format.
+//!
+//! The enums in this module wrap the numeric identifiers stored in `.octant`
+//! headers and section records. Their discriminants are part of the wire
+//! format and never change; each enum is `#[non_exhaustive]` and converts both
+//! ways with `id()` / `from_id()`, where `from_id` returns `None` for values
+//! unknown to this crate.
+//!
+//! The constant modules ([`theory_id`], [`body_id`], [`argument_id`],
+//! [`calibration_param_id`], [`arg_set`], [`param_set`] and
+//! [`calibration_kind`]) expose the raw `u16`/`u8` identifiers. Numeric ranges
+//! are validated by the container parser, but semantic acceptance (whether a
+//! given theory accepts a body or argument) belongs to the theory crates.
+//!
+//! # Example
+//!
+//! ```
+//! use octant_data::ids::{CoordinateSystem, TimeUnit, Units};
+//!
+//! assert_eq!(CoordinateSystem::from_id(1), Some(CoordinateSystem::Xyz));
+//! assert_eq!(CoordinateSystem::Xyz.dimensions(), 3);
+//! assert_eq!(Units::from_id(1), Some(Units::AuRad));
+//! assert_eq!(TimeUnit::from_id(1), Some(TimeUnit::Millennium));
+//! assert_eq!(TimeUnit::from_id(0), None);
+//! ```
 
 /// Theory identifiers.
+///
+/// Values are stable container identifiers (`Header::theory_id`). Variants
+/// marked future are reserved for formats not yet accepted by this crate.
 pub mod theory_id {
     /// VSOP87 variant A (heliocentric ecliptic J2000, XYZ, includes EMB).
     pub const VSOP87A: u16 = 1;
@@ -29,6 +56,9 @@ pub mod theory_id {
 }
 
 /// Global body identifiers.
+///
+/// Values are stable across theories; identifiers `100` and above are reserved
+/// for satellites and other bodies not listed here.
 pub mod body_id {
     /// Mercury.
     pub const MERCURY: u16 = 1;
@@ -58,6 +88,9 @@ pub mod body_id {
 }
 
 /// Coordinate system stored in a section.
+///
+/// The enum is `#[non_exhaustive]` because future container revisions may add
+/// coordinate systems; the numeric discriminants are stable.
 #[repr(u8)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -89,6 +122,9 @@ impl CoordinateSystem {
     }
 
     /// Number of coordinate components in this system.
+    ///
+    /// `Xyz` and `Lbr` have three components (`x/y/z` or
+    /// `longitude/latitude/radius`); `Elements` has six.
     #[must_use]
     pub const fn dimensions(self) -> u8 {
         match self {
@@ -99,6 +135,11 @@ impl CoordinateSystem {
 }
 
 /// Units of a section.
+///
+/// The identifiers are stable; the enum is `#[non_exhaustive]` to allow future
+/// unit combinations. `AuRad` means positions in au and angles in radians,
+/// `KmRad` positions in km and angles in radians, and `ArcsecKm` angles in
+/// arcseconds with positions in km (the ELP convention).
 #[repr(u16)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -134,6 +175,9 @@ impl Units {
 }
 
 /// Time scale of a section's validity interval and series.
+///
+/// The enum is `#[non_exhaustive]`. The container stores the raw identifier in
+/// the section; theory crates decide which scale they accept.
 #[repr(u8)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -167,16 +211,22 @@ impl TimeScale {
 
 /// Kind of series stored in a section.
 ///
-/// The meaning of a kind is schema-relative. Kind `2` is a multi-argument
-/// sine for schema 3 and the `S*sin(F) + C*cos(F)` linear-phase combination
-/// for schema 6; kind `3` is a multi-argument cosine.
+/// The meaning of a kind is schema-relative. Kind `2` is a linear
+/// `S*sin(F) + C*cos(F)` series in schema 6 (and a multi-argument sine in the
+/// legacy schema 3); kind `3` is a multi-argument cosine. The enum is
+/// `#[non_exhaustive]`.
+///
+/// For schema 6, `LinearView` sections must use `Sine` (`2`), and
+/// `MultiArgView` sections accept either `Sine` (`2`, sine terms) or
+/// `MultiArgCosine` (`3`, cosine terms); the parser rejects other
+/// combinations with [`crate::DataError::UnsupportedSeriesKind`].
 #[repr(u8)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SeriesKind {
     /// Cosine series `A * cos(B + C*T) * T^alpha` (v1 layout).
     Cosine = 1,
-    /// Multi-argument sine, or `S*sin(F) + C*cos(F)` for schema 6.
+    /// Linear `S*sin(F) + C*cos(F)` for schema 6, or multi-argument sine.
     Sine = 2,
     /// Multi-argument cosine series `A * cos(B + Σ m_j*arg_j) * T^alpha`.
     MultiArgCosine = 3,
@@ -202,6 +252,9 @@ impl SeriesKind {
 }
 
 /// Term record schema.
+///
+/// Only schema `6` (the unified `OCTBANK3` revision-2 bank) is accepted by
+/// this crate. The enum is `#[non_exhaustive]` to allow future schemas.
 #[repr(u16)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -231,7 +284,8 @@ impl TermSchema {
 /// Independent variable `T` of a schema-6 term bank.
 ///
 /// The container never guesses the time base: the section stores it and the
-/// theory crate computes `T` before evaluating the bank.
+/// theory crate computes `T` before evaluating the bank. The enum is
+/// `#[non_exhaustive]`.
 #[repr(u8)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -261,6 +315,10 @@ impl TimeUnit {
 }
 
 /// Layout selector of a schema-6 term bank (`bank_mode` in the section).
+///
+/// The enum is `#[non_exhaustive]`. The parser checks that `bank_mode` agrees
+/// with the bank flags; disagreement is reported as
+/// [`crate::DataError::BadBankMode`].
 #[repr(u8)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -295,7 +353,8 @@ impl BankMode {
 /// Fundamental argument identifiers used by v2 sections.
 ///
 /// The identifiers are global and stable across theories; a section lists the
-/// ones it uses in `arg_ids` and stores multipliers in that order.
+/// ones it uses in `arg_ids` and stores multipliers in that order. The count of
+/// defined identifiers is [`COUNT`](argument_id::COUNT) (`19`).
 pub mod argument_id {
     /// Moon's mean elongation `D`.
     pub const D: u8 = 0;
@@ -340,6 +399,9 @@ pub mod argument_id {
 }
 
 /// Calibration parameter identifiers used by v2 sections.
+///
+/// The identifiers index the `cal_param_ids` array of a section and the
+/// `partials` plane of a multi-argument bank.
 pub mod calibration_param_id {
     /// `DELNU` (ELP82B).
     pub const DELNU: u8 = 0;
@@ -400,6 +462,9 @@ pub mod calibration_kind {
 }
 
 /// Converts a container frame identifier into an [`octant_core::Frame`].
+///
+/// Returns `None` for unknown identifiers; equivalent to
+/// [`octant_core::Frame::from_id`].
 #[must_use]
 pub const fn frame_from_id(id: u8) -> Option<octant_core::Frame> {
     octant_core::Frame::from_id(id)
@@ -409,16 +474,21 @@ pub const fn frame_from_id(id: u8) -> Option<octant_core::Frame> {
 /// the J2000.0 equinox (ELP82B and later lunar theories).
 ///
 /// Matches [`octant_core::Frame::GeocentricEclipticJ2000`] in the v2 container
-/// format.
+/// format (numeric value `4`).
 pub const FRAME_GEOCENTRIC_ECLIPTIC_J2000: u8 = octant_core::Frame::GeocentricEclipticJ2000.id();
 
 /// Returns whether `id` is a frame identifier known to the container format.
+///
+/// Known identifiers are the contiguous range `1..=4`.
 #[must_use]
 pub const fn frame_id_known(id: u8) -> bool {
     matches!(id, 1..=FRAME_GEOCENTRIC_ECLIPTIC_J2000)
 }
 
 /// Returns the container frame identifier for a [`octant_core::Frame`].
+///
+/// This is the inverse of [`frame_from_id`] and calls
+/// [`octant_core::Frame::id`].
 #[must_use]
 pub const fn frame_id(frame: octant_core::Frame) -> u8 {
     frame.id()

@@ -49,6 +49,10 @@ macro_rules! define_vsop87_variant {
             pub const FILE_NAME: &str = $file;
 
             /// Bodies provided by this variant.
+            ///
+            /// The enum is `#[non_exhaustive]`: future data releases may add a
+            /// body without a breaking release. Match with a wildcard arm; use
+            /// [`Body::ALL`] to iterate every body of the variant.
             #[non_exhaustive]
             #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
             pub enum Body {
@@ -79,7 +83,37 @@ macro_rules! define_vsop87_variant {
                 }
             }
 
-            /// A validated VSOP87 dataset.
+            /// A validated VSOP87 dataset borrowing its container bytes.
+            ///
+            /// The frame, coordinate system and unit pair are the constants
+            /// [`FRAME`] and [`COORDINATES`] of this module (see the module
+            /// documentation): coordinates are AU and radians, velocities
+            /// AU/day and radians/day, time is [`JulianDate<Tdb>`]. Construction
+            /// validates the container against this variant (theory id, frame,
+            /// coordinate system, units, schema-6 revision-2 linear per-term
+            /// banks, body set) and selects the `sin`/`cos` kernel once. A
+            /// dataset is immutable and `Copy`, can be shared across threads,
+            /// and evaluation allocates nothing and uses no mutable scratch.
+            ///
+            /// # Examples
+            ///
+            /// ```no_run
+            /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+            /// # #[cfg(all(feature = "vsop87a", feature = "mmap"))]
+            /// # {
+            /// use octant_core::JulianDate;
+            /// use octant_vsop87::vsop87::a::{Body, File};
+            ///
+            /// let file = File::open_from_env()?;
+            /// let dataset = file.dataset()?;
+            /// let state = dataset.state(Body::Earth, JulianDate::J2000)?;
+            /// let _ = state.position.to_array();
+            /// # }
+            /// # Ok(())
+            /// # }
+            /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
+            /// # fn main() {}
+            /// ```
             #[derive(Clone, Copy)]
             pub struct Dataset<'a> {
                 container: Container<'a>,
@@ -120,10 +154,38 @@ macro_rules! define_vsop87_variant {
 
                 /// Parses and validates a container from a byte slice.
                 ///
+                /// The payload SHA-256 (`bytes[128..]`) is verified. Container
+                /// bytes may be unaligned or foreign-endian: the evaluator
+                /// decodes them through bounded stack chunks when zero-copy
+                /// slices are not available.
+                ///
                 /// # Errors
                 ///
-                /// Returns [`DataError`] when the container is malformed or
-                /// does not belong to this VSOP87 variant.
+                /// Returns [`DataError`] when the container is malformed, the
+                /// payload checksum fails, the theory id/frame/coordinate
+                /// system/units/time scale/time unit/series kind does not match
+                /// this variant, the term schema or bank version is unsupported,
+                /// a term coefficient is non-finite, or a required body is
+                /// missing.
+                ///
+                /// # Examples
+                ///
+                /// ```no_run
+                /// # #[cfg(all(feature = "vsop87a", feature = "std"))]
+                /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+                /// # {
+                /// use octant_core::JulianDate;
+                /// use octant_vsop87::vsop87::a::{Body, Dataset};
+                ///
+                /// let bytes = std::fs::read("path/to/vsop87a.octant")?;
+                /// let dataset = Dataset::from_bytes(&bytes)?;
+                /// let _state = dataset.state(Body::Earth, JulianDate::J2000)?;
+                /// # }
+                /// # Ok(())
+                /// # }
+                /// # #[cfg(not(all(feature = "vsop87a", feature = "std")))]
+                /// # fn main() {}
+                /// ```
                 pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
                     let container = crate::dataset::parse(bytes, &SPEC)?;
                     Self::build(container)
@@ -146,6 +208,9 @@ macro_rules! define_vsop87_variant {
 
                 /// Parses and validates a container from any data store.
                 ///
+                /// This is the `no_std` entry point for an mmap or copied store
+                /// implementing [`DataStore`].
+                ///
                 /// # Errors
                 ///
                 /// See [`Dataset::from_bytes`].
@@ -158,6 +223,10 @@ macro_rules! define_vsop87_variant {
                 }
 
                 /// Returns the underlying container view.
+                ///
+                /// The view exposes the header and section table, including the
+                /// per-body validity windows stored in the container (this
+                /// crate has no dedicated `validity()` method on `Dataset`).
                 #[must_use]
                 pub fn container(&self) -> &Container<'a> {
                     &self.container
@@ -165,10 +234,36 @@ macro_rules! define_vsop87_variant {
 
                 /// Evaluates the position of `body` at `time`.
                 ///
+                /// Returns this variant's position type (Cartesian AU components
+                /// or spherical radians/AU; see the module documentation and
+                /// [`FRAME`]/[`COORDINATES`]). Time is
+                /// [`JulianDate<Tdb>`](octant_core::JulianDate). Evaluation
+                /// allocates nothing and is thread-safe on a shared `&Dataset`.
+                ///
                 /// # Errors
                 ///
                 /// Returns [`crate::EvalError::OutOfRange`] when `time` lies
-                /// outside the body's validity interval.
+                /// outside the body's validity interval (inclusive bounds).
+                ///
+                /// # Examples
+                ///
+                /// ```no_run
+                /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+                /// # #[cfg(all(feature = "vsop87a", feature = "mmap"))]
+                /// # {
+                /// use octant_core::JulianDate;
+                /// use octant_vsop87::vsop87::a::{Body, File};
+                ///
+                /// let file = File::open_from_env()?;
+                /// let dataset = file.dataset()?;
+                /// let position = dataset.position(Body::Mars, JulianDate::J2000)?;
+                /// println!("x = {:.9} AU", position.x);
+                /// # }
+                /// # Ok(())
+                /// # }
+                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
+                /// # fn main() {}
+                /// ```
                 pub fn position(
                     &self,
                     body: Body,
@@ -187,10 +282,36 @@ macro_rules! define_vsop87_variant {
 
                 /// Evaluates position and analytical velocity of `body`.
                 ///
+                /// Returns a [`State`] in this variant's frame and coordinate
+                /// type: position in AU/radians, analytical velocity in
+                /// AU/day/radians/day. The velocity is the term-by-term
+                /// derivative of the series with respect to the Julian
+                /// millennium, divided by 365250 days.
+                ///
                 /// # Errors
                 ///
                 /// Returns [`crate::EvalError::OutOfRange`] when `time` lies
                 /// outside the body's validity interval.
+                ///
+                /// # Examples
+                ///
+                /// ```no_run
+                /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+                /// # #[cfg(all(feature = "vsop87a", feature = "mmap"))]
+                /// # {
+                /// use octant_core::JulianDate;
+                /// use octant_vsop87::vsop87::a::{Body, File};
+                ///
+                /// let file = File::open_from_env()?;
+                /// let dataset = file.dataset()?;
+                /// let state = dataset.state(Body::Earth, JulianDate::J2000)?;
+                /// println!("x = {:.9} AU, vx = {:.12} AU/day", state.position.x, state.velocity.x);
+                /// # }
+                /// # Ok(())
+                /// # }
+                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
+                /// # fn main() {}
+                /// ```
                 pub fn state(
                     &self,
                     body: Body,
@@ -213,19 +334,41 @@ macro_rules! define_vsop87_variant {
                 /// Evaluates position and velocity of one body for many times.
                 ///
                 /// `out` must have the same length as `times`. Every time is
-                /// validated before anything is written, so a range error leaves
-                /// `out` untouched.
+                /// validated before anything is written, so a length or range
+                /// error leaves `out` untouched. The call allocates nothing and
+                /// works on `no_std`.
                 ///
-                /// Four times are evaluated per pass on x86-64 with AVX2, which
-                /// reuses the loaded coefficients for all four epochs. Results
-                /// match [`Dataset::state`] up to the last bits of the
-                /// `sin`/`cos` kernel.
+                /// Four times are evaluated per pass, sharing the decoded
+                /// coefficient planes; results match [`Dataset::state`] up to
+                /// the last bits of the `sin`/`cos` kernel.
                 ///
                 /// # Errors
                 ///
                 /// Returns [`crate::EvalError::LengthMismatch`] when the slices
                 /// differ in length and [`crate::EvalError::OutOfRange`] when a
                 /// time lies outside the body's validity interval.
+                ///
+                /// # Examples
+                ///
+                /// ```no_run
+                /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+                /// # #[cfg(all(feature = "vsop87a", feature = "mmap"))]
+                /// # {
+                /// use octant_core::JulianDate;
+                /// use octant_vsop87::vsop87::a::{Body, File};
+                ///
+                /// let file = File::open_from_env()?;
+                /// let dataset = file.dataset()?;
+                /// let times = [JulianDate::J2000];
+                /// let mut out = vec![dataset.state(Body::Earth, times[0])?; times.len()];
+                /// dataset.states_into(Body::Earth, &times, &mut out)?;
+                /// # let _ = &mut out;
+                /// # }
+                /// # Ok(())
+                /// # }
+                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
+                /// # fn main() {}
+                /// ```
                 pub fn states_into(
                     &self,
                     body: Body,
@@ -282,17 +425,42 @@ macro_rules! define_vsop87_variant {
 
                 /// Evaluates position and velocity of many bodies at one time.
                 ///
-                /// `out` must have the same length as `bodies`. Every body is
-                /// validated before anything is written. With the `parallel`
-                /// feature the bodies are spread over the rayon pool; the result
-                /// is identical either way because each output element depends
-                /// on exactly one body.
+                /// `out` must have the same length as `bodies`; `out[i]` receives
+                /// `bodies[i]` in this variant's frame and units. Every body is
+                /// validated before anything is written, so a length or range
+                /// error leaves `out` untouched. With the `parallel` feature the
+                /// bodies are spread over rayon's global pool (this crate does
+                /// not resize it); the result is identical either way because
+                /// each output element depends on exactly one body.
                 ///
                 /// # Errors
                 ///
                 /// Returns [`crate::EvalError::LengthMismatch`] when the slices
                 /// differ in length and [`crate::EvalError::OutOfRange`] when
                 /// `time` lies outside a body's validity interval.
+                ///
+                /// # Examples
+                ///
+                /// ```no_run
+                /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+                /// # #[cfg(all(feature = "vsop87a", feature = "mmap"))]
+                /// # {
+                /// use octant_core::JulianDate;
+                /// use octant_vsop87::vsop87::a::{Body, File};
+                ///
+                /// let file = File::open_from_env()?;
+                /// let dataset = file.dataset()?;
+                /// let time = JulianDate::J2000;
+                /// let bodies = Body::ALL;
+                /// let mut out = vec![dataset.state(bodies[0], time)?; bodies.len()];
+                /// dataset.states_for_bodies_into(&bodies, time, &mut out)?;
+                /// # let _ = &mut out;
+                /// # }
+                /// # Ok(())
+                /// # }
+                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
+                /// # fn main() {}
+                /// ```
                 pub fn states_for_bodies_into(
                     &self,
                     bodies: &[Body],
@@ -349,11 +517,13 @@ macro_rules! define_vsop87_variant {
                     Ok(())
                 }
 
-                /// Name of the kernel used by this dataset.
+                /// Name of the **resolved** kernel used by this dataset.
                 ///
                 /// Returns `"avx2"`, `"sse4.1"`, `"scalar"` or `"reference"`.
                 /// Useful for logs and for recording how a benchmark was run;
-                /// the choice is made once, in [`Dataset::from_bytes`].
+                /// the choice is made once, in [`Dataset::from_bytes`], from the
+                /// largest argument bound of the stored terms and validity
+                /// window.
                 #[must_use]
                 pub fn kernel_name(&self) -> &'static str {
                     self.kernel.name()
@@ -390,13 +560,41 @@ macro_rules! define_vsop87_variant {
                 /// Returns an explicit extrapolating view.
                 ///
                 /// Methods on the returned value do not check the validity
-                /// interval. Use it only when extrapolation is intended.
+                /// interval and return values directly (not `Result`). Use it
+                /// only when extrapolation is intended.
                 ///
                 /// Accuracy holds while `|B + C*T| <= 1e8`; for VSOP87
                 /// frequencies that is about ±200 millennia from J2000. Far
                 /// beyond it the polynomial argument reduction loses quadrant
                 /// accuracy: results stay finite but the trailing digits are no
                 /// longer meaningful.
+                ///
+                /// This is a borrowed view returned by `extrapolate()`. The
+                /// other crates differ: `octant-elp2000::Elp82b::extrapolate()`
+                /// also returns a borrowed view (with `state`/`state_cartesian`),
+                /// while `octant-planetary::Planetary::with_extrapolation()`
+                /// returns an owned copy view and `Planetary::extrapolate()` is
+                /// only a boolean getter.
+                ///
+                /// # Examples
+                ///
+                /// ```no_run
+                /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+                /// # #[cfg(all(feature = "vsop87a", feature = "mmap"))]
+                /// # {
+                /// use octant_core::JulianDate;
+                /// use octant_vsop87::vsop87::a::{Body, File};
+                ///
+                /// let file = File::open_from_env()?;
+                /// let dataset = file.dataset()?;
+                /// let state = dataset.extrapolate().state(Body::Earth, JulianDate::J2000);
+                /// # let _ = state;
+                /// # }
+                /// # Ok(())
+                /// # }
+                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
+                /// # fn main() {}
+                /// ```
                 #[must_use]
                 pub fn extrapolate(&self) -> Extrapolating<'_> {
                     Extrapolating { dataset: self }
@@ -406,7 +604,10 @@ macro_rules! define_vsop87_variant {
             /// Explicitly extrapolating view over a [`Dataset`].
             ///
             /// Obtained from [`Dataset::extrapolate`]; no validity checks are
-            /// performed.
+            /// performed and methods return values directly. The view borrows
+            /// the dataset and keeps its copy; the dataset's own validity bounds
+            /// are unchanged. See [`Dataset::extrapolate`] for the accuracy
+            /// limit and the cross-crate API naming differences.
             pub struct Extrapolating<'a> {
                 dataset: &'a Dataset<'a>,
             }
@@ -440,6 +641,13 @@ macro_rules! define_vsop87_variant {
             }
 
             /// A loaded, memory-mapped (or copied) container file.
+            ///
+            /// The handle keeps the canonical data root and the byte store
+            /// alive for any [`Dataset`] parsed from it. The payload SHA-256 is
+            /// verified once per handle (cached in a `OnceLock`) by
+            /// [`File::dataset`]; the handle is immutable and safe to share
+            /// across threads. Available only with `std` and at least one of
+            /// `mmap`/`copy-fallback`.
             #[cfg(all(
                 feature = "std",
                 any(feature = "mmap", feature = "copy-fallback")
@@ -516,17 +724,45 @@ macro_rules! define_vsop87_variant {
                 /// Opens the variant from `OCTANT_VSOP87*_FILE` or
                 /// `OCTANT_DATA_DIR`.
                 ///
+                /// If the variant-specific variable (for example
+                /// `OCTANT_VSOP87A_FILE`) is set, that explicit path is confined
+                /// to the canonical `OCTANT_DATA_DIR` root and takes precedence
+                /// over the bundled `vsop87?.octant` name.
+                ///
                 /// # Errors
                 ///
                 /// Returns [`LoadError::DataDirNotSet`] when neither the
-                /// variant-specific variable nor `OCTANT_DATA_DIR` is set.
+                /// variant-specific variable nor `OCTANT_DATA_DIR` is set,
+                /// [`LoadError::DataDirRequiredForExplicitPath`] when the
+                /// explicit variable is set without `OCTANT_DATA_DIR`, and
+                /// forwards path/IO errors otherwise (`PathNotAllowed`,
+                /// `SymlinkNotAllowed`, `FileNotFound`, `TooLarge`,
+                /// `ConcurrentModification`, `MmapFailed`, …).
+                ///
+                /// # Examples
+                ///
+                /// ```no_run
+                /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+                /// # #[cfg(all(feature = "vsop87a", feature = "mmap"))]
+                /// # {
+                /// use octant_vsop87::vsop87::a::File;
+                ///
+                /// let file = File::open_from_env()?;
+                /// let dataset = file.dataset()?;
+                /// # let _ = dataset;
+                /// # }
+                /// # Ok(())
+                /// # }
+                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
+                /// # fn main() {}
+                /// ```
                 pub fn open_from_env() -> Result<Self, LoadError> {
                     Ok(Self {
                         data: crate::file::FileData::open_from_env(Self::FILE_NAME, $env)?,
                     })
                 }
 
-                /// Returns the loaded bytes.
+                /// Returns the raw loaded container bytes.
                 #[must_use]
                 pub fn as_bytes(&self) -> &[u8] {
                     self.data.as_bytes()
@@ -541,8 +777,28 @@ macro_rules! define_vsop87_variant {
                 ///
                 /// # Errors
                 ///
-                /// Returns [`DataError`] when the payload checksum fails or the
-                /// container is malformed.
+                /// Returns [`DataError`] when the payload checksum fails
+                /// (`DataError::ChecksumMismatch`) or the container is malformed
+                /// or does not belong to this variant.
+                ///
+                /// # Examples
+                ///
+                /// ```no_run
+                /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+                /// # #[cfg(all(feature = "vsop87a", feature = "mmap"))]
+                /// # {
+                /// use octant_core::JulianDate;
+                /// use octant_vsop87::vsop87::a::{Body, File};
+                ///
+                /// let file = File::open_from_env()?;
+                /// let dataset = file.dataset()?;
+                /// let _state = dataset.state(Body::Venus, JulianDate::J2000)?;
+                /// # }
+                /// # Ok(())
+                /// # }
+                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
+                /// # fn main() {}
+                /// ```
                 pub fn dataset(&self) -> Result<Dataset<'_>, DataError> {
                     self.data.ensure_verified()?;
                     Dataset::from_verified_bytes(self.data.as_bytes())

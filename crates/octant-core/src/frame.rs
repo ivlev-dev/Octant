@@ -3,7 +3,20 @@
 /// Reference frame of a coordinate triple.
 ///
 /// The enum is non-exhaustive because future Octant releases add frames
-/// (equatorial and other geocentric frames are already planned).
+/// (equatorial and other geocentric frames are already planned). The numeric
+/// values returned by [`Frame::id`] are the stable identifiers stored in
+/// `.octant` section records; see `docs/container.md` in the repository.
+///
+/// # Example
+///
+/// ```
+/// use octant_core::Frame;
+///
+/// let frame = Frame::HeliocentricEclipticJ2000;
+/// assert_eq!(frame.id(), 1);
+/// assert_eq!(Frame::from_id(1), Some(frame));
+/// assert_eq!(Frame::from_id(0), None);
+/// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Frame {
@@ -21,6 +34,10 @@ pub enum Frame {
 
 impl Frame {
     /// Returns the stable numeric identifier used by the `.octant` container.
+    ///
+    /// The mapping is fixed: `1` heliocentric ecliptic J2000, `2` heliocentric
+    /// ecliptic of date, `3` barycentric ecliptic J2000 and `4` geocentric
+    /// ecliptic J2000.
     #[must_use]
     pub const fn id(self) -> u8 {
         match self {
@@ -33,7 +50,8 @@ impl Frame {
 
     /// Converts a container frame identifier into a [`Frame`].
     ///
-    /// Returns `None` for unknown identifiers.
+    /// Returns `None` for unknown identifiers. This is the inverse of
+    /// [`Frame::id`].
     #[must_use]
     pub const fn from_id(id: u8) -> Option<Self> {
         match id {

@@ -1,11 +1,34 @@
 //! Error types for container parsing and file loading.
+//!
+//! [`DataError`] is available in every build and describes structural or
+//! semantic container problems. [`LoadError`] is available with the `std`
+//! feature and wraps file-system, path-policy and mapping failures.
 
 use core::fmt;
 
-/// Errors produced while parsing or validating a `.octant` container.
+/// Errors produced while parsing, validating or interpreting a `.octant`
+/// container.
 ///
-/// The enum is non-exhaustive: future format versions may report additional
-/// structural problems.
+/// The enum is `#[non_exhaustive]`: future format versions may report additional
+/// structural problems. The structural variants are produced by
+/// [`crate::Container::parse`], [`crate::Section`] and [`crate::Schema6Bank`];
+/// the semantic variants (`UnsupportedTheory`, `UnsupportedBody`,
+/// `MissingTheory`, `MissingBody`, `InvalidValidity`, `TheoryWindowMismatch`)
+/// are additionally returned by theory crates when they check a container
+/// against their own contract.
+///
+/// `Display` is stable for diagnostics and includes the offending identifiers
+/// or byte counts; [`core::error::Error`] is implemented in `no_std` via
+/// `core::error::Error`.
+///
+/// # Example
+///
+/// ```
+/// use octant_data::{DataError, verify_sha256};
+///
+/// let error = verify_sha256(b"actual", &[0; 32]).unwrap_err();
+/// assert!(matches!(error, DataError::ChecksumMismatch { .. }));
+/// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataError {
@@ -19,11 +42,15 @@ pub enum DataError {
         supported: u16,
     },
     /// The theory identifier is not supported by the caller.
+    ///
+    /// Produced by theory crates, not by the generic container parser.
     UnsupportedTheory {
         /// Theory identifier found in the header.
         found: u16,
     },
     /// A body identifier is not part of the requested theory.
+    ///
+    /// Produced by theory crates that validate their body table.
     UnsupportedBody {
         /// Body identifier found in a section.
         found: u16,
@@ -48,7 +75,7 @@ pub enum DataError {
         /// Time scale identifier found in a section.
         found: u8,
     },
-    /// The series kind identifier is unknown.
+    /// The series kind identifier is unknown, or contradicts the bank layout.
     UnsupportedSeriesKind {
         /// Series kind identifier found in a section.
         found: u8,
@@ -59,6 +86,9 @@ pub enum DataError {
         found: u16,
     },
     /// The term size does not match the schema.
+    ///
+    /// Schema-6 banks always use `term_size = 0` because terms are described by
+    /// the bank header and planes rather than fixed-size records.
     UnsupportedTermSize {
         /// Term size found in a section.
         found: u16,
@@ -93,10 +123,22 @@ pub enum DataError {
         available: usize,
     },
     /// The fixed header is inconsistent.
+    ///
+    /// Raised for a wrong header length, reserved header fields, an invalid
+    /// theory id, inconsistent table metadata, a `total_len` shorter than the
+    /// input, invalid metadata padding/flags or similar header invariants.
     InvalidHeader,
     /// A section record is inconsistent.
+    ///
+    /// Raised for a zero body id, `alpha > 20`, a non-finite or inverted
+    /// validity window, zero term count/length, a term range outside the
+    /// payload, or other per-section structural violations.
     InvalidSection,
     /// The v2 section extension or its term bank is corrupt.
+    ///
+    /// Covers inconsistent schema-6 flags/planes, wrong bank magic or length,
+    /// bad padding, a shared table with the wrong offset, missing or reserved
+    /// bytes that are non-zero, and invalid bank layout combinations.
     CorruptSection,
     /// `arg_count` is outside `0..=17`.
     BadArgumentCount {
@@ -154,8 +196,12 @@ pub enum DataError {
         found: u8,
     },
     /// The section index is out of order, duplicated or invalid.
+    ///
+    /// Sections must be strictly increasing by
+    /// `(body_id, coordinate, series_id, alpha)`.
     InvalidIndex,
-    /// Two term ranges overlap, or the section table overlaps the terms.
+    /// Two term ranges overlap, or a section table/metadata range overlaps
+    /// another payload range.
     SectionOverlap,
     /// A value is not aligned to the required eight-byte boundary.
     Unaligned,
@@ -167,6 +213,8 @@ pub enum DataError {
         actual: [u8; 32],
     },
     /// The container does not contain the requested theory.
+    ///
+    /// Produced by theory crates after checking [`crate::Header::theory_id`].
     MissingTheory {
         /// Theory identifier expected by the caller.
         expected: u16,
@@ -174,21 +222,34 @@ pub enum DataError {
         found: u16,
     },
     /// A required body is absent.
+    ///
+    /// Produced by theory crates when a required body has no section.
     MissingBody {
         /// Global body identifier.
         body_id: u16,
     },
     /// Sections of one body disagree on frame, units or validity.
+    ///
+    /// The generic parser reports this when sections of one body disagree on
+    /// frame, coordinate system, units, time scale or validity window.
     InconsistentValidity {
         /// Global body identifier.
         body_id: u16,
     },
-    /// A section stores a non-finite or inverted validity window.
+    /// A section stores a non-finite or inverted validity window, or a theory
+    /// crate rejects the window as unusable.
+    ///
+    /// The generic parser reports a non-finite or inverted window as
+    /// [`DataError::InvalidSection`]; theory crates use this variant when the
+    /// validity window fails their semantic checks.
     InvalidValidity {
         /// Global body identifier.
         body_id: u16,
     },
     /// A section's validity window disagrees with the documented theory window.
+    ///
+    /// Produced by theory crates that know the published validity interval of
+    /// their theory.
     TheoryWindowMismatch {
         /// Global body identifier.
         body_id: u16,
@@ -337,23 +398,40 @@ impl fmt::Display for DataError {
 
 impl core::error::Error for DataError {}
 
-/// Errors produced while resolving and opening a data file.
+/// Errors produced while resolving, opening and mapping a data file.
 ///
-/// Only available with the `std` feature.
+/// Only available with the `std` feature. The enum is `#[non_exhaustive]`.
+/// `source()` exposes the underlying [`std::io::Error`] for [`LoadError::Io`],
+/// [`LoadError::Data`] for a wrapped [`DataError`], and the OS error of
+/// [`LoadError::MmapFailed`].
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "std")]
+/// # {
+/// use octant_data::{DataError, LoadError};
+///
+/// let error: LoadError = DataError::InvalidMagic.into();
+/// assert!(matches!(error, LoadError::Data(DataError::InvalidMagic)));
+/// # }
+/// ```
 #[cfg(feature = "std")]
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum LoadError {
-    /// An operating-system error.
+    /// An operating-system error while inspecting or reading a file.
     Io(std::io::Error),
     /// The container was opened but failed validation.
     Data(DataError),
-    /// `OCTANT_DATA_DIR` was not set.
+    /// `OCTANT_DATA_DIR` was not set when `DataRoot::from_env` was called.
     DataDirNotSet,
     /// An explicit `OCTANT_*_FILE` path was given without `OCTANT_DATA_DIR`.
     ///
     /// Explicit paths are confined to the data root, so they require
-    /// `OCTANT_DATA_DIR` to be set.
+    /// `OCTANT_DATA_DIR` to be set. Theory crates construct this variant when
+    /// their explicit variable is set and `DataRoot::from_env` reports
+    /// [`LoadError::DataDirNotSet`].
     DataDirRequiredForExplicitPath {
         /// Explicit path from the environment variable.
         path: std::path::PathBuf,
@@ -363,40 +441,44 @@ pub enum LoadError {
         /// Requested path.
         path: std::path::PathBuf,
     },
-    /// The path exists but is not a regular file.
+    /// The path exists but is not a regular file, or a requested data root is
+    /// not a directory.
     NotAFile {
         /// Requested path.
         path: std::path::PathBuf,
     },
-    /// The file name is malformed.
+    /// The file name is malformed: empty, contains a separator or NUL, has a
+    /// parent component, or does not have the `.octant` extension.
     InvalidFileName {
         /// Requested file name.
         name: String,
     },
-    /// The file is empty.
+    /// The file is empty (zero bytes).
     EmptyFile {
         /// Requested path.
         path: std::path::PathBuf,
     },
-    /// The path resolves outside the configured data root.
+    /// The path is not allowed: it resolves outside the configured data root,
+    /// or a bundled file name is not in the allowlist.
     PathNotAllowed {
         /// Requested path.
         path: std::path::PathBuf,
         /// Canonical data root.
         root: std::path::PathBuf,
     },
-    /// A symbolic link was rejected.
+    /// A symbolic link (or Windows reparse point) was rejected.
     SymlinkNotAllowed {
         /// Requested path.
         path: std::path::PathBuf,
     },
-    /// The file identity or size changed between the two metadata snapshots.
+    /// The file size changed between metadata snapshots while opening, reading
+    /// or mapping it.
     SizeChanged {
         /// Requested path.
         path: std::path::PathBuf,
     },
     /// The path was replaced (device, inode or modification time changed)
-    /// between opening and validation.
+    /// while opening, reading or mapping it.
     ConcurrentModification {
         /// Requested path.
         path: std::path::PathBuf,

@@ -73,6 +73,24 @@ const MAX_ABS_T: f64 = 6.0;
 const WINDOW_TOLERANCE_DAYS: f64 = 400.0;
 
 /// How a dataset evaluates its series.
+///
+/// Both strategies return bit-identical elements and states because
+/// [`KernelKind::sin_cos`] is lane 0 of [`KernelKind::sin_cos4`] for every
+/// kernel; `Dense` exists as the independent reference path used by the tests
+/// and diagnostics.
+///
+/// The enum is `#[non_exhaustive]`: future strategies can be added without a
+/// breaking release. Match with a wildcard arm.
+///
+/// # Examples
+///
+/// ```
+/// use octant_planetary::Strategy;
+///
+/// assert_eq!(Strategy::Shared, Strategy::Shared);
+/// assert_ne!(Strategy::Shared, Strategy::Dense);
+/// ```
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Strategy {
     /// Evaluate `sin`/`cos` once per distinct argument and gather the value for
@@ -85,7 +103,23 @@ pub enum Strategy {
 
 /// Scratch buffers reused across evaluations.
 ///
-/// One workspace per thread; the batch API allocates them internally.
+/// The shared strategy writes the distinct-argument `sin`/`cos` table into
+/// these buffers. One workspace belongs to one thread at a time (`&mut
+/// Workspace` serialises access; it is not internally synchronised). With
+/// `std`, [`Planetary::state`], [`Planetary::elements`] and the batch entry
+/// points use a thread-local workspace internally and allocate nothing after
+/// the first call on that thread. Without `std`, pass a caller-owned workspace
+/// to [`Planetary::state_with`], [`Planetary::elements_with`] or
+/// [`Planetary::states_for_bodies_at_with`] to avoid allocating per call.
+///
+/// # Examples
+///
+/// ```
+/// use octant_planetary::Workspace;
+///
+/// let workspace = Workspace::new();
+/// assert_eq!(workspace.capacity(), 0);
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct Workspace {
     sin: Vec<f64>,
@@ -152,7 +186,35 @@ std::thread_local! {
         const { core::cell::RefCell::new(Workspace::new()) };
 }
 
-/// A validated planetary dataset.
+/// A validated planetary dataset borrowing its container bytes.
+///
+/// Construction parses and checks the container (including the checksum for
+/// [`Planetary::from_bytes`]), validates every section against the theory
+/// schema-6 revision-2 layout, checks that each body's stored validity window
+/// agrees with [`Theory::validity_jd`] within 400 days, and selects the
+/// `sin`/`cos` kernel once. The dataset is immutable after construction, so a
+/// shared reference can be evaluated from multiple threads; per-call scratch
+/// buffers are thread-local with `std` or supplied by the caller via
+/// [`Workspace`]. See the crate-level documentation for units, errors, batch
+/// and extrapolation contracts.
+///
+/// # Examples
+///
+/// ```no_run
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # #[cfg(all(feature = "std", feature = "mmap"))]
+/// # {
+/// use octant_core::{JulianDate, Tdb};
+/// use octant_planetary::{Body, File, Theory};
+///
+/// let file = File::open_from_env(Theory::Vsop2013)?;
+/// let dataset = file.dataset()?;
+/// assert_eq!(dataset.theory(), Theory::Vsop2013);
+/// let _state = dataset.state(Body::Jupiter, JulianDate::<Tdb>::J2000)?;
+/// # }
+/// # Ok(())
+/// # }
+/// ```
 pub struct Planetary<'a> {
     container: Container<'a>,
     theory: Theory,
@@ -170,15 +232,50 @@ pub struct Planetary<'a> {
 impl<'a> Planetary<'a> {
     /// Parses and validates a complete container payload.
     ///
+    /// The payload SHA-256 (`bytes[128..]`) is verified as part of the parse.
+    /// The stored validity window is checked at runtime against the documented
+    /// [`Theory::validity_jd`] window with a tolerance of 400 days; a mismatch
+    /// is reported as [`DataError::TheoryWindowMismatch`]. The container parser
+    /// itself rejects a non-finite or inverted section window as
+    /// [`DataError::InvalidSection`]; the builder repeats that check
+    /// defensively with [`DataError::InvalidValidity`].
+    ///
     /// # Errors
     ///
-    /// Returns [`DataError`] for a malformed container, a theory outside
-    /// VSOP2013/VSOP2010/TOP2013/TOP2010, a section layout other than the
-    /// schema-6 revision-2 linear-phase bank, a mismatched frame/coordinate
-    /// system/units/argument set/parameter set, a missing or unknown body, a
-    /// non-finite or inverted validity window, sections of one body that
-    /// disagree on their validity window, or a stored window outside the
-    /// tolerance of the documented theory window.
+    /// Returns [`DataError`] for:
+    ///
+    /// * a malformed container, bad header/section/bank layout or
+    ///   [`DataError::ChecksumMismatch`];
+    /// * a theory outside VSOP2013/VSOP2010/TOP2013/TOP2010
+    ///   ([`DataError::UnsupportedTheory`]);
+    /// * a section whose frame, coordinate system, units, time scale, time
+    ///   unit, term schema, bank mode, argument set or parameter set does not
+    ///   match the theory schema-6 revision-2 linear-shared layout;
+    /// * a missing or unknown body ([`DataError::UnsupportedBody`]), a body
+    ///   absent from a TOP container, or inconsistent/duplicated sections;
+    /// * a stored validity window that is outside the 400-day tolerance of the
+    ///   documented theory window ([`DataError::TheoryWindowMismatch`]) or a
+    ///   non-finite/inverted window.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[cfg(all(feature = "std", feature = "mmap"))]
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # {
+    /// use octant_core::{JulianDate, Tdb};
+    /// use octant_planetary::{Body, File, Theory};
+    ///
+    /// let file = File::open_from_env(Theory::Vsop2013)?;
+    /// let dataset = file.dataset()?;
+    /// let state = dataset.state(Body::Mars, JulianDate::<Tdb>::J2000)?;
+    /// assert!(state.position.x.is_finite());
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
+    /// # fn main() {}
+    /// ```
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
         Self::build(Container::parse(bytes, Verify::Payload)?)
     }
@@ -370,18 +467,65 @@ impl<'a> Planetary<'a> {
     }
 
     /// Validity window of `body` in JD (TDB), as stored in the sections.
+    ///
+    /// Returns `None` when the theory in this container does not carry `body`
+    /// (for example Mercury in a TOP container). The window is the one stored
+    /// in the container; [`Theory::validity_jd`] is the documented cross-check.
+    /// Unlike the VSOP87 variant datasets (`octant-vsop87`), which have no
+    /// `validity()` helper, and like `Elp82b::validity()` (which returns a
+    /// single tuple for the Moon), this accessor is per body.
     #[must_use]
     pub fn validity(&self, body: Body) -> Option<(f64, f64)> {
         self.body(body).map(|data| data.validity)
     }
 
     /// Whether dates outside the validity window are evaluated anyway.
+    ///
+    /// This is a boolean getter (it returns `true` only on a view produced by
+    /// [`Planetary::with_extrapolation`]). It is **not** the extrapolating view
+    /// itself: use `with_extrapolation()` to evaluate outside the window. This
+    /// differs from `octant-vsop87` and `octant-elp2000`, where `extrapolate()`
+    /// directly returns a borrowed extrapolating view.
     #[must_use]
     pub const fn extrapolate(&self) -> bool {
         self.extrapolate
     }
 
     /// Returns a view that evaluates outside the validity window on purpose.
+    ///
+    /// The returned value is an owned copy of the dataset handle that borrows
+    /// the same container bytes, keeps the selected kernel and strategy, and
+    /// sets [`Planetary::extrapolate`] to `true`. Evaluation on it skips
+    /// [`EvalError::OutOfRange`] for every body; the caller owns the accuracy
+    /// risk. Unlike `Dataset::extrapolate()` in `octant-vsop87` and
+    /// `Elp82b::extrapolate()` in `octant-elp2000`, this constructor is named
+    /// `with_extrapolation()` and returns `Self` rather than a separate
+    /// `Extrapolating` wrapper.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[cfg(all(feature = "std", feature = "mmap"))]
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # {
+    /// use octant_core::{JulianDate, Tdb};
+    /// use octant_planetary::{Body, File, Theory};
+    ///
+    /// let file = File::open_from_env(Theory::Vsop2013)?;
+    /// let dataset = file.dataset()?;
+    /// let (start, _) = dataset.validity(Body::Mercury).expect("Mercury");
+    /// let outside = JulianDate::<Tdb>::from_jd(start - 10.0)?;
+    /// assert!(dataset.state(Body::Mercury, outside).is_err());
+    ///
+    /// let extrapolating = dataset.with_extrapolation();
+    /// assert!(extrapolating.extrapolate());
+    /// assert!(extrapolating.state(Body::Mercury, outside).is_ok());
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
+    /// # fn main() {}
+    /// ```
     #[must_use]
     pub fn with_extrapolation(&self) -> Self {
         Self {
@@ -417,13 +561,15 @@ impl<'a> Planetary<'a> {
     ///
     /// Unlike [`Planetary::kernel`], which names the tier, this reports what the
     /// CPU actually runs, so a diagnostic cannot claim 256-bit code on a machine
-    /// that only has SSE4.1.
+    /// that only has SSE4.1: both AVX2 and SSE4.1 tiers resolve to the
+    /// [`KernelKind::Avx2`] tier, and this method distinguishes them.
     #[must_use]
     pub fn kernel_name(&self) -> &'static str {
         self.kernels.name()
     }
 
-    /// Number of arguments one `sin_cos4` call evaluates (4 for AVX2).
+    /// Number of arguments one `sin_cos4` call evaluates for the resolved
+    /// kernel: `4` for AVX2, `2` for SSE4.1, `1` for scalar/reference.
     #[must_use]
     pub fn kernel_width(&self) -> usize {
         self.kernels.strategy().width()
@@ -449,13 +595,42 @@ impl<'a> Planetary<'a> {
 
     /// Elliptic elements of `body` at `time`.
     ///
-    /// Allocation-free after the first call on the calling thread: the scratch
-    /// buffer is cached per thread, so concurrent callers never share it.
+    /// Returns `[a, l, k, h, q, p]`: `a` in au, `l` in radians, and `k, h, q,
+    /// p` dimensionless (`k = e·cos ϖ`, `h = e·sin ϖ`, `q = sin(i/2)·cos Ω`,
+    /// `p = sin(i/2)·sin Ω`). `l` is normalised by the evaluator's
+    /// [`crate::normalise`] convention in the returned array.
+    ///
+    /// With `std`, allocation-free after the first call on the calling thread:
+    /// the scratch buffer is cached per thread, so concurrent callers never
+    /// share it. Without `std`, a temporary workspace is allocated per call
+    /// unless [`Planetary::elements_with`] is used.
     ///
     /// # Errors
     ///
-    /// [`EvalError::UnsupportedBody`], [`EvalError::OutOfRange`], or
-    /// [`EvalError::Degenerate`].
+    /// [`EvalError::UnsupportedBody`] for a body absent from this theory,
+    /// [`EvalError::OutOfRange`] when `time` lies outside the body's validity
+    /// window (unless this is an extrapolating view), or
+    /// [`EvalError::Degenerate`] if the elements are degenerate.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[cfg(all(feature = "std", feature = "mmap"))]
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # {
+    /// use octant_core::{JulianDate, Tdb};
+    /// use octant_planetary::{Body, File, Theory};
+    ///
+    /// let file = File::open_from_env(Theory::Vsop2013)?;
+    /// let dataset = file.dataset()?;
+    /// let [a_au, l_rad, ..] = dataset.elements(Body::Mars, JulianDate::<Tdb>::J2000)?;
+    /// println!("a = {a_au} au, l = {l_rad} rad");
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
+    /// # fn main() {}
+    /// ```
     pub fn elements(&self, body: Body, time: JulianDate<Tdb>) -> Result<Elements, EvalError> {
         self.with_scratch(|workspace| self.elements_with(body, time, workspace))
     }
@@ -477,13 +652,36 @@ impl<'a> Planetary<'a> {
 
     /// Heliocentric ecliptic-J2000 state in au and au/day.
     ///
-    /// Allocation-free after the first call on the calling thread (see
-    /// [`Planetary::elements`]); use [`Planetary::state_with`] to supply the
-    /// buffer explicitly.
+    /// Position and velocity are in the frame and units of the theory: au and
+    /// au/day, heliocentric ecliptic J2000. With `std`, allocation-free after
+    /// the first call on the calling thread (see [`Planetary::elements`]); use
+    /// [`Planetary::state_with`] to supply the buffer explicitly (and on
+    /// `no_std` to avoid per-call allocation).
     ///
     /// # Errors
     ///
-    /// See [`Planetary::elements`].
+    /// See [`Planetary::elements`] (`UnsupportedBody`, `OutOfRange`,
+    /// `Degenerate`).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[cfg(all(feature = "std", feature = "mmap"))]
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # {
+    /// use octant_core::{JulianDate, Tdb};
+    /// use octant_planetary::{Body, File, Theory};
+    ///
+    /// let file = File::open_from_env(Theory::Vsop2013)?;
+    /// let dataset = file.dataset()?;
+    /// let state = dataset.state(Body::Mars, JulianDate::<Tdb>::J2000)?;
+    /// let _ = (state.position.x, state.velocity.x);
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
+    /// # fn main() {}
+    /// ```
     pub fn state(&self, body: Body, time: JulianDate<Tdb>) -> Result<State<Cartesian>, EvalError> {
         self.with_scratch(|workspace| self.state_with(body, time, workspace))
     }
@@ -507,6 +705,10 @@ impl<'a> Planetary<'a> {
 
     /// State using a caller-owned workspace.
     ///
+    /// The workspace is reused across calls, so a loop that keeps one
+    /// [`Workspace`] per worker allocates nothing after the first call; this is
+    /// also the allocation-free path for `no_std` targets.
+    ///
     /// # Errors
     ///
     /// See [`Planetary::elements`].
@@ -521,6 +723,8 @@ impl<'a> Planetary<'a> {
     }
 
     /// State as `[x, y, z, vx, vy, vz]` in au and au/day.
+    ///
+    /// Heliocentric ecliptic J2000, the same values as [`Planetary::state`].
     ///
     /// # Errors
     ///
@@ -538,6 +742,11 @@ impl<'a> Planetary<'a> {
     }
 
     /// State rotated into the ICRF frame of the reference code.
+    ///
+    /// Applies the `R3(-φ)·R1(ε)` rotation with the obliquity and pole offset
+    /// of the theory (`ε = 23°26′21.41136″`, `φ = −0.05188″` for VSOP2013,
+    /// VSOP2010 and TOP2013; `21.40960″`/`−0.05028″` for TOP2010). Position and
+    /// velocity remain in au and au/day.
     ///
     /// # Errors
     ///
@@ -564,14 +773,21 @@ impl<'a> Planetary<'a> {
 
     /// States of one body at many dates.
     ///
-    /// Every date is validated before anything is written, so a range error
-    /// leaves `out` untouched. With the `parallel` feature and at least
-    /// [`PARALLEL_MIN_DATES`] dates the work is spread over a rayon pool.
+    /// `out` must have the same length as `times`. Every date is validated
+    /// before anything is written, so a length, unsupported-body or range
+    /// error leaves `out` untouched; an evaluation-time
+    /// [`EvalError::Degenerate`] can only occur after earlier slots were
+    /// written. Results are bit-identical to calling [`Planetary::state`] for
+    /// each date. With the `parallel` feature and at least
+    /// [`PARALLEL_MIN_DATES`] (128) dates the work is spread over a rayon pool
+    /// and the library sizes the global pool to physical cores if it initializes
+    /// it first.
     ///
     /// # Errors
     ///
+    /// [`EvalError::UnsupportedBody`] if the theory does not carry `body`,
     /// [`EvalError::LengthMismatch`] when the slices differ in length, or the
-    /// first range/degenerate error.
+    /// first [`EvalError::OutOfRange`] / [`EvalError::Degenerate`].
     pub fn state_batch(
         &self,
         body: Body,
@@ -615,17 +831,25 @@ impl<'a> Planetary<'a> {
 
     /// States of a chosen set of bodies at one date.
     ///
-    /// `out[i]` receives `bodies[i]`, so the two slices must have the same
-    /// length; the order of `bodies` is the order of the output. Every body is
-    /// resolved and the date validated **before** the first write, so an error
-    /// leaves `out` untouched. The call shares one [`Workspace`] across the
-    /// bodies and evaluates each body's shared argument table once.
+    /// `out[i]` receives `bodies[i]` in heliocentric ecliptic J2000 au and
+    /// au/day, so the two slices must have the same length; the order of
+    /// `bodies` is the order of the output (repeated bodies occupy repeated
+    /// slots). Every body is resolved and the date validated **before** the
+    /// first write, so a length, unsupported-body or range error leaves `out`
+    /// untouched; [`EvalError::Degenerate`] is only detected during evaluation
+    /// and may follow earlier writes. The call shares one [`Workspace`] across
+    /// the bodies and evaluates each body's shared argument table once.
+    ///
+    /// This method is sequential even with the `parallel` feature; use
+    /// [`Planetary::states_batch`] or [`Planetary::states_for_bodies_batch`]
+    /// for a parallel date loop.
     ///
     /// # Errors
     ///
     /// [`EvalError::LengthMismatch`] when the slices differ in length,
     /// [`EvalError::UnsupportedBody`] for a body the theory does not carry
-    /// (reported before any range error), or the first range/degenerate error.
+    /// (reported before any range error), or the first
+    /// [`EvalError::OutOfRange`] / [`EvalError::Degenerate`].
     pub fn states_for_bodies_at(
         &self,
         bodies: &[Body],
@@ -672,16 +896,20 @@ impl<'a> Planetary<'a> {
     /// `out` must hold `times.len() * bodies.len()` states; the block for date
     /// `i` starts at `i * bodies.len()` and `out[i * bodies.len() + j]` receives
     /// `bodies[j]`. Length, body support and every date's validity window are
-    /// checked before the first write, so an error leaves `out` untouched. With
-    /// the `parallel` feature and at least [`PARALLEL_MIN_DATES`] dates the date
-    /// blocks are spread over a rayon pool, one workspace per worker; otherwise
-    /// one workspace serves the whole loop.
+    /// checked before the first write, so those errors leave `out` untouched
+    /// (a later [`EvalError::Degenerate`] can follow partial writes). With the
+    /// `parallel` feature and at least [`PARALLEL_MIN_DATES`] dates the date
+    /// blocks are spread over a rayon pool, one thread-local workspace per
+    /// worker; otherwise one workspace serves the whole loop. When the library
+    /// initializes the global rayon pool first it sizes it to physical cores
+    /// (honouring `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` and an
+    /// already-initialized application pool).
     ///
     /// # Errors
     ///
     /// [`EvalError::LengthMismatch`], [`EvalError::UnsupportedBody`] for a body
     /// the theory does not carry (reported before any range error), or the
-    /// first range/degenerate error.
+    /// first [`EvalError::OutOfRange`] / [`EvalError::Degenerate`].
     pub fn states_for_bodies_batch(
         &self,
         bodies: &[Body],
@@ -697,11 +925,14 @@ impl<'a> Planetary<'a> {
     /// date `i` starts at `i * bodies().len()` and follows [`Planetary::bodies`]
     /// order. This is [`Planetary::states_for_bodies_batch`] over
     /// [`Planetary::bodies`]: the same validation order, the same date-major
-    /// layout and the same rayon pool for long time series.
+    /// layout and the same rayon pool for long time series. The matrix width is
+    /// the number of bodies present in the container (`9` for VSOP, `5` for
+    /// TOP); verify `out.len() == times.len() * dataset.bodies().len()`.
     ///
     /// # Errors
     ///
-    /// [`EvalError::LengthMismatch`], or the first range/degenerate error.
+    /// [`EvalError::LengthMismatch`], or the first
+    /// [`EvalError::OutOfRange`] / [`EvalError::Degenerate`].
     pub fn states_batch(
         &self,
         times: &[JulianDate<Tdb>],

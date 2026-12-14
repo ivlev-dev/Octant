@@ -2,12 +2,35 @@
 //!
 //! The parser is allocation-free and works on an arbitrary byte slice. All
 //! multi-byte fields are little-endian and decoded with `from_le_bytes` on
-//! unaligned slices, so no pointer casts are required.
+//! unaligned slices, so ordinary scalar parsing requires no pointer casts. The
+//! only pointer reinterpretation is in the three checked zero-copy helpers
+//! [`F64Array::as_slice`], [`I16Array::as_slice`] and [`U32Array::as_slice`],
+//! each of which requires native little-endian, a whole number of elements and
+//! the target alignment and otherwise returns `None`.
 //!
 //! Only the unified format is supported: `format_version = 2`, 112-byte section
 //! records, `term_schema = 6` and the 192-byte [`Schema6Bank`] header with
 //! `bank_version = 2`. Legacy container versions, term schemas and the
-//! 128-byte schema-6 revision-1 bank are rejected.
+//! 128-byte schema-6 revision-1 bank are rejected. The full byte layout is
+//! documented in
+//! [docs/container.md](../../../docs/container.md).
+//!
+//! # Data model
+//!
+//! A validated [`Container`] owns a header, a sorted table of [`Section`]
+//! records and an optional metadata blob. Each section identifies one series
+//! of one body and one coordinate component by `(body_id, coordinate,
+//! series_id, alpha)`. Its [`Section::terms`] slice points at a schema-6 bank
+//! that is either a linear [`LinearView`] (shared or per-term phases) or a
+//! [`MultiArgView`]. All views are zero-copy borrows of the input byte slice;
+//! no allocation or data copy happens after parsing.
+//!
+//! Units and scales belong to the container metadata, not to the Rust types:
+//! [`Section`] stores raw identifiers for frame, coordinate system, units, time
+//! scale, series kind, time unit and bank mode (see [`crate::ids`]); validity
+//! endpoints are Julian dates in the section's `time_scale`; phases are in
+//! radians, periods in years, and amplitudes/coefficients are raw stored values
+//! in the section's `units`. The theory crate interprets them.
 //!
 //! A schema-6 section adds `series_id`, `time_unit`, `bank_mode` and the
 //! multi-argument extension (`arg_set`, `arg_count`, `arg_ids`, `coef_count`,
@@ -97,15 +120,53 @@ pub const ENDIANNESS_MARKER: u32 = 0x0102_0304;
 pub const COORDINATE_OFFSET: usize = 11;
 
 /// How thoroughly [`Container::parse`] validates the input.
+///
+/// Both modes validate the header, section table, extension fields and every
+/// schema-6 bank structurally. They differ only in whether the payload SHA-256
+/// digest stored in the header is recomputed.
+///
+/// The enum is `#[non_exhaustive]` to allow stricter verification modes in the
+/// future.
+///
+/// # Example
+///
+/// ```
+/// use octant_data::{Container, DataError, Verify};
+///
+/// let error = Container::parse(&[], Verify::HeaderOnly).unwrap_err();
+/// assert_eq!(error, DataError::Truncated { needed: 128, available: 0 });
+/// ```
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verify {
     /// Validate all structural invariants but skip the payload digest.
+    ///
+    /// Use when the caller verified the whole file by another means (for
+    /// example an external `SHA256SUMS` check) or during controlled fixture
+    /// construction.
     HeaderOnly,
     /// Validate structure and compare the payload SHA-256 with the header.
+    ///
+    /// A mismatch is reported as
+    /// [`DataError::ChecksumMismatch`](crate::DataError::ChecksumMismatch).
     Payload,
 }
 
 /// Decoded fixed header of a container.
+///
+/// All offsets and lengths are absolute byte counts from the start of the file;
+/// the fields are validated by [`Container::parse`] before a `Header` is handed
+/// to the caller. `payload_sha256` covers `bytes[128..total_len]`, not the
+/// header itself.
+///
+/// # Example
+///
+/// ```
+/// use octant_data::{Container, DataError, Verify};
+///
+/// let error = Container::parse(&[], Verify::HeaderOnly).unwrap_err();
+/// assert!(matches!(error, DataError::Truncated { .. }));
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     /// Container format version.
@@ -134,6 +195,9 @@ pub struct Header {
 
 impl Header {
     /// Returns whether the container carries a metadata blob.
+    ///
+    /// Equivalent to `metadata_len != 0`; the parser enforces that flag bit `0`
+    /// agrees with this condition.
     #[must_use]
     pub const fn has_metadata(&self) -> bool {
         self.metadata_len != 0
@@ -144,7 +208,10 @@ impl Header {
 ///
 /// A section may store a constant bias and a set of partial derivatives so
 /// that the evaluator can compute `A_eff = A + cal.b + Σ cal.partials[k] * Δ`.
-/// Uncalibrated series carry [`Calibration::NONE`].
+/// Uncalibrated series carry [`Calibration::NONE`]. `kind` is the stable
+/// `cal_kind` identifier (`0` none, `1` ELP82B main problem); `param_ids`
+/// names the calibration parameters (see [`crate::ids::calibration_param_id`])
+/// for the first `count` entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Calibration {
     /// Calibration kind: `0` = none, `1` = ELP82B main problem.
@@ -170,6 +237,10 @@ impl Calibration {
     }
 
     /// Returns the parameter identifiers that are in use.
+    ///
+    /// Yields the first `count` entries of `param_ids`. If a hand-built value
+    /// has `count > MAX_CALIBRATION_PARAMS`, an empty slice is returned rather
+    /// than panicking; the parser never produces such a value.
     #[must_use]
     pub fn parameter_ids(&self) -> &[u8] {
         let count = self.count as usize;
@@ -182,6 +253,14 @@ impl Calibration {
 }
 
 /// A decoded section record with its term bytes.
+///
+/// A section describes one series of one body and one coordinate component.
+/// All identifier fields are raw container values (see [`crate::ids`]); the
+/// typed accessors [`Section::time_unit`] and [`Section::bank_mode`] decode the
+/// fields that live in the v2 extension. `validity_start`/`validity_end` are
+/// Julian dates in `time_scale`; `term_offset`/`term_len` are absolute file
+/// offsets/bytes; `coordinate` is 1-based and validated against the coordinate
+/// system's dimension count.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Section<'a> {
     /// Global body identifier.
@@ -356,24 +435,32 @@ impl<'a> Section<'a> {
     }
 
     /// Returns the independent-variable unit of a schema-6 bank.
+    ///
+    /// Returns `None` only for a value that was not parsed by [`Container`];
+    /// validated containers always store `Millennium` or `Century` (the parser
+    /// rejects others with [`DataError::BadTimeUnit`]).
     #[must_use]
     pub fn time_unit(&self) -> Option<TimeUnit> {
         TimeUnit::from_id(self.time_unit)
     }
 
-    /// Returns the raw `time_unit` byte (offset 99).
+    /// Returns the raw `time_unit` byte (offset 99 of the section record).
     #[must_use]
     pub const fn time_unit_id(&self) -> u8 {
         self.time_unit
     }
 
     /// Returns the bank layout selector of a schema-6 section.
+    ///
+    /// Returns `None` only for a value that was not parsed by [`Container`];
+    /// validated containers always store a known [`BankMode`] that agrees with
+    /// the bank flags.
     #[must_use]
     pub fn bank_mode(&self) -> Option<BankMode> {
         BankMode::from_id(self.bank_mode)
     }
 
-    /// Returns the raw `bank_mode` byte (offset 100).
+    /// Returns the raw `bank_mode` byte (offset 100 of the section record).
     #[must_use]
     pub const fn bank_mode_id(&self) -> u8 {
         self.bank_mode
@@ -381,6 +468,8 @@ impl<'a> Section<'a> {
 
     /// Returns the sorted key of the section: `(body_id, coordinate,
     /// series_id, alpha)`.
+    ///
+    /// Sections in a validated container are strictly increasing by this key.
     #[must_use]
     pub const fn key(&self) -> (u16, u8, u16, u8) {
         (self.body_id, self.coordinate, self.series_id, self.alpha)
@@ -390,6 +479,12 @@ impl<'a> Section<'a> {
     ///
     /// The container has already validated the section, so this only repeats
     /// the bounds checks needed to build the zero-copy views.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataError::UnsupportedTermSchema`] for a schema other than
+    /// [`crate::ids::TermSchema::Schema6`]. For schema 6, this forwards the
+    /// errors of [`Section::schema6_bank`].
     pub fn terms_view(&self) -> Result<TermView<'a>, DataError> {
         match self.term_schema {
             x if x == TermSchema::Schema6.id() => Ok(TermView::Schema6(self.schema6_bank()?)),
@@ -399,13 +494,18 @@ impl<'a> Section<'a> {
 
     /// Returns the unified schema-6 bank of this section.
     ///
-    /// The bank is exposed as either [`LinearView`] or [`MultiArgView`].
+    /// The bank is exposed as either [`LinearView`] or [`MultiArgView`] via
+    /// [`Schema6Bank::view`]. The returned value borrows the same bytes as
+    /// `self` and performs no allocation.
     ///
     /// # Errors
     ///
-    /// Returns [`DataError::UnsupportedTermSchema`] for other schemas and
-    /// [`DataError::CorruptSection`] (or a more specific variant) when the
-    /// bank header, its flags or its planes are inconsistent.
+    /// Returns [`DataError::UnsupportedTermSchema`] for other schemas,
+    /// [`DataError::UnsupportedBankVersion`] for a revision other than `2`,
+    /// [`DataError::BadBankFlags`]/[`DataError::BadBankMode`] for inconsistent
+    /// flags/mode, [`DataError::BadArgumentCount`] for a bad multi-argument
+    /// count and [`DataError::CorruptSection`] (or another specific variant)
+    /// when the bank header, magic, planes or padding are inconsistent.
     pub fn schema6_bank(&self) -> Result<Schema6Bank<'a>, DataError> {
         if self.term_schema != TermSchema::Schema6.id() {
             return Err(DataError::UnsupportedTermSchema {
@@ -417,6 +517,10 @@ impl<'a> Section<'a> {
 }
 
 /// Iterator over the sections of a container.
+///
+/// Yields [`Section`] values in table order. It implements
+/// [`ExactSizeIterator`]; the range may also be a sub-range of the table (for
+/// example from [`Container::sections_for_body`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Sections<'a> {
     bytes: &'a [u8],
@@ -445,6 +549,21 @@ impl<'a> Iterator for Sections<'a> {
 impl ExactSizeIterator for Sections<'_> {}
 
 /// A validated view over a `.octant` byte slice.
+///
+/// Constructed only by [`Container::parse`], which validates the header and
+/// every section. The container borrows the input bytes, allocates nothing and
+/// provides O(1) indexed access, binary-search lookup by body or full section
+/// key, and zero-copy term views.
+///
+/// # Example
+///
+/// ```
+/// use octant_data::{Container, DataError, Verify};
+///
+/// // An empty slice is rejected before any offsets are read.
+/// let error = Container::parse(&[], Verify::HeaderOnly).unwrap_err();
+/// assert_eq!(error, DataError::Truncated { needed: 128, available: 0 });
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct Container<'a> {
     bytes: &'a [u8],
@@ -454,12 +573,30 @@ pub struct Container<'a> {
 impl<'a> Container<'a> {
     /// Parses and validates a container.
     ///
-    /// # Errors
-    ///
-    /// Returns a [`DataError`] for any structural problem. With
+    /// The input may be any byte slice, aligned or not; decoding is
+    /// little-endian and checked. Validation covers the header, section table,
+    /// extension fields, bank headers/flags/planes, section ordering, disjoint
+    /// term ranges, non-finite terms and metadata bounds. With
     /// [`Verify::Payload`] the payload SHA-256 is checked as well; the check
     /// can be skipped with [`Verify::HeaderOnly`] when the caller verifies the
     /// whole file by other means.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataError`] for any structural problem: truncation, bad
+    /// magic/version/endianness, unaligned or overlapping ranges, unknown
+    /// identifiers, malformed section extensions or schema-6 banks, invalid
+    /// validity windows, unsorted/duplicated sections, inconsistent body
+    /// metadata, non-finite terms, or a payload checksum mismatch.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_data::{Container, DataError, Verify};
+    ///
+    /// let error = Container::parse(&[], Verify::Payload).unwrap_err();
+    /// assert_eq!(error, DataError::Truncated { needed: 128, available: 0 });
+    /// ```
     pub fn parse(bytes: &'a [u8], verify: Verify) -> Result<Self, DataError> {
         let header = Header::parse(bytes)?;
         let container = Self { bytes, header };
@@ -479,25 +616,30 @@ impl<'a> Container<'a> {
         Ok(container)
     }
 
-    /// Returns the decoded header.
+    /// Returns the decoded and validated header.
     #[must_use]
     pub const fn header(&self) -> &Header {
         &self.header
     }
 
-    /// Returns the original byte slice.
+    /// Returns the original byte slice without copying.
     #[must_use]
     pub const fn bytes(&self) -> &'a [u8] {
         self.bytes
     }
 
-    /// Returns the number of sections.
+    /// Returns the number of sections in the table.
+    ///
+    /// The parser enforces that this is non-zero.
     #[must_use]
     pub fn section_count(&self) -> usize {
         self.header.section_count as usize
     }
 
-    /// Returns the section at `index`.
+    /// Returns the section at `index`, or `None` when `index` is out of bounds.
+    ///
+    /// The record was already validated by [`Container::parse`]; this only
+    /// decodes it again into a owned [`Section`] value.
     #[must_use]
     pub fn section(&self, index: usize) -> Option<Section<'a>> {
         if index >= self.section_count() {
@@ -507,6 +649,9 @@ impl<'a> Container<'a> {
     }
 
     /// Iterates over all sections in table order.
+    ///
+    /// Table order is the sorted `(body_id, coordinate, series_id, alpha)`
+    /// order enforced by the parser.
     #[must_use]
     pub fn sections(&self) -> Sections<'a> {
         Sections {
@@ -568,8 +713,9 @@ impl<'a> Container<'a> {
 
     /// Finds the first section with body, coordinate index and power of `T`.
     ///
-    /// The lookup ignores `series_id`; use [`Container::find_series`] to select
-    /// a series.
+    /// The lookup is a linear scan and ignores `series_id`; use
+    /// [`Container::find_series`] to select a series or perform a binary search.
+    /// `coordinate` is the 1-based coordinate component index.
     #[must_use]
     pub fn find(&self, body_id: u16, coordinate: u8, alpha: u8) -> Option<Section<'a>> {
         self.sections()
@@ -579,7 +725,8 @@ impl<'a> Container<'a> {
     /// Finds a section by body, coordinate index, series and power of `T`.
     ///
     /// The lookup is a binary search over the sorted section table. Passing
-    /// `series_id = 0` addresses single-series data.
+    /// `series_id = 0` addresses single-series data. Returns `None` when the
+    /// key is absent.
     #[must_use]
     pub fn find_series(
         &self,
@@ -610,6 +757,11 @@ impl<'a> Container<'a> {
     }
 
     /// Returns the validity interval of `body_id`, if present.
+    ///
+    /// The endpoints are `(start, end)` Julian dates in the section's
+    /// `time_scale`, inclusive and finite. The parser guarantees that all
+    /// sections of one body agree on the window, so the first section is
+    /// representative.
     #[must_use]
     pub fn body_validity(&self, body_id: u16) -> Option<(f64, f64)> {
         self.sections_for_body(body_id)
@@ -618,6 +770,10 @@ impl<'a> Container<'a> {
     }
 
     /// Returns the optional metadata blob.
+    ///
+    /// Returns `None` when the header has no metadata (`metadata_len == 0`).
+    /// The blob is otherwise a borrowed sub-slice of the input bytes with the
+    /// bounds validated during parsing.
     #[must_use]
     pub fn metadata(&self) -> Option<&'a [u8]> {
         if self.header.metadata_len == 0 {
@@ -968,6 +1124,26 @@ fn validate_v2_extension(section: &Section<'_>) -> Result<(), DataError> {
 }
 
 /// Read-only view of a little-endian `f64` column.
+///
+/// The wrapper does not copy or validate the bytes. `len`, `is_empty` and
+/// `iter` operate on complete 8-byte elements; a trailing partial element is
+/// ignored by `len`/`iter` and rejected by `as_slice` and `get`. Values are
+/// decoded with `from_le_bytes` by `get`/`iter`; `as_slice` is the audited
+/// zero-copy fast path that succeeds only when the native target is
+/// little-endian, the length is a whole number of `f64`s and the buffer is
+/// `f64`-aligned.
+///
+/// # Example
+///
+/// ```
+/// use octant_data::F64Array;
+///
+/// let bytes = [1.5_f64.to_le_bytes(), (-2.0_f64).to_le_bytes()].concat();
+/// let array = F64Array::new(&bytes);
+/// assert_eq!(array.len(), 2);
+/// assert_eq!(array.get(1), Some(-2.0));
+/// assert_eq!(array.iter().collect::<Vec<_>>(), vec![1.5, -2.0]);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct F64Array<'a> {
     bytes: &'a [u8],
@@ -975,24 +1151,32 @@ pub struct F64Array<'a> {
 
 impl<'a> F64Array<'a> {
     /// Wraps a byte slice holding consecutive little-endian `f64` values.
+    ///
+    /// The slice length is not validated here; see the type documentation for
+    /// how trailing bytes are treated.
     #[must_use]
     pub const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes }
     }
 
-    /// Returns the number of elements in the array.
+    /// Returns the number of complete `f64` elements in the array.
+    ///
+    /// A trailing partial element is ignored (`bytes.len() / 8`).
     #[must_use]
     pub const fn len(&self) -> usize {
         self.bytes.len() / 8
     }
 
-    /// Returns whether the array is empty.
+    /// Returns whether the array contains no complete `f64` element.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.bytes.len() < 8
     }
 
     /// Returns the raw underlying bytes.
+    ///
+    /// The slice has the full original length, including any trailing partial
+    /// element.
     #[must_use]
     pub const fn as_bytes(&self) -> &'a [u8] {
         self.bytes
@@ -1003,6 +1187,20 @@ impl<'a> F64Array<'a> {
     /// A `Some` slice requires little-endian native encoding, a length that is
     /// a whole number of `f64`s and `f64` alignment. Otherwise the caller must
     /// decode with [`F64Array::get`] or [`F64Array::iter`].
+    ///
+    /// This is one of the three audited zero-copy `unsafe` helpers in the
+    /// workspace (the others are [`I16Array::as_slice`] and
+    /// [`U32Array::as_slice`]); it has a `SAFETY` comment and never exposes an
+    /// unsafe contract to the caller.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_data::F64Array;
+    ///
+    /// // A length that is not a multiple of 8 cannot be reinterpreted.
+    /// assert!(F64Array::new(&[0_u8; 7]).as_slice().is_none());
+    /// ```
     #[allow(unsafe_code)]
     #[must_use]
     pub fn as_slice(&self) -> Option<&'a [f64]> {
@@ -1025,12 +1223,17 @@ impl<'a> F64Array<'a> {
     }
 
     /// Returns the element at `index`, or `None` when out of bounds.
+    ///
+    /// Decodes little-endian bytes and works regardless of slice alignment.
     #[must_use]
     pub fn get(&self, index: usize) -> Option<f64> {
         read_f64(self.bytes, index.checked_mul(8)?)
     }
 
-    /// Iterates over the elements.
+    /// Iterates over the elements in storage order.
+    ///
+    /// Yields exactly [`F64Array::len`] values, decoding each with
+    /// `from_le_bytes`. Trailing partial bytes are not yielded.
     #[must_use]
     pub const fn iter(&self) -> F64Iter<'a> {
         F64Iter {
@@ -1050,6 +1253,9 @@ impl<'a> IntoIterator for F64Array<'a> {
 }
 
 /// Iterator over a [`F64Array`].
+///
+/// Yields little-endian decoded `f64` values, implements
+/// [`ExactSizeIterator`] and is `Clone`/`Copy`.
 #[derive(Clone, Copy, Debug)]
 pub struct F64Iter<'a> {
     bytes: &'a [u8],
@@ -1074,6 +1280,24 @@ impl Iterator for F64Iter<'_> {
 impl ExactSizeIterator for F64Iter<'_> {}
 
 /// Read-only view of a little-endian `i16` column.
+///
+/// Like [`F64Array`], the wrapper does not validate or copy the bytes: `len`,
+/// `is_empty` and `iter` address complete 2-byte elements, trailing partial
+/// bytes are ignored, and [`I16Array::as_slice`] requires native little-endian,
+/// a whole number of elements and `i16` alignment.
+///
+/// # Example
+///
+/// ```
+/// use octant_data::I16Array;
+///
+/// let bytes = [(-1_i16).to_le_bytes(), 42_i16.to_le_bytes()].concat();
+/// let array = I16Array::new(&bytes);
+/// assert_eq!(array.len(), 2);
+/// assert_eq!(array.get(0), Some(-1));
+/// assert_eq!(array.get(1), Some(42));
+/// assert_eq!(array.iter().collect::<Vec<_>>(), vec![-1, 42]);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct I16Array<'a> {
     bytes: &'a [u8],
@@ -1081,24 +1305,32 @@ pub struct I16Array<'a> {
 
 impl<'a> I16Array<'a> {
     /// Wraps a byte slice holding consecutive little-endian `i16` values.
+    ///
+    /// The slice length is not validated here; see the type documentation for
+    /// how trailing bytes are treated.
     #[must_use]
     pub const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes }
     }
 
-    /// Returns the number of elements in the array.
+    /// Returns the number of complete `i16` elements in the array.
+    ///
+    /// A trailing partial element is ignored (`bytes.len() / 2`).
     #[must_use]
     pub const fn len(&self) -> usize {
         self.bytes.len() / 2
     }
 
-    /// Returns whether the array is empty.
+    /// Returns whether the array contains no complete `i16` element.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.bytes.len() < 2
     }
 
     /// Returns the raw underlying bytes.
+    ///
+    /// The slice has the full original length, including any trailing partial
+    /// element.
     #[must_use]
     pub const fn as_bytes(&self) -> &'a [u8] {
         self.bytes
@@ -1109,6 +1341,19 @@ impl<'a> I16Array<'a> {
     /// A `Some` slice requires little-endian native encoding, a length that is
     /// a whole number of `i16`s and `i16` alignment. Otherwise the caller must
     /// decode with [`I16Array::get`] or [`I16Array::iter`].
+    ///
+    /// This is one of the three audited zero-copy `unsafe` helpers in the
+    /// workspace (the others are [`F64Array::as_slice`] and
+    /// [`U32Array::as_slice`]); it has a `SAFETY` comment and never exposes an
+    /// unsafe contract to the caller.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_data::I16Array;
+    ///
+    /// assert!(I16Array::new(&[0_u8; 3]).as_slice().is_none());
+    /// ```
     #[allow(unsafe_code)]
     #[must_use]
     pub fn as_slice(&self) -> Option<&'a [i16]> {
@@ -1131,6 +1376,8 @@ impl<'a> I16Array<'a> {
     }
 
     /// Returns the element at `index`, or `None` when out of bounds.
+    ///
+    /// Decodes little-endian bytes and works regardless of slice alignment.
     #[must_use]
     pub fn get(&self, index: usize) -> Option<i16> {
         let offset = index.checked_mul(2)?;
@@ -1142,7 +1389,10 @@ impl<'a> I16Array<'a> {
         Some(i16::from_le_bytes(raw))
     }
 
-    /// Iterates over the elements.
+    /// Iterates over the elements in storage order.
+    ///
+    /// Yields exactly [`I16Array::len`] values, decoding each with
+    /// `from_le_bytes`. Trailing partial bytes are not yielded.
     #[must_use]
     pub const fn iter(&self) -> I16Iter<'a> {
         I16Iter {
@@ -1162,6 +1412,9 @@ impl<'a> IntoIterator for I16Array<'a> {
 }
 
 /// Iterator over an [`I16Array`].
+///
+/// Yields little-endian decoded `i16` values, implements
+/// [`ExactSizeIterator`] and is `Clone`/`Copy`.
 #[derive(Clone, Copy, Debug)]
 pub struct I16Iter<'a> {
     bytes: &'a [u8],
@@ -1191,6 +1444,23 @@ impl Iterator for I16Iter<'_> {
 impl ExactSizeIterator for I16Iter<'_> {}
 
 /// Read-only view of a little-endian `u32` column.
+///
+/// Like [`F64Array`], the wrapper does not validate or copy the bytes: `len`,
+/// `is_empty` and `iter` address complete 4-byte elements, trailing partial
+/// bytes are ignored, and [`U32Array::as_slice`] requires native little-endian,
+/// a whole number of elements and `u32` alignment.
+///
+/// # Example
+///
+/// ```
+/// use octant_data::U32Array;
+///
+/// let bytes = [7_u32.to_le_bytes(), 0x1234_u32.to_le_bytes()].concat();
+/// let array = U32Array::new(&bytes);
+/// assert_eq!(array.len(), 2);
+/// assert_eq!(array.get(1), Some(0x1234));
+/// assert_eq!(array.iter().collect::<Vec<_>>(), vec![7, 0x1234]);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct U32Array<'a> {
     bytes: &'a [u8],
@@ -1198,24 +1468,32 @@ pub struct U32Array<'a> {
 
 impl<'a> U32Array<'a> {
     /// Wraps a byte slice holding consecutive little-endian `u32` values.
+    ///
+    /// The slice length is not validated here; see the type documentation for
+    /// how trailing bytes are treated.
     #[must_use]
     pub const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes }
     }
 
-    /// Returns the number of elements in the array.
+    /// Returns the number of complete `u32` elements in the array.
+    ///
+    /// A trailing partial element is ignored (`bytes.len() / 4`).
     #[must_use]
     pub const fn len(&self) -> usize {
         self.bytes.len() / 4
     }
 
-    /// Returns whether the array is empty.
+    /// Returns whether the array contains no complete `u32` element.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.bytes.len() < 4
     }
 
     /// Returns the raw underlying bytes.
+    ///
+    /// The slice has the full original length, including any trailing partial
+    /// element.
     #[must_use]
     pub const fn as_bytes(&self) -> &'a [u8] {
         self.bytes
@@ -1226,6 +1504,19 @@ impl<'a> U32Array<'a> {
     /// A `Some` slice requires little-endian native encoding, a length that is
     /// a whole number of `u32`s and `u32` alignment. Otherwise the caller must
     /// decode with [`U32Array::get`] or [`U32Array::iter`].
+    ///
+    /// This is one of the three audited zero-copy `unsafe` helpers in the
+    /// workspace (the others are [`F64Array::as_slice`] and
+    /// [`I16Array::as_slice`]); it has a `SAFETY` comment and never exposes an
+    /// unsafe contract to the caller.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_data::U32Array;
+    ///
+    /// assert!(U32Array::new(&[0_u8; 7]).as_slice().is_none());
+    /// ```
     #[allow(unsafe_code)]
     #[must_use]
     pub fn as_slice(&self) -> Option<&'a [u32]> {
@@ -1248,13 +1539,18 @@ impl<'a> U32Array<'a> {
     }
 
     /// Returns the element at `index`, or `None` when out of bounds.
+    ///
+    /// Decodes little-endian bytes and works regardless of slice alignment.
     #[must_use]
     pub fn get(&self, index: usize) -> Option<u32> {
         let offset = index.checked_mul(4)?;
         read_u32(self.bytes, offset)
     }
 
-    /// Iterates over the elements.
+    /// Iterates over the elements in storage order.
+    ///
+    /// Yields exactly [`U32Array::len`] values, decoding each with
+    /// `from_le_bytes`. Trailing partial bytes are not yielded.
     #[must_use]
     pub const fn iter(&self) -> U32Iter<'a> {
         U32Iter {
@@ -1274,6 +1570,9 @@ impl<'a> IntoIterator for U32Array<'a> {
 }
 
 /// Iterator over a [`U32Array`].
+///
+/// Yields little-endian decoded `u32` values, implements
+/// [`ExactSizeIterator`] and is `Clone`/`Copy`.
 #[derive(Clone, Copy, Debug)]
 pub struct U32Iter<'a> {
     bytes: &'a [u8],
@@ -1299,7 +1598,11 @@ impl Iterator for U32Iter<'_> {
 impl ExactSizeIterator for U32Iter<'_> {}
 
 /// Zero-copy view of the terms of a section.
+///
+/// The enum is `#[non_exhaustive]` so future term schemas can add variants
+/// without a breaking change. This crate currently accepts only schema 6.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum TermView<'a> {
     /// `term_schema = 6`: linear or multi-argument bank.
     Schema6(Schema6Bank<'a>),
@@ -1335,17 +1638,45 @@ fn plane_at<'a>(
 /// The 192-byte `OCTBANK3` header stores either a linear layout with a shared
 /// body-level argument table or per-term phases, or a multi-argument bank with
 /// `A`, `B`, `m` and optional coefficients, calibration and period planes.
+/// All planes are borrowed directly from the section's [`Section::terms`]
+/// bytes; `bank_len` includes the required zero padding to a 64-byte boundary.
 ///
 /// The contribution of a linear term `i` is
 /// `(S_i*sin(F_i) + C_i*cos(F_i)) * T^alpha` with
-/// `F_i = phi0_k + phi1_k*T` for the shared layout (`k = index_i`) and
-/// `F_i = phi0_i + phi1_i*T` for the per-term layout.
+/// `F_i = phi0_k + phi1_k*T` for the shared layout (`k = index_i`, radians) and
+/// `F_i = phi0_i + phi1_i*T` for the per-term layout. `T` is expressed in the
+/// section's [`TimeUnit`](crate::ids::TimeUnit) (millennia or centuries).
 ///
 /// A multi-argument term `i` contributes
 /// `(A_i + cal_b_i + Σ partials_ik*Δ_k) * sin_or_cos(B_i + Σ m_ij*arg_j) * T^alpha`.
+/// `B_i` is in radians, `m_ij` are integer multipliers and the calibration
+/// deltas `Δ_k` and fundamental arguments are supplied by the theory crate.
 ///
-/// The bank never allocates: every plane is addressed in place and `T^alpha`
-/// and the argument values are owned by the theory crate.
+/// The bank never allocates: every plane is addressed in place and `T^alpha`,
+/// the argument values and calibration deltas are owned by the theory crate.
+/// The constructor is private; obtain a bank from [`Section::schema6_bank`] or
+/// [`Section::terms_view`], which validate it first.
+///
+/// # Example
+///
+/// ```no_run
+/// # fn use_bank(section: &octant_data::Section<'_>) -> Result<(), octant_data::DataError> {
+/// use octant_data::Schema6View;
+///
+/// let bank = section.schema6_bank()?;
+/// assert_eq!(bank.revision(), octant_data::SCHEMA6_BANK_VERSION);
+/// match bank.view() {
+///     Schema6View::Linear(view) => {
+///         let _terms = view.len();
+///     }
+///     Schema6View::MultiArg(view) => {
+///         let _terms = view.len();
+///     }
+///     _ => {}
+/// }
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Schema6Bank<'a> {
     bank_len: usize,
@@ -1359,7 +1690,11 @@ enum Schema6Kind<'a> {
 }
 
 /// Borrowed view of one schema-6 bank.
+///
+/// The enum is `#[non_exhaustive]` so future schema-6 layouts can add variants
+/// without a breaking change. Match with a wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Schema6View<'a> {
     /// Linear `S*sin(F) + C*cos(F)` terms (shared or per-term phases).
     Linear(LinearView<'a>),
@@ -1448,12 +1783,17 @@ impl<'a> Schema6Bank<'a> {
     }
 
     /// Returns the bank revision (`2`).
+    ///
+    /// The value is [`SCHEMA6_BANK_VERSION`]; parsing rejects any other
+    /// revision with [`DataError::UnsupportedBankVersion`].
     #[must_use]
     pub const fn revision(&self) -> u16 {
         SCHEMA6_BANK_VERSION
     }
 
-    /// Returns the number of terms.
+    /// Returns the number of terms in the bank.
+    ///
+    /// This is the section's `term_count`, validated against the planes.
     #[must_use]
     pub const fn len(&self) -> usize {
         match &self.kind {
@@ -1463,24 +1803,33 @@ impl<'a> Schema6Bank<'a> {
     }
 
     /// Returns whether the bank holds no terms.
+    ///
+    /// Validated containers have at least one term per section; this is mostly
+    /// useful for hand-constructed views.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Returns the total bank size in bytes, including trailing padding.
+    /// Returns the total bank size in bytes, including trailing zero padding.
+    ///
+    /// This matches [`Section::term_len`].
     #[must_use]
     pub const fn bank_len(&self) -> usize {
         self.bank_len
     }
 
     /// Returns whether this is a multi-argument bank.
+    ///
+    /// Equivalent to `matches!(self.view(), Schema6View::MultiArg(_))`.
     #[must_use]
     pub const fn is_multi_arg(&self) -> bool {
         matches!(self.kind, Schema6Kind::MultiArg(_))
     }
 
     /// Returns the typed view of the bank.
+    ///
+    /// The variant is fixed at parse time by the bank flags and never changes.
     #[must_use]
     pub const fn view(&self) -> Schema6View<'a> {
         match self.kind {
@@ -1498,7 +1847,7 @@ impl<'a> Schema6Bank<'a> {
 }
 
 impl<'a> Schema6View<'a> {
-    /// Returns the number of terms.
+    /// Returns the number of terms in the bank.
     #[must_use]
     pub const fn len(&self) -> usize {
         match self {
@@ -1515,6 +1864,15 @@ impl<'a> Schema6View<'a> {
 }
 
 /// Shared body-level `(phi0, phi1)` table of a linear schema-6 bank.
+///
+/// The table is owned by the first linear-shared bank of a body; later
+/// sections of that body reference the same absolute file offset. It stores two
+/// planes of `argument_count` little-endian `f64` values: `phi0` (phase at
+/// `T = 0`, radians) and `phi1` (phase rate, radians per `TimeUnit`).
+/// [`LinearView`] exposes it through [`LinearView::argument_count`],
+/// [`LinearView::table_offset`], [`LinearView::phase0_plane`],
+/// [`LinearView::phase1_plane`], [`LinearView::shared_argument`] and
+/// [`LinearView::argument`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SharedTable<'a> {
     offset: u64,
@@ -1528,6 +1886,11 @@ pub struct SharedTable<'a> {
 /// `u32` index into the body-level table; with per-term phases the `phi0` and
 /// `phi1` planes have one entry per term. The two layouts are mutually
 /// exclusive, which the bank flags enforce.
+///
+/// Term `i` contributes `(S_i*sin(F_i) + C_i*cos(F_i)) * T^alpha` with
+/// `F_i = phi0 + phi1*T` in radians; `S` and `C` are in the section's `units`
+/// and `T` uses the section's time unit (millennia or centuries). The view
+/// allocates nothing and is cheap to copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinearView<'a> {
     count: usize,
@@ -1676,7 +2039,7 @@ impl<'a> LinearView<'a> {
         })
     }
 
-    /// Returns the number of terms.
+    /// Returns the number of terms in the view.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.count
@@ -1695,6 +2058,9 @@ impl<'a> LinearView<'a> {
     }
 
     /// Returns whether the bank references one shared argument table.
+    ///
+    /// Exactly one of `has_shared_table` and
+    /// [`LinearView::has_per_term_phases`] is true for a validated bank.
     #[must_use]
     pub const fn has_shared_table(&self) -> bool {
         self.table.is_some()
@@ -1714,14 +2080,16 @@ impl<'a> LinearView<'a> {
         self.table.map_or(0, |table| table.phase0.len())
     }
 
-    /// Returns the absolute offset of the shared argument table, or zero.
+    /// Returns the absolute byte offset of the shared argument table.
+    ///
+    /// Returns zero for a per-term bank.
     #[must_use]
     pub fn table_offset(&self) -> u64 {
         self.table.map_or(0, |table| table.offset)
     }
 
-    /// Returns the `phi0` plane: the table for a shared bank, per-term values
-    /// otherwise.
+    /// Returns the `phi0` plane: the shared table for a shared bank, per-term
+    /// values otherwise. Values are phases at `T = 0` in radians.
     #[must_use]
     pub fn phase0_plane(&self) -> F64Array<'a> {
         match (&self.table, self.phase0) {
@@ -1731,8 +2099,8 @@ impl<'a> LinearView<'a> {
         }
     }
 
-    /// Returns the `phi1` plane: the table for a shared bank, per-term values
-    /// otherwise.
+    /// Returns the `phi1` plane: the shared table for a shared bank, per-term
+    /// values otherwise. Values are phase rates in radians per time unit.
     #[must_use]
     pub fn phase1_plane(&self) -> F64Array<'a> {
         match (&self.table, self.phase1) {
@@ -1743,37 +2111,56 @@ impl<'a> LinearView<'a> {
     }
 
     /// Returns the sine amplitude plane `S`.
+    ///
+    /// Amplitudes are in the section's `units`; the parser guarantees every
+    /// value is finite.
     #[must_use]
     pub const fn sine_plane(&self) -> F64Array<'a> {
         self.sine
     }
 
     /// Returns the cosine amplitude plane `C`.
+    ///
+    /// Amplitudes are in the section's `units`; the parser guarantees every
+    /// value is finite.
     #[must_use]
     pub const fn cosine_plane(&self) -> F64Array<'a> {
         self.cosine
     }
 
     /// Returns the `u32` argument-index plane of a shared bank.
+    ///
+    /// Returns `None` for a per-term bank. Each index is validated to be less
+    /// than [`LinearView::argument_count`].
     #[must_use]
     pub const fn index_plane(&self) -> Option<U32Array<'a>> {
         self.indices
     }
 
-    /// Returns the shared table entry `index`.
+    /// Returns the shared table entry `index` as `(phi0, phi1)`.
+    ///
+    /// `phi0` is in radians and `phi1` in radians per time unit. Returns
+    /// `None` for a per-term bank or an out-of-range index.
     #[must_use]
     pub fn shared_argument(&self, index: usize) -> Option<(f64, f64)> {
         let table = self.table?;
         Some((table.phase0.get(index)?, table.phase1.get(index)?))
     }
 
-    /// Returns the argument index of term `index`.
+    /// Returns the shared-table argument index of term `index`.
+    ///
+    /// Returns `None` for a per-term bank or an out-of-range term; validated
+    /// shared banks guarantee the index resolves in the shared table.
     #[must_use]
     pub fn argument_index(&self, index: usize) -> Option<u32> {
         self.indices?.get(index)
     }
 
-    /// Returns the phase at `T = 0` of term `index`.
+    /// Returns the phase at `T = 0` of term `index` in radians.
+    ///
+    /// For a shared bank this follows the term's argument index into the
+    /// body-level table; for a per-term bank it reads the per-term plane.
+    /// Returns `None` when `index` is out of bounds.
     #[must_use]
     pub fn phase0(&self, index: usize) -> Option<f64> {
         match &self.table {
@@ -1784,7 +2171,9 @@ impl<'a> LinearView<'a> {
         }
     }
 
-    /// Returns the phase rate of term `index`.
+    /// Returns the phase rate of term `index` in radians per time unit.
+    ///
+    /// Returns `None` when `index` is out of bounds.
     #[must_use]
     pub fn phase1(&self, index: usize) -> Option<f64> {
         match &self.table {
@@ -1795,25 +2184,29 @@ impl<'a> LinearView<'a> {
         }
     }
 
-    /// Returns the `(phi0, phi1)` pair of term `index`.
+    /// Returns the `(phi0, phi1)` pair of term `index` in radians and radians
+    /// per time unit. Returns `None` when `index` is out of bounds.
     #[must_use]
     pub fn argument(&self, index: usize) -> Option<(f64, f64)> {
         Some((self.phase0(index)?, self.phase1(index)?))
     }
 
-    /// Returns the sine amplitude of term `index`.
+    /// Returns the sine amplitude `S` of term `index`, or `None` when out of
+    /// bounds.
     #[must_use]
     pub fn sine(&self, index: usize) -> Option<f64> {
         self.sine.get(index)
     }
 
-    /// Returns the cosine amplitude of term `index`.
+    /// Returns the cosine amplitude `C` of term `index`, or `None` when out of
+    /// bounds.
     #[must_use]
     pub fn cosine(&self, index: usize) -> Option<f64> {
         self.cosine.get(index)
     }
 
-    /// Returns term `index` as a decoded record.
+    /// Returns term `index` as a decoded [`LinearTerm`], or `None` when out of
+    /// bounds.
     #[must_use]
     pub fn term(&self, index: usize) -> Option<LinearTerm> {
         Some(LinearTerm {
@@ -1825,6 +2218,8 @@ impl<'a> LinearView<'a> {
     }
 
     /// Iterates over the decoded terms.
+    ///
+    /// Yields exactly [`LinearView::len`] records in storage order.
     #[must_use]
     pub const fn iter(&self) -> LinearIter<'a> {
         LinearIter {
@@ -1851,19 +2246,27 @@ impl<'a> LinearView<'a> {
 }
 
 /// One decoded linear schema-6 term.
+///
+/// The contribution at time `T` is
+/// `(s*sin(phase0 + phase1*T) + c*cos(phase0 + phase1*T)) * T^alpha`.
+/// Amplitudes use the section's `units`; phases are in radians and phase rates
+/// in radians per the section's time unit (millennia or centuries).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LinearTerm {
-    /// Sine amplitude `S`.
+    /// Sine amplitude `S` in the section's units.
     pub s: f64,
-    /// Cosine amplitude `C`.
+    /// Cosine amplitude `C` in the section's units.
     pub c: f64,
     /// Phase at `T = 0`, radians.
     pub phase0: f64,
-    /// Phase rate per time unit, radians.
+    /// Phase rate per time unit, radians per time unit.
     pub phase1: f64,
 }
 
 /// Iterator over [`LinearView`].
+///
+/// Yields decoded [`LinearTerm`] records, implements [`ExactSizeIterator`] and
+/// is `Clone`/`Copy`.
 #[derive(Clone, Copy, Debug)]
 pub struct LinearIter<'a> {
     view: LinearView<'a>,
@@ -1889,11 +2292,15 @@ impl ExactSizeIterator for LinearIter<'_> {}
 
 /// Zero-copy multi-argument schema-6 view.
 ///
-/// Plane layout matches the schema-3 bank: one `A` and one `B` value per term,
-/// `m[j*count + i]` multipliers for argument `j` and term `i`, and optional
-/// `coefs[j*count + i]`, `cal_b[i]`, `partials[k*count + i]` and `period[i]`
-/// planes. `T^alpha`, the arguments and the calibration deltas are owned by
-/// the theory crate.
+/// One `A` (amplitude) and one `B` (phase, radians) value per term, row-major
+/// `m[j*count + i]` `i16` multipliers for argument `j` and term `i`, and
+/// optional `coefs[j*count + i]`, `cal_b[i]`, `partials[k*count + i]` and
+/// `period[i]` (years) planes. The layout matches the legacy schema-3 bank, but
+/// only schema 6 is accepted by this crate. `T^alpha`, the fundamental arguments
+/// and the calibration deltas are owned by the theory crate; amplitudes and
+/// coefficients use the section's `units`.
+///
+/// The view allocates nothing and is cheap to copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MultiArgView<'a> {
     count: usize,
@@ -2048,7 +2455,7 @@ impl<'a> MultiArgView<'a> {
         })
     }
 
-    /// Returns the number of terms.
+    /// Returns the number of terms in the view.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.count
@@ -2066,19 +2473,20 @@ impl<'a> MultiArgView<'a> {
         self.bank_len
     }
 
-    /// Returns the number of fundamental arguments per term.
+    /// Returns the number of fundamental arguments per term (`1..=17`).
     #[must_use]
     pub const fn arg_count(&self) -> u8 {
         self.arg_count
     }
 
-    /// Returns the number of stored source coefficients per term.
+    /// Returns the number of stored source coefficients per term (`0..=6`).
     #[must_use]
     pub const fn coefficient_count(&self) -> u8 {
         self.coef_count
     }
 
-    /// Returns the number of calibration partial derivatives per term.
+    /// Returns the number of calibration partial derivatives per term
+    /// (`0..=8`).
     #[must_use]
     pub const fn calibration_count(&self) -> u8 {
         self.cal_count
@@ -2090,52 +2498,56 @@ impl<'a> MultiArgView<'a> {
         self.periods.is_some()
     }
 
-    /// Returns the raw amplitude plane `A`.
+    /// Returns the raw amplitude plane `A` in the section's `units`.
     #[must_use]
     pub const fn amplitude_plane(&self) -> F64Array<'a> {
         self.amplitude
     }
 
-    /// Returns the raw phase plane `B`.
+    /// Returns the raw phase plane `B` in radians.
     #[must_use]
     pub const fn phase_plane(&self) -> F64Array<'a> {
         self.phase
     }
 
     /// Returns the multiplier plane, `arg_count * count` elements laid out as
-    /// `m[j*count + i]`.
+    /// `m[j*count + i]` for argument `j` and term `i`.
     #[must_use]
     pub const fn multiplier_plane(&self) -> I16Array<'a> {
         self.multipliers
     }
 
     /// Returns the source coefficient plane, `coef_count * count` elements
-    /// laid out as `coefs[j*count + i]`.
+    /// laid out as `coefs[j*count + i]`, or `None` when absent.
     #[must_use]
     pub const fn coefficient_plane(&self) -> Option<F64Array<'a>> {
         self.coefficients
     }
 
-    /// Returns the constant calibration bias plane `cal.b`.
+    /// Returns the constant calibration bias plane `cal.b`, or `None` when the
+    /// bank is uncalibrated.
     #[must_use]
     pub const fn calibration_bias_plane(&self) -> Option<F64Array<'a>> {
         self.calibration_bias
     }
 
     /// Returns the calibration partial plane, `cal_count * count` elements
-    /// laid out as `partials[k*count + i]`.
+    /// laid out as `partials[k*count + i]`, or `None` when uncalibrated.
     #[must_use]
     pub const fn calibration_partial_plane(&self) -> Option<F64Array<'a>> {
         self.calibration_partials
     }
 
-    /// Returns the optional period plane, in years.
+    /// Returns the optional period plane in years.
     #[must_use]
     pub const fn period_plane(&self) -> Option<F64Array<'a>> {
         self.periods
     }
 
     /// Returns multiplier `arg` of term `index`.
+    ///
+    /// Returns `None` when `arg >= arg_count()` or `index` is out of bounds.
+    /// The multiplier is a dimensionless integer stored as little-endian `i16`.
     #[must_use]
     pub fn multiplier(&self, index: usize, arg: usize) -> Option<i16> {
         if arg >= usize::from(self.arg_count) {
@@ -2145,19 +2557,24 @@ impl<'a> MultiArgView<'a> {
             .get(arg.checked_mul(self.count)?.checked_add(index)?)
     }
 
-    /// Returns the raw amplitude `A` of term `index`.
+    /// Returns the raw amplitude `A` of term `index` in the section's `units`,
+    /// or `None` when out of bounds.
     #[must_use]
     pub fn amplitude(&self, index: usize) -> Option<f64> {
         self.amplitude.get(index)
     }
 
-    /// Returns the phase `B` of term `index`.
+    /// Returns the phase `B` of term `index` in radians, or `None` when out of
+    /// bounds.
     #[must_use]
     pub fn phase(&self, index: usize) -> Option<f64> {
         self.phase.get(index)
     }
 
     /// Returns source coefficient `coef` of term `index`.
+    ///
+    /// Returns `None` when the bank has no coefficient plane,
+    /// `coef >= coefficient_count()` or `index` is out of bounds.
     #[must_use]
     pub fn coefficient(&self, index: usize, coef: usize) -> Option<f64> {
         if coef >= usize::from(self.coef_count) {
@@ -2167,13 +2584,17 @@ impl<'a> MultiArgView<'a> {
             .get(coef.checked_mul(self.count)?.checked_add(index)?)
     }
 
-    /// Returns the constant calibration bias of term `index`.
+    /// Returns the constant calibration bias of term `index`, or `None` when
+    /// the bank is uncalibrated or `index` is out of bounds.
     #[must_use]
     pub fn calibration_bias(&self, index: usize) -> Option<f64> {
         self.calibration_bias?.get(index)
     }
 
     /// Returns calibration partial `partial` of term `index`.
+    ///
+    /// Returns `None` when the bank is uncalibrated,
+    /// `partial >= calibration_count()` or `index` is out of bounds.
     #[must_use]
     pub fn calibration_partial(&self, index: usize, partial: usize) -> Option<f64> {
         if partial >= usize::from(self.cal_count) {
@@ -2183,13 +2604,18 @@ impl<'a> MultiArgView<'a> {
             .get(partial.checked_mul(self.count)?.checked_add(index)?)
     }
 
-    /// Returns the optional period in years of term `index`.
+    /// Returns the optional period in years of term `index`, or `None` when no
+    /// period plane exists or `index` is out of bounds.
     #[must_use]
     pub fn period(&self, index: usize) -> Option<f64> {
         self.periods?.get(index)
     }
 
-    /// Returns term `index` as a decoded record.
+    /// Returns term `index` as a decoded [`MultiArgTerm`], or `None` when out
+    /// of bounds.
+    ///
+    /// The returned record copies the multipliers into a fixed array padded
+    /// with zeros beyond `arg_count`.
     #[must_use]
     pub fn term(&self, index: usize) -> Option<MultiArgTerm> {
         let mut multipliers = [0_i16; MAX_ARGUMENTS];
@@ -2209,6 +2635,8 @@ impl<'a> MultiArgView<'a> {
     }
 
     /// Iterates over the decoded terms.
+    ///
+    /// Yields exactly [`MultiArgView::len`] records in storage order.
     #[must_use]
     pub const fn iter(&self) -> MultiArgIter<'a> {
         MultiArgIter {
@@ -2234,13 +2662,18 @@ impl<'a> MultiArgView<'a> {
 }
 
 /// One decoded multi-argument schema-6 term.
+///
+/// The term contributes
+/// `A*sin_or_cos(phase + Σ_j multipliers[j]*arg_j) * T^alpha`; the sign/cosine
+/// mode comes from the section's `SeriesKind`. `amplitude` uses the section's
+/// `units` and `phase` is in radians.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MultiArgTerm {
     /// Multipliers `m_j` for the first `arg_count` arguments (zero padded).
     pub multipliers: [i16; MAX_ARGUMENTS],
     /// Number of meaningful multiplier entries.
     pub arg_count: u8,
-    /// Raw amplitude `A`.
+    /// Raw amplitude `A` in the section's units.
     pub amplitude: f64,
     /// Phase `B`, radians.
     pub phase: f64,
@@ -2248,6 +2681,9 @@ pub struct MultiArgTerm {
 
 impl MultiArgTerm {
     /// Returns the multipliers that are in use.
+    ///
+    /// Slices the first `arg_count` entries, clamped to [`MAX_ARGUMENTS`] so a
+    /// hand-built record cannot panic.
     #[must_use]
     pub fn multipliers(&self) -> &[i16] {
         &self.multipliers[..usize::from(self.arg_count).min(MAX_ARGUMENTS)]
@@ -2255,6 +2691,9 @@ impl MultiArgTerm {
 }
 
 /// Iterator over [`MultiArgView`].
+///
+/// Yields decoded [`MultiArgTerm`] records, implements [`ExactSizeIterator`]
+/// and is `Clone`/`Copy`.
 #[derive(Clone, Copy, Debug)]
 pub struct MultiArgIter<'a> {
     view: MultiArgView<'a>,

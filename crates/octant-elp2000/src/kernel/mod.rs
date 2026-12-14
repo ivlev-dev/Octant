@@ -6,7 +6,7 @@
 //! Julian centuries. The `sin`/`cos` calls themselves come from
 //! [`octant_series`], which also owns the `unsafe` SIMD boundary.
 //!
-//! Three kernels are kept:
+//! Three loop kernels plus the argument-range fallback are kept:
 //!
 //! * [`KernelKind::Avx2`] — four-term lanes with the AVX2 `sin_cos` kernel;
 //! * [`KernelKind::Lanes4`] — the same loop with the portable kernel. The
@@ -14,11 +14,11 @@
 //!   not the transcendental; this is the `no_std`, non-x86 and `force-scalar`
 //!   path;
 //! * [`KernelKind::Scalar`] — one term at a time. It is the correctness
-//!   reference of the tests and is never selected automatically.
-//!
-//! Arguments that could exceed [`octant_series::LIMIT`] (extrapolation can, in
-//! principle) select [`KernelKind::Reference`], which uses the platform
-//! `sin`/`cos` for every term instead of the range-limited polynomial kernels.
+//!   reference of the tests and is never selected automatically;
+//! * [`KernelKind::Reference`] — the scalar loop with the platform (or `libm`)
+//!   `sin`/`cos` kernel, selected when the argument bound is `NaN` or exceeds
+//!   [`octant_series::LIMIT`] (the dataset also re-checks the bound per state
+//!   when `extrapolate()` is used).
 
 use octant_series::{KernelSet, LIMIT, MultiArgBank, Strategy};
 

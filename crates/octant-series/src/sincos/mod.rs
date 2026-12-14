@@ -1,7 +1,13 @@
 //! Sine/cosine kernels, coefficients and run-time dispatch.
 //!
-//! See the [crate documentation](crate) for the accuracy contract and the
-//! `unsafe` boundary.
+//! This module exposes the public kernel vocabulary ([`Strategy`],
+//! [`KernelSet`], [`LIMIT`]), the portable free functions ([`sin_cos`],
+//! [`sin_cos2`], [`sin_cos4`]), the reference fallback ([`reference_sin_cos`])
+//! and the multi-argument bank module [`bank`]. The coefficient tables and
+//! SIMD implementations are private implementation details.
+//!
+//! See the [crate documentation](crate) for the accuracy contract, units,
+//! feature matrix and the `unsafe` boundary.
 
 pub mod bank;
 mod coeffs;
@@ -12,9 +18,9 @@ mod x86;
 
 /// Largest argument magnitude the polynomial kernels reduce accurately.
 ///
-/// The reduction computes `k = rint(x * 2/pi)` and then subtracts `k * pi/2`
-/// split into two (with FMA) or three (without) constants. Two constraints meet
-/// here:
+/// The value is expressed in radians. The reduction computes
+/// `k = rint(x * 2/pi)` and then subtracts `k * pi/2` split into two (with FMA)
+/// or three (without) constants. Two constraints meet here:
 ///
 /// * `k` must be the true nearest integer, which needs `|k| * 2^-53` far below
 ///   `0.5`;
@@ -26,9 +32,36 @@ mod x86;
 /// [`Strategy::select`] falls back to [`Strategy::Reference`], whose platform
 /// or `libm` `sin`/`cos` accept any finite argument (the portable fallback used
 /// without `std` or `libm` shares this kernel's limit).
+///
+/// # Example
+///
+/// ```
+/// use octant_series::{LIMIT, Strategy};
+///
+/// assert_eq!(LIMIT, 1e8);
+/// assert_eq!(Strategy::select(LIMIT + 1.0), Strategy::Reference);
+/// assert_eq!(Strategy::select(f64::NAN), Strategy::Reference);
+/// ```
 pub const LIMIT: f64 = 1e8;
 
 /// Which `sin`/`cos` implementation to use.
+///
+/// The enum is `#[non_exhaustive]` so additional SIMD tiers or fallbacks can be
+/// added without a breaking change; downstream matches should include a
+/// wildcard arm. [`Strategy::ALL`] and [`Strategy::KERNELS`] enumerate the
+/// variants known to this version.
+///
+/// # Example
+///
+/// ```
+/// use octant_series::Strategy;
+///
+/// let strategy = Strategy::select(1.0);
+/// assert!(strategy.available());
+/// assert!(strategy.width() >= 1);
+/// assert!(!strategy.name().is_empty());
+/// ```
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Strategy {
     /// Ask [`Strategy::select`] to choose from the CPU and the argument range.
@@ -46,7 +79,7 @@ pub enum Strategy {
 }
 
 impl Strategy {
-    /// Every strategy, including [`Strategy::Auto`].
+    /// Every strategy known to this version, including [`Strategy::Auto`].
     pub const ALL: [Self; 5] = [
         Self::Auto,
         Self::Reference,
@@ -56,13 +89,29 @@ impl Strategy {
     ];
 
     /// The concrete kernels, from the most to the least portable.
+    ///
+    /// [`Strategy::Auto`] is intentionally absent: it names no kernel of its
+    /// own.
     pub const KERNELS: [Self; 4] = [Self::Scalar, Self::Sse41, Self::Avx2, Self::Reference];
 
     /// Picks a kernel for a dataset whose largest argument is `max_argument`.
     ///
-    /// A dataset that can produce arguments beyond [`LIMIT`] (or whose bound is
-    /// not a number) gets [`Strategy::Reference`]. Otherwise the best kernel the
-    /// CPU supports is returned, unless the crate is built with `force-scalar`.
+    /// `max_argument` is the largest absolute argument magnitude in radians the
+    /// dataset can produce. A dataset that can produce arguments beyond
+    /// [`LIMIT`] (or whose bound is not a number) gets [`Strategy::Reference`].
+    /// Otherwise the best kernel the CPU supports is returned (AVX2+FMA, then
+    /// SSE4.1+FMA), or [`Strategy::Scalar`] when SIMD is unavailable, the target
+    /// is not x86-64, or the crate is built with `force-scalar`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_series::{LIMIT, Strategy};
+    ///
+    /// assert_ne!(Strategy::select(2.8e6), Strategy::Reference);
+    /// assert_eq!(Strategy::select(LIMIT + 1.0), Strategy::Reference);
+    /// assert_eq!(Strategy::select(f64::NAN), Strategy::Reference);
+    /// ```
     #[must_use]
     pub fn select(max_argument: f64) -> Self {
         // `is_nan` first: an unknown magnitude must take the safe path, and a
@@ -85,6 +134,10 @@ impl Strategy {
     /// Whether this CPU and build can run `self`.
     ///
     /// [`Strategy::Auto`] is always available; it names no kernel of its own.
+    /// [`Strategy::Scalar`] is always available on every target, and
+    /// [`Strategy::Reference`] is always available (falling back to the
+    /// portable kernel when neither `std` nor `libm` is enabled). `Sse41` and
+    /// `Avx2` require the `simd` feature, x86-64 and runtime CPU support.
     #[must_use]
     pub fn available(self) -> bool {
         match self {
@@ -96,6 +149,9 @@ impl Strategy {
     }
 
     /// Stable lower-case name, used by diagnostics and benchmark output.
+    ///
+    /// The names are `"auto"`, `"reference"`, `"scalar"`, `"sse4.1"` and
+    /// `"avx2"`.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -108,6 +164,9 @@ impl Strategy {
     }
 
     /// Number of arguments one call evaluates in the widest form.
+    ///
+    /// `Avx2` returns 4, `Sse41` returns 2, and `Auto`, `Scalar` and
+    /// `Reference` return 1.
     #[must_use]
     pub const fn width(self) -> usize {
         match self {
@@ -119,6 +178,15 @@ impl Strategy {
 
     /// Resolves `self` to a kernel set, or `None` when the CPU cannot run it
     /// (or when `self` is [`Strategy::Auto`]).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_series::Strategy;
+    ///
+    /// assert!(Strategy::Auto.kernels().is_none());
+    /// assert!(Strategy::Scalar.kernels().is_some());
+    /// ```
     #[must_use]
     pub fn kernels(self) -> Option<KernelSet> {
         match self {
@@ -158,10 +226,22 @@ type BatchFn = fn(&[f64], &mut [f64], &mut [f64]);
 
 /// A resolved `sin`/`cos` implementation.
 ///
-/// Cheap to copy (three function pointers); hold one per dataset instead of
-/// re-dispatching per call. `sin_cos` is always lane 0 of `sin_cos4` for the
-/// kernels this crate builds, which is what lets a four-lane term loop and a
-/// single-value call agree bit for bit.
+/// Cheap to copy (a strategy tag and four function pointers); hold one per
+/// dataset instead of re-dispatching per call. `sin_cos` is always lane 0 of
+/// `sin_cos4` for the kernels this crate builds, which is what lets a four-lane
+/// term loop and a single-value call agree bit for bit. The set also carries a
+/// batch entry point and linear-phase/multi-argument bank evaluators.
+///
+/// # Example
+///
+/// ```
+/// use octant_series::{KernelSet, Strategy};
+///
+/// let kernel = KernelSet::of(Strategy::Scalar).expect("scalar is portable");
+/// let (sin, cos) = kernel.sin_cos(0.5);
+/// assert!((sin - 0.5_f64.sin()).abs() < 1e-15);
+/// assert!((cos - 0.5_f64.cos()).abs() < 1e-15);
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct KernelSet {
     strategy: Strategy,
@@ -191,8 +271,18 @@ impl KernelSet {
 
     /// Picks a kernel for a dataset whose largest argument is `max_argument`.
     ///
-    /// See [`Strategy::select`]. When the strategy resolves to a kernel this CPU
-    /// cannot run, this falls back to the portable one instead of failing.
+    /// `max_argument` is in radians. See [`Strategy::select`]. When the
+    /// strategy resolves to a kernel this CPU cannot run, this falls back to the
+    /// portable one instead of failing.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_series::{LIMIT, KernelSet, Strategy};
+    ///
+    /// assert_ne!(KernelSet::select(1.0).strategy(), Strategy::Reference);
+    /// assert_eq!(KernelSet::select(LIMIT + 1.0).strategy(), Strategy::Reference);
+    /// ```
     #[must_use]
     pub fn select(max_argument: f64) -> Self {
         let strategy = Strategy::select(max_argument);
@@ -200,12 +290,18 @@ impl KernelSet {
     }
 
     /// Resolves an explicit strategy, or `None` when this CPU cannot run it.
+    ///
+    /// [`Strategy::Auto`] always returns `None`; use [`KernelSet::select`] to
+    /// resolve it. [`Strategy::Scalar`] and [`Strategy::Reference`] always
+    /// return `Some`.
     #[must_use]
     pub fn of(strategy: Strategy) -> Option<Self> {
         strategy.kernels()
     }
 
-    /// The strategy this set was built for.
+    /// The concrete strategy this set was built for.
+    ///
+    /// Never returns [`Strategy::Auto`].
     #[must_use]
     pub const fn strategy(self) -> Strategy {
         self.strategy
@@ -217,21 +313,30 @@ impl KernelSet {
         self.strategy.name()
     }
 
-    /// `(sin x, cos x)` of one argument.
+    /// `(sin x, cos x)` of one argument in radians.
+    ///
+    /// Results are within the accuracy contract of the chosen strategy; for
+    /// arguments beyond [`LIMIT`] on a polynomial strategy the reduction is not
+    /// valid and callers must select [`Strategy::Reference`] instead.
     #[inline]
     #[must_use]
     pub fn sin_cos(self, x: f64) -> (f64, f64) {
         (self.one)(x)
     }
 
-    /// `(sin x, cos x)` of two arguments.
+    /// `(sin x, cos x)` of two arguments in radians.
+    ///
+    /// Each lane is independent; the result arrays follow the input order.
     #[inline]
     #[must_use]
     pub fn sin_cos2(self, x: [f64; 2]) -> ([f64; 2], [f64; 2]) {
         (self.two)(x)
     }
 
-    /// `(sin x, cos x)` of four arguments.
+    /// `(sin x, cos x)` of four arguments in radians.
+    ///
+    /// Lane `0` agrees bit-for-bit with [`KernelSet::sin_cos`] for the same
+    /// set, which lets four-lane and single-value term loops agree exactly.
     #[inline]
     #[must_use]
     pub fn sin_cos4(self, x: [f64; 4]) -> ([f64; 4], [f64; 4]) {
@@ -241,18 +346,30 @@ impl KernelSet {
     /// Evaluates a linear-phase bank: `sum A*trig(phi0 + phi1*t)` and its
     /// derivative with respect to `t`.
     ///
-    /// This is the shape of the `term_schema` 5 banks (ELP2000's derived
-    /// perturbations, ELP/MPP02, the planetary linear-phase cache): the phase is
-    /// a first-order polynomial in `t`, so the whole series is one fused
-    /// multiply-add away from its `sin`/`cos`. `cosine` selects `cos` (true) or
-    /// `sin` (false) for the whole series.
+    /// This is the shape of the schema-6 linear banks used by VSOP87, the
+    /// ELP2000 derived perturbations and the planetary linear-phase cache: the
+    /// phase is a first-order polynomial in `t` (radians for `phi0`, radians
+    /// per unit `t` for `phi1`), so the whole series is one fused multiply-add
+    /// away from its `sin`/`cos`. `cosine` selects `cos` (true) or `sin`
+    /// (false) for the whole series. The returned pair is `(value, d value/dt)`.
     ///
-    /// The three slices must have the same length; the tail is evaluated with
-    /// the scalar kernel.
+    /// The three slices must have the same length; vector chunks use the
+    /// selected strategy and the tail is evaluated with the scalar kernel.
     ///
     /// # Panics
     ///
     /// Panics if the slice lengths differ.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_series::{KernelSet, Strategy};
+    ///
+    /// let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    /// let (value, rate) = kernel.linear_phase(&[0.0], &[1.0], &[2.0], false, 0.0);
+    /// assert!(value.abs() < 1e-15);
+    /// assert!((rate - 2.0).abs() < 1e-15);
+    /// ```
     #[inline]
     #[must_use]
     pub fn linear_phase(
@@ -285,11 +402,25 @@ impl KernelSet {
     /// This is the entry point a term loop should use: one call per chunk lets
     /// the kernel hoist its coefficient vectors out of the loop and keep the
     /// pipeline full, which a call per four arguments cannot do. The three
-    /// slices must have the same length.
+    /// slices must have the same length; arguments are in radians, outputs are
+    /// written in place in input order.
     ///
     /// # Panics
     ///
     /// Panics if the slice lengths differ.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_series::{KernelSet, Strategy};
+    ///
+    /// let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    /// let mut sin = [0.0; 2];
+    /// let mut cos = [0.0; 2];
+    /// kernel.sin_cos_batch(&[0.0, 1.0], &mut sin, &mut cos);
+    /// assert!(sin[0].abs() < 1e-15);
+    /// assert!((cos[0] - 1.0).abs() < 1e-15);
+    /// ```
     #[inline]
     pub fn sin_cos_batch(self, arguments: &[f64], sin: &mut [f64], cos: &mut [f64]) {
         assert_eq!(
@@ -315,8 +446,19 @@ impl Default for KernelSet {
 
 /// Sine and cosine of `x`, accurate to 1 ULP for `|x| <= LIMIT`.
 ///
-/// Portable and branch-free; does not consult any dispatch table. Use
-/// [`KernelSet`] to get the vector version.
+/// `x` is in radians. Portable and branch-free; does not consult any dispatch
+/// table, feature flag or CPU capability. Use [`KernelSet`] to get the vector
+/// version. The result is `(sin x, cos x)`.
+///
+/// # Example
+///
+/// ```
+/// use octant_series::sin_cos;
+///
+/// let (sin, cos) = sin_cos(core::f64::consts::FRAC_PI_2);
+/// assert!((sin - 1.0).abs() < 1e-15);
+/// assert!(cos.abs() < 1e-15);
+/// ```
 #[inline]
 #[must_use]
 pub fn sin_cos(x: f64) -> (f64, f64) {
@@ -324,6 +466,9 @@ pub fn sin_cos(x: f64) -> (f64, f64) {
 }
 
 /// Sine and cosine of two arguments, portable.
+///
+/// Equivalent to two [`sin_cos`] calls; arguments are in radians and the
+/// returned arrays follow input order.
 #[inline]
 #[must_use]
 pub fn sin_cos2(x: [f64; 2]) -> ([f64; 2], [f64; 2]) {
@@ -331,6 +476,9 @@ pub fn sin_cos2(x: [f64; 2]) -> ([f64; 2], [f64; 2]) {
 }
 
 /// Sine and cosine of four arguments, portable.
+///
+/// Equivalent to four [`sin_cos`] calls; arguments are in radians and the
+/// returned arrays follow input order.
 #[inline]
 #[must_use]
 pub fn sin_cos4(x: [f64; 4]) -> ([f64; 4], [f64; 4]) {
@@ -339,9 +487,22 @@ pub fn sin_cos4(x: [f64; 4]) -> ([f64; 4], [f64; 4]) {
 
 /// Sine and cosine of `x` from the platform (or `libm`), for any finite `x`.
 ///
-/// This is the fallback a theory uses for arguments beyond [`LIMIT`] and the
-/// numerical oracle of the tests. Without `std` or `libm` it uses the portable
-/// kernel and is accurate only up to [`LIMIT`].
+/// `x` is in radians. This is the fallback a theory uses for arguments beyond
+/// [`LIMIT`] and the numerical oracle of the tests. With `std` it calls the
+/// platform `f64::sin_cos`; with `std` disabled and `libm` enabled it calls
+/// `libm::sincos`. Without either it uses the portable kernel and is accurate
+/// only up to [`LIMIT`]. Non-finite inputs propagate `NaN` according to the
+/// underlying platform/libm implementation.
+///
+/// # Example
+///
+/// ```
+/// use octant_series::reference_sin_cos;
+///
+/// let (sin, cos) = reference_sin_cos(1e12);
+/// assert!(sin.abs() <= 1.0);
+/// assert!(cos.abs() <= 1.0);
+/// ```
 #[inline]
 #[must_use]
 pub fn reference_sin_cos(x: f64) -> (f64, f64) {

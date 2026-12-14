@@ -324,6 +324,30 @@ pub(crate) enum SeriesRef<'a> {
 /// exposes `S`, `C`, `phi0` and `phi1`; the multiplier, coefficient and period
 /// columns do not exist in a schema-6 linear bank, so the corresponding
 /// accessors are `None`/empty.
+///
+/// Obtained from [`Elp82b::series`](crate::Elp82b::series); the reference is
+/// valid as long as the dataset borrows the container bytes.
+///
+/// # Examples
+///
+/// ```no_run
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # #[cfg(all(feature = "std", feature = "mmap"))]
+/// # {
+/// use octant_elp2000::File;
+///
+/// let file = File::open_from_env()?;
+/// let moon = file.dataset()?;
+/// let elp1 = moon.series(1).expect("ELP1");
+/// assert_eq!(elp1.id(), 1);
+/// assert_eq!(elp1.arg_max_power(), 4);
+/// assert!(elp1.is_main());
+/// # }
+/// # Ok(())
+/// # }
+/// # #[cfg(not(all(feature = "std", feature = "mmap")))]
+/// # fn main() {}
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct SeriesAudit<'a> {
     pub(crate) series: SeriesRef<'a>,

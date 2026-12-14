@@ -14,6 +14,23 @@
 use octant_series::{KernelSet, Strategy};
 
 /// The `sin`/`cos` implementation a dataset evaluates with.
+///
+/// The enum is `#[non_exhaustive]`: a future kernel tier can be added without a
+/// breaking release. Match with a wildcard arm.
+///
+/// # Examples
+///
+/// ```
+/// use octant_planetary::KernelKind;
+///
+/// let kernel = KernelKind::Scalar;
+/// assert_eq!(kernel.name(), "scalar");
+/// assert_eq!(kernel.width(), 1);
+/// let (sin, cos) = kernel.sin_cos(0.0);
+/// assert!(sin.abs() < 1e-15);
+/// assert!((cos - 1.0).abs() < 1e-15);
+/// ```
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelKind {
     /// Portable polynomial kernel, one argument at a time.
@@ -38,6 +55,9 @@ impl KernelKind {
             // `Strategy::select` only returns these when the CPU has the
             // instructions and the build enables them.
             Strategy::Sse41 | Strategy::Avx2 => Self::Avx2,
+            // `Strategy` is non-exhaustive; keep an unknown future variant on
+            // the portable kernel.
+            _ => Self::Scalar,
         }
     }
 

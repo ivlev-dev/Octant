@@ -32,6 +32,12 @@ use crate::dataset::{FILE_ENV, Planetary};
 use crate::theory::Theory;
 
 /// Owns a data root and the mapped (or copied) container.
+///
+/// The handle keeps the canonical data root and the byte store alive for the
+/// lifetime of any [`Planetary`] parsed from it. The payload digest is computed
+/// at most once per handle (cached in a `OnceLock`) and
+/// [`File::payload_verified`] reports whether it succeeded. The handle contains
+/// only immutable data and is safe to share across threads.
 pub struct File {
     root: DataRoot,
     store: Store,
@@ -175,6 +181,14 @@ impl File {
 
     /// Opens `OCTANT_PLANETARY_FILE` or `OCTANT_DATA_DIR/<theory>.octant`.
     ///
+    /// This default constructor verifies the payload (`Verify::Payload`); use
+    /// [`File::open_from_env_with_verify`] to opt into [`Verify::HeaderOnly`].
+    /// If `OCTANT_PLANETARY_FILE` is set, that explicit path takes precedence
+    /// over `theory.file_name()` for every `theory` argument; the loaded
+    /// container's own [`Planetary::theory`] is authoritative, so check it (or
+    /// use [`File::open`] with a [`DataRoot`] per theory) when multiple
+    /// planetary containers are in play.
+    ///
     /// An explicit `OCTANT_PLANETARY_FILE` path is confined to the canonical
     /// `OCTANT_DATA_DIR` root: the directory is read through
     /// [`DataRoot::from_env`] and the path is opened with [`DataRoot::open_path`].
@@ -184,13 +198,17 @@ impl File {
     /// Returns [`LoadError::DataDirNotSet`] when neither variable is present,
     /// [`LoadError::DataDirRequiredForExplicitPath`] when `OCTANT_PLANETARY_FILE`
     /// is set but `OCTANT_DATA_DIR` is missing, and forwards the loader errors
-    /// otherwise.
+    /// otherwise (`PathNotAllowed`, `SymlinkNotAllowed`, `FileNotFound`,
+    /// `TooLarge`, `ConcurrentModification`, `MmapFailed`, …).
     pub fn open_from_env(theory: Theory) -> Result<Self, LoadError> {
         Self::open_from_env_with_verify(theory, Verify::Payload)
     }
 
     /// Opens `OCTANT_PLANETARY_FILE` or `OCTANT_DATA_DIR/<theory>.octant` with
     /// an explicit [`Verify`] mode.
+    ///
+    /// See [`File::open_from_env`] for the environment contract and the
+    /// precedence of `OCTANT_PLANETARY_FILE` over `theory`.
     ///
     /// # Errors
     ///

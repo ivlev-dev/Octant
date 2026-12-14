@@ -30,7 +30,33 @@ pub const DEFAULT_MAX_FILE_SIZE: u64 = 128 * 1024 * 1024;
 
 /// A canonicalised data directory with a path allowlist.
 ///
+/// `DataRoot` resolves both bundled names (`vsop87a.octant` and the other
+/// entries of the allowlist) and explicit paths. Every opened file must be a
+/// non-empty regular file inside the canonical root, must not be a symlink or
+/// Windows reparse point, must not exceed [`DataRoot::max_file_size`] bytes, and
+/// is opened read-only.
+///
+/// The struct is cheap to clone and safe to share across threads; opening a
+/// file is independent per call and the returned store keeps whatever file
+/// handle it needs.
+///
 /// Only available with the `std` feature.
+///
+/// # Example
+///
+/// ```no_run
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # #[cfg(all(feature = "std", feature = "mmap"))]
+/// # {
+/// use octant_data::DataRoot;
+///
+/// let root = DataRoot::new("/path/to/octant-data")?;
+/// let store = root.open("vsop87a.octant")?;
+/// assert!(!store.as_bytes().is_empty());
+/// # }
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug)]
 pub struct DataRoot {
     root: PathBuf,
@@ -40,10 +66,13 @@ pub struct DataRoot {
 impl DataRoot {
     /// Canonicalises `root` and prepares it for loading data files.
     ///
+    /// The default size limit is [`DEFAULT_MAX_FILE_SIZE`] (128 MiB).
+    ///
     /// # Errors
     ///
     /// Returns [`LoadError::FileNotFound`] when the directory is missing and
-    /// [`LoadError::NotAFile`] when the path is not a directory.
+    /// [`LoadError::NotAFile`] when the path is not a directory. Other
+    /// canonicalisation failures are reported as [`LoadError::Io`].
     pub fn new(root: impl AsRef<Path>) -> Result<Self, LoadError> {
         let requested = root.as_ref();
         let canonical = fs::canonicalize(requested).map_err(|error| io_error(requested, error))?;
@@ -57,7 +86,10 @@ impl DataRoot {
         })
     }
 
-    /// Canonicalises `root` and sets a custom maximum file size.
+    /// Canonicalises `root` and sets a custom maximum file size in bytes.
+    ///
+    /// The limit is a resource guard, not a security boundary; it is checked
+    /// before opening and after mapping/copying every file.
     ///
     /// # Errors
     ///
@@ -73,6 +105,9 @@ impl DataRoot {
 
     /// Reads `OCTANT_DATA_DIR` and opens it as a data root.
     ///
+    /// The variable must name an existing directory; the usual
+    /// [`DataRoot::new`] validation applies.
+    ///
     /// # Errors
     ///
     /// Returns [`LoadError::DataDirNotSet`] when the variable is missing and
@@ -83,12 +118,15 @@ impl DataRoot {
     }
 
     /// Returns the canonical root path.
+    ///
+    /// This is the result of filesystem canonicalisation, not the raw argument
+    /// passed to [`DataRoot::new`].
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Returns the configured maximum file size.
+    /// Returns the configured maximum file size in bytes.
     #[must_use]
     pub const fn max_file_size(&self) -> u64 {
         self.max_file_size
@@ -96,10 +134,19 @@ impl DataRoot {
 
     /// Opens a bundled container by file name through a read-only memory map.
     ///
+    /// The name must be a single `.octant` file name from the bundled
+    /// allowlist; paths and traversal components are rejected before touching
+    /// the filesystem.
+    ///
     /// # Errors
     ///
-    /// Returns [`LoadError`] for unknown names, missing or non-regular files,
-    /// symlinks, size violations and mapping failures.
+    /// Returns [`LoadError::InvalidFileName`] for malformed names,
+    /// [`LoadError::PathNotAllowed`] for valid-but-unknown names,
+    /// [`LoadError::FileNotFound`] for missing files, [`LoadError::NotAFile`]
+    /// for non-regular files, [`LoadError::SymlinkNotAllowed`] for symlinks,
+    /// [`LoadError::EmptyFile`]/[`LoadError::TooLarge`] for size violations,
+    /// [`LoadError::SizeChanged`]/[`LoadError::ConcurrentModification`] for
+    /// concurrent changes and [`LoadError::MmapFailed`] for mapping failures.
     #[cfg(feature = "mmap")]
     pub fn open(&self, file_name: &str) -> Result<MmapStore, LoadError> {
         let path = self.resolve_name(file_name)?;
@@ -108,10 +155,15 @@ impl DataRoot {
 
     /// Opens an explicit path inside the data root through a read-only map.
     ///
+    /// The path is canonicalised and must resolve inside [`DataRoot::root`] and
+    /// have the `.octant` extension. Symlinks are rejected before
+    /// canonicalisation.
+    ///
     /// # Errors
     ///
     /// Returns [`LoadError::PathNotAllowed`] when the resolved file is outside
-    /// the canonical root, and the same errors as [`DataRoot::open`].
+    /// the canonical root, [`LoadError::InvalidFileName`] when it does not have
+    /// the `.octant` extension, and the same errors as [`DataRoot::open`].
     #[cfg(feature = "mmap")]
     pub fn open_path(&self, path: impl AsRef<Path>) -> Result<MmapStore, LoadError> {
         let path = self.resolve_path(path.as_ref())?;
@@ -121,11 +173,15 @@ impl DataRoot {
     /// Opens a bundled container by copying it into memory.
     ///
     /// This is an explicit fallback for platforms where memory maps are not
-    /// usable. It is not enabled by default.
+    /// usable. It is not enabled by default (feature `copy-fallback`). The
+    /// same name, symlink, size and TOCTOU checks as [`DataRoot::open`] are
+    /// performed, and the copied length is re-checked against the metadata
+    /// snapshots.
     ///
     /// # Errors
     ///
-    /// See [`DataRoot::open`].
+    /// See [`DataRoot::open`]; a copy that does not fit in memory is reported
+    /// as [`LoadError::TooLarge`].
     #[cfg(feature = "copy-fallback")]
     pub fn open_copy(&self, file_name: &str) -> Result<CopyStore, LoadError> {
         let path = self.resolve_name(file_name)?;
@@ -136,7 +192,7 @@ impl DataRoot {
     ///
     /// # Errors
     ///
-    /// See [`DataRoot::open_path`].
+    /// See [`DataRoot::open_path`] and [`DataRoot::open_copy`].
     #[cfg(feature = "copy-fallback")]
     pub fn open_path_copy(&self, path: impl AsRef<Path>) -> Result<CopyStore, LoadError> {
         let path = self.resolve_path(path.as_ref())?;
@@ -370,6 +426,9 @@ fn is_reparse_point(_metadata: &Metadata) -> bool {
 /// The open [`File`] is retained so that the mapping stays valid for its whole
 /// lifetime. See the crate-level note about `SIGBUS` and concurrent file
 /// truncation.
+///
+/// `MmapStore` is `Send + Sync`, implements [`DataStore`] and exposes its bytes
+/// through both the inherent [`MmapStore::as_bytes`] and the trait method.
 #[cfg(feature = "mmap")]
 pub struct MmapStore {
     _file: File,
@@ -379,18 +438,26 @@ pub struct MmapStore {
 #[cfg(feature = "mmap")]
 impl MmapStore {
     /// Returns the mapped bytes.
+    ///
+    /// The slice borrows the mapping and stays valid while the store is alive.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.mmap
     }
 
     /// Returns the mapped length in bytes.
+    ///
+    /// This is the size checked against the file metadata when the map was
+    /// created.
     #[must_use]
     pub fn len(&self) -> usize {
         self.mmap.len()
     }
 
-    /// Returns whether the map is empty. Valid containers are never empty.
+    /// Returns whether the map is empty.
+    ///
+    /// Valid containers are never empty: [`DataRoot::open`] rejects zero-byte
+    /// files with [`LoadError::EmptyFile`].
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.mmap.is_empty()
@@ -406,6 +473,9 @@ impl DataStore for MmapStore {
 
 /// A container fully copied into memory.
 ///
+/// No file handle is retained and no mapping exists, so later changes to the
+/// file cannot affect the bytes returned by [`CopyStore::as_bytes`].
+///
 /// Only available with the `copy-fallback` feature.
 #[cfg(feature = "copy-fallback")]
 pub struct CopyStore {
@@ -416,6 +486,8 @@ pub struct CopyStore {
 impl CopyStore {
     /// Opens a bundled container through an existing data root.
     ///
+    /// Convenience wrapper around [`DataRoot::open_copy`].
+    ///
     /// # Errors
     ///
     /// See [`DataRoot::open_copy`].
@@ -425,6 +497,8 @@ impl CopyStore {
 
     /// Opens an explicit path through an existing data root.
     ///
+    /// Convenience wrapper around [`DataRoot::open_path_copy`].
+    ///
     /// # Errors
     ///
     /// See [`DataRoot::open_path_copy`].
@@ -433,6 +507,8 @@ impl CopyStore {
     }
 
     /// Returns the copied bytes.
+    ///
+    /// The slice stays valid while the store is alive.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
@@ -447,7 +523,12 @@ impl DataStore for CopyStore {
 }
 
 /// A loaded container, either memory-mapped or copied.
+///
+/// Which variants exist depends on the enabled features: `Mmap` requires
+/// `mmap`, `Copy` requires `copy-fallback`. The enum is `#[non_exhaustive]` so
+/// additional store kinds can be added without a breaking change.
 #[cfg(any(feature = "mmap", feature = "copy-fallback"))]
+#[non_exhaustive]
 pub enum Store {
     /// A read-only memory map.
     #[cfg(feature = "mmap")]

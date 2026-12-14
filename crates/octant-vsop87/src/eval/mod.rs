@@ -28,8 +28,9 @@ use octant_series::KernelSet;
 /// Number of terms decoded into the stack buffers per kernel call.
 ///
 /// The buffers hold the three planes (`phi0`, `phi1`, `C`) plus the scalar tail
-/// of every section. 64 terms keep the working set at 1.5 KiB, well inside L1,
-/// and give the AVX2 kernel sixteen full vectors per call.
+/// of every section. 16 terms keep the working set at 384 bytes (six arrays of
+/// 16 `f64` values), well inside L1, and give the AVX2 kernel four full vectors
+/// per call.
 const TERM_CHUNK: usize = 16;
 
 /// Returns the linear view of a schema-6 section.
@@ -42,6 +43,7 @@ pub(crate) fn linear_view<'a>(section: &octant_data::Section<'a>) -> Option<Line
     match bank.view() {
         Schema6View::Linear(view) => Some(view),
         Schema6View::MultiArg(_) => None,
+        _ => None,
     }
 }
 

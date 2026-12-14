@@ -33,6 +33,7 @@ data are **fetch-only** (IMCCE conditions of use); see
 [`docs/planetary.md`](docs/planetary.md) for units, accuracy and provenance, and
 [`docs/architecture.md`](docs/architecture.md) for the design and
 [`docs/container.md`](docs/container.md) for the binary format.
+Developer guide: [`docs/developers.md`](docs/developers.md).
 
 ## Workspace
 

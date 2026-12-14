@@ -1,0 +1,736 @@
+# Octant — руководство разработчика
+
+Этот документ для тех, кто использует библиотеку в приложении или расширяет её.
+Он описывает быстрый старт, контракт данных, единицы и системы координат,
+ошибки, батч-API, многопоточность, производительность и инварианты безопасности.
+Детали формата и дизайна — в [`architecture.md`](architecture.md),
+[`container.md`](container.md), [`data.md`](data.md), [`benchmarks.md`](benchmarks.md),
+[`system.md`](system.md), [`elp2000.md`](elp2000.md), [`planetary.md`](planetary.md),
+[`licenses.md`](licenses.md), [`../THREAT_MODEL.md`](../THREAT_MODEL.md) и
+[`../SECURITY.md`](../SECURITY.md). Сгенерированная документация API доступна
+локально через `cargo doc --workspace --no-deps --all-features --open`.
+
+## 1. Быстрый старт
+
+Данные не входят в Rust-крейты. В checkout контейнеры уже лежат в `data/`:
+
+```bash
+# VSOP87 и ELP2000-82B (schema-6 revision 2)
+cargo xtask check
+cargo xtask elp82b check
+
+export OCTANT_DATA_DIR="$PWD/data/vsop87/octant"   # vsop87a..e.octant
+# Луна: либо отдельный root, либо общий каталог релизного архива:
+export OCTANT_DATA_DIR="$PWD/data/elp82b/octant"   # elp82b.octant
+export OCTANT_ELP82B_FILE="$PWD/data/elp82b/octant/elp82b.octant"
+
+# Планетарные теории VSOP2013/VSOP2010/TOP2013/TOP2010 — только fetch-only:
+scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
+cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant-planetary-out
+export OCTANT_DATA_DIR=/tmp/octant-planetary-out
+```
+
+В релизном архиве `octant-data-v2.tar.zst` все шесть базовых контейнеров лежат
+плоско, поэтому один `OCTANT_DATA_DIR` обслуживает и VSOP87, и Луну:
+
+```bash
+mkdir -p "$HOME/.local/share/octant"
+tar --zstd -xf octant-data-v2.tar.zst -C "$HOME/.local/share/octant"
+(cd "$HOME/.local/share/octant" && sha256sum -c SHA256SUMS)
+export OCTANT_DATA_DIR="$HOME/.local/share/octant"
+```
+
+### VSOP87 A–E
+
+```rust
+use octant::vsop87::a::{Body, File};
+use octant::{JulianDate, Tdb};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // File::open_from_env() читает OCTANT_VSOP87A_FILE или
+    // OCTANT_DATA_DIR/vsop87a.octant.
+    let file = File::open_from_env()?;
+    let dataset = file.dataset()?; // проверяет SHA-256 payload и структуру
+    let state = dataset.state(Body::Earth, JulianDate::<Tdb>::J2000)?;
+    println!(
+        "x = {:.9} AU, vx = {:.12} AU/day",
+        state.position.x, state.velocity.x
+    );
+    Ok(())
+}
+```
+
+Другие варианты: `octant::vsop87::{b,c,d,e}`; у каждого свой `Body`, `Dataset`,
+`File` и константы `FRAME`, `COORDINATES`, `FILE_NAME`, `THEORY_ID`.
+
+### ELP2000-82B (Луна)
+
+```rust
+use octant::elp2000::File;
+use octant::{JulianDate, Tdb};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // OCTANT_ELP82B_FILE или OCTANT_DATA_DIR/elp82b.octant.
+    let file = File::open_from_env()?;
+    let moon = file.dataset()?;
+    let spherical = moon.state(JulianDate::<Tdb>::J2000)?;
+    let cartesian = moon.state_cartesian(JulianDate::<Tdb>::J2000)?;
+    println!(
+        "λ = {:.6}\", r = {:.3} km, X = {:.3} km",
+        spherical.longitude_arcsec, spherical.distance_km, cartesian.x_km
+    );
+    Ok(())
+}
+```
+
+### Планетарные теории
+
+```rust
+use octant::planetary::{Body, File, Theory, Workspace};
+use octant::{JulianDate, Tdb};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // OCTANT_PLANETARY_FILE (если задан) или
+    // OCTANT_DATA_DIR/<theory>.octant.
+    let file = File::open_from_env(Theory::Vsop2013)?;
+    let dataset = file.dataset()?;
+    let state = dataset.state(Body::Mars, JulianDate::<Tdb>::J2000)?;
+
+    // Workspace переиспользуется в цикле; на no_std это обязательный путь
+    // для оценки без аллокаций.
+    let mut workspace = Workspace::new();
+    let _ = dataset.state_with(Body::Mars, JulianDate::<Tdb>::J2000, &mut workspace)?;
+    println!("Mars x = {:.9} AU", state.position.x);
+    Ok(())
+}
+```
+
+Важно: если `OCTANT_PLANETARY_FILE` установлен, он имеет приоритет над
+аргументом `Theory` в `File::open_from_env`; фактическую теорию контейнера
+проверяйте через `dataset.theory()`. При работе с несколькими контейнерами
+удобнее открывать их по имени через `File::open(&root, theory)`.
+
+### Смешанная система (планеты + Луна)
+
+```rust
+use octant::elp2000::File as MoonFile;
+use octant::planetary::{Body, File as PlanetFile, Theory};
+use octant::system::{Parallelism, System, Target};
+use octant::JulianDate;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let vsop_file = PlanetFile::open_from_env(Theory::Vsop2013)?;
+    let top_file = PlanetFile::open_from_env(Theory::Top2013)?;
+    let moon_file = MoonFile::open_from_env()?;
+    let vsop = vsop_file.dataset()?;
+    let top = top_file.dataset()?;
+    let moon = moon_file.dataset()?;
+
+    let system = System::new()
+        .with_planetary(&vsop)
+        .with_planetary(&top)
+        .with_moon(&moon);
+
+    let targets = [
+        Target::planet(Theory::Vsop2013, Body::Mars),
+        Target::planet(Theory::Top2013, Body::Neptune),
+        Target::moon(),
+    ];
+    let dates = [JulianDate::J2000];
+    let batch = system.states_batch_vec(&targets, &dates, Parallelism::Auto)?;
+    let moon_au = batch
+        .get(0, 2)
+        .and_then(|state| state.to_cartesian_au())
+        .expect("Moon slot converts to au");
+    println!("Moon x = {:.9} AU (geocentric)", moon_au.position.x);
+    Ok(())
+}
+```
+
+## 2. Карта крейтов и зависимостей
+
+| Крейт | Роль | Зависимости |
+|---|---|---|
+| `octant-core` | `JulianDate<Tdb>`, `Cartesian`, `Spherical`, `State`, `Frame`, `AU_KM`, `TimeError`. `no_std`, без зависимостей. | — |
+| `octant-data` | `.octant` контейнер, `Container`/`Section`/`Verify`, `DataStore`, `DataRoot`, `MmapStore`, опциональный `CopyStore`, SHA-256, path allowlist, `DataError`/`LoadError`, `parallel::physical_core_count`/`rayon_thread_limit`. | `octant-core`, `sha2`, `memmap2` (опц.), `libc` (unix) |
+| `octant-series` | Общие `sin`/`cos` ядра и runtime dispatch (AVX2 256-bit основное, SSE4.1 fallback, portable scalar, reference). | `libm` (опц.) |
+| `octant-vsop87` | VSOP87 A–E: позиции и аналитические скорости. | `octant-core`, `octant-data`, `octant-series`, `libm`/`rayon` (опц.) |
+| `octant-elp2000` | ELP2000-82B: геоцентрическая Луна. | то же + `alloc` |
+| `octant-planetary` | VSOP2013/2010, TOP2013/2010: эллиптические элементы → `ELLXYZ` → гелиоцентрические состояния. | то же + `alloc` |
+| `octant` | Фасад: реэкспорт стабильного API, `Vsop87`, `system`. | `octant-core`, `octant-data`, `octant-vsop87`; опц. `octant-elp2000`/`octant-planetary` |
+| `octant-tests` | Кросс-крейтовые интеграционные тесты и бенчмарки (не публикуется). | `octant-core`, `octant-data`, `octant-vsop87`, dev `octant` |
+| `xtask` | Отдельный workspace для конвертации/проверки данных, без внешних зависимостей. | — |
+
+Направление зависимостей: `octant` → `octant-vsop87` (+ опционально
+`octant-elp2000`, `octant-planetary`) → `octant-series`, `octant-data` →
+`octant-core`. Теории не зависят друг от друга; общий numerics — только
+`octant-core`, `octant-data` и `octant-series`. `octant-tests` и `xtask` не
+являются частью публичного runtime API.
+
+## 3. Фичи и матрица `no_std` / `std` / `libm`
+
+### Фичи по крейтам
+
+| Крейт | default | Остальные фичи |
+|---|---|---|
+| `octant-core` | — | — |
+| `octant-data` | `std`, `mmap` | `copy-fallback` |
+| `octant-series` | `std`, `simd` | `force-scalar`, `libm` |
+| `octant-vsop87` | `std`, `mmap`, `simd`, `vsop87a`…`vsop87e` | `copy-fallback`, `libm`, `force-scalar`, `parallel`, `bench-kernels` |
+| `octant-elp2000` | `std`, `mmap`, `simd` | `copy-fallback`, `libm`, `force-scalar`, `parallel`, `bench-kernels` |
+| `octant-planetary` | `std`, `mmap`, `simd` | `copy-fallback`, `libm`, `force-scalar`, `parallel`, `bench-kernels` |
+| `octant` | `std`, `mmap`, `simd`, `vsop87a`…`e`, `elp2000`, `planetary`, `system`, `parallel` | `copy-fallback`, `libm`, `force-scalar`, `bench-kernels` |
+
+Пояснения:
+
+- `simd` компилирует AVX2/SSE4.1 ядра и выбирает их в runtime через
+  `is_x86_feature_detected!`; требует `std` на x86-64 (в Cargo-фичах
+  `simd = ["std", ...]`). `force-scalar` не отключает компиляцию SIMD, а
+  запрещает выбор SIMD в runtime (CI-матрица и отладка; `--all-features`
+  остаётся валидной сборкой).
+- `parallel` включает `rayon` и требует `std` (`compile_error!` иначе).
+- `mmap` — основной `std`-загрузчик; `copy-fallback` — явный opt-in
+  (`CopyStore` читает файл в `Vec<u8>`, без `unsafe`).
+- `bench-kernels` — измерительные хуки для бенчмарков/кросс-ядерных тестов,
+  **не стабильный API**; `octant-vsop87`/`octant-elp2000`/`octant-planetary`
+  используют его для выбора ядра в тестах.
+- `system` в фасаде включает `std`, `planetary` и `elp2000`.
+- Фича `libm` в теориях включает `octant-series/libm` и math-shims крейта.
+
+### Матрица `no_std`
+
+Сборка `--no-default-features` (при необходимости `--features ...`):
+
+| Крейт | без `libm` | с `libm` | Примечание |
+|---|---|---|---|
+| `octant-core` | да | да | нет тригонометрии; `forbid(unsafe_code)` |
+| `octant-data` | да | да (фичи нет) | `no_std` доступны `Container`, `DataStore`, `DataError`; `std` нужен для `DataRoot`/`File`/`LoadError`/`MmapStore`/`CopyStore`/`parallel` |
+| `octant-series` | да | да | без `libm` portable-полином точен до `LIMIT = 1e8` рад; `libm` даёт platform-quality `sin`/`cos` за `LIMIT` |
+| `octant-vsop87` | да | да | `default-features = false, features = ["vsop87a"]`; аллокатор не нужен |
+| `octant-elp2000` | **нет** (`compile_error!`) | да | нужны `sqrt`/`atan2`; нужен `alloc` |
+| `octant-planetary` | **нет** (`compile_error!`) | да | нужны `sqrt`/`atan2`/`hypot`/`powf`; нужен `alloc` |
+| `octant` | только VSOP87-фичи без `elp2000`/`planetary`/`system` | да (кроме `system`) | `system` всегда требует `std`; без `std` нет `File`/`DataRoot`/`LoadError` |
+
+На `no_std` контейнеры передаются как байты или через `DataStore`:
+`Dataset::from_bytes` / `Elp82b::from_bytes` / `Planetary::from_bytes` (и
+`from_store`). `File` и загрузчики по env доступны только при `std` и хотя бы
+одной из фич `mmap`/`copy-fallback`.
+
+## 4. Данные, env-контракт и проверка
+
+### Переменные окружения
+
+| Переменная | Назначение |
+|---|---|
+| `OCTANT_DATA_DIR` | Корень данных: канонизируется `DataRoot::from_env()` / `DataRoot::new()`. В нём ищутся контейнеры по точным именам. |
+| `OCTANT_VSOP87A_FILE` … `OCTANT_VSOP87E_FILE` | Явный путь к конкретному VSOP87-контейнеру. |
+| `OCTANT_ELP82B_FILE` | Явный путь к `elp82b.octant`. |
+| `OCTANT_PLANETARY_FILE` | Явный путь к планетарному контейнеру (имеет приоритет над `Theory` в `File::open_from_env`). |
+| `RAYON_NUM_THREADS`, `RAYON_RS_NUM_CPUS` | Управляют числом потоков rayon; при установке библиотека не переопределяет пул (см. §7). |
+
+Для тестов/бенчмарков (не runtime API): `OCTANT_PLANETARY_DIR` (каталог с
+контейнерами; бенчмарки/тесты `octant-planetary` по умолчанию
+`/tmp/opencode/planetary-schema6rv2`, тесты/бенчмарк `octant::system` —
+`/tmp/opencode/planetary-out`), `OCTANT_PLANETARY_DATA` (исходные `.ctl` для
+`reference`, по умолчанию `/tmp/opencode/planetary/full`),
+`OCTANT_SYSTEM_BENCH_ROUNDS`, `OCTANT_CHK_FILE`, `OCTANT_RAW_DIR`.
+
+Правила разрешения путей:
+
+- `OCTANT_DATA_DIR` обязателен для `open_from_env`; без него —
+  `LoadError::DataDirNotSet`.
+- Явный `OCTANT_*_FILE` разрешается через `DataRoot::from_env()` и
+  `DataRoot::open_path`: если `OCTANT_DATA_DIR` не задан, возвращается
+  `LoadError::DataDirRequiredForExplicitPath { path }`.
+- Путь обязан лежать внутри канонического `OCTANT_DATA_DIR`
+  (`LoadError::PathNotAllowed` иначе), без symlink/reparse point
+  (`LoadError::SymlinkNotAllowed`), с расширением `.octant`. Файл должен быть
+  обычным непустым файлом; проверяются лимит размера и TOCTOU-снимки.
+- `DataRoot::open(file_name)` принимает только имена из allowlist:
+  `vsop87a.octant` … `vsop87e.octant`, `elp82b.octant`, `vsop2013.octant`,
+  `vsop2010.octant`, `top2013.octant`, `top2010.octant`. Никакого неявного
+  поиска и сетевого доступа нет; `manifest*.toml` в runtime не читаются.
+- Лимит файла по умолчанию — `DEFAULT_MAX_FILE_SIZE = 128 MiB`
+  (`DataRoot::with_max_file_size` меняет его). Это ресурсный лимит, не
+  граница безопасности.
+
+### `Verify` и контрольные суммы
+
+Контейнер хранит `payload_sha256` — SHA-256 по `bytes[128..]` (таблица секций
++ банки + metadata). `Container::parse(bytes, verify)` принимает:
+
+- `Verify::Payload` — структурная проверка + сверка payload SHA-256
+  (`DataError::ChecksumMismatch` при несовпадении);
+- `Verify::HeaderOnly` — только структурная проверка, **без checksum**.
+
+Поведение загрузчиков:
+
+- `File::dataset()` в `octant-vsop87` и `octant-elp2000` всегда проверяет
+  payload SHA-256 один раз на handle (результат кэшируется в `OnceLock`);
+  повторные вызовы `dataset()` переиспользуют результат, но заново проходят
+  структурную/теоретическую валидацию. Держите `Dataset`/`Elp82b` один раз, а
+  не вызывайте `dataset()` в горячем цикле.
+- `octant-planetary::File::open*` по умолчанию использует `Verify::Payload`.
+  `*_with_verify(..., Verify::HeaderOnly)` — явный быстрый старт для
+  доверенного immutable-каталога: структура и path confinement проверяются,
+  checksum — нет. `File::payload_verified()` сообщает наблюдаемое состояние,
+  `File::verify_mode()` — запрошенный режим, `File::verify_payload()` запускает
+  (и кэширует) SHA-256 позже. Для ручного разбора байтов используйте
+  `Container::parse(bytes, Verify::Payload)`.
+- Внешний `SHA256SUMS` покрывает целые файлы (`.octant`, raw, архив);
+  `octant::sha256` и `octant::verify_sha256` реэкспортированы для собственных
+  проверок. `./scripts/verify-data.sh` проверяет релизный архив без распаковки,
+  включая allowlist, детерминированные метаданные, header'ы и payload-хеши.
+
+## 5. Координаты, единицы и время
+
+Входное время везде — `octant_core::JulianDate<Tdb>` (шкала TDB, Юлианская
+дата). Конвертации из UTC/TT библиотека не делает; `JulianDate::from_jd`
+отклоняет `NaN`/бесконечность (`TimeError::NonFinite`). Световое время,
+aberration и nutation нигде не учитываются: теории заканчиваются на своих
+J2000-реперах.
+
+| Теория / модуль | Система координат и эпоха | Позиция | Скорость | Внутреннее время |
+|---|---|---|---|---|
+| VSOP87 A | гелиоцентрическая эклиптика J2000 | `Cartesian`: AU | AU/day | `T = (JD−2451545)/365250` (тысячелетия) |
+| VSOP87 B | гелиоцентрическая эклиптика J2000 | `Spherical`: рад, AU | рад/day, AU/day | то же |
+| VSOP87 C | гелиоцентрическая эклиптика даты | `Cartesian`: AU | AU/day | то же |
+| VSOP87 D | гелиоцентрическая эклиптика даты | `Spherical`: рад, AU | рад/day, AU/day | то же |
+| VSOP87 E | барицентрическая эклиптика J2000 | `Cartesian`: AU (Солнце + планеты) | AU/day | то же |
+| ELP2000-82B | геоцентрическая средняя динамическая эклиптика и инерциальное равноденствие J2000 | `LunarState`: arcsec, km; `LunarCartesianState`: km | arcsec/day, km/day; km/day | `t = (JD−2451545)/36525` (века) |
+| Планетарные (VSOP/TOP) | гелиоцентрическая эклиптика J2000; `state_icrf` → ICRF | `State<Cartesian>`: AU; элементы `a` AU, `l` рад, `k,h,q,p` безразмерные | AU/day | `t = (JD−2451545)/365250` (тысячелетия) |
+| `SystemState::Planet` | как у источника (планетарная) | AU | AU/day | — |
+| `SystemState::Moon` | геоцентрическая эклиптика J2000 | `LunarState`: arcsec, km | arcsec/day, km/day | — |
+
+Дополнительно:
+
+- Долгота в `Spherical` (VSOP87 B/D) не нормализуется автоматически; для
+  приведения к `[0, 2π)` есть `Spherical::normalized_longitude()`.
+- Долгота Луны в `LunarState` нормализована к `[0, 1_296_000)` arcsec.
+- `AU_KM = 149_597_870.7` — точная IAU 2012 астрономическая единица.
+- `SystemState::to_cartesian_au()` возвращает `Some` для обоих текущих
+  вариантов (`Planet` и `Moon`): планетарный слот — без изменений, лунный
+  переводится аналитически из сферических `(arcsec, km)` в геоцентрические
+  AU/AU/day с тем же преобразованием угловых скоростей, что в ELP2000. Начало
+  координат сохраняется: Луна остаётся геоцентрической и не сдвигается к
+  Солнцу. Возвращаемый `Option` оставлен для совместимости с
+  `#[non_exhaustive]` `SystemState` (будущий вариант может не иметь
+  AU-представления).
+- `state_icrf` у планетарных теорий применяет поворот `R3(−φ)·R1(ε)` с
+  наклонением/смещением полюса из официальных `.ctl`:
+  `ε = 23°26′21.41136″`, `φ = −0.05188″` (TOP2010: `21.40960″`/`−0.05028″`).
+
+### Валидность и экстраполяция: различия API
+
+| Крейт | Получить окно | Экстраполяция | Примечание |
+|---|---|---|---|
+| `octant-vsop87` | нет отдельного `validity()`; окна секций через `dataset.container()` | `dataset.extrapolate() -> Extrapolating<'_>` | заимствованный view; методы возвращают значения, не `Result` |
+| `octant-elp2000` | `moon.validity() -> (f64, f64)` | `moon.extrapolate() -> Extrapolating<'_>` | то же; при выходе за `LIMIT` по аргументу runtime-переключение на reference-ядро |
+| `octant-planetary` | `dataset.validity(body) -> Option<(f64, f64)>` | `dataset.with_extrapolation() -> Self` | `dataset.extrapolate() -> bool` — **геттер**, а не view; возвращает owned-копию handle |
+
+Поведение при ошибках и загрузке:
+
+- VSOP87: границы берутся из секций; `position`/`state` вне окна —
+  `EvalError::OutOfRange`. Точность экстраполяции полезна, пока
+  `|B + C·T| <= 1e8` (примерно ±200 тыс. лет для VSOP87); дальше результаты
+  остаются конечными, но младшие цифры теряют смысл.
+- ELP2000: официальный контейнер хранит `J2000 ± 4000` юлианских лет
+  (`990545..3912545` JD TDB); вне окна — `EvalError::OutOfRange`.
+  `Extrapolating::state/state_cartesian` не проверяют диапазон.
+- Планетарные: окно хранится в секциях по каждому телу и проверяется **при
+  загрузке**:
+  - не-конечное/инвертированное окно секции отклоняет парсер контейнера
+    (`DataError::InvalidSection`); в `octant-planetary` есть защитная проверка
+    с `DataError::InvalidValidity { body_id }`;
+  - расхождение секций одного тела — `DataError::InconsistentValidity { body_id }`;
+  - граница дальше **400 дней** от документированного `Theory::validity_jd`
+    (календарные окна: `-4000..+8000` для VSOP2013/TOP2013, `-3000..+3000`
+    для VSOP2010/TOP2010, Плутон `1500..3000` для всех) —
+    `DataError::TheoryWindowMismatch { body_id }`.
+  - вне окна — `EvalError::OutOfRange`; `with_extrapolation()` снимает проверку
+    для всех тел. В `System` планетарный датасет, зарегистрированный через
+    `with_extrapolation()`, пропускает проверку окна; для Луны `System` всегда
+    проверяет `Elp82b::validity()`.
+
+## 6. Ошибки и их обработка
+
+Все публичные enum ошибок, которые могут расширяться, помечены
+`#[non_exhaustive]`: в `match` нужен wildcard-arm `_ => ...`.
+
+| Тип | Где живёт | Основные варианты / смысл |
+|---|---|---|
+| `TimeError` | `octant-core` | `NonFinite` из `JulianDate::from_jd` |
+| `DataError` | `octant-data` (`octant::DataError`) | Структура/формат контейнера: `InvalidMagic`, `UnsupportedVersion`, `UnsupportedTheory`, `UnsupportedFrame`, `UnsupportedCoordinateSystem`, `UnsupportedUnits`, `UnsupportedTimeScale`, `UnsupportedTermSchema`, `UnsupportedBankVersion`, `BadBankMode`, `InvalidSection`, `CorruptSection`, `BadCoordinate`, `SectionOverlap`, `Unaligned`, `ChecksumMismatch { expected, actual }`, `MissingTheory`, `MissingBody`, `InconsistentValidity`, `InvalidValidity`, `TheoryWindowMismatch`, `NonFiniteTerm { .. }` и др. |
+| `LoadError` | `octant-data`, только `std` | `Io`, `Data(DataError)`, `DataDirNotSet`, `DataDirRequiredForExplicitPath { path }`, `FileNotFound`, `NotAFile`, `InvalidFileName`, `EmptyFile`, `PathNotAllowed { path, root }`, `SymlinkNotAllowed { path }`, `SizeChanged`, `ConcurrentModification`, `TooLarge { path, size, limit }`, `MmapFailed { path, source }` |
+| `EvalError` (VSOP87) | `octant-vsop87` / `octant::EvalError` | `OutOfRange { body_id, start_jd, end_jd, jd }`, `LengthMismatch { expected, found }` |
+| `EvalError` (ELP2000) | `octant-elp2000` / `octant::elp2000::EvalError` | `OutOfRange` (`body_id = 12`), `LengthMismatch` |
+| `EvalError` (planetary) | `octant-planetary` / `octant::planetary::EvalError` | `UnsupportedBody { body_id }`, `OutOfRange`, `LengthMismatch`, `Degenerate { body_id, jd }` (ELLXYZ: `1−q²−p² <= 0`, 40 итераций Кеплера не сошлись или не-конечный результат) |
+| `SystemError` | `octant::system` | `LengthMismatch`, `MissingTheory { target }`, `MissingMoon`, `UnsupportedBody { target }`, `OutOfRange { target, start_jd, end_jd, jd }`, `Planet(planetary::EvalError)`, `Moon(elp2000::EvalError)` |
+
+Обработка:
+
+- `LoadError::Data(error)` оборачивает `DataError`; `LoadError::MmapFailed`
+  хранит `std::io::Error` и отдаёт его через `Error::source()`. У
+  `SystemError::Planet`/`Moon` `source()` возвращает исходную ошибку.
+- `octant::EvalError` — это **только** VSOP87-ошибка; типы ELP и planetary
+  называются одинаково, но лежат в `elp2000::EvalError` и
+  `planetary::EvalError`.
+- `OutOfRange` содержит `body_id` и границы `start_jd..=end_jd` вместе с
+  запрошенным `jd`; границы включительны. Для планетарной ошибки используйте
+  `with_extrapolation()` (не `extrapolate()`); для VSOP87/ELP — `extrapolate()`.
+- В `SystemError` ошибки запроса (`LengthMismatch`, `MissingTheory`,
+  `MissingMoon`, `UnsupportedBody`, `OutOfRange`) проверяются **до** первой
+  записи; `Planet`/`Moon` (например `Degenerate`) могут возникнуть после
+  частичной записи матрицы.
+
+Пример обработки без паник:
+
+```rust
+use octant::system::{Parallelism, System, SystemError, Target};
+use octant::JulianDate;
+
+fn sample(system: &System<'_>, targets: &[Target]) -> Result<(), SystemError> {
+    let dates = [JulianDate::J2000];
+    let mut out = vec![Default::default(); targets.len()];
+    match system.states_batch(targets, &dates, &mut out, Parallelism::Sequential) {
+        Ok(()) => Ok(()),
+        Err(SystemError::OutOfRange { target, jd, .. }) => {
+            eprintln!("{target} вне окна валидности на JD {jd}");
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+```
+
+## 7. Батч-API и атомарность
+
+Во всех теориях батч-методы пишут в **вызывающий** буфер и не аллоцируют.
+Проверки длины, наличия тела и валидности диапазона выполняются до первой
+записи; ошибка валидации оставляет выходной буфер нетронутым.
+
+| Крейт | API | Валидация до записи | Параллельность |
+|---|---|---|---|
+| VSOP87 | `states_into(body, times, out)` | длина, все `times` | нет; на 4 эпохи за проход |
+| VSOP87 | `states_for_bodies_into(bodies, time, out)` | длина, все тела | `parallel`: rayon по телам (без порога) |
+| ELP2000 | `state_batch(times, out)` | длина, все даты | `parallel` + `times.len() >= PARALLEL_MIN_DATES` (128) |
+| Planetary | `state_batch(body, times, out)` | длина, поддержка тела, все даты | `parallel` + `>= 128` дат |
+| Planetary | `states_for_bodies_at(bodies, time, out[, workspace])` | длина, тела (до range), дата | всегда sequential |
+| Planetary | `states_for_bodies_batch(bodies, times, out)` | длина матрицы, тела, все даты×тела | `parallel` + `>= 128` дат |
+| Planetary | `states_batch(times, out)` | матрица по `bodies().len()`, все даты×тела | `parallel` + `>= 128` дат |
+| System | `states_batch(states, targets, dates, out, parallelism)` / `states` / `_auto` / `_vec` | длина, поддержка, наличие датасетов, все окна | см. §8 |
+
+Детали:
+
+- **VSOP87**: `states_into` возвращает `LengthMismatch`/`OutOfRange` до записи;
+  результаты совпадают с `state` (до последних битов ядра). `File::dataset()`
+  не кэширует разобранный `Dataset` — сохраните его.
+- **ELP2000**: `state_batch` возвращает `LengthMismatch`/`OutOfRange` до записи;
+  параллельная и последовательная ветки вызывают одну и ту же функцию, поэтому
+  результаты бит-идентичны.
+- **Planetary**: `state_batch`/`states_for_bodies_at`/матрицы проверяют длину,
+  поддержку тела и все даты до первой записи. `EvalError::Degenerate`
+  обнаруживается только во время вычисления и может оставить частично
+  заполненный `out`. Для матриц раскладка **date-major**:
+  `out[date * width + target]`; у `states_batch` `width = dataset.bodies().len()`
+  и порядок — `dataset.bodies()`.
+- **System**: `states_batch` и `states` возвращают `SystemError`; ошибки
+  запроса атомарны (буфер не тронут), ошибки вычисления — нет. `states_batch_vec`
+  и `states_vec` аллоцируют `Vec` и возвращают `SystemBatch`/`Vec`. В
+  `SystemBatch` доступны `get(date, target) -> Option<&SystemState>`,
+  `date_states(date)`, `as_slice()`, `into_states()`, `date_count()`,
+  `target_count()`, `len()`, `is_empty()`, а также `Deref<Target = [SystemState]>`,
+  `AsRef`, `IntoIterator`. `SystemBatch::new(states, targets, dates)` проверяет
+  форму через checked multiplication.
+- Для циклов по датам в планетарных теориях используйте один `Workspace` на
+  поток (`state_with`, `elements_with`, `states_for_bodies_at_with`) — это
+  устраняет аллокации и на `std`, и на `no_std`.
+- В `System` `Parallelism::Dates` готовит группировку целей по теориям один
+  раз за вызов и переиспользует `WorkerScratch` (workspace + буфер состояний)
+  на каждого работника; `Sequential` использует тот же планировщик без rayon,
+  поэтому детерминирован и годится как эталон.
+
+## 8. Многопоточность
+
+### Что можно шарить
+
+`Dataset`, `Elp82b`, `Planetary` и `File` после создания неизменяемы;
+вычисления принимают `&self`, не используют разделяемых изменяемых буферов, и
+результат каждого слота зависит только от его `(body, date)`. Один и тот же
+датасет можно использовать с разных потоков. Для `Planetary` и `System`
+`parallel`-ветки возвращают бит-идентичные результаты последовательным
+(в тестах это проверяется сравнением).
+
+### TLS / workspace
+
+- `octant-planetary`: при `std` `state()` и `elements()` используют
+  `thread_local!` `RefCell<Workspace>` — один `Workspace` на поток, аллокаций
+  после первого вызова нет, в том числе внутри rayon-воркеров. На `no_std`
+  thread-local отсутствует: `state()`/`elements()` создают временный
+  `Workspace` на вызов; используйте `state_with`/`elements_with`.
+- `octant::system`: `WorkerScratch` (`Workspace` + `Vec<State<Cartesian>>`) —
+  тоже `thread_local!`; в `Dates`/`Sequential` он переиспользуется по датам, в
+  `Targets`/`Both` вызываются `Planetary::state` (с его TLS) и `Elp82b::state`
+  (без scratch).
+- `octant-vsop87` и `octant-elp2000` не имеют изменяемых scratch-буферов
+  (у VSOP87 при невыровненных/чужих-endian данных декодирование идёт в
+  стековые массивы; у ELP калиброванные амплитуды материализуются при
+  загрузке).
+
+### Rayon-пул и переменные окружения
+
+- `ensure_parallel_pool()` есть только в `octant-planetary` (пути
+  `state_batch`, `states_batch`, `states_for_bodies_batch`) и в
+  `octant::system` (`Dates`/`Targets`/`Both`). Он выполняется один раз через
+  `Once`: вызывает `octant_data::parallel::rayon_thread_limit()`.
+  - Если установлен `RAYON_NUM_THREADS` или legacy `RAYON_RS_NUM_CPUS`,
+    `rayon_thread_limit()` возвращает `None`; библиотека не вызывает
+    `build_global()` и оставляет конфигурацию rayon (включая обработку
+    некорректных/нулевых значений) ему самому.
+  - Иначе берётся `physical_core_count()`: на Linux считаются уникальные пары
+    `(physical_package_id, core_id)` из
+    `/sys/devices/system/cpu/cpu*/topology`, при неудаче — `physical id`/
+    `core id` (или `cpu cores`) из `/proc/cpuinfo`, иначе
+    `std::thread::available_parallelism`; результат зажат в
+    `1..=logical` и всегда ≥ 1.
+  - Строится глобальный пул `num_threads(threads)`; если приложение уже
+    инициализировало свой глобальный пул, `build_global()` возвращает ошибку,
+    которая игнорируется, и используется существующий пул.
+- `octant-vsop87::states_for_bodies_into` и `octant-elp2000::state_batch`
+  используют глобальный пул rayon напрямую, **без** `ensure_parallel_pool`.
+  Порог для ELP — `PARALLEL_MIN_DATES = 128`; у VSOP87 порога нет (более
+  одного тела уже раскладывается по пулу).
+
+### `Parallelism` в `octant::system`
+
+Порог включения rayon — `PARALLEL_MIN_TASKS = 2` элемента на выбранной оси
+(при выключенной фиче `parallel` всё выполняется последовательно). Режимы
+никогда не вложены: `Dates` вызывает последовательный
+`Planetary::states_for_bodies_at_with`/`Elp82b::state`, а `Targets`/`Both` —
+`Planetary::state`/`Elp82b::state`.
+
+| Режим | Ось параллелизма | Что внутри задачи |
+|---|---|---|
+| `Sequential` | нет | даты по порядку, цели сгруппированы по теории; один `Workspace` на группу; никогда не входит в rayon |
+| `Dates` | одна задача на дату | цели даты сгруппированы по теориям (группировка готовится один раз за вызов); на группу — `Workspace` работника, каждая общая таблица аргументов тела считается один раз; Луна — `Elp82b::state` |
+| `Targets` | даты по порядку, задача на цель | `Planetary::state` / `Elp82b::state` |
+| `Both` | одна плоская задача на пару `(date, target)` | то же |
+| `Auto` | выбирает `Mode` по форме запроса | см. ниже |
+
+`Parallelism::Auto` ровно по коду `Parallelism::resolve(targets, dates)`:
+
+1. `dates <= 1 && targets <= 1` → `Sequential` (включая `1×1` и пустой запрос);
+2. иначе `dates == 1` → `Targets`;
+3. иначе `targets > 1 && dates * targets >= AUTO_BOTH_MIN_PAIRS` (4) → `Both`;
+4. иначе → `Dates`.
+
+`Parallelism` и `SystemError` — `#[non_exhaustive]`, как и `Target`,
+`SystemState`, `SystemUnits`; в `match` предусматривайте `_`.
+
+## 9. Производительность и бенчмарки
+
+### Выбор ядра
+
+- Каждый датасет выбирает ядро один раз при загрузке по консервативной оценке
+  максимального аргумента: `Strategy::Avx2` (4×`f64`, AVX2+FMA) — основное,
+  `Strategy::Sse41` (2×`f64`, SSE4.1+FMA) — fallback, `Strategy::Scalar`
+  (portable-полином) — последний, `Strategy::Reference` — platform/libm
+  `sin`/`cos` при `NaN` или `|x| > LIMIT = 1e8` рад (без `std`/`libm`
+  reference-ядро переходит на portable-полином до `LIMIT`).
+- `simd` включает компиляцию и runtime-dispatch; `force-scalar` запрещает
+  выбор SIMD, оставляя код скомпилированным для линта/CI.
+- `Dataset::kernel_name()` / `Planetary::kernel_name()` показывают фактически
+  разрешённое ядро (`avx2`, `sse4.1`, `scalar`, `reference`); у ELP возможно
+  `avx2`/`scalar`/`reference`, а `kernel_name()` отражает выбор на этапе
+  загрузки (при экстраполяции ELP может переключиться на `reference` по
+  состоянию).
+- Планетарные: `Strategy::Shared` (по умолчанию) считает `sin`/`cos` один раз
+  на уникальный `(φ0, φ1)` (переиспользование 7.96× на VSOP2013 и 12.36× на
+  TOP2010); `Strategy::Dense` — эталонный путь по 4 терма, медленнее, но
+  бит-идентичен.
+- Внутренний `KernelKind::sin_cos` определён как lane 0 `sin_cos4`, поэтому
+  `Shared`/`Dense` и одиночный/четырёхlane пути согласованы.
+
+### Как читать цифры
+
+Замеры в [`benchmarks.md`](benchmarks.md)/README сделаны на ноутбуке
+(AMD Ryzen 5 3500U, Zen+, 4C/8T) с частотным троттлингом; абсолютные значения
+зависят от governor/частоты/нагрузки. Сравнивайте **отношения** и
+фиксируйте рядом с числом: машину, toolchain, governor, `kernel_name()`,
+SHA-256 архива/контейнеров и версию данных. Ориентиры текущего README:
+VSOP87A Earth `state` ≈ 15 µs, ELP2000 `state` ≈ 143 µs (AVX2, 37 872 терма,
+≈ 3.8 нс/терм), планетарный Mercury `state_with` ≈ 726 µs, `System` 1000 дат
+`Auto` ≈ 1.13 s; полные таблицы — в [`benchmarks.md`](benchmarks.md).
+Точность между ядрами не обязана быть бит-идентичной (FMA, порядок
+суммирования, собственные полиномы `sin`/`cos`, 1 ULP); тесты сравнивают с
+допусками, а данные воспроизводятся байт-в-байт.
+
+### Запуск бенчмарков и gate
+
+```bash
+cargo bench -p octant-tests                     # VSOP87 A-E (Criterion eval)
+cargo bench -p octant-tests --features parallel # + rayon batch-группы
+cargo bench -p octant-tests -- a/j2000/state/Earth
+cargo bench -p octant-elp2000 --features bench-kernels,parallel
+cargo bench -p octant-planetary                 # нужны контейнеры в OCTANT_PLANETARY_DIR
+cargo bench -p octant-tests --bench system      # System, нужны planetary + ELP
+
+# performance gate (release, ignored by default, threshold 1.8x):
+cargo test --release -p octant-tests --features bench-kernels --test perf -- --ignored --nocapture
+```
+
+- У `octant-vsop87` нет собственного bench-target: используйте `octant-tests`.
+- `bench-kernels` (включён по умолчанию в `octant-tests`) открывает
+  `state_with_kernel` для сравнения ядер; это не стабильный API.
+- Бенчмарки/тесты планетарных данных читают `OCTANT_PLANETARY_DIR` (по
+  умолчанию `/tmp/opencode/planetary-schema6rv2` у `octant-planetary` и
+  `/tmp/opencode/planetary-out` у `system`), сырые `.ctl` для `reference` —
+  `OCTANT_PLANETARY_DATA` (по умолчанию `/tmp/opencode/planetary/full`).
+  `cargo bench -p octant-tests --bench system` использует
+  `DataRoot::with_max_file_size(..., 256 MiB)` и `File::open_path`, поэтому не
+  зависит от дефолтного лимита 128 MiB; при отсутствии файлов бенчмарк
+  печатает путь и завершается успешно.
+- Бенчмарк `system` учитывает `OCTANT_SYSTEM_BENCH_ROUNDS` для числа серий.
+- Бенчмарки не включают загрузку/проверку checksum и разовую селекцию ядра,
+  если это явно не указано; смотрите группы и `Throughput::Elements` в
+  [`benchmarks.md`](benchmarks.md).
+
+## 10. Инварианты безопасности
+
+- **Unsafe allowlist:** ровно **3 файла / 5 `#[allow(unsafe_code)]`**:
+  - `octant-data/src/mmap.rs` — 1 allow: создание read-only mmap
+    (`MmapOptions::map`, без `map_mut`/записи);
+  - `octant-data/src/container.rs` — 3 allow: проверенные zero-copy
+    хелперы `F64Array::as_slice`, `I16Array::as_slice`, `U32Array::as_slice`
+    (проверяют little-endian, длину и выравнивание, возвращают
+    `Option<&[T]>`, иначе вызывающий декодирует через `from_le_bytes`);
+  - `octant-series/src/sincos/x86.rs` — 1 allow: AVX2/SSE4.1 интринсики,
+    доступные только после `is_x86_feature_detected!`.
+  `octant-core`, `octant-vsop87`, `octant-elp2000`, `octant-planetary`,
+  `octant` и `system` — `#![forbid(unsafe_code)]`; `octant-data` и
+  `octant-series` — `#![deny(unsafe_code)]` только с этой allowlist.
+- **mmap только read-only:** файл открывается read-only, маппится
+  `MmapOptions::map`; на Unix финальный компонент открывается с `O_NOFOLLOW`
+  плюс проверки symlink; на Windows проверяются reparse points до открытия,
+  но финальная гонка замены компонента между проверкой и `open` остаётся
+  документированным residual (`THREAT_MODEL.md` T-02, Windows вне release
+  matrix). До/после открытия и маппинга сравниваются device/inode/size/mtime
+  снимки; изменения дают `LoadError::SizeChanged`/`ConcurrentModification`.
+  Спецфайлы, пустые файлы и symlink отклоняются.
+- **Path confinement:** `DataRoot` канонизируется; имена bundled-файлов — по
+  allowlist; явные env-пути и `open_path` обязаны лежать внутри корня,
+  `..`/абсолютные выходы → `PathNotAllowed`, symlink → `SymlinkNotAllowed`.
+  Сети и неявного поиска нет.
+- **SIGBUS:** mmap отражает файл; если файл урезать/переписать после маппинга,
+  чтение может дать `SIGBUS` (Unix) или несогласованные данные. Храните
+  каталог данных immutable/read-only; если это невозможно — используйте
+  `copy-fallback` (ценой копии в память) или read-only mount. Это
+  задокументированный residual, не memory corruption (маппинг read-only).
+- **Checksum — целостность, не аутентичность:** SHA-256 payload + внешний
+  `SHA256SUMS` ловят порчу/подмену, но атакующий с правом записи в каталог
+  может пересчитать payload-хеш; подписи нет. Парсер контейнера не паникует на
+  произвольных байтах, проверяет bounds/alignment/overflow и возвращает
+  типизированный `DataError`; `./fuzz/run-fuzz-like.sh` и
+  `./scripts/check-crate-contents.sh` — вспомогательные проверки.
+- Полная модель угроз и residual-риски — в [`../THREAT_MODEL.md`](../THREAT_MODEL.md)
+  и [`../SECURITY.md`](../SECURITY.md).
+
+## 11. Воспроизводимость данных и `xtask`
+
+`cargo xtask` — alias из `.cargo/config.toml` на отдельный workspace
+`xtask/` (без внешних зависимостей, со своей SHA-256, `publish = false`).
+
+| Команда | Что делает |
+|---|---|
+| `cargo xtask convert` | VSOP87 raw → `data/vsop87/octant/vsop87a..e.octant` + manifest + SHA256SUMS (алиас `vsop87 convert6`) |
+| `cargo xtask check` | VSOP87: SHA-256 raw, разбор, пересборка в памяти, побайтовое сравнение с committed, manifest, валидация контейнеров, SHA256SUMS (алиас `vsop87 check6`) |
+| `cargo xtask elp82b convert` | ELP2000-82B raw → `data/elp82b/octant/elp82b.octant` + manifest + SHA256SUMS |
+| `cargo xtask elp82b check` | ELP2000-82B: хеши, детерминированная пересборка, структурный разбор, сверка терминов с raw-парсером, period/phi1 cross-check |
+| `cargo xtask planetary convert --raw <dir> --out <dir>` | VSOP2013/2010, TOP2013/2010 → schema-6 rev2 контейнеры; отказывается писать внутрь репозитория |
+| `cargo xtask planetary check --raw <dir> --out <dir>` | Проверка планетарного конвертера/формата |
+| `cargo xtask dump <file.octant> [--terms N]` | Просмотр header/секций/термов |
+| `cargo xtask elp82b dump <file>` | Просмотр ELP-контейнера |
+
+Данные и воспроизводимость:
+
+- Все контейнеры — `format_version = 2`, `term_schema = 6`, revision-2 банк
+  `OCTBANK3` (`bank_version = 2`); legacy `schema 5`/schema-6 rev1/v1 AoS
+  отклоняются при загрузке (`UnsupportedTermSchema`/`UnsupportedBankVersion`).
+- VSOP87: 5 файлов, 208 823 терма, 726 секций, 6 987 840 B (32 B/терм +
+  банки/выравнивание). ELP2000-82B: 36 секций, 37 872 терма, 1 460 224 B
+  (payload SHA-256 `372fecb6…eae5d`).
+- Планетарные контейнеры fetch-only и не вендорятся: VSOP2013 57.64 MB,
+  VSOP2010 55.84 MB, TOP2013 7.43 MB, TOP2010 6.02 MB (всего 126.93 MB);
+  `scripts/fetch-planetary-data.sh` пинит SHA-256 всех upstream-файлов.
+- `convert` пишет атомарно (временный файл + rename); `check` сравнивает
+  побайтово; `A` для VSOP87 считается как `sqrt(S²+K²)` для детерминизма.
+  Оценка (evaluation) не обязана быть бит-идентичной между платформами/ядрами;
+  воспроизводимы именно **данные**.
+- Упаковка: `./scripts/package-data.sh` (дважды собирает детерминированный
+  ustar с mode 0644, uid/gid 0, mtime 0, `zstd -19 -T1`, сравнивает байты)
+  → `dist/octant-data-v2.tar.zst` + `dist/SHA256SUMS`; архив содержит 13
+  файлов (6 контейнеров, 3 манифеста, NOTICE, 2 PROVENANCE, SHA256SUMS) и
+  никогда не содержит VSOP/TOP-данные. `./scripts/verify-data.sh` проверяет
+  архив без распаковки.
+- Манифесты (`manifest*.toml`) — provenance/инспекция, в runtime не читаются.
+
+## 12. Как добавить теорию или формат (кратко)
+
+Новая теория в существующем контейнере:
+
+1. Добавьте идентификаторы (`theory_id`, при необходимости новые `frame`/
+   `units`/`arg_set`/`param_set`) в `octant-data::ids` и валидацию в новый
+   крейт `octant-<theory>` (паттерн: `octant-core`, `octant-data`,
+   `octant-series`; `from_bytes`/`from_store`; `File` с `DataRoot`/env
+   confinement; `EvalError` с `#[non_exhaustive]`; `alloc` при необходимости).
+2. Переиспользуйте `KernelSet`/`Strategy` из `octant-series` и schema-6 банк
+   (`LinearView`/`MultiArgView`), не дублируйте SIMD/`unsafe`;теория-специфичный
+   код — только декодирование фаз/коэффициентов и сборка состояния.
+3. Добавьте конвертер в `xtask` по образцу
+   `xtask/src/{vsop87,elp82b,planetary}`; зафиксируйте raw SHA-256,
+   детерминированную запись и SHA256SUMS.
+4. Подключите данные: имя контейнера в allowlist `DataRoot`, env-переменную
+   `OCTANT_<THEORY>_FILE` (через `DataRoot::from_env` + `open_path`),
+   документацию, лицензию/provenance (`NOTICE`, `docs/licenses.md`), тесты
+   (структурные/оракульные/`file_env`/доктесты), при публичной фиче —
+   реэкспорт в `octant`.
+5. Для смешанной системы добавьте вариант `Target`/`SystemState` (enum'ы
+   `#[non_exhaustive]`, это не breaking change), обновите `System` и
+   `docs/system.md`; проверьте атомарность и `source()` у ошибок.
+
+Новый формат контейнера (или ревизия банка):
+
+1. Меняйте `octant-data/src/container.rs` (парсер, константы, валидация,
+   возможно новые `Verify`-режимы/варианты `DataError`), `xtask/src/container6.rs`
+   (писатель) и `docs/container.md` синхронно; держите `no_std`/allocation-free
+   парсер и никаких новых `unsafe` вне allowlist.
+2. Сохраните обратную совместимость или явно отклоняйте старые версии
+   типизированными ошибками (`UnsupportedVersion`/`UnsupportedTermSchema`/
+   `UnsupportedBankVersion`); обновите `scripts/package-data.sh` и
+   `scripts/verify-data.sh` (allowlist имён/размеров/хешей), `docs/data.md`,
+   `THREAT_MODEL.md` (формат — security-relevant изменение), тесты
+   `octant-data`/`octant-tests` и fuzz-корпус.
+3. Пересоберите committed контейнеры (`cargo xtask check`,
+   `cargo xtask elp82b check`, при наличии данных — `planetary check`),
+   проверьте `SHA256SUMS`/архив и бенчмарки; при изменении горячего пути
+   зафиксируйте новые замеры в `docs/benchmarks.md`.
+
+## 13. Полезные команды и документы
+
+```bash
+cargo test --workspace --all-features --locked
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo fmt --all -- --check
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+cargo test --doc --workspace --all-features --locked
+cargo test -p octant-tests --test oracle --locked
+```
+
+Документы: [`architecture.md`](architecture.md) (дизайн, фичи, unsafe,
+тесты), [`container.md`](container.md) (бинарный формат), [`data.md`](data.md)
+(pipeline, архив, env, security), [`benchmarks.md`](benchmarks.md) (замеры,
+методика, performance gate), [`system.md`](system.md) (смешанные системы),
+[`elp2000.md`](elp2000.md) и [`planetary.md`](planetary.md) (теории, точность,
+данные), [`licenses.md`](licenses.md) (лицензии данных/кода),
+[`../THREAT_MODEL.md`](../THREAT_MODEL.md), [`../SECURITY.md`](../SECURITY.md),
+[`../NOTICE`](../NOTICE). Rustdoc: `cargo doc --workspace --no-deps --all-features --open`.

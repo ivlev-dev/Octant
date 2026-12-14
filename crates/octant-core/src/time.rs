@@ -5,6 +5,8 @@ use core::marker::PhantomData;
 use crate::TimeError;
 
 /// Julian date of the J2000.0 epoch (2000 January 1, 12:00 TT).
+///
+/// The value is `2_451_545.0` Julian days.
 pub const JD_J2000: f64 = 2_451_545.0;
 
 /// Number of days in one Julian millennium.
@@ -23,13 +25,16 @@ mod sealed {
 /// A time scale marker for [`JulianDate`].
 ///
 /// The trait is sealed: downstream crates can use the provided scales but
-/// cannot add implicit conversions between them.
+/// cannot add implicit conversions between them. [`Tdb`] is currently the only
+/// implementor.
 pub trait Scale: sealed::Sealed + Copy + 'static {}
 
 /// Barycentric dynamical time (TDB).
 ///
-/// VSOP87 time arguments are expressed in TDB. TDB differs from TT by
-/// sub-millisecond periodic terms, which are negligible at VSOP87 accuracy.
+/// VSOP87 time arguments are expressed in TDB. TDB differs from TT by periodic
+/// terms with an amplitude of about 1.7 ms, which are negligible at VSOP87
+/// accuracy. TT and UTC differ by a time-varying number of leap seconds, so
+/// callers starting from UTC must convert explicitly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Tdb;
 
@@ -40,10 +45,23 @@ impl Scale for Tdb {}
 ///
 /// The inner value is private so that a date can only be produced through a
 /// checked constructor ([`JulianDate::from_jd`]) or the explicit unchecked
-/// constructor ([`JulianDate::from_jd_unchecked`]).
+/// constructor ([`JulianDate::from_jd_unchecked`]). A value created through
+/// [`JulianDate::from_jd`] is always finite; `from_jd_unchecked` can hold
+/// `NaN` or infinity.
 ///
 /// The representation is a plain `f64`; the scale marker is a zero-sized type,
 /// so `JulianDate<Tdb>` is the same size as `f64`.
+///
+/// # Example
+///
+/// ```
+/// use octant_core::{JulianDate, Tdb, JD_J2000};
+///
+/// let j2000 = JulianDate::<Tdb>::from_jd(JD_J2000).expect("finite JD");
+/// assert_eq!(j2000, JulianDate::<Tdb>::J2000);
+/// assert_eq!(j2000.julian_centuries(), 0.0);
+/// assert_eq!(j2000.julian_millennia(), 0.0);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub struct JulianDate<S: Scale> {
     jd: f64,
@@ -56,6 +74,15 @@ impl<S: Scale> JulianDate<S> {
     /// This constructor exists for `const` contexts and for values that are
     /// known to be finite by construction. Prefer [`JulianDate::from_jd`]
     /// whenever the value comes from an untrusted source.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_core::{JulianDate, Tdb, JD_J2000};
+    ///
+    /// const J2000: JulianDate<Tdb> = JulianDate::from_jd_unchecked(JD_J2000);
+    /// assert_eq!(J2000.to_jd(), JD_J2000);
+    /// ```
     #[must_use]
     pub const fn from_jd_unchecked(jd: f64) -> Self {
         Self {
@@ -69,6 +96,15 @@ impl<S: Scale> JulianDate<S> {
     /// # Errors
     ///
     /// Returns [`TimeError::NonFinite`] for `NaN` and infinities.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_core::{JulianDate, Tdb, TimeError};
+    ///
+    /// assert!(JulianDate::<Tdb>::from_jd(2_451_545.0).is_ok());
+    /// assert_eq!(JulianDate::<Tdb>::from_jd(f64::INFINITY), Err(TimeError::NonFinite));
+    /// ```
     pub fn from_jd(jd: f64) -> Result<Self, TimeError> {
         if jd.is_finite() {
             Ok(Self::from_jd_unchecked(jd))
@@ -77,13 +113,16 @@ impl<S: Scale> JulianDate<S> {
         }
     }
 
-    /// Returns the Julian date.
+    /// Returns the Julian date in days.
     #[must_use]
     pub const fn to_jd(self) -> f64 {
         self.jd
     }
 
     /// Returns the number of Julian centuries since J2000.0.
+    ///
+    /// The result is `(JD - JD_J2000) / 36_525`, used by lunar theories
+    /// (ELP2000-82B and ELP/MPP02).
     #[must_use]
     pub fn julian_centuries(self) -> f64 {
         (self.jd - JD_J2000) / DAYS_PER_JULIAN_CENTURY
@@ -91,7 +130,8 @@ impl<S: Scale> JulianDate<S> {
 
     /// Returns the number of Julian millennia since J2000.0.
     ///
-    /// This is the time variable used by VSOP87.
+    /// This is the time variable used by VSOP87:
+    /// `T = (JD - JD_J2000) / 365_250`.
     #[must_use]
     pub fn julian_millennia(self) -> f64 {
         (self.jd - JD_J2000) / DAYS_PER_JULIAN_MILLENNIUM

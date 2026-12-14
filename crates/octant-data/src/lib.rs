@@ -1,62 +1,186 @@
 //! Unified `.octant` container format and read-only data loaders.
 //!
-//! `octant-data` owns the wire format described in the Octant architecture
-//! document and the platform layer used to open data files. It knows nothing
-//! about VSOP87 or any other ephemeris theory; semantic checks live in the
-//! theory crates.
+//! `octant-data` owns the on-disk wire format described in
+//! [docs/container.md](../../../docs/container.md) and the platform layer used
+//! to open data files. It knows nothing about VSOP87 or any other ephemeris
+//! theory; semantic checks (which bodies and frames a specific theory accepts)
+//! live in the theory crates.
 //!
-//! # Layers
+//! # Architecture and data model
 //!
-//! * [`Container`] parses and validates a byte slice. It is `no_std` and
-//!   allocation-free. Decoding uses `from_le_bytes` on unaligned slices and
-//!   contains no `unsafe` code.
-//! * [`DataStore`] abstracts over a byte source (`&[u8]`, an array, an mmap or
-//!   an in-memory copy).
-//! * `DataRoot` (feature `std`) canonicalises a data directory, enforces a
-//!   path allowlist and opens files read-only.
-//! * `MmapStore` (feature `mmap`, default) maps a file read-only with
-//!   `memmap2`.
+//! The crate is split into three layers:
 //!
-//! The crate has four `unsafe` sites: the read-only map in `src/mmap.rs` and
-//! three zero-copy helpers in `src/container.rs` ([`F64Array::as_slice`],
-//! `I16Array::as_slice` and `U32Array::as_slice`), which reinterpret aligned
-//! little-endian byte columns as native `f64`/`i16`/`u32` values for the
-//! shared kernels. See the workspace architecture document for the full list.
-//! * `CopyStore` (feature `copy-fallback`, off by default) reads a file into a
-//!   `Vec<u8>` for platforms without usable memory maps.
+//! * **Parsing and validation** — [`Container`] borrows a byte slice, parses
+//!   the 128-byte [`Header`], the 112-byte section records and the schema-6
+//!   term banks, and validates every structural invariant. It is `no_std` and
+//!   allocation-free. Scalar decoding uses `from_le_bytes` on unaligned slices,
+//!   so arbitrary byte slices are accepted. The only `unsafe` code in the
+//!   parser is the three checked zero-copy helpers [`F64Array::as_slice`],
+//!   [`I16Array::as_slice`] and [`U32Array::as_slice`] (see below).
+//! * **Stores** — [`DataStore`] is the common infallible byte-source trait,
+//!   implemented for `&[u8]`, arrays, `&T` and the concrete stores.
+//!   `MmapStore` (feature `mmap`, default) maps a file read-only with
+//!   `memmap2`; `CopyStore` (feature `copy-fallback`, off by default) copies
+//!   the file into a `Vec<u8>`; `Store` is a feature-dependent enum over the
+//!   available variants.
+//! * **Environment and path policy** — `DataRoot` (feature `std`)
+//!   canonicalises a directory, enforces a path allowlist and rejects
+//!   symlinks, non-regular files and oversized files before opening a file
+//!   read-only.
+//!
+//! The data model mirrors the container format: one container is one theory
+//! variant; a container contains a sorted table of [`Section`] records
+//! identified by `(body_id, coordinate, series_id, alpha)`; each section points
+//! at a zero-copy [`Schema6Bank`], which is either a [`LinearView`] (terms
+//! `S*sin(F) + C*cos(F)`) or a [`MultiArgView`] (terms
+//! `A*sin_or_cos(B + Σ m_j*arg_j)`). Planes are little-endian `f64`, `i16` or
+//! `u32` columns; [`Section::terms_view`] and [`Section::schema6_bank`] expose
+//! them without allocating.
+//!
+//! # Container invariants
+//!
+//! [`Container::parse`] rejects, with a [`DataError`]:
+//!
+//! * wrong magic, format version, endianness marker or header length;
+//! * truncated input, unaligned offsets or overlapping section/term ranges;
+//! * unknown frame, coordinate system, units, time scale, series kind, term
+//!   schema, term size, time unit, bank mode or bank revision identifiers;
+//! * malformed section extensions (argument count, ids, powers, coefficients,
+//!   calibration metadata, reserved bytes);
+//! * unsorted or duplicated sections, sections of one body that disagree on
+//!   frame, units, time scale or validity window;
+//! * invalid validity windows, non-finite term values, malformed schema-6 bank
+//!   flags/planes/padding, or a missing coordinate component (`0` or
+//!   out-of-range is reported as [`DataError::BadCoordinate`], never guessed);
+//! * a payload SHA-256 mismatch when [`Verify::Payload`] is requested.
+//!
+//! Only `format_version = 2` and `term_schema = 6` with the 192-byte
+//! [`Schema6Bank`] header (`bank_version = 2`) are accepted. See
+//! [`Container::parse`], [`Section::terms_view`] and
+//! [`Section::schema6_bank`] for the detailed contracts.
+//!
+//! # Errors
+//!
+//! * [`DataError`] covers container parsing/validation and the semantic checks
+//!   performed by theory crates on top of it. It is `#[non_exhaustive]`.
+//! * [`LoadError`] (feature `std`) covers resolving, opening and mapping a data
+//!   file, plus wrapper variants for I/O and container errors. It is
+//!   `#[non_exhaustive]` and exposes underlying I/O errors through
+//!   [`std::error::Error::source`].
+//!
+//! # Features and `no_std`
+//!
+//! | feature | default | effect |
+//! |---|---|---|
+//! | `std` | yes | enables `DataRoot`, `LoadError`, `DataRoot::open`, `parallel` and the file loaders |
+//! | `mmap` | yes | enables `MmapStore`, `DataRoot::open` and read-only `memmap2` mappings; requires `std` |
+//! | `copy-fallback` | no | enables `CopyStore` and `DataRoot::open_copy`; requires `std` |
+//!
+//! With default features disabled the crate is `#![no_std]` and
+//! allocation-free: [`Container`], [`Header`], [`Section`], the typed array
+//! views (including the three audited zero-copy helpers), the [`ids`] module,
+//! [`sha256`] and [`verify_sha256`] remain available. The `mmap` and
+//! `copy-fallback` features both imply `std`; file loading, `DataRoot` and the
+//! parallel helpers are not available without `std`.
+//!
+//! # Environment contract
+//!
+//! The crate performs no network access and no implicit data search. The only
+//! environment variable read by this crate is `OCTANT_DATA_DIR`, in
+//! `DataRoot::from_env`:
+//!
+//! * `OCTANT_DATA_DIR` names the canonical data root; if it is unset,
+//!   `DataRoot::from_env` returns [`LoadError::DataDirNotSet`].
+//! * Explicit file variables such as `OCTANT_VSOP87A_FILE` and
+//!   `OCTANT_PLANETARY_FILE` are resolved by the theory crates, not by
+//!   `octant-data`. They must point inside the canonical `OCTANT_DATA_DIR` root;
+//!   if such a variable is set without `OCTANT_DATA_DIR`, callers report
+//!   [`LoadError::DataDirRequiredForExplicitPath`].
+//! * Bundled files are opened by name through the allowlist in `DataRoot::open`;
+//!   unknown names and paths outside the root are rejected with
+//!   [`LoadError::PathNotAllowed`], symlinks with
+//!   [`LoadError::SymlinkNotAllowed`].
+//! * [`parallel::rayon_thread_limit`] inspects `RAYON_NUM_THREADS` and the
+//!   legacy `RAYON_RS_NUM_CPUS`; when either is set it returns `None` so the
+//!   caller leaves rayon's own parsing untouched.
 //!
 //! # Security model
 //!
-//! The loader verifies that a path stays inside the canonicalised `DataRoot`,
-//! rejects symlinks and non-regular files, checks the size limit before and
-//! after mapping, and compares device/inode/size/modification-time snapshots
-//! before and after opening and mapping. A replacement or concurrent rewrite
-//! is reported as `LoadError::ConcurrentModification`; a size change is
-//! reported as `LoadError::SizeChanged`. The container parser verifies magic,
-//! version, endianness, alignment, bounds, enum values, an explicit coordinate
-//! component (1..3), section ordering and a SHA-256 digest of the payload.
-//! Missing or out-of-range coordinate bytes are rejected with
-//! [`DataError::BadCoordinate`] rather than guessed.
+//! The loader canonicalises the configured root, rejects symlinks and
+//! non-regular files, checks the size limit before and after opening/mapping,
+//! and compares device/inode/size/modification-time snapshots before and after
+//! opening (and after mapping). A replacement or concurrent rewrite is reported
+//! as [`LoadError::ConcurrentModification`]; a size change is reported as
+//! [`LoadError::SizeChanged`]. On Unix the file is additionally opened with
+//! `O_NOFOLLOW`. The parser verifies magic, version, endianness, alignment,
+//! bounds, enum values, an explicit coordinate component, section ordering,
+//! non-finite terms and the SHA-256 digest of the payload. See
+//! [docs/architecture.md](../../../docs/architecture.md) and `THREAT_MODEL.md`
+//! in the repository for the full threat model.
 //!
-//! # Risk: memory maps
+//! ## Risk: memory maps
 //!
 //! A memory map reflects the file contents while it is alive. If another
 //! process truncates or rewrites the file after mapping, reading the map can
 //! produce inconsistent data or a `SIGBUS` on Unix. The library never writes
 //! to the map, but the window cannot be closed completely. Keep the data
 //! directory immutable or read-only, and rely on the checksum for detection.
+//! `CopyStore` avoids the mapping window at the cost of reading the file into
+//! memory.
 //!
-//! # Container layout (summary)
+//! # `unsafe` inventory
 //!
-//! ```text
-//! header (128 B) | section table (112 B × N) | schema-6 banks | metadata
+//! The workspace has **three files with five `#[allow(unsafe_code)]`
+//! attributes**:
+//!
+//! * `octant-data/src/mmap.rs` — one allow for the read-only mapping;
+//! * `octant-data/src/container.rs` — three allows for the checked zero-copy
+//!   `as_slice` helpers of [`F64Array`], [`I16Array`] and [`U32Array`];
+//! * `octant-series/src/sincos/x86.rs` — one allow for the x86-64 SIMD
+//!   intrinsics.
+//!
+//! Within `octant-data` this is four `unsafe` expressions (and four
+//! `#[allow(unsafe_code)]` attributes) in two files: one in `mmap.rs` and three
+//! in `container.rs`. Each has a `SAFETY` comment, the parser itself uses no
+//! other `unsafe` code, and `CopyStore` uses none at all.
+//!
+//! # Example
+//!
+//! Validating a byte slice without any file I/O:
+//!
+//! ```
+//! use octant_data::{Container, DataError, Verify};
+//!
+//! let error = Container::parse(&[], Verify::Payload).unwrap_err();
+//! assert_eq!(error, DataError::Truncated { needed: 128, available: 0 });
 //! ```
 //!
-//! All multi-byte values are little-endian. Only `format_version = 2` and
-//! `term_schema = 6` with the 192-byte [`Schema6Bank`] header
-//! (`bank_version = 2`) are accepted. See [`Container::parse`],
-//! [`Section::terms_view`] and [`Section::schema6_bank`] for the full invariant
-//! list.
+//! Opening a container through the environment (`no_run`: needs data files):
+//!
+//! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # #[cfg(all(feature = "std", feature = "mmap"))]
+//! # {
+//! use octant_data::{Container, DataRoot, DataStore, Verify};
+//!
+//! let root = DataRoot::from_env()?;
+//! let store = root.open("vsop87a.octant")?;
+//! let container = Container::parse(store.as_bytes(), Verify::Payload)?;
+//! for section in container.sections() {
+//!     let _key = section.key();
+//! }
+//! # }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Related documentation
+//!
+//! * [docs/container.md](../../../docs/container.md) — byte-level wire format;
+//! * [docs/data.md](../../../docs/data.md) — data archive layout, manifests and
+//!   reproducible conversion;
+//! * [docs/architecture.md](../../../docs/architecture.md) — crate graph,
+//!   security decisions and the unsafe allowlist.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![deny(unsafe_code)]
@@ -103,9 +227,24 @@ pub use store::{DEFAULT_MAX_FILE_SIZE, DataRoot};
 /// A read-only source of container bytes.
 ///
 /// Implementations are infallible: every store has already been opened and
-/// validated by the time it is handed to a theory crate.
+/// validated by the time it is handed to a theory crate. The trait is
+/// implemented for `&[u8]`, `[u8; N]`, references to other stores and the
+/// platform stores; it is `no_std` compatible.
+///
+/// # Example
+///
+/// ```
+/// use octant_data::DataStore;
+///
+/// let bytes = [1_u8, 2, 3];
+/// assert_eq!(DataStore::as_bytes(&bytes[..]), &[1, 2, 3]);
+/// assert_eq!(bytes.as_slice().as_bytes(), &[1, 2, 3]);
+/// ```
 pub trait DataStore {
     /// Returns the complete byte slice of the container.
+    ///
+    /// The slice remains valid for as long as the store is borrowed. Implementors
+    /// must not return different contents for repeated calls on the same store.
     fn as_bytes(&self) -> &[u8];
 }
 

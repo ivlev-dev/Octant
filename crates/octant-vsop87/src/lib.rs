@@ -1,7 +1,8 @@
 //! VSOP87 A–E planetary theory: positions and analytical velocities.
 //!
-//! The crate is `no_std` compatible and performs no allocations while evaluating
-//! a series. Each variant lives in its own feature-gated module:
+//! The crate is `no_std` compatible, contains no `unsafe` code and performs no
+//! allocations while evaluating a series. Each variant lives in its own
+//! feature-gated module:
 //!
 //! | module | theory | frame | coordinates | bodies |
 //! |---|---|---|---|---|
@@ -13,25 +14,66 @@
 //!
 //! # Time and units
 //!
-//! Time is a [`JulianDate<Tdb>`](octant_core::JulianDate). Coordinates are in
-//! astronomical units and radians; velocities are in AU/day and radians/day.
+//! Time is a [`JulianDate<Tdb>`](octant_core::JulianDate) (TDB); the internal
+//! variable is `T = (JD - 2451545) / 365250` Julian millennia. Cartesian
+//! variants (A, C, E) return [`Cartesian`](octant_core::Cartesian) coordinates
+//! in astronomical units; spherical variants (B, D) return
+//! [`Spherical`](octant_core::Spherical) with longitude and latitude in radians
+//! and radius in AU (longitude is not auto-normalised; call
+//! `Spherical::normalized_longitude` if a value in `[0, 2π)` is needed).
+//! Velocities are in AU/day and radians/day.
 //!
 //! # Validity and extrapolation
 //!
-//! `Dataset::position` and
-//! `Dataset::state` return
-//! [`EvalError::OutOfRange`] outside the validity interval stored in the
-//! container. There is no clamping. Calling
-//! `Dataset::extrapolate` returns a view whose
-//! methods evaluate the series outside the interval on purpose.
+//! `Dataset::position` and `Dataset::state` return [`EvalError::OutOfRange`]
+//! outside the per-body validity interval stored in the container sections.
+//! There is no clamping. Calling `Dataset::extrapolate` returns a borrowed
+//! [`Extrapolating`](vsop87::a::Extrapolating) view whose `position`/`state`
+//! methods evaluate outside the interval on purpose and return values directly.
+//! Accuracy is useful while `|B + C·T| <= 1e8` (about ±200 millennia for VSOP87
+//! frequencies); far beyond that the polynomial reduction loses quadrant
+//! accuracy and results stay finite but meaningless in the trailing digits.
 //!
-//! # Batch evaluation
+//! The API names differ across the workspace: this crate's `Dataset` has no
+//! `validity()` convenience accessor (read the section windows through
+//! [`Dataset::container`](vsop87::a::Dataset::container)), and `extrapolate()`
+//! returns a borrowed view; `octant-elp2000::Elp82b` has `validity() -> (f64,
+//! f64)` and the same borrowed `extrapolate()` view; and
+//! `octant-planetary::Planetary` has per-body `validity(body) ->
+//! Option<(f64, f64)>`, a boolean `extrapolate()` getter, and an owned copy
+//! view from `with_extrapolation() -> Self`.
+//!
+//! # Errors
+//!
+//! * [`Dataset::from_bytes`](vsop87::a::Dataset::from_bytes)/
+//!   [`Dataset::from_store`](vsop87::a::Dataset::from_store) and
+//!   `File::dataset()` return [`DataError`](octant_data::DataError): malformed
+//!   container, checksum mismatch, wrong theory/frame/coordinate
+//!   system/units/time unit/series kind, unsupported term schema or bank
+//!   version, missing body or invalid section layout.
+//! * The optional `std` file loader (`File::open*`) returns `LoadError`
+//!   (`octant_data::LoadError`): missing `OCTANT_DATA_DIR`, explicit path
+//!   without a data root, path outside the canonical root, symlink, size limit,
+//!   concurrent modification or mapping failure. Explicit
+//!   `OCTANT_VSOP87A_FILE` … `OCTANT_VSOP87E_FILE` must lie inside the canonical
+//!   `OCTANT_DATA_DIR` root.
+//! * `Dataset::position`, `state`, `states_into` and `states_for_bodies_into`
+//!   return [`EvalError`]: [`EvalError::OutOfRange`] outside a body's stored
+//!   validity window and [`EvalError::LengthMismatch`] when caller-provided
+//!   slices differ in length.
+//!
+//! # Batch evaluation and threading
 //!
 //! [`states_into`] evaluates many epochs of one body, and
 //! [`states_for_bodies_into`] evaluates many bodies at one epoch. Both write
 //! into caller-provided slices, so they allocate nothing and work on `no_std`.
-//! Length mismatches are reported as [`EvalError::LengthMismatch`]; the output is
-//! only written after every input has been validated.
+//! Length mismatches are reported as [`EvalError::LengthMismatch`]; every input
+//! is validated before anything is written, so range/length errors leave the
+//! output untouched. `states_for_bodies_into` spreads bodies over rayon's global
+//! pool whenever the `parallel` feature is enabled (no minimum length); this
+//! crate does not resize the pool, so configure it through `RAYON_NUM_THREADS`
+//! or the application's rayon setup. A `Dataset` is immutable and can be shared
+//! across threads; evaluation takes `&self` and uses no mutable scratch.
 //!
 //! # Container layout
 //!
@@ -39,10 +81,12 @@
 //! Each section is a linear per-term bank with `S = 0`, `C = A`, `phi0 = B`,
 //! `phi1 = C`, `time_unit = millennium` and `bank_mode = linear per-term`.
 //! The evaluator decodes the little-endian planes into fixed-size stack
-//! buffers and calls [`octant_series::KernelSet::linear_phase`], so it neither
-//! allocates nor requires aligned container bytes. The deprecated v1 AoS layout
-//! (`term_schema = 1`) is rejected with
-//! [`DataError::UnsupportedTermSchema`](octant_data::DataError).
+//! buffers (chunks of 16 terms) and calls
+//! [`octant_series::KernelSet::linear_phase`], so it neither allocates nor
+//! requires aligned container bytes. The deprecated v1 AoS layout
+//! (`term_schema = 1`) and other non-schema-6 layouts are rejected with
+//! [`DataError::UnsupportedTermSchema`](octant_data::DataError) or
+//! [`DataError::UnsupportedBankVersion`](octant_data::DataError).
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -62,7 +106,7 @@
 //! # }
 //! ```
 //!
-//! # Kernels
+//! # Kernels and performance
 //!
 //! The `sin`/`cos` kernels and the SIMD dispatch live in [`octant_series`]. This
 //! crate keeps the VSOP87-specific parts: the per-term linear bank decode, the
@@ -70,9 +114,14 @@
 //!
 //! A dataset picks one kernel at load time from the largest argument its terms
 //! can produce — AVX2 + FMA (four terms at a time), SSE4.1 + FMA (two), or the
-//! portable scalar kernel — and falls back to the platform `sin`/`cos` when the
-//! bound exceeds `octant_series::LIMIT`. See `docs/architecture.md` for the
-//! measured speedups.
+//! portable scalar kernel — and falls back to the platform `sin`/`cos` (or the
+//! portable polynomial up to `LIMIT` in a `no_std` build without `libm`) when
+//! the bound is `NaN` or exceeds `octant_series::LIMIT`. `Dataset::kernel_name`
+//! reports the resolved kernel (`avx2`, `sse4.1`, `scalar` or `reference`)
+//! and is intended for diagnostics. Bind the parsed `Dataset` once and reuse it:
+//! `File::dataset()` re-runs structural validation on every call (the payload
+//! digest itself is cached on the `File`). See `docs/architecture.md` and
+//! `docs/benchmarks.md` for measurements.
 //!
 //! # Features
 //!
@@ -86,15 +135,17 @@
 //! | `parallel` | no | evaluate batches of bodies with `rayon` |
 //! | `libm` | no | platform-quality `sin`/`cos` beyond `LIMIT` in `no_std` builds |
 //! | `vsop87a` … `vsop87e` | yes | the variants listed above |
+//! | `bench-kernels` | no | cross-kernel measurement hooks (not stable) |
 //!
 //! `force-scalar` only changes run-time selection: it lets CI exercise the
 //! portable path without giving up the compile-time checks on the SIMD code.
 //!
 //! # `no_std`
 //!
-//! Outside `std`, evaluate from a byte slice. The `octant-series` portable
-//! kernel is used by default; enable `libm` for platform-quality `sin`/`cos`
-//! when arguments can exceed `octant_series::LIMIT`:
+//! Outside `std`, evaluate from a byte slice or [`DataStore`](octant_data::DataStore).
+//! The `octant-series` portable kernel is used by default; enable `libm` for
+//! platform-quality `sin`/`cos` when arguments can exceed
+//! `octant_series::LIMIT`:
 //!
 //! ```toml
 //! octant-vsop87 = { version = "0.1", default-features = false, features = ["vsop87a"] }
@@ -102,11 +153,14 @@
 //! # features = ["libm", "vsop87a"]
 //! ```
 //!
+//! `File`, `LoadError` and the `std`-only loaders are absent without `std`; the
+//! crate needs no allocator on `no_std` targets.
+//!
 //! # `unsafe`
 //!
-//! This crate is `#![forbid(unsafe_code)]`. The workspace allowlist is three
-//! files with five `#[allow(unsafe_code)]` attributes, all outside the theory
-//! crates:
+//! This crate is `#![forbid(unsafe_code)]` and contains no `unsafe` sites. The
+//! workspace allowlist is three files with five `#[allow(unsafe_code)]`
+//! attributes, all outside the theory crates:
 //!
 //! * `octant-data/src/mmap.rs` — creating the read-only map (one allow);
 //! * `octant-data/src/container.rs` — the checked zero-copy

@@ -46,12 +46,37 @@ const SERIES_COUNT: u16 = 36;
 /// Last main-problem series (ELP1–3).
 const LAST_MAIN_SERIES: u16 = 3;
 
-/// A validated ELP2000-82B dataset.
+/// A validated ELP2000-82B dataset borrowing its container bytes.
 ///
 /// Construction validates the container and decodes the 36 sections: the main
 /// problem keeps borrowed multi-argument banks plus one calibrated amplitude
-/// per term, the perturbations keep their amplitude/phase planes. Evaluation
-/// itself allocates nothing.
+/// per term, the perturbations keep their amplitude/phase planes. The dataset
+/// is immutable and can be shared across threads; evaluation itself allocates
+/// nothing and uses no mutable scratch buffers. See the crate-level
+/// documentation for units, frame, validity, errors and the kernel selection
+/// rules.
+///
+/// # Examples
+///
+/// ```no_run
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # #[cfg(all(feature = "std", feature = "mmap"))]
+/// # {
+/// use octant_core::JulianDate;
+/// use octant_elp2000::File;
+///
+/// let file = File::open_from_env()?;
+/// let moon = file.dataset()?;
+///
+/// assert_eq!(moon.term_count(), 37_872);
+/// let state = moon.state_cartesian(JulianDate::J2000)?;
+/// let _ = (state.x_km, state.vx_km_per_day);
+/// # }
+/// # Ok(())
+/// # }
+/// # #[cfg(not(all(feature = "std", feature = "mmap")))]
+/// # fn main() {}
+/// ```
 pub struct Elp82b<'a> {
     container: Container<'a>,
     main: Vec<MainSeries<'a>>,
@@ -166,15 +191,37 @@ fn max_abs_centuries((start, end): (f64, f64)) -> f64 {
 impl<'a> Elp82b<'a> {
     /// Parses and validates a complete `elp82b.octant` payload.
     ///
-    /// The payload SHA-256 is verified; [`Elp82b::from_store`] and the
-    /// `std`-only file loader verify the file once and then parse the header.
+    /// The payload SHA-256 (`bytes[128..]`) is verified; the `std`-only file
+    /// loader verifies the file once per handle and then parses the header.
     ///
     /// # Errors
     ///
-    /// Returns [`DataError`] for a malformed container, a wrong theory, frame,
-    /// coordinate system, units, time scale, time unit, argument set or
-    /// parameter set, a missing Moon body, a term layout other than schema-6
-    /// revision 2, or a missing/duplicated ELP series.
+    /// Returns [`DataError`] for a malformed container, checksum mismatch, a
+    /// wrong theory/body/frame/coordinate system/units/time scale/time
+    /// unit/argument set/parameter set, a missing Moon body, a term layout other
+    /// than schema-6 revision 2 (including `UnsupportedTermSchema` and
+    /// `UnsupportedBankVersion`), or a missing/duplicated/invalid ELP series or
+    /// calibration block.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[cfg(all(feature = "std", feature = "mmap"))]
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # {
+    /// use octant_core::JulianDate;
+    /// use octant_elp2000::Elp82b;
+    ///
+    /// let bytes = std::fs::read("path/to/elp82b.octant")?;
+    /// let dataset = Elp82b::from_bytes(&bytes)?;
+    /// let state = dataset.state(JulianDate::J2000)?;
+    /// assert!(state.distance_km > 300_000.0);
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
+    /// # fn main() {}
+    /// ```
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
         Self::build(Container::parse(bytes, Verify::Payload)?)
     }
@@ -286,6 +333,12 @@ impl<'a> Elp82b<'a> {
     }
 
     /// Returns the validity interval stored in the container, TDB Julian dates.
+    ///
+    /// For the official container this is `(990545.0, 3912545.0)`
+    /// (`J2000 ± 4000` Julian years). Unlike `Planetary::validity(body)` in
+    /// `octant-planetary`, there is a single body (the Moon), so no `Option` or
+    /// body argument is needed; the VSOP87 variant datasets expose their bounds
+    /// only through container section metadata.
     #[must_use]
     pub fn validity(&self) -> (f64, f64) {
         self.validity
@@ -311,20 +364,29 @@ impl<'a> Elp82b<'a> {
         self.linear.iter().map(LinearSeries::len).sum()
     }
 
-    /// Returns the name of the `sin`/`cos` kernel selected for this dataset.
+    /// Returns the name of the `sin`/`cos` kernel selected at load time.
     ///
-    /// `"avx2"` is the 256-bit AVX2+FMA kernel, `"sse4.1"` the 128-bit SSE4.1
-    /// one, `"scalar"` the portable fallback. The dataset resolves this once, so
-    /// every series of one dataset evaluates with the same kernel.
+    /// Possible values are `"avx2"` (256-bit AVX2+FMA), `"scalar"` (the
+    /// portable kernel used by the `Lanes4`/`Scalar` loops) and `"reference"`
+    /// (platform/`libm` `sin`/`cos`, selected when the bound is `NaN` or exceeds
+    /// `octant_series::LIMIT`). This crate never selects an SSE4.1 tier, so
+    /// `"sse4.1"` is not returned.
+    ///
+    /// The value reflects the kernel chosen for the **validity window** at
+    /// load time. Evaluation on an [`Elp82b::extrapolate`] view re-checks the
+    /// argument bound per state and may switch to the reference kernel at run
+    /// time; this method does not change when that happens.
     #[must_use]
     pub fn kernel_name(&self) -> &'static str {
         self.kernel.strategy().name()
     }
 
-    /// Returns how many arguments the selected kernel evaluates per call.
+    /// Returns how many arguments the load-time selected kernel evaluates per
+    /// call: `4` for AVX2 and `1` for the portable/reference kernels.
     ///
-    /// `4` for the 256-bit AVX2 kernel, `2` for SSE4.1 and `1` for the portable
-    /// and platform kernels.
+    /// Like [`Elp82b::kernel_name`], this reports the load-time choice; a
+    /// per-state runtime switch to the reference kernel during extrapolation
+    /// uses width `1` without updating this value.
     #[must_use]
     pub fn kernel_width(&self) -> usize {
         self.kernel.strategy().width()
@@ -332,10 +394,37 @@ impl<'a> Elp82b<'a> {
 
     /// Evaluates the geocentric spherical state in the J2000 ecliptic frame.
     ///
+    /// Returns [`LunarState`](crate::LunarState): longitude and latitude in
+    /// arcseconds (longitude normalised to `[0, 1_296_000)`), distance in
+    /// kilometres, and the corresponding per-day rates. Time is
+    /// [`JulianDate<Tdb>`](octant_core::JulianDate). Evaluation allocates
+    /// nothing and is safe to call concurrently on a shared `&Elp82b`.
+    ///
     /// # Errors
     ///
     /// Returns [`EvalError::OutOfRange`] when `time` is outside the validity
     /// interval; use [`Elp82b::extrapolate`] for an explicit opt-out.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # #[cfg(all(feature = "std", feature = "mmap"))]
+    /// # {
+    /// use octant_core::JulianDate;
+    /// use octant_elp2000::File;
+    ///
+    /// let file = File::open_from_env()?;
+    /// let moon = file.dataset()?;
+    ///
+    /// let state = moon.state(JulianDate::J2000)?;
+    /// println!("λ = {:.3}\", β = {:.3}\"", state.longitude_arcsec, state.latitude_arcsec);
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
+    /// # fn main() {}
+    /// ```
     pub fn state(&self, time: JulianDate<Tdb>) -> Result<crate::LunarState, EvalError> {
         self.check(time)?;
         Ok(self.state_unchecked(time))
@@ -343,10 +432,35 @@ impl<'a> Elp82b<'a> {
 
     /// Evaluates the geocentric Cartesian state in the J2000 ecliptic frame.
     ///
+    /// Returns [`LunarCartesianState`](crate::LunarCartesianState): `x, y, z`
+    /// in kilometres and `vx, vy, vz` in kilometres per day, same frame and
+    /// epoch as [`Elp82b::state`]. Evaluation allocates nothing.
+    ///
     /// # Errors
     ///
     /// Returns [`EvalError::OutOfRange`] when `time` is outside the validity
-    /// interval.
+    /// interval; use [`Elp82b::extrapolate`] for an explicit opt-out.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # #[cfg(all(feature = "std", feature = "mmap"))]
+    /// # {
+    /// use octant_core::JulianDate;
+    /// use octant_elp2000::File;
+    ///
+    /// let file = File::open_from_env()?;
+    /// let moon = file.dataset()?;
+    ///
+    /// let state = moon.state_cartesian(JulianDate::J2000)?;
+    /// println!("X = {:.1} km", state.x_km);
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
+    /// # fn main() {}
+    /// ```
     pub fn state_cartesian(
         &self,
         time: JulianDate<Tdb>,
@@ -357,15 +471,42 @@ impl<'a> Elp82b<'a> {
 
     /// Evaluates a batch of geocentric spherical states.
     ///
-    /// Every date is range-checked before any output is written, so a failed
-    /// call leaves `out` untouched. With the `parallel` feature and at least
-    /// [`PARALLEL_MIN_DATES`] dates the work is spread over a rayon pool.
+    /// `out` must have the same length as `times`. Every date is range-checked
+    /// before any output is written, so a failed call leaves `out` untouched.
+    /// The call allocates nothing and produces the same values as calling
+    /// [`Elp82b::state`] per date. With the `parallel` feature and at least
+    /// [`PARALLEL_MIN_DATES`] (128) dates the work is spread over rayon's
+    /// global pool (this crate does not resize it).
     ///
     /// # Errors
     ///
     /// Returns [`EvalError::LengthMismatch`] when the slices differ in length,
     /// or [`EvalError::OutOfRange`] for the first date outside the validity
     /// interval.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # #[cfg(all(feature = "std", feature = "mmap"))]
+    /// # {
+    /// use octant_core::JulianDate;
+    /// use octant_elp2000::File;
+    ///
+    /// let file = File::open_from_env()?;
+    /// let moon = file.dataset()?;
+    ///
+    /// let times = [JulianDate::J2000];
+    /// let zero = moon.state(times[0])?;
+    /// let mut out = [zero; 1];
+    /// moon.state_batch(&times, &mut out)?;
+    /// # let _ = &mut out;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
+    /// # fn main() {}
+    /// ```
     pub fn state_batch(
         &self,
         times: &[JulianDate<Tdb>],
@@ -385,12 +526,52 @@ impl<'a> Elp82b<'a> {
     }
 
     /// Returns the explicit extrapolating view.
+    ///
+    /// Methods on [`Extrapolating`] skip the validity check and return
+    /// [`LunarState`](crate::LunarState) /
+    /// [`LunarCartesianState`](crate::LunarCartesianState) directly. The bound
+    /// over the stored coefficients is re-evaluated per state, so the kernel
+    /// switches to the slower reference path automatically if `t` moves far
+    /// enough for `|phase|` to approach `octant_series::LIMIT`.
+    ///
+    /// Note the cross-crate naming: `Elp82b::extrapolate()` returns a borrowed
+    /// view; `Planetary::with_extrapolation()` in `octant-planetary` returns an
+    /// owned copy view and `Planetary::extrapolate()` is a boolean getter.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # #[cfg(all(feature = "std", feature = "mmap"))]
+    /// # {
+    /// use octant_core::JulianDate;
+    /// use octant_elp2000::File;
+    ///
+    /// let file = File::open_from_env()?;
+    /// let moon = file.dataset()?;
+    ///
+    /// let (start, _end) = moon.validity();
+    /// let outside = JulianDate::from_jd(start - 1.0)?;
+    /// let state = moon.extrapolate().state(outside);
+    /// # let _ = state;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
+    /// # fn main() {}
+    /// ```
     #[must_use]
     pub fn extrapolate(&self) -> Extrapolating<'_> {
         Extrapolating { dataset: self }
     }
 
     /// Returns the audit view of one ELP series, if present.
+    ///
+    /// `series_id` is the official ELP file number `1..=36` (main problem
+    /// `1..=3`, perturbations `4..=36`); `None` when the id is outside that
+    /// range or absent from the dataset. The returned [`SeriesAudit`] exposes
+    /// the raw/calibrated amplitudes, phases, multipliers and source
+    /// coefficients without copying the term banks.
     #[must_use]
     pub fn series(&self, series_id: u16) -> Option<SeriesAudit<'_>> {
         if let Some(series) = self
@@ -548,6 +729,12 @@ impl core::fmt::Debug for Elp82b<'_> {
 }
 
 /// Extrapolating evaluator: skips the validity check.
+///
+/// Obtained from [`Elp82b::extrapolate`]. It borrows the dataset and evaluates
+/// any finite date; the per-state argument bound check still protects the
+/// polynomial kernel by switching to the reference path when needed. There is
+/// no `cumulative` or `validity` accessor here; the underlying dataset's
+/// [`Elp82b::validity`] remains unchanged.
 #[derive(Clone, Copy)]
 pub struct Extrapolating<'a> {
     dataset: &'a Elp82b<'a>,

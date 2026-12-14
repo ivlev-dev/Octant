@@ -3,6 +3,21 @@
 use core::fmt;
 
 /// Errors produced when constructing a [`crate::JulianDate`].
+///
+/// The enum is `#[non_exhaustive]` so future checked constructors or time-scale
+/// conversions can add variants without a breaking change. Match with a
+/// wildcard arm when handling it exhaustively.
+///
+/// # Example
+///
+/// ```
+/// use octant_core::{JulianDate, Tdb, TimeError};
+///
+/// assert_eq!(
+///     JulianDate::<Tdb>::from_jd(f64::NAN),
+///     Err(TimeError::NonFinite)
+/// );
+/// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeError {

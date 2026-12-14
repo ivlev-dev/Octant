@@ -1,4 +1,4 @@
-//! Multi-argument term banks (`term_schema` 3/6 columns).
+//! Multi-argument term banks (schema-6 `MultiArg` columns).
 //!
 //! A multi-argument bank stores, for every term `i`:
 //!
@@ -9,13 +9,18 @@
 //! ```
 //!
 //! with `trig = cos` for a cosine bank and `sin` otherwise. It is the shape of
-//! the ELP2000 main problem and of the planetary `term_schema` 2/3/5 sections,
-//! so the loop lives here and the theories only supply the columns.
+//! the ELP2000 main problem and of the planetary multi-argument schema-6 banks,
+//! so the loop lives here and the theories only supply the columns and the
+//! calibrated amplitudes.
 //!
-//! The columns are the container's: `phases` are little-endian `f64` and
-//! `multipliers` are `arg_count` rows of little-endian `i16`. The effective
-//! amplitudes are already materialised by the caller, because the theory may
-//! apply a calibration to them.
+//! The columns are the container's: `phases` are `count` little-endian `f64`
+//! phase offsets in radians and `multipliers` are `arg_count` rows of `count`
+//! little-endian `i16` multipliers (row-major). The effective amplitudes are
+//! already materialised by the caller, because the theory may apply a
+//! calibration to them. The returned `(value, rate)` pair is the sum and its
+//! derivative with respect to the theory time variable; `values` are the
+//! fundamental arguments in radians and `value_rates` their derivatives per
+//! unit of that variable.
 //!
 //! # Accuracy
 //!
@@ -27,11 +32,42 @@
 use super::KernelSet;
 
 /// Column layout of a multi-argument SoA bank.
+///
+/// The struct is a plain description of the raw little-endian columns; it does
+/// not validate or copy them. Call [`MultiArgBank::is_consistent`] or let
+/// [`KernelSet::multi_arg_phase`] assert consistency before evaluation. The
+/// struct is `Clone`/`Copy` and borrows the container bytes.
+///
+/// # Example
+///
+/// ```
+/// use octant_series::{KernelSet, MultiArgBank, Strategy};
+///
+/// let phases = 0.0_f64.to_le_bytes();
+/// let multipliers = 1_i16.to_le_bytes();
+/// let bank = MultiArgBank {
+///     phases: &phases,
+///     multipliers: &multipliers,
+///     count: 1,
+///     arg_count: 1,
+///     cosine: false,
+/// };
+/// assert!(bank.is_consistent());
+/// let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+/// let (value, rate) = kernel.multi_arg_phase(&bank, &[0.0], &[1.0], &[1.0]);
+/// assert!(value.abs() < 1e-15);
+/// assert!((rate - 1.0).abs() < 1e-15);
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct MultiArgBank<'a> {
-    /// `count` little-endian `f64` phase offsets.
+    /// `count` little-endian `f64` phase offsets in radians.
+    ///
+    /// Must have exactly `4 * count` bytes for a consistent bank.
     pub phases: &'a [u8],
     /// `arg_count` rows of `count` little-endian `i16` multipliers, row-major.
+    ///
+    /// Element `(arg, term)` lives at `arg * count + term`; the plane must have
+    /// exactly `count * arg_count * 2` bytes.
     pub multipliers: &'a [u8],
     /// Number of terms; also the row stride of `multipliers`.
     pub count: usize,
@@ -43,6 +79,9 @@ pub struct MultiArgBank<'a> {
 
 impl MultiArgBank<'_> {
     /// Checks that the columns describe exactly `count` terms.
+    ///
+    /// Verifies overflow-safely that `phases.len() == count * 8` and
+    /// `multipliers.len() == count * arg_count * 2`.
     #[must_use]
     pub fn is_consistent(&self) -> bool {
         let phases_len = self.count.checked_mul(8);
@@ -57,12 +96,39 @@ impl MultiArgBank<'_> {
 impl KernelSet {
     /// Evaluates a multi-argument bank.
     ///
-    /// `values` and `value_rates` hold one entry per fundamental argument (in
-    /// multiplier-row order), `amplitudes` one effective amplitude per term.
+    /// Computes `sum_i A_i * trig(phase_i + Σ_j m_ji * value_j)` and its
+    /// derivative with respect to the theory time variable. `values` (radians)
+    /// and `value_rates` (per unit time) hold one entry per fundamental
+    /// argument in multiplier-row order; `amplitudes` holds one effective
+    /// amplitude per term in the section's units. `trig` is `cos` when
+    /// [`MultiArgBank::cosine`] is true and `sin` otherwise. The bank columns
+    /// are read in place without allocating.
     ///
     /// # Panics
     ///
-    /// Panics when the slice lengths do not match the bank.
+    /// Panics when the bank columns are inconsistent
+    /// ([`MultiArgBank::is_consistent`] returns false) or when `values`,
+    /// `value_rates` or `amplitudes` do not have one entry per argument/term.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_series::{KernelSet, MultiArgBank, Strategy};
+    ///
+    /// let phases = [0.0_f64.to_le_bytes()].concat();
+    /// let multipliers = [2_i16.to_le_bytes()].concat();
+    /// let bank = MultiArgBank {
+    ///     phases: &phases,
+    ///     multipliers: &multipliers,
+    ///     count: 1,
+    ///     arg_count: 1,
+    ///     cosine: false,
+    /// };
+    /// let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    /// let (value, rate) = kernel.multi_arg_phase(&bank, &[0.25], &[0.0], &[1.0]);
+    /// assert!((value - (0.5_f64).sin()).abs() < 1e-15);
+    /// assert!(rate.abs() < 1e-15);
+    /// ```
     #[inline]
     #[must_use]
     pub fn multi_arg_phase(

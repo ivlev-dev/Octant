@@ -22,7 +22,15 @@
 //! both into a [`State<Cartesian>`] in au and au/day using the exact
 //! [`AU_KM`] constant. The origin (heliocentric versus
 //! geocentric) is part of the frame, not of the units, so the conversion does
-//! not shift the Moon to the Sun.
+//! not shift the Moon to the Sun. `to_cartesian_au()` returns `Some` for every
+//! current [`SystemState::Planet`] and [`SystemState::Moon`] slot; the `Option`
+//! exists for forward compatibility with the `#[non_exhaustive]` enum (a future
+//! slot kind might have no au representation).
+//!
+//! Validity is enforced per registered dataset: a planetary dataset registered
+//! through `Planetary::with_extrapolation()` skips the range check, while a
+//! lunar dataset (`with_moon`) is always checked against `Elp82b::validity()`
+//! because the system registry only takes the immutable lunar dataset itself.
 //!
 //! # What is parallel
 //!
@@ -33,8 +41,9 @@
 //! is spread over a rayon pool only with the `parallel` feature and at least
 //! [`PARALLEL_MIN_TASKS`] items on the chosen axis; otherwise the same code
 //! runs sequentially. When the library initializes the global rayon pool it
-//! sizes it to physical CPU cores (honouring `RAYON_NUM_THREADS` and an
-//! already-initialized application pool). The modes never nest: [`Parallelism::Dates`] calls the
+//! sizes it to physical CPU cores unless `RAYON_NUM_THREADS` or the legacy
+//! `RAYON_RS_NUM_CPUS` is set (in which case rayon's own configuration is left
+//! untouched); an already-initialized application pool is kept. The modes never nest: [`Parallelism::Dates`] calls the
 //! sequential `Planetary::states_for_bodies_at_with` and `Elp82b::state`, and
 //! the per-target modes call `Planetary::state` and `Elp82b::state`. A single
 //! call therefore never joins a rayon pool from inside another.
@@ -125,6 +134,11 @@ const ZERO_PLANET: State<Cartesian> =
     State::new(Cartesian::new(0.0, 0.0, 0.0), Cartesian::new(0.0, 0.0, 0.0));
 
 /// One entry of a mixed system request.
+///
+/// The enum is `#[non_exhaustive]`: future releases may add a target kind
+/// (for example another lunar or planetary theory) without a breaking change.
+/// Match with a wildcard arm.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     /// A planet evaluated by the named theory.
@@ -188,6 +202,10 @@ impl fmt::Display for Target {
 }
 
 /// The unit pair carried by a [`SystemState`].
+///
+/// The enum is `#[non_exhaustive]`: a future source with a different unit pair
+/// can be added without a breaking change. Match with a wildcard arm.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SystemUnits {
     /// au and au/day, heliocentric ecliptic J2000.
@@ -214,6 +232,12 @@ impl fmt::Display for SystemUnits {
 }
 
 /// One evaluated slot of a mixed system.
+///
+/// The enum is `#[non_exhaustive]`: future releases may add a slot kind
+/// without a breaking change. Match with a wildcard arm; use
+/// [`SystemState::as_planet`], [`SystemState::as_moon`] or
+/// [`SystemState::to_cartesian_au`] when the concrete slot is not needed.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SystemState {
     /// Heliocentric ecliptic-J2000 state in au and au/day.
@@ -270,12 +294,47 @@ impl SystemState {
     ///
     /// A planetary slot is returned unchanged (it is already heliocentric
     /// ecliptic J2000 in au). A lunar slot is converted from its spherical
-    /// geocentric form `(arcsec, km)` to `(au, au/day)` analytically, with the
-    /// exact [`AU_KM`] constant; the origin stays geocentric.
+    /// geocentric form `(longitude/latitude arcsec, distance km)` to
+    /// `(au, au/day)` analytically, with the exact [`AU_KM`] constant and the
+    /// same angular-rate transformation the ELP2000 evaluator uses; the origin
+    /// stays geocentric (the Moon is **not** shifted to the Sun).
     ///
-    /// Returns `None` only for a slot that has no au representation; every
-    /// state produced by this module converts, so current callers always get
-    /// `Some`.
+    /// # Contract of `Option`
+    ///
+    /// Both current variants convert: this method returns `Some` for every
+    /// [`SystemState::Planet`] and [`SystemState::Moon`] slot produced by this
+    /// module (or constructed by the caller). The return type is `Option` only
+    /// for forward compatibility because [`SystemState`] is
+    /// `#[non_exhaustive]`: a future variant could represent a slot with no au
+    /// representation, and that is the only case in which `None` would be
+    /// returned. The signature is intentionally not changed to
+    /// `State<Cartesian>`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use octant::system::SystemState;
+    /// use octant::{Cartesian, State};
+    ///
+    /// let planet = SystemState::Planet(State::new(
+    ///     Cartesian::new(1.0, 0.0, 0.0),
+    ///     Cartesian::new(0.0, 1.0, 0.0),
+    /// ));
+    /// let cartesian = planet.to_cartesian_au().expect("current variants convert");
+    /// assert_eq!(cartesian.position.x, 1.0);
+    ///
+    /// let lunar = SystemState::Moon(octant::elp2000::LunarState {
+    ///     longitude_arcsec: 0.0,
+    ///     latitude_arcsec: 0.0,
+    ///     distance_km: octant::AU_KM,
+    ///     longitude_rate_arcsec_per_day: 0.0,
+    ///     latitude_rate_arcsec_per_day: 0.0,
+    ///     distance_rate_km_per_day: octant::AU_KM,
+    /// });
+    /// let moon = lunar.to_cartesian_au().expect("the Moon converts");
+    /// assert!((moon.position.x - 1.0).abs() < 1e-15);
+    /// assert!((moon.velocity.x - 1.0).abs() < 1e-15);
+    /// ```
     #[must_use]
     pub fn to_cartesian_au(&self) -> Option<State<Cartesian>> {
         match self {
@@ -457,6 +516,9 @@ impl IntoIterator for SystemBatch {
 ///
 /// The variants that depend only on the request (lengths, body support, missing
 /// datasets, validity windows) are all raised before the first output write.
+/// [`SystemError::Planet`] and [`SystemError::Moon`] wrap the original
+/// evaluator errors and are returned from `Error::source()`; they can occur
+/// during evaluation after part of a matrix was written.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SystemError {
@@ -559,11 +621,11 @@ impl From<elp2000::EvalError> for SystemError {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Parallelism {
-    /// One date with more than one target uses [`Parallelism::Targets`]; several
-    /// dates with more than one target use [`Parallelism::Both`] once the
-    /// request has at least [`AUTO_BOTH_MIN_PAIRS`] `(date, target)` pairs;
-    /// a single target at a single date uses [`Parallelism::Sequential`];
-    /// everything else uses [`Parallelism::Dates`].
+    /// Resolves by request shape (`Parallelism::resolve`): `dates <= 1 &&
+    /// targets <= 1` uses [`Parallelism::Sequential`]; otherwise exactly one
+    /// date uses [`Parallelism::Targets`]; otherwise more than one target with
+    /// at least [`AUTO_BOTH_MIN_PAIRS`] `(date, target)` pairs uses
+    /// [`Parallelism::Both`]; everything else uses [`Parallelism::Dates`].
     #[default]
     Auto,
     /// Single-threaded, date-major evaluation in request order.
@@ -1139,6 +1201,7 @@ fn body_argument_count(dataset: &Planetary<'_>, body: Body) -> usize {
     match bank.view() {
         octant_data::Schema6View::Linear(view) => view.argument_count(),
         octant_data::Schema6View::MultiArg(_) => 0,
+        _ => 0,
     }
 }
 

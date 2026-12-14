@@ -7,12 +7,28 @@
 //! implementations follow FIPS 180-4; the known-answer vectors below pin the
 //! runtime side, while `xtask check` compares generated files byte-for-byte
 //! against the committed containers.
+//!
+//! The container header stores the SHA-256 of `bytes[128..total_len]`
+//! (`payload_sha256`); [`crate::Container::parse`] with
+//! [`crate::Verify::Payload`] compares it using this module.
 
 use sha2::{Digest, Sha256};
 
 use crate::DataError;
 
 /// Computes the SHA-256 digest of `bytes`.
+///
+/// The result is the standard 32-byte FIPS 180-4 digest.
+///
+/// # Example
+///
+/// ```
+/// use octant_data::sha256;
+///
+/// let digest = sha256(b"abc");
+/// assert_eq!(digest[0], 0xba);
+/// assert_eq!(digest[31], 0xad);
+/// ```
 #[must_use]
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     let digest = Sha256::digest(bytes);
@@ -25,7 +41,18 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
 ///
 /// # Errors
 ///
-/// Returns [`DataError::ChecksumMismatch`] when the digests differ.
+/// Returns [`DataError::ChecksumMismatch`] when the digests differ, carrying
+/// both the expected digest and the actual one.
+///
+/// # Example
+///
+/// ```
+/// use octant_data::{sha256, verify_sha256};
+///
+/// let digest = sha256(b"octant");
+/// assert_eq!(verify_sha256(b"octant", &digest), Ok(()));
+/// assert!(verify_sha256(b"other", &digest).is_err());
+/// ```
 pub fn verify_sha256(bytes: &[u8], expected: &[u8; 32]) -> Result<(), DataError> {
     let actual = sha256(bytes);
     if actual == *expected {

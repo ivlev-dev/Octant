@@ -1,7 +1,9 @@
 //! Host CPU topology helpers for library-managed parallelism.
 //!
 //! The helpers are `std`-only and never panic: unavailable or unreadable
-//! system files fall back to `std::thread::available_parallelism`.
+//! system files fall back to `std::thread::available_parallelism`. They do not
+//! initialise or configure any thread pool themselves; callers decide whether
+//! to use the returned thread count.
 
 #[cfg(target_os = "linux")]
 use std::collections::HashSet;
@@ -14,6 +16,21 @@ use std::path::Path;
 /// `core id` (or `cpu cores`) in `/proc/cpuinfo`. Other platforms fall back to
 /// `std::thread::available_parallelism`. The result is clamped to the number
 /// of logical CPUs the process may run on and is always at least one.
+///
+/// Missing, unreadable or malformed topology files are not errors; they simply
+/// select the fallback. This function never panics.
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "std")]
+/// # {
+/// use octant_data::parallel::physical_core_count;
+///
+/// let cores = physical_core_count();
+/// assert!(cores >= 1);
+/// # }
+/// ```
 #[must_use]
 pub fn physical_core_count() -> usize {
     let logical = std::thread::available_parallelism()
@@ -29,6 +46,23 @@ pub fn physical_core_count() -> usize {
 /// A library that owns the first initialization of the global rayon pool should
 /// use this value; when it returns `None`, leave rayon's default untouched so
 /// its environment parsing (including invalid or zero values) is preserved.
+///
+/// The variables are checked for presence only; their values are never parsed
+/// here. In `no_std` builds this module is not compiled.
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "std")]
+/// # {
+/// use octant_data::parallel::rayon_thread_limit;
+///
+/// // `None` means "the user configured rayon; do not override it".
+/// if let Some(threads) = rayon_thread_limit() {
+///     assert!(threads >= 1);
+/// }
+/// # }
+/// ```
 #[must_use]
 pub fn rayon_thread_limit() -> Option<usize> {
     if std::env::var_os("RAYON_NUM_THREADS").is_some()

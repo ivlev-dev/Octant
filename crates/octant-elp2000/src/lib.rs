@@ -3,15 +3,19 @@
 //! The crate evaluates the official ELP2000-82B series (36 files, 37 872 terms)
 //! from a schema-6 revision-2 `elp82b.octant` container and reproduces the
 //! reference Fortran (`ELP82B_1`/`ELP82B_2`, BDL MCJCGF.9601). It is `no_std`
-//! compatible and performs no allocations while evaluating a state.
+//! compatible (with `libm` and an allocator) and performs no allocations while
+//! evaluating a state.
 //!
 //! # Units, frame and time
 //!
-//! * Time is a [`JulianDate<Tdb>`](octant_core::JulianDate); the internal variable
-//!   is `t = (JD - 2451545)/36525` Julian centuries.
+//! * Time is a [`JulianDate<Tdb>`](octant_core::JulianDate) (TDB); the internal
+//!   variable is `t = (JD - 2451545)/36525` Julian centuries
+//!   (`time_unit = 2` in the container).
 //! * [`LunarState`] is geocentric spherical in the mean dynamical ecliptic and
 //!   inertial equinox of **J2000**: longitude and latitude in arcseconds,
-//!   distance in kilometres, rates per day.
+//!   distance in kilometres, rates per day. Longitude is normalised to
+//!   `[0, 1_296_000)` arcseconds (one full turn) and both state types describe
+//!   the same vector.
 //! * [`LunarCartesianState`] is the same frame and epoch in km and km/day.
 //! * There is no light-time, aberration or nutation: ELP82B itself ends at the
 //!   J2000 ecliptic frame. Comparing with ICRS/DE440 needs an extra frame bias
@@ -21,16 +25,44 @@
 //!
 //! [`Elp82b::state`] and [`Elp82b::state_cartesian`] return
 //! [`EvalError::OutOfRange`] outside the interval stored in the container
-//! (`J2000 +/- 4000` Julian years for the official data). There is no clamping.
-//! [`Elp82b::extrapolate`] returns a view whose methods evaluate outside the
-//! interval on purpose.
+//! (`J2000 +/- 4000` Julian years for the official data: JD `990545` …
+//! `3912545`). There is no clamping. [`Elp82b::validity`] returns the stored
+//! `(start_jd, end_jd)` pair in TDB, and [`Elp82b::extrapolate`] returns a
+//! borrowed [`Extrapolating`] view whose methods evaluate outside the interval
+//! on purpose (and return values directly, not `Result`).
+//!
+//! The API names differ across the workspace: `Elp82b::extrapolate()` returns an
+//! extrapolating view; `octant-vsop87` variant `Dataset::extrapolate()` also
+//! returns a borrowed view (but has no `validity()` helper); and
+//! `octant-planetary::Planetary::with_extrapolation()` returns an owned copy
+//! view while `Planetary::extrapolate()` is only a boolean getter, with a
+//! per-body `Planetary::validity(body) -> Option<(f64, f64)>`.
+//!
+//! # Errors
+//!
+//! * [`Elp82b::from_bytes`], [`Elp82b::from_store`] and `File::dataset()` return
+//!   [`DataError`](octant_data::DataError) for a malformed container, checksum
+//!   failure, foreign theory/body/frame/units/time unit/argument set/parameter
+//!   set, wrong term schema or bank layout, missing/duplicated ELP series, or
+//!   bad calibration metadata.
+//! * `File::open*` and `File::open_from_env` return `LoadError`
+//!   (`octant_data::LoadError`): missing `OCTANT_DATA_DIR`, explicit path
+//!   without a data root, path outside the canonical root, symlink, size limit,
+//!   concurrent modification or mapping failure. `OCTANT_ELP82B_FILE` must lie
+//!   inside the canonical `OCTANT_DATA_DIR` root.
+//! * [`Elp82b::state`], [`Elp82b::state_cartesian`] and
+//!   [`Elp82b::state_batch`] return [`EvalError`]:
+//!   [`EvalError::OutOfRange`] (with `body_id = 12` and the stored interval) or
+//!   [`EvalError::LengthMismatch`] for a batch slice of the wrong length.
 //!
 //! # Batch evaluation
 //!
 //! [`Elp82b::state_batch`] writes into a caller-provided slice and allocates
-//! nothing; every date is validated before anything is written. With the
-//! `parallel` feature and at least [`PARALLEL_MIN_DATES`] dates it spreads the
-//! work over a rayon pool.
+//! nothing; length and every date are validated before anything is written, so
+//! a failed call leaves `out` untouched. With the `parallel` feature and at
+//! least [`PARALLEL_MIN_DATES`] (128) dates it spreads the work over a rayon
+//! pool; each slot is independent, so sequential and parallel results are
+//! bit-identical.
 //!
 //! # Calibration
 //!
@@ -46,32 +78,52 @@
 //!
 //! # Kernels
 //!
-//! Series evaluation is the hot path, so the crate ships four implementations:
+//! Series evaluation is the hot path, so the evaluator has four kernel modes:
 //!
 //! * AVX2 + FMA, four terms at a time, with a vectorised `sin_cos`
-//!   (x86-64 with `avx2` and `fma`);
-//! * portable four-term lanes — the compiler vectorises the arithmetic
-//!   (SSE2/SSE4.1 on x86-64, NEON on aarch64) but not the transcendental; this
-//!   is the `no_std`, non-x86 and `force-scalar` path;
-//! * a portable scalar loop, used as the correctness reference in tests;
-//! * the platform `sin`/`cos` reference kernel (or `libm` outside `std`), for
-//!   datasets whose stored coefficients and validity window can produce an
-//!   argument beyond [`octant_series::LIMIT`].
+//!   (x86-64 with `avx2` and `fma`; the primary path);
+//! * portable four-term lanes (`Lanes4`) — the compiler vectorises the
+//!   arithmetic (SSE2/SSE4.1 on x86-64, NEON on aarch64) but not the
+//!   transcendental, using the portable `octant-series` kernel; this is the
+//!   `no_std`, non-x86 and `force-scalar` path;
+//! * a portable scalar loop (`Scalar`), used as the correctness reference in
+//!   tests and selectable only through the unstable `bench-kernels` hooks;
+//! * the `Reference` mode: the scalar loop evaluated with the
+//!   `octant_series::Strategy::Reference` kernel (platform `sin`/`cos` with
+//!   `std`, `libm` outside `std`, or the portable polynomial up to
+//!   `octant_series::LIMIT` if neither is available — this crate itself
+//!   requires `libm` in `no_std` builds). It is selected for datasets whose
+//!   stored coefficients and validity window can produce an argument beyond
+//!   `LIMIT = 1e8` rad, or when the bound is `NaN`.
 //!
 //! At load time [`Elp82b::from_bytes`] builds a conservative bound over the
 //! stored coefficients and selects the kernel from the largest argument the
 //! validity window can produce: `Reference` when the bound is `NaN` or exceeds
 //! `LIMIT`, otherwise AVX2 when available, or portable four-term lanes with
 //! `force-scalar` / no SIMD. The shipped container stays well below `LIMIT` and
-//! selects AVX2. [`Elp82b::extrapolate`] can move `t` outside the stored
-//! validity window, so evaluation re-checks the bound per state and switches to
-//! `Reference` at run time before the polynomial reduction saturates.
+//! selects AVX2 on an AVX2 host. [`Elp82b::extrapolate`] can move `t` outside
+//! the stored validity window, so every evaluation re-checks the bound per
+//! state and switches to `Reference` at run time before the polynomial
+//! reduction saturates. [`Elp82b::kernel_name`] reports the kernel selected at
+//! load time (`"avx2"`, `"scalar"` or `"reference"`; `"lanes4"` is
+//! distinguished internally and reports as `"scalar"`), not a per-state runtime
+//! switch under extrapolation.
 //!
 //! The container already stores the perturbation series (93 % of the terms,
 //! whose phases are linear in `t`) as `S*sin(phi0 + phi1*t) + C*cos(phi0 +
 //! phi1*t)`, so the hot loop performs no `i16` multiplier work for them.
 //! Main-problem terms keep the degree-4 argument polynomials and the calibrated
 //! amplitudes.
+//!
+//! # Performance and threading
+//!
+//! The dataset is immutable after construction: `&Elp82b` can be shared across
+//! threads, evaluation uses no mutable scratch buffers and allocates nothing.
+//! With the `parallel` feature, `state_batch` spreads dates over rayon's global
+//! pool directly (this crate does not resize the pool; configure it through
+//! `RAYON_NUM_THREADS`/rayon or an application pool). Measurements are in
+//! `docs/benchmarks.md`: on the reference laptop the AVX2 kernel evaluates a
+//! state in about 143 µs (37 872 terms, ~3.8 ns/term).
 //!
 //! # Features
 //!
@@ -83,7 +135,7 @@
 //! | `simd` | yes | compile the AVX2 kernel and dispatch at run time |
 //! | `force-scalar` | no | never select the intrinsic kernel |
 //! | `parallel` | no | evaluate `state_batch` dates on a rayon pool |
-//! | `libm` | no | `sin`/`cos`/`atan2` for `no_std` builds |
+//! | `libm` | no | `sin`/`cos`/`sqrt`/`atan2` for `no_std` builds |
 //! | `bench-kernels` | no | cross-kernel measurement hooks (not stable) |
 //!
 //! `force-scalar` only changes run-time selection, so the SIMD code stays
@@ -91,7 +143,8 @@
 //!
 //! # `no_std`
 //!
-//! Outside `std`, enable `libm` and evaluate from a byte slice:
+//! Outside `std`, enable `libm` and evaluate from a byte slice (the crate emits
+//! `compile_error!` without `std` or `libm`):
 //!
 //! ```toml
 //! octant-elp2000 = { version = "0.1", default-features = false, features = ["libm"] }
@@ -100,19 +153,20 @@
 //! The dataset allocates its decoded section table, the calibrated main-problem
 //! amplitudes and (on a foreign-endian host) a decoded copy of the linear
 //! planes once at construction, so a `no_std` target needs an allocator;
-//! evaluation itself is allocation-free.
+//! evaluation itself is allocation-free. `File` and `LoadError` are `std`-only.
 //!
 //! # `unsafe`
 //!
-//! The crate is `forbid(unsafe_code)`: the `sin`/`cos` kernels and their SIMD
+//! The crate is `#![forbid(unsafe_code)]`: the `sin`/`cos` kernels and their SIMD
 //! dispatch live in [`octant_series`], and this crate keeps only the ELP-specific
 //! term loop. The workspace allowlist is three files with five
 //! `#[allow(unsafe_code)]` attributes, all outside the theory crates:
-//! `octant-data/src/mmap.rs` (1, memory mapping),
+//! `octant-data/src/mmap.rs` (1, read-only memory map),
 //! `octant-data/src/container.rs` (3, checked zero-copy
 //! `F64Array`/`I16Array`/`U32Array::as_slice` helpers) and
 //! `octant-series/src/sincos/x86.rs` (1, AVX2/SSE4.1 intrinsics, only reachable
-//! through `is_x86_feature_detected!`).
+//! through `is_x86_feature_detected!`). Every other crate is
+//! `#![forbid(unsafe_code)]`.
 //!
 //! # Numerical reproducibility
 //!
@@ -143,7 +197,7 @@
 //! let file = File::open_from_env()?;
 //! let moon = file.dataset()?;
 //! let state = moon.state_cartesian(JulianDate::J2000)?;
-//! println!("X = {:.1} km", state.x_km);
+//! println!("X = {:.1} km, X' = {:.3} km/day", state.x_km, state.vx_km_per_day);
 //! # let _ = state;
 //! # }
 //! # Ok(())
@@ -188,6 +242,29 @@ pub use file::File;
 pub use series::SeriesAudit;
 
 /// Geocentric lunar state in spherical coordinates (J2000 ecliptic).
+///
+/// Longitude and latitude are in arcseconds in the mean dynamical ecliptic and
+/// inertial equinox of J2000, distance in kilometres, and the rates are in
+/// arcseconds per day (angles) and kilometres per day (distance). Longitude is
+/// normalised to `[0, 1_296_000)` arcseconds. Both [`Elp82b::state`] and
+/// [`Elp82b::state_cartesian`] describe the same vector.
+///
+/// # Examples
+///
+/// ```
+/// use octant_elp2000::LunarState;
+///
+/// let state = LunarState {
+///     longitude_arcsec: 360_000.0,
+///     latitude_arcsec: 0.0,
+///     distance_km: 384_400.0,
+///     longitude_rate_arcsec_per_day: 0.0,
+///     latitude_rate_arcsec_per_day: 0.0,
+///     distance_rate_km_per_day: 0.0,
+/// };
+/// assert_eq!(state.angles_arcsec(), [360_000.0, 0.0]);
+/// assert_eq!(state.angle_rates_arcsec_per_day(), [0.0, 0.0]);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LunarState {
     /// Ecliptic longitude, arcseconds, normalised to `[0, 1_296_000)`.
@@ -222,6 +299,26 @@ impl LunarState {
 }
 
 /// Geocentric lunar state in Cartesian coordinates (J2000 ecliptic).
+///
+/// Position is in kilometres and velocity in kilometres per day, in the same
+/// geocentric J2000 frame as [`LunarState`].
+///
+/// # Examples
+///
+/// ```
+/// use octant_elp2000::LunarCartesianState;
+///
+/// let state = LunarCartesianState {
+///     x_km: 1.0,
+///     y_km: 2.0,
+///     z_km: 3.0,
+///     vx_km_per_day: 4.0,
+///     vy_km_per_day: 5.0,
+///     vz_km_per_day: 6.0,
+/// };
+/// assert_eq!(state.position(), [1.0, 2.0, 3.0]);
+/// assert_eq!(state.velocity(), [4.0, 5.0, 6.0]);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LunarCartesianState {
     /// X, kilometres.
