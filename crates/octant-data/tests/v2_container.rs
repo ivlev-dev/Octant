@@ -16,6 +16,20 @@ use octant_data::{
 
 const BODY_MERCURY: u16 = 1;
 const VALIDITY: (f64, f64) = (2_400_000.0, 2_500_000.0);
+
+fn require_data() -> bool {
+    std::env::var("OCTANT_REQUIRE_DATA").is_ok_and(|value| !value.is_empty() && value != "0")
+}
+
+fn skip_or_fail(message: impl AsRef<str>) {
+    let message = message.as_ref();
+    assert!(
+        !require_data(),
+        "required test data is missing: {message} (OCTANT_REQUIRE_DATA=1)"
+    );
+    eprintln!("skipping: {message}");
+}
+
 const TERMS: [(f64, f64, f64, f64); 2] = [
     // (phi0, phi1, S, C)
     (-1.5, 0.5, 0.0, -1.0),
@@ -226,7 +240,9 @@ fn parses_schema6_revision2_bank() {
     assert_eq!(section.term_count, TERMS.len() as u64);
     assert_eq!(section.key(), (BODY_MERCURY, 1, 0, 0));
 
-    let TermView::Schema6(bank) = section.terms_view().expect("schema-6 view");
+    let TermView::Schema6(bank) = section.terms_view().expect("schema-6 view") else {
+        panic!("expected a schema-6 term view");
+    };
     assert_eq!(bank.revision(), SCHEMA6_BANK_VERSION);
     let Schema6View::Linear(view) = bank.view() else {
         panic!("expected a linear bank");
@@ -438,7 +454,7 @@ fn data_path(relative: &str) -> PathBuf {
 fn real_vsop87_schema6_containers_parse() {
     let dir = data_path("vsop87/octant");
     let Ok(entries) = std::fs::read_dir(&dir) else {
-        eprintln!("skipping: {} is absent", dir.display());
+        skip_or_fail(format!("{} is absent", dir.display()));
         return;
     };
     let mut parsed = 0;
@@ -470,7 +486,7 @@ fn real_vsop87_schema6_containers_parse() {
 fn real_elp_container_parses_when_present() {
     let path = data_path("elp82b/octant/elp82b.octant");
     if !path.is_file() {
-        eprintln!("skipping: {} is absent", path.display());
+        skip_or_fail(format!("{} is absent", path.display()));
         return;
     }
     let bytes = std::fs::read(&path).expect("read container");
@@ -501,6 +517,7 @@ fn real_elp_container_parses_when_present() {
                 assert_eq!(view.len() as u64, section.term_count);
                 assert!(view.has_per_term_phases());
             }
+            _ => panic!("unexpected schema-6 bank layout"),
         }
     }
     assert!(container.section_count() > 0);

@@ -140,6 +140,9 @@ fn main() {
                     match strategy {
                         Strategy::Shared => "shared",
                         Strategy::Dense => "dense",
+                        // `Strategy` is `#[non_exhaustive]`; the loop above only
+                        // constructs the two known variants.
+                        _ => "other",
                     }
                 ),
                 per_date,

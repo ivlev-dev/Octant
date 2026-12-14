@@ -1,0 +1,505 @@
+//! Deterministic property and mutation tests for [`Container::parse`].
+//!
+//! The parser is the trust boundary for `.octant` files: it must return `Ok`
+//! or a typed `Err` for every byte sequence, never panic, never walk an
+//! unchecked offset, and never allocate or loop without a bound. These tests
+//! use a small, self-contained synthetic schema-6 revision-2 container and a
+//! fixed xorshift64* generator, so failures are reproducible without external
+//! crates or a clock.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use octant_data::ids::{BankMode, SeriesKind, TermSchema, TimeUnit, theory_id};
+use octant_data::{
+    Container, ENDIANNESS_MARKER, FORMAT_VERSION_V2, HEADER_LEN, MAGIC, SCHEMA6_BANK_HEADER_LEN,
+    SCHEMA6_BANK_VERSION, SECTION_LEN_V2, Schema6View, TermView, Verify,
+};
+
+const VALIDITY: (f64, f64) = (2_400_000.0, 2_500_000.0);
+const TERMS: [(f64, f64, f64, f64); 2] = [
+    // (phi0, phi1, S, C)
+    (-1.5, 0.5, 0.0, -1.0),
+    (0.25, -0.125, 0.0, 0.5),
+];
+
+fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
+    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_f64(bytes: &mut [u8], offset: usize, value: f64) {
+    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn align(value: usize, alignment: usize) -> usize {
+    value.div_ceil(alignment) * alignment
+}
+
+/// Builds a linear per-term schema-6 revision-2 bank.
+fn linear_per_term_bank(terms: &[(f64, f64, f64, f64)]) -> Vec<u8> {
+    let count = terms.len();
+    let mut bytes = vec![0_u8; SCHEMA6_BANK_HEADER_LEN];
+    let mut plane = |values: Vec<f64>| -> usize {
+        let start = align(bytes.len(), 64);
+        bytes.resize(start, 0);
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        start
+    };
+    let s = plane(terms.iter().map(|term| term.2).collect());
+    let c = plane(terms.iter().map(|term| term.3).collect());
+    let phi0 = plane(terms.iter().map(|term| term.0).collect());
+    let phi1 = plane(terms.iter().map(|term| term.1).collect());
+    let bank_len = align(bytes.len(), 64);
+    bytes.resize(bank_len, 0);
+
+    bytes[..8].copy_from_slice(b"OCTBANK3");
+    write_u64(
+        &mut bytes,
+        8,
+        octant_data::BANK_FLAG_LINEAR | octant_data::BANK_FLAG_PER_TERM_PHI,
+    );
+    write_u64(&mut bytes, 16, count as u64);
+    write_u64(&mut bytes, 40, s as u64);
+    write_u64(&mut bytes, 48, c as u64);
+    write_u64(&mut bytes, 64, phi0 as u64);
+    write_u64(&mut bytes, 72, phi1 as u64);
+    write_u64(&mut bytes, 136, bank_len as u64);
+    write_u16(&mut bytes, 144, SCHEMA6_BANK_VERSION);
+    bytes
+}
+
+/// Builds one valid v2 container with a single linear section and metadata.
+fn valid_container(metadata: &[u8]) -> Vec<u8> {
+    let bank = linear_per_term_bank(&TERMS);
+    let bank_offset = align(HEADER_LEN + SECTION_LEN_V2, 64);
+    let terms_end = bank_offset + bank.len();
+    let (metadata_offset, total_len) = if metadata.is_empty() {
+        (0, terms_end)
+    } else {
+        let offset = align(terms_end, 8);
+        (offset, align(offset + metadata.len(), 8))
+    };
+
+    let mut bytes = vec![0_u8; total_len];
+    bytes[..8].copy_from_slice(&MAGIC);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V2);
+    write_u16(&mut bytes, 10, HEADER_LEN as u16);
+    write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
+    write_u32(&mut bytes, 16, u32::from(!metadata.is_empty()));
+    write_u16(&mut bytes, 20, theory_id::ELP2000_82B);
+    write_u64(&mut bytes, 24, total_len as u64);
+    write_u64(&mut bytes, 32, HEADER_LEN as u64);
+    write_u64(&mut bytes, 40, SECTION_LEN_V2 as u64);
+    write_u32(&mut bytes, 48, 1);
+
+    let base = HEADER_LEN;
+    write_u16(&mut bytes, base, 12);
+    bytes[base + 2] = 1;
+    bytes[base + 3] = 1;
+    write_u16(&mut bytes, base + 4, 1);
+    bytes[base + 6] = 1;
+    bytes[base + 7] = SeriesKind::Sine.id();
+    write_u16(&mut bytes, base + 8, TermSchema::Schema6.id());
+    bytes[base + 10] = 0;
+    bytes[base + 11] = 1;
+    write_u16(&mut bytes, base + 12, 0);
+    write_f64(&mut bytes, base + 16, VALIDITY.0);
+    write_f64(&mut bytes, base + 24, VALIDITY.1);
+    write_u64(&mut bytes, base + 32, bank_offset as u64);
+    write_u64(&mut bytes, base + 40, bank.len() as u64);
+    write_u64(&mut bytes, base + 48, TERMS.len() as u64);
+    bytes[base + 99] = TimeUnit::Millennium.id();
+    bytes[base + 100] = BankMode::LinearPerTerm.id();
+
+    bytes[bank_offset..bank_offset + bank.len()].copy_from_slice(&bank);
+    if !metadata.is_empty() {
+        write_u64(&mut bytes, 88, metadata_offset as u64);
+        write_u64(&mut bytes, 96, metadata.len() as u64);
+        bytes[metadata_offset..metadata_offset + metadata.len()].copy_from_slice(metadata);
+    }
+    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
+    bytes[56..88].copy_from_slice(&digest);
+    bytes
+}
+
+/// Small deterministic xorshift64* generator: no clock, no OS entropy.
+struct XorShift {
+    state: u64,
+}
+
+impl XorShift {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 { 1 } else { seed },
+        }
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut value = self.state;
+        value ^= value >> 12;
+        value ^= value << 25;
+        value ^= value >> 27;
+        self.state = value;
+        value.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+}
+
+/// Parses and, if accepted, walks every public accessor. Returns `false` if a
+/// panic escaped either the parser or an accessor.
+fn parse_and_walk(bytes: &[u8], verify: Verify) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(container) = Container::parse(bytes, verify) {
+            walk_container(&container);
+        }
+    }))
+    .is_ok()
+}
+
+fn walk_container(container: &Container<'_>) {
+    let _ = container.header();
+    let _ = container.metadata();
+    let _ = container.has_body(1);
+    let _ = container.has_body(u16::MAX);
+    let _ = container.body_validity(1);
+    for index in 0..=container.section_count() {
+        if let Some(section) = container.section(index) {
+            let _ = section.key();
+            let _ = section.time_unit();
+            let _ = section.bank_mode();
+            let _ = container.find(section.body_id, section.coordinate, section.alpha);
+            let _ = container.find_series(
+                section.body_id,
+                section.coordinate,
+                section.series_id,
+                section.alpha,
+            );
+            if let Ok(view) = section.terms_view() {
+                walk_terms(&view);
+            }
+            let _ = section.schema6_bank();
+        }
+    }
+    for section in container.sections() {
+        let _ = section.body_id;
+        let _ = container.sections_for_body(section.body_id).count();
+    }
+}
+
+fn walk_terms(view: &TermView<'_>) {
+    if let TermView::Schema6(bank) = view {
+        let _ = bank.revision();
+        let _ = bank.is_multi_arg();
+        match bank.view() {
+            Schema6View::Linear(view) => {
+                for plane in [
+                    view.sine_plane(),
+                    view.cosine_plane(),
+                    view.phase0_plane(),
+                    view.phase1_plane(),
+                ] {
+                    for index in 0..=plane.len() {
+                        let _ = plane.get(index);
+                    }
+                }
+                for index in 0..=view.len() {
+                    let _ = view.sine(index);
+                    let _ = view.cosine(index);
+                    let _ = view.argument(index);
+                    let _ = view.term(index);
+                }
+                for argument in 0..=view.argument_count() {
+                    let _ = view.shared_argument(argument);
+                    let _ = view.argument_index(argument);
+                }
+            }
+            Schema6View::MultiArg(view) => {
+                let arg_count = usize::from(view.arg_count());
+                let coef_count = usize::from(view.coefficient_count());
+                let cal_count = usize::from(view.calibration_count());
+                for plane in [
+                    Some(view.amplitude_plane()),
+                    Some(view.phase_plane()),
+                    view.coefficient_plane(),
+                    view.calibration_bias_plane(),
+                    view.calibration_partial_plane(),
+                    view.period_plane(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    for index in 0..=plane.len() {
+                        let _ = plane.get(index);
+                    }
+                }
+                for index in 0..=view.len() {
+                    let _ = view.amplitude(index);
+                    let _ = view.phase(index);
+                    let _ = view.term(index);
+                    let _ = view.period(index);
+                    for argument in 0..=arg_count {
+                        let _ = view.multiplier(index, argument);
+                    }
+                    for coef in 0..=coef_count {
+                        let _ = view.coefficient(index, coef);
+                    }
+                    for partial in 0..=cal_count {
+                        let _ = view.calibration_partial(index, partial);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn write_if_fits(bytes: &mut [u8], offset: usize, value: u64) {
+    if offset + 8 <= bytes.len() {
+        write_u64(bytes, offset, value);
+    }
+}
+
+fn mutate(bytes: &mut Vec<u8>, random: &mut XorShift) {
+    let operations = 1 + (random.next() as usize) % 6;
+    for _ in 0..operations {
+        if bytes.is_empty() {
+            return;
+        }
+        let index = (random.next() as usize) % bytes.len();
+        match random.next() % 7 {
+            0 => bytes[index] ^= 1 << (random.next() % 8),
+            1 => bytes[index] = random.next() as u8,
+            2 => {
+                let length = 1 + (random.next() as usize) % 8;
+                let start = index.min(bytes.len().saturating_sub(1));
+                for delta in 0..length {
+                    let at = start + delta;
+                    if at >= bytes.len() {
+                        break;
+                    }
+                    bytes[at] = 0;
+                }
+            }
+            3 => {
+                let cut = (random.next() as usize) % (bytes.len() + 1);
+                bytes.truncate(cut);
+            }
+            4 => {
+                let source = (random.next() as usize) % bytes.len();
+                let length = 1 + (random.next() as usize) % 16;
+                for delta in 0..length {
+                    let to = index + delta;
+                    let from = source + delta;
+                    if to >= bytes.len() || from >= bytes.len() {
+                        break;
+                    }
+                    bytes[to] = bytes[from];
+                }
+            }
+            5 => {
+                let value = random.next() as u8;
+                let length = 1 + (random.next() as usize) % 4;
+                for delta in 0..length {
+                    let at = index + delta;
+                    if at >= bytes.len() {
+                        break;
+                    }
+                    bytes[at] = value;
+                }
+            }
+            _ => {
+                let extra = (random.next() as usize) % 33;
+                for _ in 0..extra {
+                    bytes.push(random.next() as u8);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn synthetic_seed_is_valid_and_walkable() {
+    let bytes = valid_container(b"{\"citation\":\"property-test\"}");
+    let container = Container::parse(&bytes, Verify::Payload).expect("valid synthetic seed");
+    assert_eq!(container.section_count(), 1);
+    assert_eq!(
+        container.metadata(),
+        Some(b"{\"citation\":\"property-test\"}".as_slice())
+    );
+    assert_eq!(container.sections().count(), 1);
+    walk_container(&container);
+}
+
+#[test]
+fn every_prefix_is_accepted_or_a_typed_error() {
+    let seed = valid_container(b"{\"citation\":\"prefix-test\"}");
+    for end in 0..=seed.len() {
+        let bytes = &seed[..end];
+        assert!(
+            parse_and_walk(bytes, Verify::HeaderOnly),
+            "panic at header-only prefix length {end}"
+        );
+        assert!(
+            parse_and_walk(bytes, Verify::Payload),
+            "panic at payload prefix length {end}"
+        );
+    }
+}
+
+#[test]
+fn structural_field_mutations_never_panic() {
+    let seed = valid_container(b"{\"citation\":\"mutation-test\"}");
+    let seed_len = seed.len() as u64;
+    let container = Container::parse(&seed, Verify::HeaderOnly).expect("valid seed");
+    let section_base = HEADER_LEN;
+    let bank_base = usize::try_from(container.section(0).expect("section").term_offset)
+        .expect("offset fits usize");
+
+    let header_offsets = [8usize, 10, 12, 16, 20, 24, 32, 40, 48, 56, 88, 96];
+    let section_offsets = [
+        0usize, 2, 4, 6, 7, 8, 10, 11, 12, 16, 24, 32, 40, 48, 64, 65, 66, 67, 85, 88, 97, 99, 100,
+    ];
+    let bank_offsets = [8usize, 16, 24, 32, 40, 48, 56, 64, 72, 136, 144];
+
+    let mut interesting: Vec<usize> = header_offsets.to_vec();
+    interesting.extend(section_offsets.iter().map(|offset| section_base + offset));
+    interesting.extend(bank_offsets.iter().map(|offset| bank_base + offset));
+
+    let edges = [
+        0_u64,
+        1,
+        7,
+        8,
+        15,
+        16,
+        63,
+        64,
+        127,
+        128,
+        seed_len.saturating_sub(1),
+        seed_len,
+        seed_len.saturating_add(1),
+        seed_len.saturating_mul(2),
+        u64::MAX - 7,
+        u64::MAX,
+        1_u64 << 63,
+        0xffff_ffff,
+    ];
+
+    let mut random = XorShift::new(0x5eed_0c7a_11ce_0001);
+    for case in 0..1024 {
+        let mut bytes = seed.clone();
+        let offset = interesting[(random.next() as usize) % interesting.len()];
+        let edge = edges[(random.next() as usize) % edges.len()];
+        match case % 4 {
+            0 => write_if_fits(&mut bytes, offset, edge),
+            1 if offset + 4 <= bytes.len() => {
+                write_u32(&mut bytes, offset, edge as u32);
+            }
+            2 if offset + 2 <= bytes.len() => {
+                write_u16(&mut bytes, offset, edge as u16);
+            }
+            _ => {
+                let at = offset.min(bytes.len() - 1);
+                bytes[at] = edge as u8;
+            }
+        }
+        assert!(
+            parse_and_walk(&bytes, Verify::HeaderOnly),
+            "panic for field mutation case {case} at offset {offset} with {edge:#x}"
+        );
+        assert!(
+            parse_and_walk(&bytes, Verify::Payload),
+            "payload panic for field mutation case {case}"
+        );
+    }
+}
+
+#[test]
+fn random_mutations_never_panic() {
+    let seed = valid_container(b"{\"citation\":\"mutation-test\"}");
+    let mut random = XorShift::new(0x0ddc_0ffe_e1e1_5eed);
+    for case in 0..512 {
+        let mut bytes = seed.clone();
+        mutate(&mut bytes, &mut random);
+        assert!(
+            parse_and_walk(&bytes, Verify::HeaderOnly),
+            "panic for mutation case {case}"
+        );
+        assert!(
+            parse_and_walk(&bytes, Verify::Payload),
+            "payload panic for mutation case {case}"
+        );
+    }
+}
+
+#[test]
+fn random_buffers_never_panic() {
+    let mut random = XorShift::new(0x1234_5678_9abc_def0);
+    for case in 0..192 {
+        let length = (random.next() as usize) % 4097;
+        let mut bytes = vec![0_u8; length];
+        for byte in &mut bytes {
+            *byte = random.next() as u8;
+        }
+        if case % 4 == 0 && bytes.len() >= HEADER_LEN {
+            bytes[..8].copy_from_slice(&MAGIC);
+            write_u16(&mut bytes, 8, FORMAT_VERSION_V2);
+            write_u16(&mut bytes, 10, HEADER_LEN as u16);
+            write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
+        }
+        assert!(
+            parse_and_walk(&bytes, Verify::HeaderOnly),
+            "panic for random buffer case {case} (length {length})"
+        );
+        if length <= 1024 {
+            assert!(
+                parse_and_walk(&bytes, Verify::Payload),
+                "payload panic for random buffer case {case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn huge_declared_sizes_are_rejected_without_allocating() {
+    let seed = valid_container(b"");
+    let container = Container::parse(&seed, Verify::HeaderOnly).expect("valid seed");
+    let bank_base = usize::try_from(container.section(0).expect("section").term_offset)
+        .expect("offset fits usize");
+
+    let cases: Vec<(&str, usize, u64)> = vec![
+        ("total_len", 24, u64::MAX),
+        ("section_table_offset", 32, u64::MAX),
+        ("section_table_len", 40, u64::MAX),
+        ("metadata_offset", 88, u64::MAX),
+        ("metadata_len", 96, u64::MAX),
+        ("section_count", 48, u64::from(u32::MAX)),
+        ("section.term_offset", HEADER_LEN + 32, u64::MAX),
+        ("section.term_len", HEADER_LEN + 40, u64::MAX),
+        ("section.term_count", HEADER_LEN + 48, u64::MAX),
+        ("bank.term_count", bank_base + 16, u64::MAX),
+        ("bank.shared_offset", bank_base + 24, u64::MAX),
+        ("bank.shared_count", bank_base + 32, u64::MAX),
+    ];
+    for (name, offset, value) in cases {
+        let mut bytes = seed.clone();
+        write_u64(&mut bytes, offset, value);
+        assert!(
+            Container::parse(&bytes, Verify::HeaderOnly).is_err(),
+            "huge {name} must be rejected before any allocation or traversal"
+        );
+        assert!(
+            Container::parse(&bytes, Verify::Payload).is_err(),
+            "huge {name} must also be rejected with payload verification"
+        );
+    }
+}

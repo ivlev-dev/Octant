@@ -22,7 +22,8 @@ fuzz/
 ├── fuzz_targets/
 │   ├── common.rs              parse + walk every accessor, edit-script helper
 │   ├── container.rs           arbitrary bytes, current schema-6 rev2 layout
-│   └── container_v2.rs        edit script over elp82b.octant (schema-6 rev2)
+│   ├── container_v2.rs        edit script over elp82b.octant (schema-6 rev2)
+│   └── theories.rs            Planetary/Elp82b/Dataset::from_bytes caches
 ├── scripts/make-corpus.py     deterministic prefix corpus generator
 ├── fuzz_like/                 standalone harness used when cargo-fuzz is absent
 └── run-fuzz-like.sh           one-command fallback runner
@@ -34,6 +35,7 @@ fuzz/
 |---|---|---|
 | arbitrary bytes | `container` | magic, format version, endianness, truncation |
 | ELP82B prefix / field edits | `container_v2`, `container` | 112-byte section records, schema-6 rev2 bank header, calibration/period/linear planes, payload SHA |
+| theory caches | `theories` | `Planetary::from_bytes`, `Elp82b::from_bytes`, VSOP87 `Dataset::from_bytes`: section caches, shared argument tables, kernel bounds |
 | every truncation | corpus prefixes + `edit_seed` | short reads, mmap length changes, `total_len` mismatch |
 | unsupported legacy ids | `container` | `format_version != 2` and `term_schema != 6` are rejected with a typed error |
 
@@ -42,9 +44,13 @@ the header fields, the end of the section table, the schema-6 bank header, the
 last byte and every 8 KiB. Prefix seeds are intentionally invalid; the property
 is that they produce a typed `DataError`, never a panic.
 
-The committed `vsop87a..e.octant` and `elp82b.octant` files are the only seeds.
-They use the schema-6 revision-2 layout, so no synthetic legacy containers are
-committed or generated.
+The committed `vsop87a..e.octant` and `elp82b.octant` files are the real seeds.
+The generator also writes `synthetic/planetary-shared.octant`: a two-term
+VSOP2013 layout with the body-level shared `(phi0, phi1)` table and `u32`
+indices. It contains no real ephemeris values and exists only because the
+IMCCE planetary containers are fetch-only and cannot be committed. No synthetic
+legacy containers are generated: schema-1/3/5 inputs would only exercise the
+rejection path.
 
 ## With cargo-fuzz (recommended)
 
@@ -57,11 +63,12 @@ python3 fuzz/scripts/make-corpus.py
 
 cargo +nightly fuzz run container    -- -dict=fuzz/octant.dict -max_total_time=300
 cargo +nightly fuzz run container_v2 -- -dict=fuzz/octant.dict -max_total_time=300
+cargo +nightly fuzz run theories fuzz/corpus/synthetic -- -dict=fuzz/octant.dict -max_total_time=300
 ```
 
 The per-target corpus directories are `fuzz/corpus/<target>`. The generator
-creates `vsop87` and `elp82b`; point `container_v2` at the ELP group if you
-prefer an explicit corpus:
+creates `vsop87`, `elp82b` and `synthetic`; point `container_v2` at the ELP
+group if you prefer an explicit corpus:
 
 ```bash
 cargo +nightly fuzz run container_v2 fuzz/corpus/elp82b -- -dict=fuzz/octant.dict
@@ -98,11 +105,14 @@ absence of bugs.
 ## Seeds and reproducibility
 
 `fuzz/scripts/make-corpus.py` copies the committed schema-6 revision-2
-containers byte-for-byte and generates prefixes. The
+containers byte-for-byte, builds the synthetic shared-table seed described
+above, and generates prefixes for both. The real
 VSOP2013/VSOP2010/TOP2013/TOP2010 series are **not** used: they are fetch-only
 under IMCCE conditions and must never be committed, not even as fuzz seeds. See
 `docs/licenses.md`.
 
-Generated corpora are ignored by git. The cargo-fuzz targets embed the
-committed containers with `include_bytes!`, so a fresh clone builds without
-running the generator.
+Generated corpora are ignored by git. `container_v2` embeds the committed ELP82B
+container with `include_bytes!`, so a fresh clone builds without running the
+generator; the `theories` target starts from the generated corpus directories
+(`vsop87`, `elp82b`, `synthetic`). Set `OCTANT_FUZZ_CORPUS_DIR` to keep a
+generated corpus outside the worktree (the CI job does this).

@@ -31,6 +31,19 @@ const CTL_TOLERANCE: f64 = 5.198e-11;
 const LONG_RANGE_TOLERANCE: f64 = 1e-8;
 const TAU: f64 = std::f64::consts::TAU;
 
+fn require_data() -> bool {
+    std::env::var("OCTANT_REQUIRE_DATA").is_ok_and(|value| !value.is_empty() && value != "0")
+}
+
+fn skip_or_fail(message: impl AsRef<str>) {
+    let message = message.as_ref();
+    assert!(
+        !require_data(),
+        "required test data is missing: {message} (OCTANT_REQUIRE_DATA=1)"
+    );
+    eprintln!("skipping: {message}");
+}
+
 fn dir(variable: &str, default: &str) -> PathBuf {
     std::env::var_os(variable).map_or_else(|| PathBuf::from(default), PathBuf::from)
 }
@@ -133,12 +146,12 @@ fn matches_the_official_ctl_grid() {
     let mut checked = 0_usize;
     for theory in Theory::ALL {
         let Some(dataset) = load(theory) else {
-            eprintln!("skipping {}: container not present", theory.name());
+            skip_or_fail(format!("{}: container not present", theory.name()));
             continue;
         };
         let ctl = raw.join(format!("{}.ctl", theory.name().to_uppercase()));
         let Ok(text) = std::fs::read_to_string(&ctl) else {
-            eprintln!("skipping {}: {ctl:?} not present", theory.name());
+            skip_or_fail(format!("{}: {ctl:?} not present", theory.name()));
             continue;
         };
         drop(text);
@@ -191,7 +204,7 @@ fn matches_the_official_ctl_grid() {
         worst_all = worst_all.max(worst);
     }
     if checked == 0 {
-        eprintln!("reference data absent; nothing compared");
+        skip_or_fail("reference data absent; nothing compared");
         return;
     }
     eprintln!("compared {total} records over {checked} theories, worst {worst_all:.3e}");
@@ -200,12 +213,12 @@ fn matches_the_official_ctl_grid() {
 #[test]
 fn matches_the_long_range_chebyshev_vectors() {
     let Some(dataset) = load(Theory::Vsop2013) else {
-        eprintln!("skipping: no vsop2013 container");
+        skip_or_fail("no vsop2013 container");
         return;
     };
     let path = raw().join("VSOP2013_ctl.txt");
     let Ok(text) = std::fs::read_to_string(&path) else {
-        eprintln!("skipping: {path:?} not present");
+        skip_or_fail(format!("{path:?} not present"));
         return;
     };
     let dataset = dataset.with_extrapolation();

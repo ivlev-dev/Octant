@@ -126,6 +126,19 @@ fn real_dir() -> PathBuf {
     )
 }
 
+fn require_data() -> bool {
+    std::env::var("OCTANT_REQUIRE_DATA").is_ok_and(|value| !value.is_empty() && value != "0")
+}
+
+fn skip_or_fail(message: impl AsRef<str>) {
+    let message = message.as_ref();
+    assert!(
+        !require_data(),
+        "required test data is missing: {message} (OCTANT_REQUIRE_DATA=1)"
+    );
+    eprintln!("skipping: {message}");
+}
+
 #[test]
 fn every_section_is_revision_two_linear_shared() {
     let dataset = dataset();
@@ -225,10 +238,10 @@ fn real_revision_two_containers_are_structurally_current() {
     let mut loaded = 0_usize;
     for theory in [Theory::Vsop2013, Theory::Top2013] {
         let Ok(bytes) = std::fs::read(dir.join(theory.file_name())) else {
-            eprintln!(
-                "skipping {}: container not present in {dir:?}",
+            skip_or_fail(format!(
+                "{}: container not present in {dir:?}",
                 theory.name()
-            );
+            ));
             continue;
         };
         let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
@@ -274,6 +287,6 @@ fn real_revision_two_containers_are_structurally_current() {
         loaded += 1;
     }
     if loaded == 0 {
-        eprintln!("no real revision-2 containers present; nothing compared");
+        skip_or_fail("no real revision-2 containers present; nothing compared");
     }
 }

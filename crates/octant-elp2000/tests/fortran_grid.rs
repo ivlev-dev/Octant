@@ -36,6 +36,19 @@ const DATA: &str = concat!(
     "/../../data/elp82b/octant/elp82b.octant"
 );
 
+fn require_data() -> bool {
+    std::env::var("OCTANT_REQUIRE_DATA").is_ok_and(|value| !value.is_empty() && value != "0")
+}
+
+fn skip_or_fail(message: impl AsRef<str>) {
+    let message = message.as_ref();
+    assert!(
+        !require_data(),
+        "required test data is missing: {message} (OCTANT_REQUIRE_DATA=1)"
+    );
+    eprintln!("skipping: {message}");
+}
+
 fn reference_directory() -> Option<PathBuf> {
     if let Some(value) = std::env::var_os("ELP82B_REFERENCE_DIR") {
         let candidate = PathBuf::from(value);
@@ -81,10 +94,12 @@ fn read_reference(path: &Path) -> Vec<[f64; 3]> {
 #[test]
 fn matches_the_official_fortran_grid() {
     let Some(bytes) = std::fs::read(DATA).ok() else {
-        eprintln!("skipping: {DATA} is not present");
+        skip_or_fail(format!("{DATA} is not present"));
         return;
     };
     let Some(directory) = reference_directory() else {
+        // The Fortran grid is an external, optional fixture; it is not part of
+        // the committed data set, so OCTANT_REQUIRE_DATA does not cover it.
         eprintln!("skipping: no ELP82B reference grid (set ELP82B_REFERENCE_DIR)");
         return;
     };

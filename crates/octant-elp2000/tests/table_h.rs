@@ -39,15 +39,34 @@ const TABLE_H: [(f64, [f64; 3]); 5] = [
     ),
 ];
 
+fn require_data() -> bool {
+    std::env::var("OCTANT_REQUIRE_DATA").is_ok_and(|value| !value.is_empty() && value != "0")
+}
+
+fn skip_or_fail(message: impl AsRef<str>) {
+    let message = message.as_ref();
+    assert!(
+        !require_data(),
+        "required test data is missing: {message} (OCTANT_REQUIRE_DATA=1)"
+    );
+    eprintln!("skipping: {message}");
+}
+
 fn dataset() -> Option<Elp82b<'static>> {
-    let bytes: &'static [u8] = Box::leak(std::fs::read(DATA).ok()?.into_boxed_slice());
-    Elp82b::from_bytes(bytes).ok()
+    let bytes = match std::fs::read(DATA) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            skip_or_fail(format!("{DATA} is not present"));
+            return None;
+        }
+    };
+    let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    Some(Elp82b::from_bytes(bytes).expect("valid container"))
 }
 
 #[test]
 fn matches_table_h_within_ten_metres() {
     let Some(dataset) = dataset() else {
-        eprintln!("skipping: {DATA} is not present");
         return;
     };
     assert_eq!(dataset.term_count(), 37_872);

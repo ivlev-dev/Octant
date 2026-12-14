@@ -25,6 +25,19 @@ fn jd(value: f64) -> JulianDate<Tdb> {
     JulianDate::from_jd(value).expect("finite date")
 }
 
+fn require_data() -> bool {
+    std::env::var("OCTANT_REQUIRE_DATA").is_ok_and(|value| !value.is_empty() && value != "0")
+}
+
+fn skip_or_fail(message: impl AsRef<str>) {
+    let message = message.as_ref();
+    assert!(
+        !require_data(),
+        "required test data is missing: {message} (OCTANT_REQUIRE_DATA=1)"
+    );
+    eprintln!("skipping: {message}");
+}
+
 /// A state no evaluation can produce, so "`out` was not touched" is checkable.
 fn sentinel() -> SystemState {
     SystemState::Planet(State::new(
@@ -104,6 +117,9 @@ fn reference(
                     SystemState::Planet(dataset.state(body, time).expect("reference planet"))
                 }
                 Target::Moon => SystemState::Moon(moon.state(time).expect("reference moon")),
+                // `Target` is `#[non_exhaustive]`; only the two known variants
+                // are used by this test.
+                _ => panic!("unexpected target"),
             });
         }
     }
@@ -169,7 +185,7 @@ fn unsupported_body_is_structural() {
 #[test]
 fn out_of_range_leaves_output_untouched() {
     let Some(moon) = load_moon() else {
-        eprintln!("skipping: elp82b.octant not present");
+        skip_or_fail("elp82b.octant not present");
         return;
     };
     let (start, _) = moon.validity();
@@ -190,7 +206,7 @@ fn out_of_range_leaves_output_untouched() {
 #[test]
 fn planetary_out_of_range_leaves_output_untouched() {
     let Some(vsop) = load_planetary(Theory::Vsop2013) else {
-        eprintln!("skipping: vsop2013.octant not present");
+        skip_or_fail("vsop2013.octant not present");
         return;
     };
     let (start, _) = vsop.validity(Body::Mars).expect("Mars is in VSOP2013");
@@ -219,7 +235,7 @@ fn every_mode_matches_the_individual_states() {
         load_planetary(Theory::Top2013),
         load_moon(),
     ) else {
-        eprintln!("skipping: planetary containers or elp82b.octant not present");
+        skip_or_fail("planetary containers or elp82b.octant not present");
         return;
     };
     let system = System::new()
@@ -261,7 +277,7 @@ fn parallel_dates_match_a_sequential_per_date_loop() {
         load_planetary(Theory::Top2013),
         load_moon(),
     ) else {
-        eprintln!("skipping: planetary containers or elp82b.octant not present");
+        skip_or_fail("planetary containers or elp82b.octant not present");
         return;
     };
     let system = System::new()
@@ -297,7 +313,7 @@ fn one_date_and_one_target_work() {
         load_planetary(Theory::Top2013),
         load_moon(),
     ) else {
-        eprintln!("skipping: planetary containers or elp82b.octant not present");
+        skip_or_fail("planetary containers or elp82b.octant not present");
         return;
     };
     let system = System::new()
@@ -332,7 +348,7 @@ fn vec_helpers_keep_the_date_major_layout() {
         load_planetary(Theory::Top2013),
         load_moon(),
     ) else {
-        eprintln!("skipping: planetary containers or elp82b.octant not present");
+        skip_or_fail("planetary containers or elp82b.octant not present");
         return;
     };
     let system = System::new()
@@ -375,6 +391,9 @@ fn vec_helpers_keep_the_date_major_layout() {
                     SystemState::Planet(dataset.state(body, time).expect("state"))
                 }
                 Target::Moon => SystemState::Moon(moon.state(time).expect("moon")),
+                // `Target` is `#[non_exhaustive]`; only the two known variants
+                // are used by this test.
+                _ => panic!("unexpected target"),
             };
             assert_eq!(view, &scalar, "date {date} target {target}");
         }
@@ -405,7 +424,7 @@ fn moon_converts_to_the_cartesian_au_state() {
         load_planetary(Theory::Top2013),
         load_moon(),
     ) else {
-        eprintln!("skipping: planetary containers or elp82b.octant not present");
+        skip_or_fail("planetary containers or elp82b.octant not present");
         return;
     };
     let system = System::new()
@@ -480,7 +499,7 @@ fn sequential_mode_matches_auto() {
         load_planetary(Theory::Top2013),
         load_moon(),
     ) else {
-        eprintln!("skipping: planetary containers or elp82b.octant not present");
+        skip_or_fail("planetary containers or elp82b.octant not present");
         return;
     };
     let system = System::new()

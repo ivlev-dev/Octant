@@ -29,6 +29,19 @@ use octant_planetary::{Body, File, Theory};
 /// Best-of repetitions for the load measurement.
 const REPS: usize = 3;
 
+fn require_data() -> bool {
+    std::env::var("OCTANT_REQUIRE_DATA").is_ok_and(|value| !value.is_empty() && value != "0")
+}
+
+fn skip_or_fail(message: impl AsRef<str>) {
+    let message = message.as_ref();
+    assert!(
+        !require_data(),
+        "required test data is missing: {message} (OCTANT_REQUIRE_DATA=1)"
+    );
+    eprintln!("skipping: {message}");
+}
+
 /// A private temporary directory, removed on drop.
 struct TempDir {
     path: PathBuf,
@@ -178,7 +191,7 @@ fn best_of(mut f: impl FnMut()) -> Duration {
 #[test]
 fn header_only_opens_the_real_vsop2013_container() {
     let Some(path) = real_container("vsop2013.octant") else {
-        eprintln!("skipping: vsop2013.octant is not present");
+        skip_or_fail("vsop2013.octant is not present");
         return;
     };
     let directory = path.parent().expect("container has a parent");
@@ -403,7 +416,7 @@ fn child_opens_from_octant_data_dir() {
 #[ignore = "load measurement; run with --release --ignored --nocapture"]
 fn load_payload_vs_header_only() {
     let Some(path) = real_container("vsop2013.octant") else {
-        eprintln!("skipping: vsop2013.octant is not present");
+        skip_or_fail("vsop2013.octant is not present");
         return;
     };
     let directory = path.parent().expect("container has a parent");

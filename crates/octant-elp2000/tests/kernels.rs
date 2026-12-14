@@ -25,6 +25,19 @@ const DATA: &str = concat!(
 const POSITION_TOLERANCE: f64 = 1e-8;
 const VELOCITY_TOLERANCE: f64 = 1e-8;
 
+fn require_data() -> bool {
+    std::env::var("OCTANT_REQUIRE_DATA").is_ok_and(|value| !value.is_empty() && value != "0")
+}
+
+fn skip_or_fail(message: impl AsRef<str>) {
+    let message = message.as_ref();
+    assert!(
+        !require_data(),
+        "required test data is missing: {message} (OCTANT_REQUIRE_DATA=1)"
+    );
+    eprintln!("skipping: {message}");
+}
+
 fn dates() -> Vec<f64> {
     // 64 epochs spread over 1800-2200: enough to hit every series' phase range
     // without making the debug build of this test slow.
@@ -36,7 +49,7 @@ fn dates() -> Vec<f64> {
 #[test]
 fn kernels_agree() {
     let Some(bytes) = std::fs::read(DATA).ok() else {
-        eprintln!("skipping: {DATA} is not present");
+        skip_or_fail(format!("{DATA} is not present"));
         return;
     };
     let dataset = Elp82b::from_bytes(&bytes).expect("valid container");
@@ -83,6 +96,7 @@ fn kernels_agree() {
 #[test]
 fn automatic_kernel_matches_the_scalar_reference() {
     let Some(bytes) = std::fs::read(DATA).ok() else {
+        skip_or_fail(format!("{DATA} is not present"));
         return;
     };
     let dataset = Elp82b::from_bytes(&bytes).expect("valid container");

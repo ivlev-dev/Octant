@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: License notice (IMCCE data stay in /tmp)
         run: |
@@ -47,13 +47,13 @@ jobs:
           and https://www.imcce.fr/mentions-legales.
           EOF
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
 
       # Caches only build artifacts. The data directories are under /tmp and are
       # deliberately outside the cache.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Fetch the IMCCE series into /tmp
         run: ./scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
@@ -73,6 +73,7 @@ jobs:
 
       - name: Compare against the official .ctl grids and long-range vectors
         env:
+          OCTANT_REQUIRE_DATA: "1"
           OCTANT_PLANETARY_DIR: /tmp/octant-planetary-out
           OCTANT_PLANETARY_DATA: /tmp/octant-planetary-data
         run: cargo test -p octant-planetary --release --test reference --locked -- --nocapture

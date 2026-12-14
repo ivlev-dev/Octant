@@ -144,11 +144,7 @@ fn main() {
     );
     println!(
         "ok: {} mutations ({} still structurally valid), {} random buffers ({} valid), {} iterations/seed",
-        mutations,
-        mutation_ok,
-        random_inputs,
-        random_ok,
-        iterations
+        mutations, mutation_ok, random_inputs, random_ok, iterations
     );
 }
 
@@ -323,8 +319,10 @@ fn walk_terms(view: &TermView<'_>) {
                         }
                     }
                 }
+                _ => {}
             }
         }
+        _ => {}
     }
 }
 

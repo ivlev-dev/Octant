@@ -14,14 +14,32 @@ const DATA: &str = concat!(
     "/../../data/elp82b/octant/elp82b.octant"
 );
 
+fn require_data() -> bool {
+    std::env::var("OCTANT_REQUIRE_DATA").is_ok_and(|value| !value.is_empty() && value != "0")
+}
+
+fn skip_or_fail(message: impl AsRef<str>) {
+    let message = message.as_ref();
+    assert!(
+        !require_data(),
+        "required test data is missing: {message} (OCTANT_REQUIRE_DATA=1)"
+    );
+    eprintln!("skipping: {message}");
+}
+
 fn load() -> Option<Vec<u8>> {
-    std::fs::read(DATA).ok()
+    match std::fs::read(DATA) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => {
+            skip_or_fail(format!("{DATA} is not present"));
+            None
+        }
+    }
 }
 
 #[test]
 fn official_structure() {
     let Some(bytes) = load() else {
-        eprintln!("skipping: {DATA} is not present");
         return;
     };
     let dataset = Elp82b::from_bytes(&bytes).expect("valid container");
@@ -214,6 +232,7 @@ fn file_loader_reads_the_bundled_name() {
 
     let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/elp82b/octant");
     if !std::path::Path::new(directory).join(FILE_NAME).exists() {
+        skip_or_fail(format!("{directory}/{FILE_NAME} is not present"));
         return;
     }
     let root = DataRoot::new(directory).expect("data root");

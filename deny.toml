@@ -1,0 +1,38 @@
+# cargo-deny configuration for the Octant workspace.
+#
+# Validated with cargo-deny 0.22.3 (see the `deny` job in
+# .github/workflows/ci.yml). The workspace ships no vendored dependencies and
+# every crate comes from crates.io, so unknown registries and git sources are
+# denied outright.
+
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[licenses]
+confidence-threshold = 0.93
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

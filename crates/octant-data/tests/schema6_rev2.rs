@@ -457,21 +457,27 @@ fn repatch_digest(bytes: &mut [u8]) {
 }
 
 fn linear_view(section: Section<'_>) -> octant_data::LinearView<'_> {
-    let TermView::Schema6(bank) = section.terms_view().expect("schema-6 view");
+    let TermView::Schema6(bank) = section.terms_view().expect("schema-6 view") else {
+        panic!("expected a schema-6 term view");
+    };
     assert_eq!(bank.revision(), SCHEMA6_BANK_VERSION);
     match bank.view() {
         octant_data::Schema6View::Linear(view) => view,
         octant_data::Schema6View::MultiArg(_) => panic!("expected a linear view"),
+        _ => panic!("unexpected schema-6 bank layout"),
     }
 }
 
 fn multi_arg_view(section: Section<'_>) -> octant_data::MultiArgView<'_> {
-    let TermView::Schema6(bank) = section.terms_view().expect("schema-6 view");
+    let TermView::Schema6(bank) = section.terms_view().expect("schema-6 view") else {
+        panic!("expected a schema-6 term view");
+    };
     assert_eq!(bank.revision(), SCHEMA6_BANK_VERSION);
     assert!(bank.is_multi_arg());
     match bank.view() {
         octant_data::Schema6View::MultiArg(view) => view,
         octant_data::Schema6View::Linear(_) => panic!("expected a multi-argument view"),
+        _ => panic!("unexpected schema-6 bank layout"),
     }
 }
 

@@ -109,8 +109,10 @@ fn walk_terms(view: &TermView<'_>) {
                         }
                     }
                 }
+                _ => {}
             }
         }
+        _ => {}
     }
 }
 
