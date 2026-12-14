@@ -50,9 +50,18 @@ pass over the terms to bound the argument magnitude).
 
 ## Recorded numbers
 
-Machine: AMD Ryzen 5 3500U (Zen+, 4C/8T), `scaling_governor = conservative`,
-`scaling_max_freq = 2.1 GHz`, frequency during the runs 1.1–1.5 GHz,
-Linux x86_64, rustc 1.100.1, release profile, AVX2 + FMA selected.
+Machine: AMD Ryzen 5 3500U (Zen+, 4C/8T), Linux x86_64, rustc 1.100.1, release
+profile, AVX2 + FMA selected.
+
+The historical v0.1/v0.4 tables below were recorded with
+`scaling_governor = conservative`, `scaling_max_freq = 2.1 GHz` and frequency
+during the runs 1.1–1.5 GHz. The schema-6 revision-2 measurements in the
+Planetary series and Composite system sections (and the current-vs-previous
+figures in the README) were recorded on 2026-12-14 with
+`scaling_governor = performance`, frequency ~2.3–3.4 GHz and loadavg 3–5 on
+8 logical CPUs. Absolute numbers from the two frequency regimes are not
+directly comparable; compare ratios and same-run A/B tables. The machine is
+noisy, so read the ratios rather than small absolute differences.
 
 Absolute numbers on this laptop are roughly half of what a desktop Zen 2+ gives;
 the ratios are what the design was tuned against. Re-record the data archive
@@ -149,34 +158,47 @@ stays within `1e-12` AU of the aligned path.
 bodies at one date, 11 dates of the `.ctl` grid, 2 607 947 terms, 327 677
 distinct arguments (7.96× reuse).
 
-**The figures below are a pre-rev2 baseline**, measured on schema-5 containers.
-Revision 2 keeps the same evaluation loop and only relocates the shared
-`(φ0, φ1)` table into the container, so the hot path is expected to stay within
-run-to-run noise. A dedicated rev2 run will publish the final numbers.
+Measured on 2026-12-14 with AMD Ryzen 5 3500U (Zen+, 4C/8T), release,
+`scaling_governor = performance`, ~2.3–3.4 GHz, loadavg 3–5 on 8 logical CPUs
+(noisy laptop — read the ratios). All rows use the schema-6 revision-2
+containers, AVX2 + FMA, default `Shared` strategy unless noted:
 
-| Path | ns/term | µs per date | Speed-up |
-|---|---:|---:|---:|
-| platform `sin`/`cos` per term (`Dense` + libm) | 52.7 | 137 500 | 1× |
-| `Dense`, AVX2 four-term lanes | 17.2 | 44 800 | 3.1× |
-| **`Shared`, AVX2 four-argument lanes** | **5.2** | **13 600** | **10.1×** |
-| `states_batch` (all bodies × dates) | 5.2 | 13 600 | 10.1× |
-| `state_batch`, 512 dates, `parallel` (8 threads) | 2.3 | 637 | 21.6× |
-| one body (Mercury, 272 360 terms) | 5.4 | 1 460 | — |
+| Path | ns/term | µs per date |
+|---|---:|---:|
+| VSOP2013, one body (Mercury, 272 360 terms) | 3.50 | 952.8 |
+| **VSOP2013, all bodies (`Shared`)** | **3.69** | **9 620** |
+| VSOP2013, all bodies (`Dense`, four-term lanes) | 17.24 | 44 974 |
+| VSOP2013 `states_batch` (one body over dates) | 3.36 | 915.4 |
+| VSOP2013 `state_batch`, 512 dates (sequential bench) | 3.28 | 893.1 |
+| VSOP2013 all bodies × dates | 3.17 | 8 274.2 |
+| VSOP2013 all bodies × 512 dates | 3.25 | 8 468.7 |
+| TOP2013, one body (Jupiter) | 2.56 | 96.9 |
+| **TOP2013, all bodies (`Shared`)** | **2.50** | **840.2** |
+| TOP2013, all bodies (`Dense`) | 15.03 | 5 057.9 |
+| TOP2013 `state_batch`, 512 dates (sequential bench) | 2.65 | 100.6 |
+| TOP2013 all bodies × dates | 2.62 | 882.4 |
 
-TOP2013 reaches 4.1 ns/term (1 370 µs per date, 9.74× reuse). The argument
-sharing matters more than the four-lane kernel here: the vector `sin`/`cos`
-alone is worth ~2×, while evaluating one phase per 8–12 terms removes most of
-the transcendental work. The `parallel` feature spreads `state_batch` dates over
-a rayon pool; on this 8-thread container the batch is memory-bound and reaches
-about 2.4× (2.3 ns/term for VSOP2013; TOP2013 reaches 0.9 ns/term because the
-336 k-term container stays in cache).
+VSOP2013 has 2 607 947 terms and 327 677 distinct arguments (7.96× reuse);
+TOP2013 has 336 428 terms and 34 538 distinct arguments (9.74× reuse). The
+argument sharing matters more than the four-lane kernel here: the vector
+`sin`/`cos` alone is worth ~2×, while evaluating one phase per 8–12 terms
+removes most of the transcendental work. The earlier pre-rev2 baseline measured
+52.7 ns/term for platform `sin`/`cos` per term, 17.2 for `Dense` and 5.2 for
+`Shared`; the table above supersedes those hot-path figures.
 
-Load time is not comparable across revisions. The pre-rev2 figure decomposed
-into ≈84 ms of payload SHA-256, ≈16 ms of structural validation and ≈128 ms
-building the shared argument table in a `BTreeMap` of 327 k entries. Revision 2
-reads that table zero-copy from the container — the third component is gone —
-and the container is 57.64 MB instead of ≈83 MB. A rev2 load measurement is
-pending and will be recorded separately.
+With `--features parallel` and 8 threads (`RAYON_NUM_THREADS=8`), a 512-date
+`state_batch` reaches 1.45 ns/term (~423 µs per date) for VSOP2013 and
+0.89 ns/term (~35 µs per date) for TOP2013, roughly 2.0× over the 1-thread
+batch for VSOP2013 (1 thread: 3.12 ns/term, ~862 µs per date) while the small
+TOP2013 container stays cache-bound. `state_batch` uses a rayon pool only for
+at least `PARALLEL_MIN_DATES = 128` dates.
+
+The benchmark's own `Planetary::from_bytes` parse (no payload digest) takes
+100.46 ms for the 57.64 MB VSOP2013 container and 11.64 ms for the 7.43 MB
+TOP2013 container. Revision 2 reads the shared argument table zero-copy from
+the container and is 57.64 MB instead of ≈83 MB; the pre-rev2 loader rebuilt
+that table in a `BTreeMap` of 327 k entries. Loading through `File::dataset`
+adds the payload SHA-256 pass.
 
 ### Composite system (VSOP2013 + TOP2013 + ELP2000-82B)
 
@@ -194,39 +216,55 @@ missing path and exits successfully. The bench uses
 `File::open_path`, so it does not depend on the default 128 MiB cap or on which
 names the bundled-data allowlist carries.
 
-These composite numbers were also recorded with schema-5 containers and are a
-**pre-rev2 baseline**. The evaluation path is unchanged, so they are expected to
-hold within the run-to-run spread, but the final rev2 measurement is separate.
-
+Measured on 2026-12-14 against the schema-6 revision-2 planetary containers and
+ELP2000-82B container on AMD Ryzen 5 3500U (Zen+, 4C/8T), release,
+`scaling_governor = performance`, ~2.3–3.4 GHz, loadavg 3–5 on 8 logical CPUs
+(noisy machine; the absolute values drift between runs, so compare ratios).
 The output matrix is allocated once and reused; each row is the minimum over
-short bursts (run-to-run spread on this laptop is ±10–15 %, so read the ratios).
-One date, `ns/state` is the per-target cost:
+short bursts (1-date rows use nine bursts; the 1000-date sweep below used one
+burst per mode, `OCTANT_SYSTEM_BENCH_ROUNDS=1`). One date, `ns/state` is the
+per-target cost:
 
 | Mode | 1 date | ns/state | 1000 dates | ns/state |
 |---|---:|---:|---:|---:|
-| `Auto` | 2.2 ms | 436 000 | 1.65 s | 331 000 |
-| `Dates` | 3.9 ms | 783 000 | 1.71 s | 341 000 |
-| `Targets` | 2.1 ms | 423 000 | 2.26 s | 453 000 |
-| `Both` | 1.9 ms | 389 000 | 1.70 s | 340 000 |
+| `Auto` | 2.255 ms | 451 060 | 1.411 s | 282 126 |
+| `Dates` | 3.583 ms | 716 634 | 1.569 s | 313 735 |
+| `Targets` | 2.008 ms | 401 671 | 2.059 s | 411 898 |
+| `Both` | 1.908 ms | 381 676 | 1.456 s | 291 110 |
 
 With one date `Auto` resolves to `Targets`, so both spread the five targets
-over the pool; the `Dates` row is the sequential reference (3.9 ms for the
-763 736 terms, 5.1 ns/term). At 1000 dates the whole matrix is 1.65–2.3 s:
-`Both` and `Dates` are now within noise of each other, and `Auto` (which
-resolves to `Both` at this size) is the fastest row. `Dates` used to be about
-15 % slower than `Both` because it built a fresh planetary `Workspace` for every
-group of every date; the workspace is now reused per rayon worker
-(`states_for_bodies_at_with`), which also makes `Auto` switch to the flat pair
-loop as soon as it has a handful of `(date, target)` pairs. The bench's
-`Auto crossover` block measures that switch on 2–32 dates: with five targets,
-`Both` is up to about 30 % faster than `Dates` from two dates upwards (at eight
-dates the two are within noise).
+over the pool; the `Dates` row is the sequential reference (3.583 ms for the
+763 736 terms, ~4.7 ns/term, 1.68× faster than the previous 3.476 ms in the
+interleaved A/B run below). At 1000 dates `Auto` (which resolves to `Both` at
+this size) is the fastest row at 1.411 s; `Both` and `Dates` are within the
+run-to-run spread. `Dates` used to be slower than `Both` because it built a
+fresh planetary `Workspace` for every group of every date; the workspace is now
+reused per rayon worker through TLS (`states_for_bodies_at_with`), which also
+makes `Auto` switch to the flat pair loop once there are enough
+`(date, target)` pairs. The bench's `Auto crossover` block measures that switch
+on 2–32 dates: with five targets, `Both` was 17–36 % faster than `Dates` from
+two dates upwards in this run (2 dates −36.3 %, 4 dates −24.1 %, 8 dates
+−21.2 %, 16 dates −17.8 %, 32 dates −17.7 %).
 
-Reusing the caller-owned buffer changes the 64-date call by only ±3 %
-(105–107 ms) versus `states_batch_vec`, i.e. the zero-fill of the fresh matrix
-is below the noise floor at this scale. The 1000-date rows use three bursts by
-default to keep the run near 30 s on this laptop; set
+Reusing the caller-owned buffer on 64 dates took 84.42 ms versus 88.73 ms for
+`states_batch_vec` (+5.1 %) in the same run, i.e. the zero-fill of a fresh
+matrix is around the noise floor at this scale. The 1000-date rows use three
+bursts by default to keep the run near 30 s on this laptop; set
 `OCTANT_SYSTEM_BENCH_ROUNDS=5` (or more) on a faster machine.
+
+Interleaved A/B comparison of the previous tree (`HEAD`, base binary) and the
+current tree (two rounds each, alternating base/current; single-process cases
+pinned to CPU 0, parallel `System` cases unpinned), same machine and date:
+
+| Case | Before (HEAD) | Current | Speed-up |
+|---|---:|---:|---:|
+| 1 date, `Sequential` | 3.476 ms | 2.072 ms | 1.68× |
+| 1 date, `Auto` | 2.011 ms | 1.955 ms | ~1.03× (within noise) |
+| 64 dates, `Auto` | 82.59 ms | 73.63 ms | 1.12× |
+| 1000 dates, `Auto` | 1.332 s | 1.127 s | 1.18× |
+
+The A/B and single-sweep tables are separate runs on the same noisy machine, so
+their absolute values differ slightly; both show the same ordering.
 
 ## Performance gate
 
@@ -280,8 +318,16 @@ is normal, which is why the design targets ratios.
 
 The `sin`/`cos` kernels, their coefficients, the range reduction and the SIMD
 dispatch moved out of the three theory crates into `octant-series`. The theory
-crates keep their own term loops and call `KernelSet::sin_cos_batch` once per
-32-term chunk; the workspace `unsafe` count dropped from four to two.
+crates keep their own term loops and call `KernelSet::linear_phase` (VSOP87,
+ELP perturbations, planetary shared) and `KernelSet::multi_arg_phase` (ELP main
+problem); `KernelSet::sin_cos_batch` remains the whole-batch entry point. The
+VSOP87 unaligned/foreign-endian fallback decodes terms into stack buffers in
+chunks of **16** (`TERM_CHUNK` in `crates/octant-vsop87/src/eval/mod.rs`), not
+32. The workspace `unsafe` allowlist is now three files / five
+`#[allow(unsafe_code)]` attributes (see [architecture B10](architecture.md)):
+`octant-data/src/mmap.rs` (1), `octant-data/src/container.rs` (3 zero-copy
+`as_slice` helpers) and `octant-series/src/sincos/x86.rs` (1); the earlier
+two-file count predates the `I16Array`/`U32Array` helpers.
 
 AVX2 256-bit remains the primary path after the move: `Strategy::select` still
 returns `Strategy::Avx2` first when AVX2+FMA is present, with SSE4.1 and scalar
@@ -305,11 +351,12 @@ run-to-run spread on this laptop is ±5 %):
 | ELP2000 `state` (schema-3, superseded) | 375 µs | 533 µs | **+42 %** |
 
 The ELP row is historical: the crate now reads the schema-6 revision-2 banks
-directly and evaluates a state in **156 µs** with AVX2 (4.1 ns/term), i.e. faster
-than both schema-3 figures. The planetary rows are pre-rev2 (schema-5)
-baselines. The container
-revision changes only where the shared argument table comes from, not the
-shared-kernel comparison, so the delta is expected to remain within noise.
+directly and evaluates a state in **143.2 µs** with AVX2 (~3.8 ns/term), i.e.
+faster than both schema-3 figures. The planetary rows are pre-rev2 (schema-5)
+baselines; the current revision-2 figures are in the Planetary series section
+above. The container revision changes only where the shared argument table
+comes from, not the shared-kernel comparison, so the delta is expected to
+remain within noise.
 
 Why the schema-3 ELP2000 path regressed: its phase accumulation multiplied 13 fundamental
 arguments into both the phase and the rate for every term — about 26 multiply-add
@@ -332,5 +379,6 @@ Recovering the old ELP2000 path required moving its lane loop into
 `octant-series` as a shared multi-argument bank kernel. That is exactly what the
 schema-6 revision-2 migration did: the main problem now calls
 `KernelSet::multi_arg_phase` and the perturbations call
-`KernelSet::linear_phase`, so the theory crate stays on the two-site `unsafe`
-invariant and no corn kernel lives in `octant-elp2000`.
+`KernelSet::linear_phase`, so the theory crate stays on the three-file
+`unsafe` allowlist (five `#[allow(unsafe_code)]` attributes, see architecture
+B10) and no core kernel lives in `octant-elp2000`.

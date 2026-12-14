@@ -105,7 +105,8 @@ The parser enforces 132 columns after `\n`/`\r\n`, no tabs, BOM or non-ASCII;
 header letter/version against the file variant, body name, coordinate tag
 (`XYZ`/`LBR`), frame text; `coord` 1..=3, `alpha` 0..=5, sequential term
 numbers, unique `(coord, alpha)`; term codes equal to the header; finite
-coefficients; `A = hypot(S, K)` and `C = |Σ aᵢ λᵢ′|` within tolerance; terms
+coefficients; `A = sqrt(S² + K²)` (mathematically `hypot(S, K)`; the writer uses
+`sqrt` for byte-for-byte reproducibility) and `C = |Σ aᵢ λᵢ′|` within tolerance; terms
 sorted by non-increasing `|S| + |K|`. Aggregate counts: A 42 520, B 35 080,
 C 47 766, D 31 577, E 51 880 terms, 726 sections, 208 823 terms.
 
@@ -156,6 +157,12 @@ the full anomaly list and verification report.
   ±4000 years around J2000.
 - No container has a metadata blob in the current writers; `manifest.toml` is
   the human-readable metadata source.
+- Dataset-level validation checks validity windows at runtime. The container
+  parser rejects non-finite/inverted bounds as `DataError::InvalidSection`;
+  `octant-planetary` additionally returns `DataError::InvalidValidity { body_id }`
+  for a non-finite/inverted stored window and
+  `DataError::TheoryWindowMismatch { body_id }` when a stored boundary is more
+  than **400 days** away from the documented theory window.
 
 ## 5. Manifests
 
@@ -270,11 +277,17 @@ The archive is **not** embedded in any `.crate`;
   (`vsop2013/vsop2010/top2013/top2010.octant`) inside it by exact name.
 - Explicit paths: `OCTANT_VSOP87A_FILE` … `OCTANT_VSOP87E_FILE`,
   `OCTANT_ELP82B_FILE`, `OCTANT_PLANETARY_FILE`, or the API `open_path`.
-  They must stay inside the canonical root; traversal, absolute escapes and
-  symlinks are rejected.
+  The environment variables are resolved through `DataRoot::from_env()`, so
+  `OCTANT_DATA_DIR` is required whenever one of them is set (otherwise
+  `LoadError::DataDirRequiredForExplicitPath`). The path must stay inside the
+  canonical root: absolute/`..` escapes and other paths outside the root return
+  `LoadError::PathNotAllowed`; symlinks/reparse points return
+  `LoadError::SymlinkNotAllowed`.
 - Files are opened read-only and mapped read-only. Device/inode/size/mtime are
   compared before opening, after opening and after mapping. The payload SHA-256
-  is verified by `Container::parse(Verify::Payload)`.
+  is verified by `Container::parse(Verify::Payload)`. A mapping failure keeps
+  the OS cause in `LoadError::MmapFailed { path, source }`, exposed by
+  `std::error::Error::source()`.
 - The per-file limit is 128 MiB. This is a resource limit, not a security
   boundary: it bounds `mmap` address space and parser work, while the trust
   boundary is the path allowlist plus the checksum. The largest containers
@@ -287,6 +300,10 @@ The archive is **not** embedded in any `.crate`;
 - Treat the data directory as immutable. Truncating a file after `mmap` can
   raise `SIGBUS`; this is a documented residual risk. Use the `copy-fallback`
   feature or a read-only mount if that matters.
+- On Unix the final component is opened with `O_NOFOLLOW` plus symlink checks.
+  On Windows reparse points are checked before open, but a final-component swap
+  between that check and `open` remains a documented residual
+  (`THREAT_MODEL.md` T-02); Windows is outside the release matrix.
 - No network access at build or run time.
 
 The full model, including what a local attacker outside the trust boundary can
@@ -301,7 +318,10 @@ archive, not in any crate and not in the fuzz corpus:
 ./scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
 # schema-6 revision 2 is the only layout `convert` writes
 cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant-planetary-out
-# point OCTANT_DATA_DIR or OCTANT_PLANETARY_FILE at the chosen directory
+# point OCTANT_DATA_DIR at the chosen directory; an explicit
+# OCTANT_PLANETARY_FILE must stay inside it
+export OCTANT_DATA_DIR=/tmp/octant-planetary-out
+# export OCTANT_PLANETARY_FILE=/tmp/octant-planetary-out/vsop2013.octant
 ```
 
 `convert` writes the unified schema-6 revision-2 `OCTBANK3` bank

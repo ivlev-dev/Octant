@@ -158,7 +158,12 @@ accumulator instead costs ~7×10⁻¹⁰ rad and ~2×10⁻¹⁰ au in position.
 ## Validity
 
 The window comes **from the container sections**; `Theory::validity_jd` keeps the
-documented calendar-year interval as a debug cross-check.
+documented calendar-year interval and `Planetary::from_bytes` checks the stored
+window against it at runtime (no longer only a `debug_assert!`): a non-finite or
+inverted stored window returns `DataError::InvalidValidity { body_id }`, and a
+stored boundary more than **400 days** away from the documented boundary returns
+`DataError::TheoryWindowMismatch { body_id }` (the tolerance allows for
+published theory-window rounding).
 
 | theory | planets (calendar years) | Pluto |
 |---|---|---|
@@ -177,14 +182,15 @@ dates each, elements + ecliptic XYZ and velocities + ICRF XYZ and velocities):
 
 | theory | compared values | worst difference |
 |---|---|---|
-| VSOP2013 | 99 records | 5.198×10⁻¹¹ |
-| VSOP2010 | 99 records | 4.999×10⁻¹¹ |
-| TOP2013 | 55 records | 4.998×10⁻¹¹ |
-| TOP2010 | 55 records | 4.998×10⁻¹¹ |
+| VSOP2013 | 99 records | 4.997×10⁻¹¹ |
+| VSOP2010 | 99 records | 5.020×10⁻¹¹ |
+| TOP2013 | 55 records | 5.026×10⁻¹¹ |
+| TOP2010 | 55 records | 4.997×10⁻¹¹ |
 
-Revision 2 reproduces the same worst difference (5.198×10⁻¹¹), because its
-evaluated values are bit-identical to schema 5. These are at the print precision
-of the reference files (ten decimals), i.e. indistinguishable from exact.
+The current schema-6 revision-2 run compares 308 records over the four theories
+with worst difference 5.026×10⁻¹¹ (5.03×10⁻¹¹ rounded; test tolerance
+5.198×10⁻¹¹). These are at the print precision of the reference files (ten
+decimals), i.e. indistinguishable from exact.
 Against the 245 Chebyshev state vectors of
 `VSOP2013_ctl.txt` (−4500…+4500) the worst position difference is
 **1.280×10⁻⁹ au** (Neptune) and 4.814×10⁻⁹ au for Pluto, which is the
@@ -203,44 +209,36 @@ classical Kepler solution.
 
 ## Performance
 
-**Pre-rev2 baseline.** The measurements below were taken with schema-5
-containers. Revision 2 changes only where the shared `(φ0, φ1)` table lives —
-the loader now maps it from the container instead of rebuilding it — so the
-evaluation loop is unchanged and the hot-path figures are expected to stay
-within run-to-run noise. They are not presented as revision-2 measurements; a
-separate rev2 run will record the final numbers.
-
-VSOP2013, all nine bodies at one date, 11 dates of the `.ctl` grid, Ryzen 5
-3500U (development container, clock-scaled):
+Measured on 2026-12-14 on AMD Ryzen 5 3500U (Zen+, 4C/8T), release profile,
+`scaling_governor = performance`, ~2.3–3.4 GHz, loadavg 3–5 on 8 logical CPUs
+(noisy machine — read the ratios). All figures use the schema-6 revision-2
+containers and AVX2 + FMA; the full VSOP2013/TOP2013 table is in
+[`benchmarks.md`](benchmarks.md).
 
 | path | ns/term | µs per date |
 |---|---:|---:|
-| platform `sin`/`cos`, per term (`Dense` + `libm`) | ≈52.7 | ≈137 500 |
-| `Dense`, AVX2 four-term lanes | 17.2 | ≈44 800 |
-| **`Shared`, AVX2 four-argument lanes** | **5.2** | **≈13 600** |
-| `states_batch` (all bodies × dates) | 5.2 | ≈13 600 |
-| `state_batch`, 512 dates, `parallel` | 2.3 | ≈640 |
+| VSOP2013, one body (Mercury) | 3.50 | 952.8 |
+| **VSOP2013, all bodies (`Shared`)** | **3.69** | **9 620** |
+| VSOP2013, all bodies (`Dense`) | 17.24 | 44 974 |
+| VSOP2013 `state_batch`, 512 dates (sequential) | 3.28 | 893.1 |
+| **TOP2013, all bodies (`Shared`)** | **2.50** | **840.2** |
+| TOP2013, all bodies (`Dense`) | 15.03 | 5 057.9 |
 
-TOP2013 is 4.0 ns/term (≈1 380 µs per date) and 0.9 ns/term for a 512-date
-parallel batch. With the `parallel` feature and 128+ dates the batch runs on a
-rayon pool.
+With `--features parallel` and 8 threads, a 512-date `state_batch` reaches
+1.45 ns/term (~423 µs per date) for VSOP2013 and 0.89 ns/term (~35 µs per
+date) for TOP2013. With the `parallel` feature and 128+ dates the batch runs on
+a rayon pool; the earlier pre-rev2 baseline measured 5.2 ns/term (`Shared`) for
+VSOP2013 and 4.0 ns/term for TOP2013.
 
-Load time of the schema-5 VSOP2013 container (79.8 MiB; **pre-rev2 baseline**,
-release build, warm page cache, best of three, one `open` + `dataset` per
-repetition; schema 5 also rebuilt the shared argument table):
-
-| path | load | note |
-|---|---:|---|
-| `Verify::Payload` (default) | 138.6 ms | structural parse + payload SHA-256 |
-| `Verify::HeaderOnly` | 69.6 ms | structural parse only; checksum unchecked |
-| deferred `verify_payload()` | 66.7 ms | after the dataset is built (same SHA-256) |
-
-Revision 2 is 57.64 MB and no longer rebuilds the argument table, so these three
-figures do not describe a revision-2 load; a rev2 measurement will be recorded
-separately. `Verify::HeaderOnly` still removes the payload digest and
-`verify_payload()` still moves it off the start-up path, but the measured split
-will change once the table build is gone, so no ratio is claimed here. Reproduce
-the load measurement with:
+The benchmark's own `Planetary::from_bytes` parse (no payload digest) takes
+100.46 ms for the 57.64 MB VSOP2013 container and 11.64 ms for the 7.43 MB
+TOP2013 container. Revision 2 reads the shared argument table zero-copy from
+the container; the earlier schema-5 load baseline (138.6 ms default
+`Verify::Payload`, 69.6 ms `HeaderOnly`, 66.7 ms deferred `verify_payload()`)
+included rebuilding the 327 k-entry argument table and is not comparable.
+`Verify::HeaderOnly` still removes the payload digest and `verify_payload()`
+still moves it off the start-up path; the rev2 `HeaderOnly`/deferred split has
+not been re-measured separately. Reproduce the load measurement with:
 
 ```bash
 cargo test -p octant-planetary --release --test file_verify -- --ignored --nocapture
@@ -262,6 +260,8 @@ not in the published crates and not in any release archive of the library.
 scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
 cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant-planetary-out
 export OCTANT_DATA_DIR=/tmp/octant-planetary-out
+# Optional explicit path; it must stay inside OCTANT_DATA_DIR:
+# export OCTANT_PLANETARY_FILE=/tmp/octant-planetary-out/vsop2013.octant
 ```
 
 `convert` writes schema-6 revision-2 containers; there is no flag to write a
@@ -306,7 +306,12 @@ cargo test -p octant-planetary --test structural --test reference_synthetic --te
 
 The four container names are on the `DataRoot` name allowlist
 (`octant_data::path::ALLOWED_FILE_NAMES`), so `File::open`/`open_from_env` find
-them in `OCTANT_DATA_DIR` exactly like an explicit `OCTANT_PLANETARY_FILE`.
+them in `OCTANT_DATA_DIR` by exact name. An explicit `OCTANT_PLANETARY_FILE` is
+confined to the canonical `OCTANT_DATA_DIR` root: `OCTANT_DATA_DIR` is required
+whenever the explicit variable is set (otherwise the loader returns
+`LoadError::DataDirRequiredForExplicitPath`), and paths outside the root
+(including absolute/`..` escapes) or symlinks are rejected with
+`LoadError::PathNotAllowed` / `LoadError::SymlinkNotAllowed`.
 `DataRoot::new` allows up to 128 MiB per file — a resource limit, not a security
 boundary — which covers every revision-2 container: TOP2010/TOP2013 (6.02 and
 7.43 MB), VSOP2010 (55.84 MB) and VSOP2013 (57.64 MB). Use
@@ -322,18 +327,25 @@ boundary — which covers every revision-2 container: TOP2010/TOP2013 (6.02 and
 | `simd` | yes | compile the AVX2 kernel and dispatch at run time |
 | `force-scalar` | no | never select the intrinsic kernel |
 | `parallel` | no | evaluate `state_batch` dates on a rayon pool |
-| `libm` | no | `sin`/`cos`/`atan2`/`pow` for `no_std` builds |
+| `libm` | no | `sqrt`/`atan2`/`hypot`/`powf` (and platform-quality `sin`/`cos` beyond `LIMIT`) for `no_std` builds |
 | `bench-kernels` | no | cross-kernel measurement hooks (not stable) |
 
 `no_std` builds need `libm`; the shared argument table uses `alloc` in both
-modes. `force-scalar` only changes run-time selection, so the SIMD code stays
-compiled and linted while CI exercises the portable path.
+modes. `octant-series` itself compiles without `std` or `libm` (portable
+`sin`/`cos` fallback up to `LIMIT = 1e8`), but this crate's `math.rs` shims
+return `NaN` for `sqrt`/`atan2`/`hypot`/`powf` without `libm`, and `lib.rs`
+rejects `no_std` without `libm` with `compile_error!` (the failure is in the
+orbit/frame math, not `sin`/`cos`). `force-scalar` only changes run-time
+selection, so the SIMD code stays compiled and linted while CI exercises the
+portable path.
 
 ## `unsafe`
 
 The crate is `forbid(unsafe_code)`. The `sin`/`cos` kernels and their
-AVX2 256-bit primary (SSE4.1 fallback) dispatch moved to `octant-series`, which
-owns the workspace's only SIMD `unsafe` module; the workspace now has exactly two
-`unsafe` sites (`octant-data/src/mmap.rs` and
-`octant-series/src/sincos/x86.rs`). `KernelKind` remains the public vocabulary
-and maps onto a shared `KernelSet`.
+AVX2 256-bit primary (SSE4.1 fallback) dispatch live in `octant-series`, which
+owns the workspace's only SIMD `unsafe` module (`sincos/x86.rs`). The workspace
+allowlist is three files with five `#[allow(unsafe_code)]` attributes:
+`octant-data/src/mmap.rs` (1, read-only map),
+`octant-data/src/container.rs` (3, `F64Array`/`I16Array`/`U32Array::as_slice`)
+and `octant-series/src/sincos/x86.rs` (1). `KernelKind` remains the public
+vocabulary and maps onto a shared `KernelSet`.

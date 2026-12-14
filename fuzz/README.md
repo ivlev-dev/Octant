@@ -1,9 +1,11 @@
 # Fuzzing the `.octant` container parser
 
 The parser in `crates/octant-data` is a safety boundary: it reads memory-mapped
-files that may be truncated, corrupted or produced by a buggy converter. It is
-`no_std`, allocation-free and contains no `unsafe`, but a validation mistake
-would still be a correctness and availability bug (a panic, an out-of-bounds
+files that may be truncated, corrupted or produced by a buggy converter. The
+parsing/validation path is `no_std`, allocation-free and free of `unsafe`
+(three audited zero-copy `F64Array`/`I16Array`/`U32Array::as_slice` helpers in
+`container.rs` are the only `allow(unsafe_code)` there; see THREAT_MODEL T-11),
+but a validation mistake would still be a correctness and availability bug (a panic, an out-of-bounds
 slice, an infinite loop) or a way to make the evaluator consume non-finite
 coefficients. These targets exist to keep that boundary honest.
 

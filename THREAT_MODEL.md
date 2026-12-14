@@ -1,9 +1,10 @@
 # Octant threat model
 
-Status: applies to the `0.1.x` VSOP87 release (container format v1, data
-archive v1) and to the `0.2.x` line that adds ELP2000-82B (container format v2,
-data archive v2). Container and archive formats are specified in
-[`docs/container.md`](docs/container.md) and [`docs/data.md`](docs/data.md).
+Status: applies to the current workspace (container format v2 with
+`term_schema = 6` revision 2, data archive v2): VSOP87 A–E, ELP2000-82B, and
+the fetch-only VSOP2013/VSOP2010/TOP2013/TOP2010 theories. Container and
+archive formats are specified in [`docs/container.md`](docs/container.md) and
+[`docs/data.md`](docs/data.md).
 
 This document covers the library, the data loader, the generated data and the
 release archive. It is intentionally narrow: Octant is an offline numerical
@@ -103,41 +104,56 @@ different file than the one it validated.
 **Impact.** Confinement bypass: a file outside `DataRoot` could be read.
 
 **Mitigation.** `DataRoot::new` canonicalizes the root. Named files must be in
-the exact allowlist. `open_path` canonicalizes the requested path and requires
-`starts_with(root)`. Final-component symlinks are rejected with
-`symlink_metadata` and, on Unix, `O_NOFOLLOW`. Device/inode/size/mtime snapshots
-are compared across `stat` → `open` → `fstat` → `mmap` → `fstat`.
+the exact allowlist (`ALLOWED_FILE_NAMES`). Explicit `OCTANT_*_FILE` paths are
+resolved through `DataRoot::from_env()` and confined to the canonical root;
+`open_path` rejects symlinks/reparse points, canonicalizes the requested path
+and requires `starts_with(root)`. On Unix the final component is opened with
+`O_NOFOLLOW`; on Windows symlinks/junctions are rejected by a pre-open
+`symlink_metadata` reparse-point attribute check. Device/inode/size/mtime
+snapshots are compared across `stat` → `open` → `fstat` → `mmap` → `fstat`.
 
 **Residual.** There is no `openat2(RESOLVE_NO_SYMLINKS)` or `O_PATH`-based
 walk, so an attacker who can rewrite *parent directories* during the window can
 still race the canonical path. That requires write access to the data root or
-its ancestors, which is outside the model (see §2). On Windows, reparse points
-are detected through the file attributes instead of `O_NOFOLLOW`.
+its ancestors, which is outside the model (see §2). On Unix the final component
+is protected by `O_NOFOLLOW` plus canonicalization/identity checks. On Windows
+there is no portable `O_NOFOLLOW`: a final-component swap between the pre-open
+reparse-point check and `open` is a documented residual not closed by the
+loader (Windows is outside the release matrix).
 
 **Evidence.** `crates/octant-data/src/path.rs`, `store.rs` (`resolve_name`,
-`resolve_path`, `reject_symlink`, `open_read_only`).
+`resolve_path`, `reject_symlink`, `open_read_only`), and the `file_env` tests
+in each theory crate.
 
 ### T-03 — Path traversal and unexpected file names
 
 **Scenario.** Caller or environment supplies `../../etc/passwd`,
 `/tmp/evil.octant`, `vsop87a.octant/../x`, an embedded NUL, a backslash path on
-Unix, or an unexpected name such as `vsop2013.octant`.
+Unix, or an unexpected name such as `vsop2012.octant` or `planetary.octant`.
 
 **Impact.** Reading an unintended file; in the worst case parsing arbitrary
 data, which the parser is expected to reject safely.
 
 **Mitigation.** `validate_file_name` rejects empty names, NUL, `/`, `\`, `.`,
 `..`, multiple components and any extension other than `.octant`.
-`is_allowed_file_name` restricts `DataRoot::open` to the six bundled names
-(`vsop87a.octant` … `vsop87e.octant`, `elp82b.octant`). `open_path` additionally
-requires the canonical path to stay under the root and to keep the `.octant`
-extension.
+`is_allowed_file_name` restricts `DataRoot::open` to the ten allowlisted names:
+the six bundled containers (`vsop87a.octant` … `vsop87e.octant`,
+`elp82b.octant`) and the four fetch-only planetary containers
+(`vsop2013.octant`, `vsop2010.octant`, `top2013.octant`, `top2010.octant`).
+Explicit `OCTANT_VSOP87A_FILE` … `E`, `OCTANT_ELP82B_FILE` and
+`OCTANT_PLANETARY_FILE` are resolved through `DataRoot::from_env()`: the root is
+required (`LoadError::DataDirRequiredForExplicitPath` when `OCTANT_DATA_DIR` is
+missing), and the path is opened with `open_path`, which requires the canonical
+path to stay under the root and to keep the `.octant` extension. Escapes via an
+absolute path or `..` return `PathNotAllowed`; symlinks/reparse points return
+`SymlinkNotAllowed`.
 
 **Residual.** `open_path` intentionally accepts any `*.octant` inside the root,
 so a user who puts a hand-made container there can load it. That is a feature,
 and the parser treats it as untrusted input.
 
-**Evidence.** `path.rs` unit tests, `store.rs`.
+**Evidence.** `path.rs` unit tests, `store.rs`, and `crates/octant-*/tests/
+file_env.rs` (`OCTANT_*_FILE` confinement).
 
 ### T-04 — Corrupted or tampered payload
 
@@ -171,24 +187,27 @@ arithmetic overflows `usize` on a 32-bit target.
 **Impact.** Panic (availability), out-of-bounds read (memory safety), or an
 infinite loop.
 
-**Mitigation.** The parser is `no_std`, allocation-free, contains no `unsafe`,
-and validates in the order documented in `docs/container.md` §12: magic,
-version, endianness, header length, `total_len == bytes.len()`, 8-byte
-alignment, section-table bounds, per-section enums and validity, term bounds and
-non-overlap, v2 extension fields, key ordering, per-body consistency, payload
-digest, metadata bounds. All size arithmetic is checked (`checked_mul`,
-`checked_add`, `try_from`); every slice access goes through `get(..)`.
-`term_offset` must not decrease across sections, so term ranges are disjoint.
-Bank planes must be 8-aligned, inside `term_len`, non-overlapping and match the
-declared counts; schemas 3 and 6 reject non-finite `f64` values. Malformed input
-maps to a typed `DataError`, never to a panic.
+**Mitigation.** The parser/validation path is `no_std`, allocation-free and
+contains no `unsafe`, and validates in the order documented in
+`docs/container.md` §9: magic, version, endianness, header length,
+`total_len == bytes.len()`, 8-byte alignment, section-table bounds, per-section
+enums and validity, term bounds and non-overlap, v2 extension fields, key
+ordering, per-body consistency, payload digest, metadata bounds. All size
+arithmetic is checked (`checked_mul`, `checked_add`, `try_from`); every slice
+access goes through `get(..)`. `term_offset` must not decrease across sections,
+so term ranges are disjoint. Bank planes must be 8-aligned, inside `term_len`,
+non-overlapping and match the declared counts; schema 6 rejects non-finite
+`f64` values. Malformed input maps to a typed `DataError`, never to a panic.
+The only `unsafe` in `container.rs` is the three audited `as_slice` zero-copy
+helpers (T-06/T-11), not parser logic.
 
 **Residual.** Validation is hand-written. A missing check is a bug; the fuzz
 targets and the deterministic `fuzz_like` harness exist to find it. Coverage is
 not exhaustive, and `cargo-fuzz` is not run in CI yet.
 
-**Evidence.** `container.rs` (parser and unit tests), `crates/octant-data/tests/
-v2_container.rs`, `fuzz/**`.
+**Evidence.** `container.rs` (parser and unit tests),
+`crates/octant-data/tests/v2_container.rs`,
+`crates/octant-data/tests/schema6_rev2.rs`, `fuzz/**`.
 
 ### T-06 — Endianness and alignment
 
@@ -198,11 +217,15 @@ an unaligned pointer to `f64`/`u64`, or assumes the mapping is aligned.
 **Impact.** Wrong values, undefined behaviour, or a target-specific crash.
 
 **Mitigation.** The format is explicitly little-endian with a magic endianness
-marker `0x01020304`; a wrong marker is rejected. Decoding uses
-`from_le_bytes` on byte slices (`read_u16/u32/u64/f64`), never pointer casts, so
-unaligned records and offsets are safe. Term offsets and section tables are
-required to be 8-aligned as a format invariant, but correctness does not depend
-on the mapping base address.
+marker `0x01020304`; a wrong marker is rejected. Scalar decoding uses
+`from_le_bytes` on byte slices (`read_u16/u32/u64/f64`). The zero-copy
+`F64Array`/`I16Array`/`U32Array::as_slice` helpers in `container.rs` are the
+only pointer casts (three audited `#[allow(unsafe_code)]` sites); each checks
+little-endian target endianness, whole-element length and alignment before
+casting, and returns `Option<&[T]>`, with `None` falling back to
+`from_le_bytes`. Term offsets and section tables are required to be 8-aligned
+as a format invariant, but correctness does not depend on the mapping base
+address.
 
 **Residual.** None identified beyond the invariants above.
 
@@ -217,11 +240,14 @@ evaluator produces `NaN` silently.
 if the caller loops on non-finite values.
 
 **Mitigation.** Every stored `f64` is checked with `is_finite` during
-validation: schema 1 terms, schema-3 bank planes and schema-6 planes (linear,
-shared, per-term and multi-argument). Validity bounds must be finite and ordered.
-Calibration counts and parameter identifiers are validated. The evaluator itself
-does not accept out-of-window dates unless the caller explicitly asks for
-extrapolation.
+validation: schema-6 bank planes (linear, shared, per-term and multi-argument)
+and multi-argument coefs/calibration/period planes. Validity bounds must be
+finite and ordered in the container parser, and `octant-planetary` re-checks
+them at runtime (`DataError::InvalidValidity { body_id }`) and rejects a stored
+window more than 400 days from the documented theory window
+(`DataError::TheoryWindowMismatch { body_id }`). Calibration counts and
+parameter identifiers are validated. The evaluator itself does not accept
+out-of-window dates unless the caller explicitly asks for extrapolation.
 
 **Residual.** Finite but numerically hostile coefficients (for example large
 multipliers) can still produce large angles. The evaluator handles argument
@@ -307,30 +333,40 @@ preconditions.
 library.
 
 **Mitigation.** `unsafe_code = "deny"` workspace-wide; only explicitly annotated
-sites are exempt, each with a SAFETY comment. The inventory is exactly **two**
-sites:
+sites are exempt, each with a SAFETY comment. `octant-data` and `octant-series`
+keep `#![deny(unsafe_code)]` with the allowlist below; every other crate is
+`#![forbid(unsafe_code)]`. The inventory is exactly **three files** with
+**five** `#[allow(unsafe_code)]` attributes:
 
-1. `crates/octant-data/src/mmap.rs` — one read-only `MmapOptions::map` call.
-   The `File` stays open, the map is never writable, and the checked metadata
-   window is described in T-01/T-02.
-2. `crates/octant-series/src/sincos/x86.rs` — the shared AVX2/FMA `sin`/`cos`
-   kernel behind runtime feature detection, with scalar and libm fallbacks.
+1. `crates/octant-data/src/mmap.rs` — one allow; one read-only
+   `MmapOptions::map` call. The `File` stays open, the map is never writable,
+   and the checked metadata window is described in T-01/T-02.
+2. `crates/octant-data/src/container.rs` — three allows: the zero-copy
+   `F64Array::as_slice`, `I16Array::as_slice` and `U32Array::as_slice`
+   conversions, each guarded by little-endian, length and alignment checks and
+   returning `Option<&[T]>` (fallback: `from_le_bytes`).
+3. `crates/octant-series/src/sincos/x86.rs` — one allow: the shared AVX2/FMA
+   `sin`/`cos` kernel behind runtime feature detection, with scalar, portable
+   and reference/libm fallbacks.
 
 The `octant-series` extraction is complete: `octant-vsop87`, `octant-elp2000`
 and `octant-planetary` contain no `unsafe` and call the shared kernels. A
-regression that reintroduces a per-theory SIMD site must fail review; the
-`unsafe-audit` CI step checks the allowlist.
+regression that reintroduces a per-theory SIMD site or widens the allowlist
+must fail review; the `unsafe-audit` CI step asserts the three files and the
+counts (1, 3, 1) and rejects any `unsafe {` block outside them.
 
-The parser and every data-decoding path are `unsafe`-free. SIMD kernels operate
+The parser/validation logic and the theory term loops are `unsafe`-free; the
+container zero-copy helpers are the only decoding `unsafe`. SIMD kernels operate
 on already-validated coefficient arrays and use masked or remainder-handled
 tail loops; the scalar path is the reference and is bit-identical by test.
 
 **Residual.** A wrong SAFETY comment is not caught by the compiler. Review of
-every new `unsafe` block is mandatory; the count is asserted by the crate-level
-attributes and documented in `docs/architecture.md`.
+every new `unsafe` block is mandatory; the allowlist and counts are asserted by
+CI and documented in `docs/architecture.md` B10/§9.1.
 
-**Evidence.** crate-level `#![deny(unsafe_code)]`, `#[allow(unsafe_code)]`
-inventory, `docs/architecture.md` §"unsafe".
+**Evidence.** crate-level `#![forbid(unsafe_code)]`/`#![deny(unsafe_code)]`,
+`#[allow(unsafe_code)]` inventory, `.github/workflows/ci.yml` `unsafe-audit`,
+`docs/architecture.md` §"unsafe".
 
 ### T-12 — Resource exhaustion
 
@@ -363,12 +399,11 @@ fed to an old reader, so section records are interpreted with the wrong size.
 
 **Impact.** Misparsed sections or a crash.
 
-**Mitigation.** `format_version` selects 64-byte or 112-byte records; any other
-value is rejected with `UnsupportedVersion`. Relabelling changes the required
-`section_table_len = record_size * section_count` and fails the header
-invariant. A v2 reader accepts v1 by design; a v1-only reader rejects v2.
-Schema 1 inside a v2 container must zero the extension counts, so data cannot be
-silently dropped.
+**Mitigation.** Only `format_version = 2` (112-byte section records) and
+`term_schema = 6` revision 2 are accepted; any other value is rejected with
+`UnsupportedVersion`, `UnsupportedTermSchema` or `UnsupportedBankVersion`.
+Relabelling changes the required `section_table_len = 112 * section_count` and
+fails the header invariant. There is no legacy fallback reader.
 
 **Residual.** A future schema added without bumping `format_version` would be
 read as an unknown schema and rejected (`UnsupportedTermSchema`), not guessed.
@@ -398,10 +433,12 @@ These must remain true; a change that breaks one needs a threat-model update:
 
 1. The parser never panics on arbitrary bytes and never reads outside the
    supplied slice.
-2. No `unsafe` outside the two inventoried sites (mmap and the shared SIMD
-   kernel).
-3. `DataRoot::open` accepts only the six bundled names; `open_path` stays inside
-   the canonical root and rejects symlinks.
+2. No `unsafe` outside the three inventoried files and five allow attributes
+   (`mmap.rs` 1, `container.rs` 3 `as_slice` helpers, `sincos/x86.rs` 1).
+3. `DataRoot::open` accepts only the ten allowlisted names; `open_path` stays
+   inside the canonical root and rejects symlinks/reparse points. Explicit
+   `OCTANT_*_FILE` paths require `OCTANT_DATA_DIR`, resolve through it, and are
+   rejected outside the root (`PathNotAllowed`/`SymlinkNotAllowed`).
 4. Every accepted container has a verified `payload_sha256` when the caller uses
    `Verify::Payload`; the archive verifier always checks it.
 5. All stored `f64` values in a validated container are finite.
@@ -431,7 +468,7 @@ Revisit this document when any of the following changes:
 - the container format, a term schema or a bank layout;
 - the loader's path resolution, mmap or copy-fallback logic;
 - the data archive contents or packaging script;
-- the `unsafe` inventory (mmap and `octant-series`);
+- the `unsafe` inventory (`octant-data` mmap/as_slice and `octant-series`);
 - a new data source, especially one with redistribution restrictions;
 - the supported-version policy in `SECURITY.md`;
 - an incident, fuzz finding or CVE affecting the parser or loader.
@@ -443,5 +480,8 @@ Revisit this document when any of the following changes:
 - The archive is checksummed but not signed.
 - There is no independent security review of the SIMD kernels.
 - `SIGBUS` on truncation remains a documented platform limitation.
+- Windows has no `O_NOFOLLOW`; a final-component reparse/symlink swap between
+  the pre-open check and `open` remains a documented residual (T-02, outside the
+  release matrix).
 - The public-domain status of VSOP87 and ELP2000-82B is an accepted risk, not a
   confirmed legal fact.

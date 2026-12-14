@@ -9,21 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `octant-vsop87`: opt-in `prepared` feature (default). `Dataset::prepare` and
-  `File::prepared` copy every term into three `f64` columns once (24 bytes per
-  term) and return a `PreparedDataset` with `position`, `state`, `states_into`
-  and `states_for_bodies_into`; metadata, validity intervals, body, coordinate
-  and `alpha` bookkeeping are preserved. The default `Dataset` is unchanged.
-- `octant-tests`: prepared-dataset integration tests (every variant, both batch
-  entry points, all 420 oracle records, `parallel` on and off) and a
-  `prepared` criterion bench.
 - `octant-series`: shared `sin`/`cos` kernels with own Remez coefficients, a
   two/three-constant `pi/2` reduction, SSE4.1 and AVX2 dispatch, a branch-free
-  scalar fallback and the platform `sin`/`cos` path for arguments beyond `1e8`.
-  Public API: `Strategy`, `KernelSet` (`sin_cos`, `sin_cos2`, `sin_cos4`,
-  `sin_cos_batch`), `sin_cos`/`sin_cos2`/`sin_cos4`/`reference_sin_cos`, `LIMIT`.
-- `octant-series/src/sincos/x86.rs` is now the workspace's only SIMD `unsafe`
-  site; `scripts/gen_sincos.py` writes its coefficients.
+  scalar fallback and the reference path for arguments beyond `LIMIT` (platform
+  `sin`/`cos`, `libm` when enabled, or the portable polynomial up to `LIMIT`
+  when neither is available). Public API: `Strategy`, `KernelSet` (`sin_cos`,
+  `sin_cos2`, `sin_cos4`, `sin_cos_batch`, `linear_phase`,
+  `multi_arg_phase`), `sin_cos`/`sin_cos2`/`sin_cos4`/`reference_sin_cos`,
+  `LIMIT`.
+- `octant-series/src/sincos/x86.rs` holds the shared SIMD intrinsics;
+  `scripts/gen_sincos.py` writes `sincos/coeffs.rs`.
+- `octant-data::parallel` (feature `std`): `physical_core_count()` (Linux
+  sysfs/proc topology, fallback to `std::thread::available_parallelism`) and
+  `rayon_thread_limit()` (returns `None` when `RAYON_NUM_THREADS` or
+  `RAYON_RS_NUM_CPUS` is set). The library sizes the global rayon pool to
+  physical cores on first initialization and leaves an application-created pool
+  untouched.
 
 ### Changed
 
@@ -43,36 +44,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `elp82b.octant` and emits structural prefixes.
 - `octant-vsop87`, `octant-elp2000` and `octant-planetary` evaluate `sin`/`cos`
   through `octant-series`; their duplicated kernels and `x86` modules are gone
-  and all three are now `#![forbid(unsafe_code)]`. The workspace therefore has
-  **two** `unsafe` sites instead of four (`octant-data/src/mmap.rs` and
-  `octant-series/src/sincos/x86.rs`).
-- `octant-vsop87` evaluates arguments in chunks of 32 terms through
-  `KernelSet::sin_cos_batch`; a call per four terms costs almost twice as much.
+  and all three are now `#![forbid(unsafe_code)]`.
+- `octant-vsop87` calls `KernelSet::linear_phase` on aligned planes; the
+  unaligned/foreign-endian fallback decodes terms into stack buffers in chunks
+  of 16 (`TERM_CHUNK` in `eval/mod.rs`), matching the AVX2 lane width.
 - The public theory APIs are unchanged: `Dataset::kernel_name`, planetary
   `KernelKind`, `Strategy` and the batch signatures keep their shape.
+- `octant-elp2000` selects its term kernel from a conservative bound over the
+  stored coefficients and validity window: `KernelKind::Reference` (platform
+  `sin`/`cos`, `libm` in `no_std`) when the bound is `NaN` or exceeds
+  `octant_series::LIMIT`, otherwise AVX2 or portable four-term lanes; the
+  shipped container stays on AVX2. `extrapolate()` re-checks the bound per state
+  and switches to `Reference` at run time before the polynomial reduction
+  saturates.
+- `octant::system` (`WorkerScratch`) and `octant-planetary` (`Workspace`)
+  reuse per-worker scratch through thread-local storage, so parallel dates
+  allocate nothing after the first call on a worker.
 - `octant-elp2000` reads the committed schema-6 revision-2 `elp82b.octant`
   (main problem: multi-argument banks; perturbations: linear per-term banks)
   and no longer carries the legacy `TermBank`/`SeriesView`/`LinearCache` path.
-  The `linear-phase` feature is gone: the perturbation phases are already
-  reduced in the container, so `Elp82b::from_bytes` only materialises the
-  calibrated main-problem amplitudes. `cargo xtask elp82b convert/check` now
+  The perturbation phases are already reduced in the container, so
+  `Elp82b::from_bytes` only materialises the calibrated main-problem amplitudes. `cargo xtask elp82b convert/check` now
   owns the committed data; the staging `--out` workflow and the legacy `xtask`
   converter were removed.
 
 ### Performance
 
-- VSOP87 prepared dataset (`prepared` feature): one-body `state` is **13–18 %**
-  faster with AVX2 (Earth 24.2 → 20.3 µs, Venus 16.0 → 13.6 µs, Saturn
-  47.2 → 41.0 µs, ~15 % on average) and **1.5–2×** faster with `force-scalar`.
-  A 64-date `states_into` batch is neutral (±2 %): it keeps four epochs in the
-  four lanes and never transposed the term records.
-- VSOP87: within 5 % of the previous fused kernel (Earth `state` 33 µs versus
-  31.5 µs; the single-body 6× speedup over v0.1 is preserved).
-- Planetary: within 7 % (5.55 ns/term versus 5.19 ns/term on VSOP2013).
-- ELP2000 schema-6 revision 2: **156 µs** per state with AVX2 (~4.1 ns/term,
-  11.8× the official Fortran) and 48 µs per state for a 1 024-date `parallel`
-  batch; the container is 1 460 224 B instead of 1 931 936 B. See
-  `docs/elp2000.md`.
+Measured on AMD Ryzen 5 3500U (Zen+, 4C/8T), release profile,
+`scaling_governor = performance`, ~2.3–3.4 GHz, loadavg 3–5 on 8 logical CPUs
+in 2026-12 (noisy machine; compare ratios). `Before` is the previous tree.
+
+- VSOP87A Earth `state`: 20.88 µs → **15.09 µs** (1.38×); the official
+  `vsop87.chk` oracle stays green on all 420 A–E records.
+- ELP2000 schema-6 revision 2: `state` **168.0 µs → 143.2 µs** (1.17×),
+  ~3.8 ns/term with AVX2 (12.8× the official Fortran), and 48 µs per state for
+  a 1 024-date `parallel` batch; the container is 1 460 224 B instead of
+  1 931 936 B. See `docs/elp2000.md`.
+- Planetary: Mercury `state_with` 938.9 µs → **725.7 µs** (1.29×),
+  `state_batch[1]` 1209.7 µs → **725.1 µs** (1.67×); all bodies `Shared` at
+  3.69 ns/term (VSOP2013) and 2.50 ns/term (TOP2013) on schema-6 revision 2.
+  The `.ctl` reference grid stays within tolerance with worst 5.026×10⁻¹¹
+  (5.03×10⁻¹¹ rounded) over 308 records.
+- Composite `octant::system`: 1 date `Sequential` 3.476 ms → **2.072 ms**
+  (1.68×), 1 date `Auto` 2.011 ms → 1.955 ms (~1.03×, within noise), 64 dates
+  `Auto` 82.59 ms → **73.63 ms** (1.12×), 1000 dates `Auto` 1.332 s → **1.127 s**
+  (1.18×), with the global rayon pool sized to physical cores and per-worker
+  TLS scratch reuse.
 
 ### Added (earlier)
 
@@ -81,16 +98,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   over the four containers. Heliocentric ecliptic-J2000 states (au, au/day) and elliptic
   elements, ICRF rotation, `state`, `state_xyz`, `state_batch` (date-major,
   rayon with `parallel`), `with_extrapolation`, `validity` **from the container
-  sections** with the documented calendar-year window as a debug cross-check.
-  Errors: `OutOfBody`, `OutOfRange`, `LengthMismatch`, `Degenerate`.
+  sections** with the documented calendar-year window checked at load time.
+  Errors: `EvalError::{UnsupportedBody, OutOfRange, LengthMismatch, Degenerate}`;
+  `DataError::{InvalidValidity, TheoryWindowMismatch}` for a bad stored window.
 - Planetary evaluation strategies: `Shared` (one `sin`/`cos` per distinct
   argument, 7.96x reuse on VSOP2013, 12.36x on TOP2010, 5.2 ns/term) and
   `Dense` (four consecutive terms per call, the reference path, 17.2 ns/term).
   Both are bit-identical because `sin_cos(x)` is lane 0 of `sin_cos4`.
-- Planetary kernels: AVX2+FMA four-argument `sin`/`cos` (fourth audited
-  `unsafe` site, `crates/octant-planetary/src/x86.rs`, temporary until
-  `octant-series`), 1-ULP portable polynomial with `force-scalar`, platform
-  fallback when an argument can exceed `1e8` rad.
+- Planetary kernels: AVX2+FMA four-argument `sin`/`cos` through
+  `octant-series` (no `unsafe` in the theory crate), 1-ULP portable polynomial
+  with `force-scalar`, reference fallback when an argument can exceed `1e8` rad.
 - Planetary accuracy: official `.ctl` grids worst `5.198e-11` over 308 records
   (ten-decimal print precision); `VSOP2013_ctl.txt` long range worst
   `1.280e-9 au` (Neptune), `4.814e-9 au` for Pluto.
@@ -129,8 +146,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checksums, NOTICE and provenance (the current name and layout are documented
   in `docs/data.md` §6).
 - CI: formatting, clippy, tests, docs, data reproducibility, feature matrix,
-  `no_std` build and crate-content checks; the unsafe audit now pins three
-  sites (mmap, VSOP87 SIMD, ELP SIMD).
+  `no_std` builds and crate-content checks; the unsafe audit pins the documented
+  allowlist (see the current entry under `Unreleased`).
 - Root documentation, license files and data attribution (`NOTICE`).
 
 ### Performance
@@ -157,9 +174,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `octant-vsop87` drops `forbid(unsafe_code)` in favour of `deny(unsafe_code)`
-  with exactly one `#[allow(unsafe_code)]` module (`eval/x86.rs`); the workspace
-  now has two documented unsafe sites instead of one.
 - `Dataset::from_bytes` performs one extra pass over the terms to bound the
-  argument magnitude; datasets whose arguments exceed 1e8 fall back to the
-  platform `sin`/`cos`.
+  argument magnitude; datasets whose arguments exceed `LIMIT = 1e8` select the
+  reference kernel (platform `sin`/`cos`, `libm` when enabled, or the portable
+  fallback when neither is available).
+
+### Fixed
+
+- The `unsafe` allowlist is three files / five `#[allow(unsafe_code)]`
+  attributes: `octant-data/src/mmap.rs` (1, read-only map),
+  `octant-data/src/container.rs` (3: `F64Array`/`I16Array`/`U32Array::as_slice`)
+  and `octant-series/src/sincos/x86.rs` (1, SIMD intrinsics). `I16Array::as_slice`
+  and `U32Array::as_slice` now return `Option<&[i16]>`/`Option<&[u32]>`; the CI
+  `unsafe-audit` job asserts the file set and the 1/3/1 allow counts and rejects
+  `unsafe {` blocks outside those files.
+- `octant-series` and `octant-vsop87` compile `no_std` without `libm`: the
+  reference kernel falls back to the portable polynomial up to `LIMIT = 1e8`
+  (shipped VSOP87 arguments stay below it). `octant-elp2000` and
+  `octant-planetary` still require `libm` in `no_std`: their `math.rs` shims
+  need `sqrt`/`atan2` (the planetary crate also `hypot`/`powf`); `lib.rs`
+  emits `compile_error!` otherwise.
+- Explicit `OCTANT_VSOP87*_FILE`, `OCTANT_ELP82B_FILE` and
+  `OCTANT_PLANETARY_FILE` paths are confined to `OCTANT_DATA_DIR`:
+  `DataDirRequiredForExplicitPath` without the root, and
+  `PathNotAllowed`/`SymlinkNotAllowed` for escapes and symlinks. The Windows
+  final-component TOCTOU is documented as a residual (Windows is outside the
+  release matrix); Unix uses `O_NOFOLLOW` plus canonicalization.
+- `octant-planetary` validates stored validity windows at runtime instead of
+  `debug_assert!`: `InvalidValidity { body_id }` for non-finite/inverted
+  windows and `TheoryWindowMismatch { body_id }` outside a 400-day tolerance.
+- `LoadError::MmapFailed { path, source }` retains the OS error and exposes it
+  through `std::error::Error::source()`.
+- Documentation fact-check: SHA-256 comes from the pinned `sha2` crate (not an
+  in-crate implementation, and there is no CRC32C helper), tests are listed by
+  their real paths, and stale references to removed precomputed-cache and
+  feature material are gone from the docs.
+- Unsafe allowlist wording in the `octant-vsop87` and `octant-elp2000` crate
+  docs now matches the audited three-file / five-`#[allow(unsafe_code)]` list
+  (`mmap.rs` 1, `container.rs` 3, `sincos/x86.rs` 1).
+- `octant-vsop87` gates the `variant` macro module on the variant features, so
+  `cargo test -p octant --no-default-features` no longer warns about an unused
+  `define_vsop87_variant` macro.

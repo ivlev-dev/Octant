@@ -1,7 +1,8 @@
 # Octant — архитектура
 
-Статус: архитектурный документ; отражает состояние после `b99a8fd`
-(единый schema-6 rev2 контейнер, ELP2000-82B, VSOP/TOP fetch-only).
+Статус: архитектурный документ; отражает текущее рабочее состояние поверх
+`a11dd91` (единый schema-6 rev2 контейнер, ELP2000-82B, VSOP/TOP fetch-only;
+аудит unsafe/no_std/env confinement — в рабочем дереве).
 Дата: 2026-12-14.
 Область: VSOP87 A–E (v0.1), ELP2000-82B (v0.2), VSOP2013/VSOP2010 и
 TOP2013/TOP2010 (v0.3, fetch-only), общие ядра `octant-series` (v0.4).
@@ -13,10 +14,10 @@ TOP2013/TOP2010 (v0.3, fetch-only), общие ядра `octant-series` (v0.4).
 
 - **B1:** по умолчанию `position/state -> Result`, вне validity — `EvalError::OutOfRange`; экстраполяция только явным `extrapolate()`; clamp отсутствует.
 - **B2:** EMB (A) и Sun (E) — first-class тела; feature-флаги по вариантам.
-- **B6/B7:** mmap **везде** (bundled и пользовательские пути); core `forbid(unsafe_code)`; loader `deny(unsafe_code)` + ровно один `#[allow(unsafe_code)]`; checksum, fstat/TOCTOU, read-only, path allowlist, документированный SIGBUS. Copy fallback — опционально, не по умолчанию.
-- **B10 (v0.4, общие ядра, реализовано):** ровно **два** unsafe-сайта в workspace: `octant-data/src/mmap.rs` (mmap) и `octant-series/src/sincos/x86.rs` (AVX2 256-bit primary + SSE4.1 fallback intrinsics). Каждый — один `#[allow(unsafe_code)]` + SAFETY-комментарии; всё остальное `forbid(unsafe_code)`, включая все теоретические крейты (`octant-vsop87`, `octant-elp2000`, `octant-planetary`). `sin`/`cos`, коэффициенты, редукция и dispatch живут в `octant-series`; в теориях остаются только их термовые циклы. SIMD включается feature `simd` (default), отключается `force-scalar`, параллелизм — `parallel`. См. §6.3 и §9.1.
+- **B6/B7:** mmap **везде** (bundled и пользовательские пути); core `forbid(unsafe_code)`; loader `deny(unsafe_code)` с аудированной allowlist (`mmap.rs` — 1 allow, `container.rs` — 3 allow для zero-copy `as_slice`); checksum, fstat/TOCTOU, read-only, path allowlist, документированный SIGBUS. Copy fallback — опционально, не по умолчанию. Явный `OCTANT_*_FILE` требует `OCTANT_DATA_DIR` и обязан лежать внутри него.
+- **B10 (v0.4, общие ядра, реализовано):** unsafe разрешён в **трёх файлах** (пять `#[allow(unsafe_code)]`): `octant-data/src/mmap.rs` (1, read-only mmap), `octant-data/src/container.rs` (3: `F64Array::as_slice`, `I16Array::as_slice`, `U32Array::as_slice`; проверки little-endian/длины/выравнивания, возврат `Option<&[T]>`) и `octant-series/src/sincos/x86.rs` (1, AVX2 256-bit primary + SSE4.1 fallback intrinsics). У каждого — SAFETY-комментарии; `octant-data`/`octant-series` держат `deny(unsafe_code)` только с этими allow, а остальные крейты — `forbid(unsafe_code)`, включая все теоретические (`octant-vsop87`, `octant-elp2000`, `octant-planetary`). `sin`/`cos`, коэффициенты, редукция и dispatch живут в `octant-series`; в теориях остаются только их термовые циклы. SIMD включается feature `simd` (default), отключается `force-scalar`, параллелизм — `parallel`. См. §6.3 и §9.1.
 - **B5:** **VSOP87**-данные считаются public domain по решению пользователя; явной лицензии нет; `NOTICE` + атрибуция Bretagnon & Francou (1988); код MIT/Apache; данные не перелицензируются; риск зафиксирован. Для ELP82B/MPP02 статус отдельный (не предполагать public domain автоматически).
-- **B8:** отдельный data-архив `tar.zst` + manifest + `SHA256SUMS`; явный путь/`OCTANT_DATA_DIR`; данные не входят в `.crate`.
+- **B8:** отдельный data-архив `tar.zst` + manifest + `SHA256SUMS`; явный путь только внутри `OCTANT_DATA_DIR`; данные не входят в `.crate`.
 - **Roadmap:** v0.1 VSOP87 A–E → v0.2 **ELP2000-82B** → v0.3 **VSOP2013+TOP2013+VSOP2010+TOP2010** (все четыре в одном крейте `octant-planetary`, fetch-only) → v0.4 `octant-series` (общие ядра, **реализовано**) → v0.5 ELP/MPP02 (official-only) → v0.6 JPL DE.
 - **B9:** спецификация `.dat` VSOP2013/TOP2013 — v0.3, VSOP2010/TOP2010 — v0.4; в v0.1 не проектируется.
 
@@ -87,13 +88,14 @@ Octant/
 │   │   ├── Cargo.toml
 │   │   └── src/
 │   │       ├── lib.rs
-│   │       ├── container.rs             # generic header/section/terms
+│   │       ├── container.rs             # parser + 3 unsafe as_slice helpers (allow)
 │   │       ├── store.rs                 # DataStore, DataRoot, MmapStore, optional CopyStore
 │   │       ├── error.rs                 # DataError, LoadError
-│   │       ├── checksum.rs              # SHA256/CRC32C helpers
+│   │       ├── checksum.rs              # SHA-256 via pinned sha2
 │   │       ├── ids.rs                   # theory/body/frame/coord/units enums
 │   │       ├── path.rs                  # allowlist, canonicalization, fstat/TOCTOU
-│   │       └── mmap.rs                  # unsafe-сайт №1 (mmap)
+│   │       └── mmap.rs                  # unsafe-сайт (mmap, allow)
+│   │   └── tests/{v2_container,schema6_rev2}.rs
 │   ├── octant-vsop87/
 │   │   ├── Cargo.toml
 │   │   ├── src/
@@ -104,7 +106,7 @@ Octant/
 │   │   │   ├── file.rs                  # std mmap/copy loader
 │   │   │   ├── variant.rs               # macro для A–E
 │   │   │   └── vsop87/{mod.rs,a.rs,b.rs,c.rs,d.rs,e.rs}
-│   │   └── tests/{format.rs,oracle.rs,consistency.rs,derivative.rs,security.rs}
+│   │   └── tests/{file_env,libm_smoke}.rs  # workspace-level tests in octant-tests
 │   ├── octant-elp2000/
 │   │   ├── Cargo.toml
 │   │   ├── src/
@@ -118,7 +120,7 @@ Octant/
 │   │   │   ├── kernel/mod.rs            # lanes/scalar dispatch (ядра в octant-series)
 │   │   │   └── file.rs                  # std mmap/copy loader
 │   │   ├── benches/elp82b.rs
-│   │   └── tests/{structural,table_h,fortran_grid,kernels,batch,boundaries,libm_smoke}.rs
+│   │   └── tests/{structural,table_h,fortran_grid,kernels,batch,boundaries,file_env,libm_smoke}.rs
 │   ├── octant-planetary/
 │   │   ├── Cargo.toml
 │   │   ├── src/
@@ -131,21 +133,23 @@ Octant/
 │   │   │   ├── math.rs                  # portable math helpers
 │   │   │   └── file.rs                  # std mmap/copy loader
 │   │   ├── benches/planetary.rs
-│   │   └── tests/{structural,kernels,batch,boundaries,libm_smoke,reference}.rs
+│   │   └── tests/{structural,schema6,kernels,batch,boundaries,file_env,file_verify,libm_smoke,reference,reference_synthetic}.rs
 │   ├── octant-tests/
-│   │   └── benches/eval.rs
+│   │   ├── src/lib.rs
+│   │   ├── benches/{eval,system}.rs
+│   │   └── tests/{oracle,oracle_raw,consistency,boundaries,batch,kernels,loader,container_metadata,perf}.rs
 │   └── octant/
 │       ├── Cargo.toml
-│       └── src/lib.rs
+│       ├── src/{lib,system}.rs
+│       └── tests/system.rs
 ├── xtask/
 │   ├── Cargo.toml                       # publish = false
 │   └── src/
-│       ├── main.rs, config.rs, container.rs, container6.rs, convert.rs, dump.rs
-│       ├── inputs.rs, manifest_out.rs, parse.rs
-│       ├── sha256.rs, spec.rs, sums.rs, validate.rs
-│       ├── elp82b/{mod,calibration,check,container,convert,dump,inputs,manifest_out,parse,reference,spec}.rs
-│       ├── planetary/{mod,check,convert,dump,eval,inputs,manifest_out,parse,theory,writer}.rs
-│       └── vsop87/{mod,convert6,check6,manifest_out}.rs
+│       ├── main.rs, config.rs, container6.rs, dump.rs
+│       ├── inputs.rs, parse.rs, sha256.rs, spec.rs, sums.rs, validate.rs
+│       ├── vsop87/{mod,convert6,check6,manifest_out}.rs
+│       ├── elp82b/{mod,args,calibration,check6,convert6,dump,inputs,manifest6_out,parse,reference,spec}.rs
+│       └── planetary/{mod,check,convert,dump,eval,inputs,manifest_out,parse,theory,writer}.rs
 ├── fuzz/                                # cargo-fuzz targets + fuzz_like fallback
 └── docs/
     ├── architecture.md
@@ -163,18 +167,22 @@ Octant/
 ```
 octant-core (no_std, без зависимостей)
      ↑
-octant-data (no_std; std/mmap опционально)
+octant-data (no_std; sha2; std/mmap/copy-fallback опционально)
      ↑
-octant-vsop87 (no_std; std/mmap/libm; per-variant features)
+octant-series (no_std без libm; simd требует std; libm опционально)
      ↑
-octant (facade)
+octant-vsop87 / octant-elp2000 / octant-planetary
+     ↑
+octant (facade; system объединяет теории)
 
-xtask (std; зависит от octant-data для валидации формата)
+xtask (std; собственный SHA-256; без сети)
 ```
 
 - `octant-core` — время, координаты, frame, `TimeError`.
 - `octant-data` — unified container, stores, checksum, ошибки, IDs, path security. Не знает теорий.
-- `octant-vsop87` — семантика VSOP87 и вычислитель.
+- `octant-series` — общие `sin`/`cos`-ядра и SIMD-dispatch; `no_std` работает без `libm` (portable fallback до `LIMIT`).
+- `octant-vsop87` — семантика VSOP87 и вычислитель; `no_std` без `libm` на поставляемых данных.
+- `octant-elp2000` / `octant-planetary` — ELP82B и VSOP/TOP; в `no_std` требуют `libm` для `sqrt`/`atan2` (planetary также `hypot`/`powf`).
 - `octant` — facade.
 - `xtask` — конвертер/проверка, без сети.
 
@@ -262,7 +270,7 @@ pub enum TimeError { NonFinite }
 
 ## 4. `octant-data`: stores, container, security
 
-`#![no_std]` по умолчанию; `std`/`mmap` — features. `#![deny(unsafe_code)]`; ровно один `#[allow(unsafe_code)]` в `mmap.rs` (unsafe-сайт №1).
+`#![no_std]` по умолчанию; `std`/`mmap` — features. `#![deny(unsafe_code)]`; в `octant-data` четыре `#[allow(unsafe_code)]` в двух файлах: один в `mmap.rs` (read-only mmap) и три в `container.rs` (`F64Array`/`I16Array`/`U32Array::as_slice`); ещё один allow — в `octant-series/src/sincos/x86.rs` (итого три файла / пять allow в workspace, см. §9.1 и B10).
 
 ### 4.1. `DataStore`, `DataRoot`, `MmapStore`
 
@@ -331,14 +339,14 @@ impl DataStore for Store { /* … */ }
 - **MMAP ВЕЗДЕ.** И bundled, и пользовательские пути открываются через read-only mmap (`MmapOptions::map`, не `map_mut`).
 - `DataRoot::open(file_name)`:
   - `file_name` — только один normal component, без `/`, `\`, `..`, абсолютных путей; расширение `.octant`.
-  - join с canonical root; открыть file read-only; на Unix — `O_NOFOLLOW` (через `OpenOptionsExt`, без unsafe в нашем коде); на Windows — проверка reparse point/symlink.
+  - join с canonical root; открыть file read-only; на Unix — `O_NOFOLLOW` (через `OpenOptionsExt`, без unsafe в нашем коде); на Windows — pre-open проверка reparse point/symlink. Финальная гонка на Windows остаётся документированным residual (см. THREAT_MODEL T-02; Unix закрыт `O_NOFOLLOW`).
   - `fstat` по fd (`File::metadata`): regular file, размер > 0 и ≤ `max_file_size`.
   - mmap read-only; после map — повторный `fstat`, сравнить dev/inode/size; при изменении — `LoadError::SizeChanged`.
   - SHA256 payload проверяется после map.
-- `DataRoot::open_path(path)` — явный путь, но обязан быть под canonical root; иначе `LoadError::PathNotAllowed`. Та же проверка symlink/regular/fstat/TOCTOU.
-- **Path allowlist:** разрешены только ожидаемые имена (`vsop87a.octant` … `vsop87e.octant`, будущие — по manifest) и только внутри `DataRoot`. Явный путь вне root запрещён; для произвольного каталога пользователь создаёт `DataRoot::new(parent)`.
+- `DataRoot::open_path(path)` — явный путь, но обязан быть под canonical root; иначе `LoadError::PathNotAllowed`, симлинк/reparse point — `LoadError::SymlinkNotAllowed`. Та же проверка regular/fstat/TOCTOU.
+- **Path allowlist:** разрешены только имена из `ALLOWED_FILE_NAMES` (VSOP87A–E, `elp82b.octant` и четыре fetch-only planetary-контейнера) и только внутри `DataRoot`. Явный путь вне root запрещён; для произвольного каталога пользователь создаёт `DataRoot::new(parent)`.
 - **TOCTOU/SIGBUS:** fstat до/после map и checksum снижают риск, но не устраняют окно, если файл изменили/обрезали после map. Документированный риск: data-каталог должен быть immutable/read-only; при truncate возможен SIGBUS. `MmapStore` не пишет.
-- **`OCTANT_DATA_DIR`** → `DataRoot::new`; `a::File::open_from_env()` → root.open("vsop87a.octant"). `OCTANT_VSOP87A_FILE` … `E` — явный путь, проверяется через parent root.
+- **`OCTANT_DATA_DIR`** → `DataRoot::new`; `a::File::open_from_env()` → root.open("vsop87a.octant"). `OCTANT_VSOP87A_FILE` … `E`, `OCTANT_ELP82B_FILE`, `OCTANT_PLANETARY_FILE` — явные пути; они разрешаются через `DataRoot::from_env()`, поэтому требуют `OCTANT_DATA_DIR` (иначе `LoadError::DataDirRequiredForExplicitPath`) и проверяются на confinement внутри него.
 - **Copy fallback опционально:** feature `copy-fallback`; `CopyStore` (`fs::read` → `Vec<u8>`) для платформ/ФС без mmap или как явный opt-in. По умолчанию выключен; основной путь — mmap.
 - `CopyStore` не является default; это лишь fallback для платформ/ФС без mmap. Trust boundary — checksum/fstat/path allowlist, а не выбор copy/mmap.
 
@@ -368,6 +376,9 @@ pub enum DataError {
     MissingTheory { expected: u16, found: u16 },
     MissingBody { body_id: u16 },
     InconsistentValidity { body_id: u16 },
+    InvalidValidity { body_id: u16 },
+    TheoryWindowMismatch { body_id: u16 },
+    // schema-6/bank/enum variants (CorruptSection, BadBankFlags, ...) — см. error.rs
 }
 
 #[cfg(feature = "std")]
@@ -377,25 +388,30 @@ pub enum LoadError {
     Io(std::io::Error),
     Data(DataError),
     DataDirNotSet,
+    DataDirRequiredForExplicitPath { path: PathBuf },
     FileNotFound { path: PathBuf },
     NotAFile { path: PathBuf },
+    InvalidFileName { name: String },
+    EmptyFile { path: PathBuf },
     PathNotAllowed { path: PathBuf, root: PathBuf },
     SymlinkNotAllowed { path: PathBuf },
     SizeChanged { path: PathBuf },
+    ConcurrentModification { path: PathBuf },
     TooLarge { path: PathBuf, size: u64, limit: u64 },
-    MmapFailed { path: PathBuf },
+    MmapFailed { path: PathBuf, source: std::io::Error },
 }
 ```
 
 `Display` + `core::error::Error`/`std::error::Error`, `From<DataError>`.
+`LoadError::MmapFailed` сохраняет `std::io::Error` и отдаёт его через
+`Error::source()`.
 
 ### 4.3. Checksum
 
-- В контейнере — `payload_sha256: [u8; 32]`; SHA256 по payload (section table + metadata + terms).
-- `octant-data` содержит no_std SHA256 (self-contained, без зависимостей) для проверки контейнера; в std можно использовать тот же код.
-- Внешний `SHA256SUMS` — SHA256 всего `.octant`/raw/архива; проверяется `xtask check` и installer.
-- Политика: `Container::parse` по умолчанию проверяет payload SHA256. Для будущих сотен МБ — `Verify::HeaderOnly`/`Verify::Section(index)` как opt-in; в v0.1 VSOP87 (~1 MB/файл) полная проверка дешева.
-- `crc32c` — helper для future per-section checksums; в v0.1 не обязателен.
+- В контейнере — `payload_sha256: [u8; 32]`; SHA-256 по payload (section table + metadata + terms).
+- `octant-data` использует `sha2 = "=0.10.9"` (`default-features = false`); собственной SHA-256-реализации и CRC32C в библиотеке нет. `xtask` держит отдельную zero-dependency SHA-256 для data pipeline.
+- Внешний `SHA256SUMS` — SHA-256 всего `.octant`/raw/архива; проверяется `xtask check` и installer.
+- Политика: `Container::parse(bytes, Verify::Payload)` проверяет payload SHA-256; `Verify::HeaderOnly` — явный opt-in без checksum, только структурная валидация. Другого `Verify`-варианта нет.
 
 ### 4.4. IDs и metadata enums
 
@@ -465,16 +481,16 @@ pub enum TermSchema {
 
 ### 4.5. Пути и env
 
-- Явный путь всегда приоритетен, но обязан быть под `DataRoot` (path allowlist).
-- `OCTANT_DATA_DIR` — корень с `vsop87a.octant` … `vsop87e.octant`.
-- `OCTANT_VSOP87A_FILE` … `E` — прямые пути; проверяются через `DataRoot::new(parent)`.
+- Явный путь всегда приоритетен, но обязан быть внутри canonical `OCTANT_DATA_DIR` (path allowlist).
+- `OCTANT_DATA_DIR` — корень с `vsop87a.octant` … `vsop87e.octant` (и другими разрешёнными именами).
+- `OCTANT_VSOP87A_FILE` … `E`, `OCTANT_ELP82B_FILE`, `OCTANT_PLANETARY_FILE` — прямые пути; разрешаются через `DataRoot::from_env()` и `open_path`. Без `OCTANT_DATA_DIR` — `LoadError::DataDirRequiredForExplicitPath`; absolute/`..` escape — `PathNotAllowed`; symlink/reparse — `SymlinkNotAllowed`.
 - Никаких неявных поисков; ошибка содержит ожидаемый путь/env.
 
 ---
 
 ## 5. Спецификация контейнера `.octant`
 
-Один контейнер — одна теория/вариант (например, `vsop87a.octant`) и много секций (body × coordinate × series × alpha). Формат единственный: `format_version = 2`, `term_schema = 6`, revision-2 банк `OCTBANK3` (`bank_version = 2`). Все multi-byte значения — **little-endian**; выравнивание 8; декодирование через `from_le_bytes`, без reliance на выравнивание и без `unsafe`.
+Один контейнер — одна теория/вариант (например, `vsop87a.octant`) и много секций (body × coordinate × series × alpha). Формат единственный: `format_version = 2`, `term_schema = 6`, revision-2 банк `OCTBANK3` (`bank_version = 2`). Все multi-byte значения — **little-endian**; выравнивание 8; скалярное декодирование через `from_le_bytes`, без reliance на выравнивание. Zero-copy `F64Array`/`I16Array`/`U32Array::as_slice` — три аудированных `allow(unsafe_code)` в `container.rs`, каждая с проверками endianness/длины/выравнивания и fallback на `from_le_bytes`; сам парсер/валидация unsafe-free.
 
 ### 5.1. Header — 128 байт
 
@@ -635,7 +651,7 @@ Flags: bit 0 `LINEAR`, bit 1 `MULTI_ARG`, bit 2 `SHARED_TABLE`, bit 3 `PER_TERM_
 
 ## 6. `octant-vsop87`
 
-`#![no_std]` при выключенном `std`, `#![deny(unsafe_code)]` (без собственных
+`#![no_std]` при выключенном `std`, `#![forbid(unsafe_code)]` (без собственных
 `unsafe`-сайтов: SIMD-ядра вынесены в `octant-series`), `#![deny(missing_docs)]`.
 
 ### 6.1. Семантика версий
@@ -787,11 +803,15 @@ pub(crate) fn state_terms4(k: KernelSet, view: &LinearView<'_>, ts: [f64; 4], al
 | `avx2` | 4 аргумента (256 бит) | **основной SIMD-путь** | x86-64 с `avx2`+`fma` (runtime, выбирается первым) |
 | `sse4.1` | 2 аргумента (128 бит) | fallback | x86-64 с `sse4.1`+`fma`, но без AVX2 |
 | `scalar` | 1 | fallback | no_std, не-x86, `force-scalar` |
-| `reference` | 1 (libm) | оракул / вне диапазона | аргумент > `LIMIT` (1e8 рад) или NaN; оракул в тестах |
+| `reference` | 1 | оракул / вне диапазона | аргумент > `LIMIT` (1e8 рад) или NaN; платформенный `sin`/`cos`, `libm`, либо portable fallback до `LIMIT` без `std`/`libm` |
 
-Теории не вызывают `sin_cos` по одному значению: они собирают аргументы чанком
-(32–64 значения) и делают один `KernelSet::sin_cos_batch` — иначе накладные
-расходы вызова удваивают стоимость ядра.
+Теории не вызывают `sin_cos` по одному значению: VSOP87, ELP-возмущения и
+planetary shared-путь вызывают `KernelSet::linear_phase`, ELP main problem —
+`KernelSet::multi_arg_phase`; для пакетной формы есть
+`KernelSet::sin_cos_batch`. VSOP87 на выровненных плоскостях передаёт весь
+срез, а unaligned/foreign-endian fallback декодирует по **16** термов в
+стековые буферы (`TERM_CHUNK = 16` в `octant-vsop87/src/eval/mod.rs`) — это
+одна полная AVX2-векторная итерация.
 
 - Выбор делается **один раз** в `Dataset::from_bytes` (`KernelSet::select(max_argument)`),
   результат — `KernelSet` (три указателя на функции) в `Dataset`. В горячем цикле —
@@ -814,7 +834,7 @@ pub(crate) fn state_terms4(k: KernelSet, view: &LinearView<'_>, ts: [f64; 4], al
 - Редукция: два fused multiply-add к 106-битному `π/2`, погрешность `≈0.5 ULP` от `|r| ≤ π/4`.
   Без аппаратного FMA — три константы (`PIO2_1` усечён до 24 бит, произведение `k·PIO2_1` точно),
   погрешность `8.5e-18` при `|x| = 2.8e6` и ≤ 2 ULP при `|x| = 1e8`.
-- `MAX_SAFE_ARGUMENT = 1e8`: выше — `reference`-ядро (libm), чтобы квадрант не «поплыл».
+- `LIMIT = 1e8` (`octant_series::LIMIT`): выше — `reference`-ядро, чтобы квадрант не «поплыл»; с `std`/`libm` оно принимает любой конечный аргумент, без них падает в portable polynomial и точен только до `LIMIT`.
   Консервативная оценка `max|B| + max|C|·max|T|` для реальных данных достигает `2.82e6`
   (B), `2.50e6` (D), `2.35e6` (A/C/E); фактический максимум по термам — `1.9e6`
   (запас 35×); проверяется
@@ -843,16 +863,14 @@ pub(crate) fn state_terms4(k: KernelSet, view: &LinearView<'_>, ts: [f64; 4], al
 
 Если контейнер лежит по невыровненному адресу (например, вложен в больший
 буфер) или target big-endian, `as_slice` возвращает `None`, и evaluator
-декодирует плоскости чанками по 64 терма в стековые массивы. Оба пути
-считают одну и ту же серию; различия — только в порядке свёртки последних
-битов.
+декодирует плоскости чанками по **16** термов (`TERM_CHUNK`) в стековые
+массивы. Оба пути считают одну и ту же серию; различия — только в порядке
+свёртки последних битов.
 
-`Dataset::prepare`/`PreparedDataset`/feature `prepared` удалены: planes уже
-лежат отдельными колонками, и горячий цикл читает их на месте. Замер на
-Ryzen 5 3500U (release, AVX2+FMA, вариант A): `state` на J2000 — Earth
-17.9 µs против 20.5 µs у прежнего 24-байтного AoS-пути, Venus 13.1 против 14.0,
-Saturn 33.4 против 40.4, Mercury 29.1 против 35.2; батч 64 даты и батч всех
-тел — в пределах ±2 %. Память контейнера выросла с 5.06 MB до 6.66 MB.
+Отдельного предвычисленного кэша нет: плоскости уже лежат отдельными
+колонками, и горячий цикл читает их на месте. Контейнер VSOP87
+занимает 6 987 840 B (≈6.66 MiB) — 32 B/терм плюс 192-байтные банки и
+выравнивание.
 
 ### 6.4. Features
 
@@ -866,17 +884,28 @@ mmap = ["std", "dep:memmap2"]
 copy-fallback = ["std"]
 ```
 
+`octant-series`:
+
+```toml
+[features]
+default = ["std", "simd"]
+std = []
+simd = ["std"]              # run-time SSE4.1/AVX2 dispatch
+force-scalar = []           # never select SIMD (code stays compiled and linted)
+libm = ["dep:libm"]         # platform-quality sin/cos beyond LIMIT in no_std
+```
+
 `octant-vsop87`:
 
 ```toml
 [features]
 default = ["std", "mmap", "simd", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
-std = ["octant-data/std"]
+std = ["octant-data/std", "octant-series/std"]
 mmap = ["std", "octant-data/mmap"]
 copy-fallback = ["std", "octant-data/copy-fallback"]
-libm = ["dep:libm"]
-simd = ["std"]              # AVX2 primary + SSE4.1/scalar fallback, runtime dispatch
-force-scalar = []           # never select SIMD (code stays compiled and linted)
+libm = ["dep:libm", "octant-series/libm"]
+simd = ["std", "octant-series/simd"]
+force-scalar = ["octant-series/force-scalar"]
 parallel = ["std", "dep:rayon"]
 bench-kernels = []          # measurement hooks for benches/tests, not stable API
 vsop87a = []
@@ -886,36 +915,33 @@ vsop87d = []
 vsop87e = []
 ```
 
-`octant` (facade) пробрасывает:
+`octant-elp2000` и `octant-planetary` имеют те же `std`/`mmap`/`copy-fallback`/
+`simd`/`force-scalar`/`parallel`/`bench-kernels`, а `libm` включает
+`octant-series/libm` и собственные math-shims. `octant` (facade) пробрасывает
+`std`, `mmap`, `copy-fallback`, `libm`, `simd`, `force-scalar`, `parallel`,
+`bench-kernels`, `vsop87a`…`e`, `elp2000`, `planetary`, `system`; `system`
+включает `std`, `planetary` и `elp2000`.
 
-```toml
-[features]
-default = ["std", "mmap", "simd", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
-std = ["octant-vsop87/std"]
-mmap = ["octant-vsop87/mmap"]
-copy-fallback = ["octant-vsop87/copy-fallback"]
-libm = ["octant-vsop87/libm"]
-simd = ["std", "octant-vsop87/simd"]
-force-scalar = ["octant-vsop87/force-scalar"]
-parallel = ["std", "octant-vsop87/parallel"]
-bench-kernels = ["octant-vsop87/bench-kernels"]
-vsop87a = ["octant-vsop87/vsop87a"]
-vsop87b = ["octant-vsop87/vsop87b"]
-vsop87c = ["octant-vsop87/vsop87c"]
-vsop87d = ["octant-vsop87/vsop87d"]
-vsop87e = ["octant-vsop87/vsop87e"]
-```
-
-- `std` → intrinsic `sin_cos`; no_std → `libm` (compile_error, если варианты включены, а `std`/`libm` нет).
 - `simd` (default) — runtime dispatch: `Strategy::Avx2` first, then `Sse41`, then scalar; `force-scalar` — принудительно портируемое ядро
   (для CI-матрицы и отладки). Оба флага можно включить одновременно: `force-scalar` выигрывает
   в runtime-выборе, поэтому `--all-features` остаётся валидной конфигурацией.
 - `parallel` — `rayon` для `states_for_bodies_into`; результат бит-идентичен
   однопоточному, т.к. партиционирование идёт по телам.
 - `mmap` — default loader; `copy-fallback` — opt-in, не default.
-- no_std: `default-features = false, features = ["libm", "vsop87a"]` + `&[u8]`.
+- no_std, `octant-series`: `default-features = false` работает без `libm`; `octant-vsop87`: `default-features = false, features = ["vsop87a"]`. Reference-ядро без `std`/`libm` падает в portable polynomial и точно только до `LIMIT = 1e8` (поставляемые VSOP87-аргументы ≤ ~2.8e6). `libm` добавляет platform-quality `sin`/`cos` за `LIMIT`.
+- no_std, `octant-elp2000`/`octant-planetary`: обязателен `libm` (`sqrt`/`atan2`; planetary также `hypot`/`powf`; иначе shims дают `NaN`, а `lib.rs` содержит `compile_error!`). `octant` без `libm` собирается только с VSOP87-фичами.
 - std без mmap: `features = ["std", "vsop87a"]` + `Dataset::from_bytes`/`from_store`; `File` mmap-методы недоступны.
 - std + copy-fallback: `features = ["std", "copy-fallback", "vsop87a"]`; `File::open_copy`.
+
+Матрица `no_std` (сборка без `std`):
+
+| crate | без `libm` | с `libm` | причина |
+|---|---|---|---|
+| `octant-core`, `octant-data`, `octant-series` | да | да | core/data не требуют тригонометрии; series падает в portable polynomial до `LIMIT` |
+| `octant-vsop87` | да | да | поставляемые аргументы ≤ ~2.8e6 < `LIMIT`; `libm` нужен только для platform-quality `sin`/`cos` за `LIMIT` |
+| `octant-elp2000` | нет (`compile_error!`) | да | `math.rs` использует `sqrt`/`atan2`; без `libm` они дают `NaN` |
+| `octant-planetary` | нет (`compile_error!`) | да | `math.rs` использует `sqrt`/`atan2`/`hypot`/`powf`; без `libm` они дают `NaN` |
+| `octant` | только с VSOP87-фичами | да | mixed/ELP/planetary включают крейты выше |
 
 ---
 
@@ -941,21 +967,25 @@ cargo xtask vsop87 check6    # raw hashes + byte-for-byte + term parity
 
 ### 7.2. Manifest (вход)
 
-`xtask/src/manifest.rs`:
+`xtask/src/spec.rs` (список входных файлов — `xtask/src/inputs.rs`):
 
 ```rust
 pub struct VariantSpec {
     pub letter: char,        // 'A'..'E'
+    pub version: u8,         // 1..5 в raw-записях
     pub theory_id: u16,      // 1..5
-    pub kind: CoordKind,     // Cartesian | Spherical
-    pub frame: Frame,
+    pub frame_id: u8,        // 1 J2000, 2 of date, 3 barycentric
+    pub coord_id: u8,        // 1 XYZ, 2 LBR
     pub file: &'static str,  // "vsop87a.octant"
     pub bodies: &'static [BodySpec],
+    pub expected_sections: usize,
+    pub expected_terms: usize,
 }
 
 pub struct BodySpec {
     pub name: &'static str,  // "MERCURY"
     pub suffix: &'static str,// "mer"
+    pub code: u8,            // официальный VSOP87 body code
     pub body_id: u16,        // global
     pub valid_years: i32,    // ±years
 }
@@ -971,7 +1001,7 @@ pub struct BodySpec {
 - Header: `line[16]` буква, `line[17]` код, `line[22..29]` тело, `line[41]` coord, `line[59]` alpha, `line[60..67]` count.
 - Term: `line[1..5]` iv/ib/ic/it, `line[5..10]` номер, `line[10..46]` 12×i3, `line[46..61]` S, `line[61..79]` K, `line[79..97]` A, `line[97..111]` B, `line[111..131]` C.
 - Проверить iv/ib/ic/it/номер/count/finite; `(coord, alpha)` не дублируется; отсутствующие серии допустимы.
-- **A = hypot(S, K)**; допуск (например, `1e-10` абсолютный/относительный).
+- **A = sqrt(S² + K²)** (математически `hypot(S, K)`; для byte-for-byte reproducibility используется `sqrt`); допуск (например, `1e-10` абсолютный/относительный).
 - **B ≈ φ0 − atan2(S, K) (mod 2π)**, где `φ0 = Σ a_i λ_i(0)`.
 - **C ≈ φ1 = Σ a_i λ_i_rate**.
   - 12 mean longitudes/rates — из `vsop87.doc` (Mercury..Neptune, Moon D/F/l/Lm); те же константы, что в reference.
@@ -994,12 +1024,12 @@ pub struct BodySpec {
 
 ### 7.5. Сборка `.octant`
 
-1. Header 128 B: magic/version/header_len/endianness/theory_id/flags; `section_table_offset=128`, `section_count`, `total_len` (позже), `payload_sha256` (позже), metadata (0 или blob).
-2. Section table 64 × N: body_id/frame/coord/units/time_scale/kind/term_schema/alpha/term_size/validity/term_offset/term_len/term_count.
-3. Термы: `A,B,C` f64 LE, 24 B; в порядке raw-файла.
-4. Offsets: `terms_start = align8(128 + 64*N)`; секции в порядке `(body_id, coord, alpha)`; `term_offset` последовательно; `term_len = term_count*24`; `metadata_offset = align8(end_of_terms)`.
-5. `total_len = metadata_offset + metadata_len`, padding до 8.
-6. `payload_sha256 = SHA256(bytes[128..total_len])`; записать в header.
+1. Header 128 B: magic/version/header_len/endianness/theory_id/flags; `section_table_offset=128`, `section_count`, `total_len` (позже), `payload_sha256` (позже), metadata отсутствует (0/0).
+2. Section table 112 × N: body_id/frame/coord/units/time_scale/kind/term_schema/alpha/term_size (=0)/validity/term_offset/term_len/term_count и v2 extension.
+3. Банк: 192-байтный `OCTBANK3` revision 2 (`bank_version = 2`), четыре `f64`-плоскости `S`, `C`, `phi0`, `phi1` (32 B/терм), плоскости выровнены на 64 B.
+4. Offsets: `terms_start = align8(128 + 112*N)`; секции в порядке `(body_id, coordinate, alpha)`; `term_offset` 8-выровнен и последовательно возрастает; `term_len` — длина банка.
+5. `total_len = align8(end_of_last_bank)`; `metadata_offset = metadata_len = 0`.
+6. `payload_sha256 = SHA-256(bytes[128..total_len])`; записать в header.
 7. Атомарная запись: temp + rename.
 
 ### 7.6. `manifest.toml` (выход)
@@ -1007,27 +1037,45 @@ pub struct BodySpec {
 Человекочитаемый:
 
 ```toml
-format_version = 1
+format_version = 2
+generator = "xtask"
+term_schema = 6
+term_layout = "schema6-rev2-linear-per-term"
+bank_version = 2
+time_unit = "millennium"
+
+[[dataset]]
 theory = "VSOP87A"
 theory_id = 1
 file = "vsop87a.octant"
-total_len = 1050000
-sha256 = "…"           # весь файл
-payload_sha256 = "…"
-source = ["VSOP87A.mer", "…"]
-
-[[section]]
-body = "MERCURY"
-body_id = 1
 frame = "heliocentric-ecliptic-j2000"
 coordinates = "XYZ"
 units = "AU,rad"
 time_scale = "TDB"
+term_schema = 6
+time_unit = "millennium"
+bank_mode = 2
+bank_version = 2
+section_count = 154
+term_count = 42_520
+total_len = 1_426_048
+sha256 = "…"           # весь файл
+payload_sha256 = "…"
+source = ["VSOP87A.mer", "…"]
+
+[[dataset.section]]
+body_id = 1
+coordinate = 1
+series_id = 0
 alpha = 0
-kind = "cosine"
-term_schema = 1
-term_count = 6359
-term_offset = 128+...
+term_schema = 6
+bank_mode = 2
+time_unit = "millennium"
+term_count = 1449
+term_offset = 17408
+term_len = 46784
+validity_start = 990545.0
+validity_end = 3912545.0
 ```
 
 - 726 секций; файл большой, но человекочитаемый.
@@ -1086,8 +1134,8 @@ term_offset = 128+...
   репозиторий, `.crate` или архив; `scripts/fetch-planetary-data.sh` пишет
   только во внешний scratch-каталог, конвертер отказывается писать в репозиторий.
 - **crates.io:** только кодовые крейты; raw (26.6 MiB) и `.octant` (~5 MB) **не входят** в `.crate`. `cargo package --list`/size-check в CI.
-- **Установка:** пользователь распаковывает архив в каталог и задаёт `OCTANT_DATA_DIR` или явный путь; библиотека не ходит в сеть.
-- **Пути:** `OCTANT_DATA_DIR`/явный путь → `DataRoot`; path allowlist; mmap read-only.
+- **Установка:** пользователь распаковывает архив в каталог и задаёт `OCTANT_DATA_DIR`; явный `OCTANT_*_FILE` допустим только внутри него. Библиотека не ходит в сеть.
+- **Пути:** `OCTANT_DATA_DIR` → `DataRoot`; явный путь confined к нему; path allowlist; mmap read-only.
 - **Почему не в `.crate`:** Cargo не устанавливает data-файлы в стабильное место; `CARGO_MANIFEST_DIR` — compile-time и ненадёжен для развёрнутого приложения. Для будущих сотен МБ это тем более неприменимо. Data-архив — единый механизм для всех теорий.
 
 ### 8.2. Лицензии и данные (B5)
@@ -1111,22 +1159,22 @@ term_offset = 128+...
 ### 9.1. Unsafe
 
 - `octant-core`: `#![forbid(unsafe_code)]`.
-- `octant-data`: `#![deny(unsafe_code)]`; **ровно один** `#[allow(unsafe_code)]` — на функцию создания read-only mmap в `src/mmap.rs`; внутри один `unsafe`-блок вокруг `MmapOptions::map`. Это unsafe-сайт №1.
-- `octant-series`: `#![deny(unsafe_code)]`; **ровно один** `#![allow(unsafe_code)]` — модуль `src/sincos/x86.rs` (AVX2 256-bit primary `sin`/`cos`, SSE4.1 fallback). Внутри — `#[target_feature]`-функции с SAFETY-комментариями; модуль достижим только через `is_x86_feature_detected!`, поэтому безопасный API не может выполнить неподдерживаемую инструкцию. Это unsafe-сайт №2.
-- `octant-vsop87`, `octant-elp2000`, `octant-planetary`: `#![deny(unsafe_code)]`, **без собственных `unsafe`-сайтов**; все SIMD-ядра берутся из `octant-series`. `octant-planetary` сохраняет `kernel.rs` только как dispatch/скалярный слой.
+- `octant-data`: `#![deny(unsafe_code)]`; **четыре** `#[allow(unsafe_code)]` в двух файлах: один на создание read-only mmap в `src/mmap.rs` (один `unsafe`-блок вокруг `MmapOptions::map`) и три zero-copy helper'а в `src/container.rs` (`F64Array::as_slice`, `I16Array::as_slice`, `U32Array::as_slice`). Каждый helper проверяет little-endian, целое число элементов и выравнивание и возвращает `Option<&[T]>`; иначе вызывающий декодирует через `from_le_bytes`.
+- `octant-series`: `#![deny(unsafe_code)]`; **один** `#![allow(unsafe_code)]` — модуль `src/sincos/x86.rs` (AVX2 256-bit primary `sin`/`cos`, SSE4.1 fallback). Внутри — `#[target_feature]`-функции с SAFETY-комментариями; модуль достижим только через `is_x86_feature_detected!`, поэтому безопасный API не может выполнить неподдерживаемую инструкцию.
+- `octant-vsop87`, `octant-elp2000`, `octant-planetary`: `#![forbid(unsafe_code)]`, **без собственных `unsafe`-сайтов**; все SIMD-ядра берутся из `octant-series`. `octant-planetary` сохраняет `kernel.rs` только как dispatch/скалярный слой.
 - `MmapStore` — только read-only mapping; никаких `map_mut`, `flush`, записи.
 - `CopyStore` (optional feature) не использует unsafe.
-- CI `unsafe-audit`: `unsafe` только в `octant-data/src/mmap.rs` и `octant-series/src/sincos/x86.rs`, по одному allow в каждом. Любой третий сайт — ошибка.
+- CI `unsafe-audit`: allow'ы только в трёх файлах (`mmap.rs` — 1, `container.rs` — 3, `sincos/x86.rs` — 1); другие `unsafe {`-блоки и любая четвёртая файловая запись — ошибка.
 
 ### 9.2. MMAP и trust boundary (B6/B7)
 
 - **MMAP ВЕЗДЕ:** bundled и пользовательские пути — read-only mmap.
 - **Path allowlist:** `DataRoot` canonicalized; разрешены только ожидаемые имена `.octant`; путь должен быть под root; `..`/абсолютные/чужие расширения запрещены.
-- **fstat/TOCTOU:** open read-only → fstat fd (regular, size, dev/inode) → map read-only → fstat again; при изменении — `SizeChanged`. На Unix `O_NOFOLLOW`; на Windows — проверка reparse point.
-- **Checksum:** SHA256 payload + внешний SHA256 всего файла; проверка после map, до eval.
+- **fstat/TOCTOU:** open read-only → fstat fd (regular, size, dev/inode) → map read-only → fstat again; при изменении — `SizeChanged`/`ConcurrentModification`. На Unix финальный компонент — `O_NOFOLLOW` + canonicalize; на Windows — pre-open проверка reparse point, но гонка финального компонента остаётся документированным residual (вне релизной матрицы).
+- **Checksum:** SHA-256 payload + внешний SHA-256 всего файла; проверка после map, до eval.
 - **SIGBUS:** документированный риск: если файл обрезать/изменить после map, возможен SIGBUS/неконсистентные данные. Рекомендация: immutable/read-only data dir, права, checksum; библиотека не пишет. TOCTOU-окно полностью не устранимо.
 - **Copy fallback:** feature `copy-fallback` (off by default) для платформ/ФС без mmap; `CopyStore` читает в `Vec<u8>`; не является trust boundary.
-- **Env:** `OCTANT_DATA_DIR` → `DataRoot`; явный путь проверяется через parent root. Никаких неявных поисков.
+- **Env:** `OCTANT_DATA_DIR` → `DataRoot`; явные `OCTANT_*_FILE` разрешаются через `DataRoot::from_env()` (требуют `OCTANT_DATA_DIR`, иначе `DataDirRequiredForExplicitPath`) и проверяются на confinement внутри него (`PathNotAllowed`/`SymlinkNotAllowed`). Никаких неявных поисков.
 
 ### 9.3. Проверки
 
@@ -1141,8 +1189,8 @@ term_offset = 128+...
 
 ### 9.4. Ошибки
 
-- Загрузка: `LoadError` (`Io`, `DataDirNotSet`, `FileNotFound`, `NotAFile`, `PathNotAllowed`, `SymlinkNotAllowed`, `SizeChanged`, `TooLarge`, `MmapFailed`, `Data`).
-- Формат: `DataError` (список §4.2).
+- Загрузка: `LoadError` (`Io`, `DataDirNotSet`, `DataDirRequiredForExplicitPath`, `FileNotFound`, `NotAFile`, `InvalidFileName`, `EmptyFile`, `PathNotAllowed`, `SymlinkNotAllowed`, `SizeChanged`, `ConcurrentModification`, `TooLarge`, `MmapFailed { path, source }`, `Data`). `MmapFailed` отдаёт OS-причину через `Error::source()`.
+- Формат: `DataError` (включая `InvalidValidity`/`TheoryWindowMismatch`; полный список — §4.2/error.rs).
 - Вычисление: `EvalError::OutOfRange`.
 - **B1:** `position/state` возвращают `Result`; вне validity — `OutOfRange`; `extrapolate()` — единственный явный обход; clamp нет.
 - Время: `TimeError::NonFinite`.
@@ -1151,15 +1199,15 @@ term_offset = 128+...
 
 ## 10. Тесты
 
-### 10.1. Контейнер (`tests/format.rs`)
+### 10.1. Контейнер (`container.rs` unit tests, `octant-data/tests/{v2_container,schema6_rev2}.rs`)
 
 - Валидный минимальный контейнер (1 секция, 1 терм) → parse/term read.
-- Ошибки: короткий header, bad magic/version/theory/frame/coord/units/time_scale/kind/schema, endianness, `total_len != len`, `section_table` bounds, `section_count` overflow, alignment, `term_len` mismatch, overlap, unsorted, duplicate, term range out of bounds, SHA256 mismatch, metadata bounds, missing body, inconsistent validity.
-- LE-декодирование вручную сформированных байтов.
+- Ошибки: короткий header, bad magic/version/theory/frame/coord/units/time_scale/kind/schema, endianness, `total_len != len`, `section_table` bounds, `section_count` overflow, alignment, `term_len` mismatch, overlap, unsorted, duplicate, term range out of bounds, SHA256 mismatch, metadata bounds, missing body, inconsistent validity, non-finite/inverted validity.
+- LE-декодирование вручную сформированных байтов; `as_slice` alignment/endianness fallback для `F64Array`/`I16Array`/`U32Array`.
 - Fuzz-lite: все префиксы валидного файла не паникуют; случайные байты → `DataError`.
-- SHA256 known-answer.
+- SHA-256 known-answer (`sha2`).
 
-### 10.2. Oracle (`tests/oracle.rs`)
+### 10.2. Oracle (`octant-tests/tests/oracle.rs`)
 
 - `vsop87.chk`: 500 блоков; 80 version-0 пропущены; 420 A–E сверены (A 90, B/C/D 80, E 90).
 - Загружает `vsop87{a..e}.octant`; для каждой версии — `Dataset::from_bytes`.
@@ -1186,45 +1234,50 @@ term_offset = 128+...
   `1e-14` AU/сут.
 - `boundaries.rs` вычисляет `alpha = 0` сумму при `T = 0` прямо из плоскостей
   `C`/`phi0`, независимо от evaluator.
-- Prepared dataset/`prepared` feature больше не существуют.
+- Отдельного предвычисленного кэша нет; `as_slice` в `container.rs` —
+  единственный zero-copy путь (три allow).
 
-### 10.4. Производная (`tests/derivative.rs`)
+### 10.4. Производная (`tests/consistency.rs`, continuity probe)
 
-- `state.velocity` vs центральная разность `position(T±h)`, `h=1e-7` тысячелетий (~0.0365 дня), делитель `2h*365250`; допуск `1e-6`.
-- alpha=0 и alpha=1 отдельно.
+- `state.velocity` vs центральная разность `position(T±h)` (analytic-versus-central-difference continuity probe); допуск `1e-9 + 1e-6·|v|`, наблюдённый максимум `8.9e-9`.
+- alpha=0 и alpha=1 покрыты oracle/boundaries.
 
 ### 10.5. `xtask`
 
 - Парсер: valid/invalid fixed-width, count, alpha/coord, не-ASCII, дубли, обрезанные строки.
-- **A=hypot(S,K)**, B/C по мультипликаторам; сортировка |S|+|K|; EMB/Sun mapping.
+- **A=sqrt(S²+K²)**, B/C по мультипликаторам; сортировка |S|+|K|; EMB/Sun mapping.
 - Converter: golden bytes маленького fixture; offsets/alignment; SHA256.
 - `check`: испорченный raw/bin → ошибка; повторный `convert` байт-в-байт.
 
-### 10.6. Security/loader (`tests/security.rs`)
+### 10.6. Security/loader (`octant-tests/tests/loader.rs`, `octant-*/tests/file_env.rs`, `file_verify.rs`)
 
-- `DataRoot` path allowlist: `..`, absolute, symlink, чужое расширение → `LoadError`.
-- fstat/TOCTOU: подмена/изменение размера между open и map → `SizeChanged` (в тестируемом окне).
+- `DataRoot` path allowlist: `..`, absolute escape, symlink, чужое расширение → `LoadError`.
+- `OCTANT_*_FILE` confinement: внутри `OCTANT_DATA_DIR` открывается; outside/`..` → `PathNotAllowed`; symlink → `SymlinkNotAllowed`; explicit path без `OCTANT_DATA_DIR` → `DataDirRequiredForExplicitPath`.
+- fstat/TOCTOU: подмена/изменение размера между open и map → `SizeChanged`/`ConcurrentModification` (в тестируемом окне).
 - mmap read-only; API не даёт записи.
 - Обрезанный/изменённый файл → `DataError`/`LoadError`, не паника.
 - `File::open` (mmap) и `File::open_copy` (optional copy-fallback) дают одинаковые результаты.
 - Copy fallback (feature) — те же результаты; off by default.
 - `OutOfRange` на границах и вне; `extrapolate()` явно.
-- `unsafe` audit: три allow — `octant-data/src/mmap.rs`,
-  `octant-data/src/container.rs` (`F64Array::as_slice`, выровненный
-  little-endian срез) и `octant-series/src/sincos/x86.rs`.
-- SIGBUS не тестируется разрушающе; документирован.
+- `unsafe` audit: allow'ы в `octant-data/src/mmap.rs` (1),
+  `octant-data/src/container.rs` (3: `F64Array`/`I16Array`/`U32Array::as_slice`)
+  и `octant-series/src/sincos/x86.rs` (1).
+- Windows final-component TOCTOU не тестируется (документированный residual); SIGBUS не тестируется разрушающе; оба документированы.
 
 ### 10.7. Feature matrix / no_std
 
 - `cargo test --workspace --all-features`.
 - `-p octant --no-default-features`.
+- `-p octant-series --no-default-features --target thumbv7em-none-eabihf` (без `libm`).
+- `-p octant-vsop87 --no-default-features --features vsop87a --target thumbv7em-none-eabihf` (без `libm`).
+- `-p octant --no-default-features --features vsop87a --target thumbv7em-none-eabihf` (без `libm`).
 - `-p octant --no-default-features --features libm,vsop87a --target thumbv7em-none-eabihf`.
 - `-p octant --no-default-features --features std,vsop87a` (без mmap; `Dataset::from_bytes`).
 - `-p octant --no-default-features --features mmap,vsop87a`.
 - `-p octant --no-default-features --features mmap,copy-fallback,vsop87a`.
-- Каждый вариант отдельно.
-- `-p octant-data --no-default-features`.
-- `cargo test -p octant-vsop87 --no-default-features --features libm,vsop87a --test oracle`.
+- Каждый вариант отдельно; `-p octant-data --no-default-features`.
+- `cargo test -p octant-vsop87 --no-default-features --features libm,vsop87a --test libm_smoke`.
+- `octant-elp2000`/`octant-planetary` в `no_std` — только с `libm`.
 - MSRV 1.85.
 
 ### 10.8. Docs
@@ -1248,8 +1301,8 @@ term_offset = 128+...
 - `black_box`.
 - mmap vs optional copy load; SHA256 cost.
 - no_std/libm — опционально.
-- `benches/eval.rs` читает schema-6 плоскости на месте; отдельного prepared
-  бенча нет.
+- `benches/eval.rs` читает schema-6 плоскости на месте; отдельного
+  предвычисленного бенча нет.
 
 CI: `cargo bench --no-run`.
 
@@ -1257,18 +1310,22 @@ CI: `cargo bench --no-run`.
 
 ## 12. CI
 
-1. `fmt` — `cargo fmt --all -- --check`.
+Workflow: `.github/workflows/ci.yml`, `permissions: contents: read`.
+
+1. `fmt` — `cargo fmt --all -- --check` + `xtask`.
 2. `clippy` — `cargo clippy --workspace --all-targets --all-features -- -D warnings`.
-3. `data` — `cargo xtask check` + `git diff --exit-code`.
-4. `test` — `cargo test --workspace --all-features`.
-5. `test-libm` — oracle на libm-пути.
-6. `no-std` — `thumbv7em-none-eabihf` с `libm,vsop87a`, отдельно `octant-elp2000` с `libm,linear-phase`.
-7. `feature-matrix` — каждый вариант, std без mmap, mmap, copy-fallback, без вариантов.
-8. `msrv` — 1.85.
-9. `docs` — rustdoc `-D warnings`.
-10. `bench-build` — `cargo bench --no-run`.
-11. `package-size` — `cargo package --list`/размер; raw/`.octant` не в `.crate`.
-12. `unsafe-audit` — `unsafe` только в `octant-data/src/mmap.rs`, `octant-data/src/container.rs` (`F64Array::as_slice`) и `octant-series/src/sincos/x86.rs`, по одному `#[allow(unsafe_code)]`.
+3. `test` — `cargo test --workspace --all-features` + `xtask`.
+4. `docs` — rustdoc `-D warnings`.
+5. `data` — `cargo xtask check` + `git diff --exit-code`.
+6. `package` — deterministic `octant-data-v2.tar.zst` + upload.
+7. `feature-matrix` — std/no_std, mmap, copy-fallback, libm smoke, portable/force-scalar, planetary reference.
+8. `no-std` — `thumbv7em-none-eabihf`: `octant-data`, `octant-series` и `octant`/`octant-vsop87` без `libm`; ELP/planetary с `libm`; mixed facade с `libm`.
+9. `msrv` — 1.85.
+10. `benches` — `cargo bench --no-run`.
+11. `package-size` — `./scripts/check-crate-contents.sh`; raw/`.octant` не в `.crate`.
+12. `unsafe-audit` — allow'ы только в трёх файлах: `octant-data/src/mmap.rs` (1), `octant-data/src/container.rs` (3: `F64Array`/`I16Array`/`U32Array::as_slice`), `octant-series/src/sincos/x86.rs` (1); `unsafe {`-блоки вне них запрещены.
+13. `generated-constants` — `scripts/gen_sincos.py` byte-for-byte.
+14. `perf-gate` — non-blocking `tests/perf.rs`.
 
 ---
 
@@ -1278,7 +1335,7 @@ CI: `cargo bench --no-run`.
 
 1. **v0.1 — VSOP87 A–E.** Self-contained; no_std/`&[u8]`; mmap.
 2. **v0.2 — ELP2000-82B.** IMCCE, 36 официальных файлов, 37 872 терма; schema-6 rev2 container; Moon; arcsec/km; аргументы D,l′,l,F + планетные; main args до t^4, возмущения t^0..t^1, амплитуда t^0..t^2.
-3. **v0.3 — VSOP2013 + VSOP2010 + TOP2013 + TOP2010.** Один крейт `octant-planetary`, schema-6 revision-2 linear-phase (реализовано); официальные `.dat` — **fetch-only**, в репозиторий/архив не входят.
+3. **v0.3 — VSOP2013 + VSOP2010 + TOP2013 + TOP2010.** Один крейт `octant-planetary`, schema-6 revision-2 linear per-term (реализовано); официальные `.dat` — **fetch-only**, в репозиторий/архив не входят.
 4. **v0.4 — `octant-series`.** Общие `sin`/`cos`-ядра и SIMD dispatch; теории без собственного `unsafe` (реализовано в `9109b42`).
 5. **v0.5 — ELP/MPP02.** Позже; **только официальный SYRTE/IMCCE источник**; 6 файлов; параметры LLR/DE405/DE406; GitHub-зеркало — только сверка.
 6. **v0.6 — JPL DE.** SPK/бинарные ядра; отдельный loader; не смешивать с ELP/VSOP.
@@ -1333,7 +1390,7 @@ CI: `cargo bench --no-run`.
       pub fn validity(&self) -> (f64, f64);
   }
   ```
-  `LunarState`/`LunarCartesianState` — теория-локальные типы с явными единицами (arcsec/km и km; km/day); **не** выдавать молча `Cartesian` в AU. `EvalError::{OutOfRange, LengthMismatch}`; ядро AVX2+FMA с `force-scalar`/`simd`/`parallel`, линейные фазы — feature `linear-phase`.
+  `LunarState`/`LunarCartesianState` — теория-локальные типы с явными единицами (arcsec/km и km; km/day); **не** выдавать молча `Cartesian` в AU. `EvalError::{OutOfRange, LengthMismatch}`; ядро AVX2+FMA с `force-scalar`/`simd`/`parallel`; линейные фазы уже в контейнере, evaluator вызывает `KernelSet::linear_phase`.
 - Validity — из официального notice ELP2000-82B; в v0.2 заполнить и документировать (исторические времена).
 - Лицензирование: официальные данные IMCCE; явной лицензии нет — не предполагать public domain автоматически; **вендорить только данные, не Fortran/бинарники**; `NOTICE`/`PROVENANCE`, атрибуция; запрос в IMCCE; код MIT/Apache.
 
@@ -1406,12 +1463,12 @@ CI: `cargo bench --no-run`.
 | Поставка данных vs crates.io | 27 МБ raw + 5 МБ bin | data archive/release; `.crate` без данных; package-size CI |
 | mmap на экзотических платформах | нет `MmapStore` | `mmap` feature; optional `copy-fallback`; no_std slice |
 | mmap SIGBUS/изменение файла | падение/мусор | read-only, fstat/TOCTOU, checksum, immutable data dir; риск документирован |
-| Path traversal/symlink | чтение чужого файла | `DataRoot`, path allowlist, `O_NOFOLLOW`/reparse check |
-| Два unsafe-блока | аудит | `deny(unsafe_code)`, по одному allow в `octant-data/src/mmap.rs` и `octant-series/src/sincos/x86.rs` |
+| Path traversal/symlink | чтение чужого файла | `DataRoot`, path allowlist, env confinement, `O_NOFOLLOW`/reparse check; Windows residual |
+| Три файла / пять unsafe-allow | аудит | `deny(unsafe_code)`+`forbid`, allow counts 1/3/1 в `mmap.rs`/`container.rs`/`sincos/x86.rs`, CI audit |
 | SHA256 больших файлов | startup cost | v0.1 full; future header/per-section checks |
 | Неверный `theory_id`/`body_id` | чужие данные | numeric registry + semantic checks |
 | `OutOfRange` строг | нельзя считать вне | `extrapolate()`; validity в manifest; no clamp |
-| 208 823 терма × f64 | ~5.06 MB, не 4 MB | f64 LE требование; сжатие/f32 — отдельное решение |
+| 208 823 терма × 32 B | 6 987 840 B ≈ 6.66 MiB | f64 LE плоскости `S/C/phi0/phi1`; сжатие/f32 — отдельное решение |
 | Формат эволюционирует | старые файлы | magic/version/schema/term_size; unknown → error |
 | VSOP2010/2013 `.dat` — текст | неверная предпосылка | v0.3/v0.4 spec; binary variant — по spec |
 | ELP82B: 36 разнородных файлов, layouts 99/45/63 | сложность конвертера | manifest по группам ELP1–3/4–9/10–21/22–33/34–36; 37 872 терма; golden tests |
@@ -1425,7 +1482,7 @@ CI: `cargo bench --no-run`.
 | ELP arcsec/km vs AU/rad | путаница единиц | `LunarState` с явными единицами; не выдавать молча `Cartesian` AU |
 | term_schema / variable term_size | ошибки парсинга | строгая формула `align8(2*arg_count+16+8*coef_count)`; bounds/fuzz |
 | Сортировка | неверный порядок | validate |S|+|K| non-increasing; preserve |
-| A=hypot(S,K) rounding | ложные ошибки | tolerance; B/C validation |
+| A=sqrt(S²+K²) rounding | ложные ошибки | tolerance; B/C validation |
 | EMB/Sun validity | нет p0 | conservative ±4000; docs |
 | VSOP87 public domain без лицензии | юридическая неопределённость | NOTICE, attribution, не перелицензировать; риск зафиксирован |
 | ELP82B/MPP02 лицензии не подтверждены | правовая неопределённость | отдельный статус/provenance; не предполагать public domain; MPP02 official-only |
@@ -1437,9 +1494,9 @@ CI: `cargo bench --no-run`.
 ## 15. Порядок реализации и DoD
 
 1. Workspace, лицензии/NOTICE, `octant-core`, тесты времени/координат.
-2. `octant-data`: `DataStore`/`DataRoot`/`MmapStore` (один unsafe), optional `CopyStore`, `DataError`/`LoadError`, SHA256, container parser, IDs, path allowlist/fstat.
+2. `octant-data`: `DataStore`/`DataRoot`/`MmapStore` (mmap allow + три `as_slice` allow), optional `CopyStore`, `DataError`/`LoadError`, SHA-256 (`sha2`), container parser, IDs, path allowlist/fstat.
 2a. `octant-series`: общие SIMD `sin`/`cos`-ядра (один unsafe-модуль), runtime dispatch; `octant-vsop87`/`octant-elp2000`/`octant-planetary` используют их и не содержат `unsafe`.
-3. `xtask`: manifest, parser, `A=hypot(S,K)`/B/C validation, converter, `manifest.toml`, `check`; synthetic format tests.
+3. `xtask`: manifest, parser, `A=sqrt(S²+K²)`/B/C validation, converter, `manifest.toml`, `check`; synthetic format tests.
 4. `octant-vsop87`: semantic dataset, eval `&[u8]`, модуль A; oracle A.
 5. B–E, feature matrix, oracle 420/420 (EMB/Sun), consistency/derivative, OutOfRange/extrapolate.
 6. Facade `octant`, docs, no_std/libm, mmap/path security, data archive.
@@ -1453,12 +1510,12 @@ DoD v0.1:
 - [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings`.
 - [ ] `cargo test --workspace --all-features`: oracle 420/420, 80 version-0 пропущены, format/consistency/derivative/security зелёные.
 - [ ] `cargo test` с libm-путём.
-- [ ] no_std build `thumbv7em-none-eabihf` (`libm`, `&[u8]`).
+- [ ] no_std build `thumbv7em-none-eabihf`: `octant-series`/`octant-vsop87` без `libm`; ELP/planetary с `libm`.
 - [ ] std без mmap и с mmap; optional copy-fallback.
 - [ ] `cargo xtask check` + `git diff --exit-code`: raw→`.octant`/manifest байт-в-байт; SHA256/структура сходятся.
 - [ ] `cargo doc` без warnings.
 - [ ] package-size: raw/`.octant` не в `.crate`.
-- [ ] unsafe audit: ровно два allow — `octant-data/src/mmap.rs` и `octant-series/src/sincos/x86.rs`.
+- [ ] unsafe audit: три файла / пять allow — `octant-data/src/mmap.rs` (1), `octant-data/src/container.rs` (3) и `octant-series/src/sincos/x86.rs` (1).
 - [ ] `NOTICE`/`PROVENANCE` с атрибуцией; данные не перелицензированы.
 - [ ] Нет `TODO`/заглушек/отладочных принтов.
 - [ ] Коммиты Conventional Commits на русском.
@@ -1469,7 +1526,7 @@ DoD v0.1:
 
 1. **`theory_id` на вариант** (VSOP87A..E = 1..5) vs family+`variant` field. Выбран per-variant: проще, однозначнее, feature-gated файлы. Если нужен один файл на семейство — добавить `variant` в header/section и пересмотреть ID.
 2. **Validity EMB/Sun:** p0 не опубликован; консервативно ±4000 лет; при желании — separate metadata.
-3. **Размер ~5.06 MB, не ~4 MB:** следствие 208 823 × 24 B и f64 LE. Жёсткий лимит ~4 MB потребует f32/квантования/сжатия — отдельное решение.
+3. **Размер 6 987 840 B ≈ 6.66 MB:** следствие 208 823 × 32 B (плюс 192-байтные банки и выравнивание) и f64 LE. Жёсткий лимит потребует f32/квантования/сжатия — отдельное решение.
 4. **B9:** формат `.dat` 2013 — v0.3, 2010 — v0.4; ELP82B — v0.2; в v0.1 только VSOP87.
 5. **Юридический статус VSOP87:** пользователь решил считать public domain; явной лицензии нет; NOTICE/риск зафиксированы; не перелицензировать.
 6. **ELP82B (v0.2):** точная validity из notice; калибровочная процедура main problem — из официального Fortran/PS (не угадывать); статус лицензии IMCCE проверить; вендорить только данные, не Fortran/бинарники; не предполагать public domain автоматически.

@@ -134,7 +134,7 @@ which is also allocation-free after the first call on a worker.
 
 The flat `Both` loop wins once there are several `(date, target)` pairs: with
 two dates and five targets it uses one task per target instead of filling only
-two workers, and the composite benchmark measures it about 20–30 % faster than
+two workers, and the composite benchmark measures it about 20–36 % faster than
 `Dates`. For a single target the date axis is used, since `Both` would be the
 same loop without the grouping. `Dates` remains the mode to reach for when the
 planetary grouping is the point (many dates, several bodies of one container)
@@ -145,6 +145,43 @@ Rayon is used only with the facade's `parallel` feature (default) and at least
 code runs sequentially. The modes never nest: the `Dates` evaluator calls the
 sequential `states_for_bodies_at_with` (never `states_for_bodies_batch`), so a
 composite call never enters a rayon pool from inside another.
+
+### Rayon pool and worker scratch
+
+When the library owns the first initialization of the global rayon pool (the
+`System` paths, and `Planetary::state_batch`/`states_batch` in
+`octant-planetary`), it sizes the pool to the number of **physical** CPU cores.
+The deterministic helper lives in `octant-data/src/parallel.rs`:
+`physical_core_count()` counts distinct `(physical_package_id, core_id)` pairs
+from `/sys/devices/system/cpu/cpu*/topology` on Linux, falls back to
+`physical id`/`core id` (or `cpu cores`) in `/proc/cpuinfo`, and finally to
+`std::thread::available_parallelism`; the result is clamped to the logical CPUs
+available to the process and is always at least 1.
+
+`RAYON_NUM_THREADS` and the legacy `RAYON_RS_NUM_CPUS` are respected: when
+either variable is set, `rayon_thread_limit()` returns `None` and the library
+leaves rayon's own environment parsing (including invalid or zero values)
+untouched. If the application already initialized the global pool, or runs
+inside its own pool, `ThreadPoolBuilder::build_global()` is a no-op and that
+existing pool is used.
+
+`WorkerScratch` — a planetary `Workspace` plus a per-group state buffer — is
+cached per thread through `thread_local!`; the parallel and sequential date
+loops both reuse it. `Planetary::state` and `states_batch` likewise keep their
+per-thread `Workspace` in TLS. After the first call on a worker, dates do not
+allocate.
+
+Measured against the previous build on AMD Ryzen 5 3500U (Zen+, 4C/8T),
+release profile, `scaling_governor = performance`, ~2.3–3.4 GHz, loadavg 3–5
+on 8 logical CPUs, 2026-12 (noisy machine — read the ratios, not the absolute
+values):
+
+| Case | Before | After | Speed-up |
+|---|---:|---:|---:|
+| 1 date, `Sequential` | 3.476 ms | 2.072 ms | 1.68× |
+| 1 date, `Auto` | 2.011 ms | 1.955 ms | ~1.03× (within noise) |
+| 64 dates, `Auto` | 82.59 ms | 73.63 ms | 1.12× |
+| 1000 dates, `Auto` | 1.332 s | 1.127 s | 1.18× |
 
 The scalar math is shared with the theory crates: all modes return bit-identical
 states for the same `(target, date)`, and the tests assert exact equality

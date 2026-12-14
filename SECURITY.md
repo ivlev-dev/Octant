@@ -40,7 +40,7 @@ A useful report contains:
 
 - affected version or commit and the container/archive format version;
 - the target platform (Linux/macOS/Windows, 32/64-bit) and enabled features
-  (`mmap`, `copy-fallback`, `parallel`, `simd`, `force-scalar`);
+  (`mmap`, `copy-fallback`, `parallel`, `simd`, `force-scalar`, `libm`);
 - whether the input is a container, a data directory, an environment variable
   or the packaging scripts;
 - a minimal reproducer when possible: the smallest `.octant` file or archive,
@@ -64,10 +64,14 @@ Please do not:
 
 - Panic, hang, out-of-bounds read or arithmetic overflow in
   `octant_data::Container::parse` or its accessors.
-- Any path-confinement bypass in `DataRoot`: traversal, symlink following,
-  absolute escape, unexpected file names.
-- `unsafe` misuse in the two inventoried sites (mmap and the shared SIMD
-  kernel), including missing target-feature checks.
+- Any path-confinement bypass in `DataRoot` or the `OCTANT_*_FILE` resolution:
+  traversal, symlink following, absolute escape, unexpected file names, an
+  explicit path accepted outside `OCTANT_DATA_DIR`, or an explicit path accepted
+  without `OCTANT_DATA_DIR`.
+- `unsafe` misuse in the three inventoried files (`octant-data/src/mmap.rs`,
+  `octant-data/src/container.rs` `F64Array`/`I16Array`/`U32Array::as_slice`,
+  and `octant-series/src/sincos/x86.rs`), including missing target-feature
+  checks.
 - Checksum bypass: a container accepted with a wrong `payload_sha256`, or a
   release archive accepted with modified contents.
 - Packaging defects that put data files into a `.crate`, or fetch-only IMCCE
@@ -94,6 +98,11 @@ Please do not:
 - Vulnerabilities in third-party crates or the Rust toolchain (report upstream).
 - Missing hardening that requires a hostile local user with the same privileges
   as the process.
+- TOCTOU on the final path component on Windows: reparse points/symlinks are
+  checked before opening and file identity is compared around mapping, but there
+  is no `O_NOFOLLOW` equivalent; the final-component race is a documented
+  residual outside the release matrix (`THREAT_MODEL.md` T-02). On Unix it is
+  closed with `O_NOFOLLOW` plus canonicalization checks.
 
 ## Our process
 

@@ -23,10 +23,10 @@ The data pipeline is reproducible and the integration suite covers the official
 v0.2 adds `octant-elp2000`: the ELP2000-82B lunar theory from the official 36
 files (37 872 terms) in the same container format, with calibration against
 DE200/LE200, the notice's Table H oracle, the shared AVX2+FMA kernels, a
-portable `no_std` path and an optional rayon batch.
+portable `no_std` + `libm` path and an optional rayon batch.
 
 v0.3 adds `octant-planetary`: the VSOP2013/VSOP2010 and TOP2013/TOP2010
-analytical theories of Mercury..Pluto in the schema-6 revision-2 linear-phase
+analytical theories of Mercury..Pluto in the schema-6 revision-2 linear per-term
 container, with shared-argument evaluation (7.96x reuse on VSOP2013), shared AVX2+FMA
 `sin`/`cos` kernels, `no_std` + `libm` support and an optional rayon batch. The
 data are **fetch-only** (IMCCE conditions of use); see
@@ -40,7 +40,7 @@ data are **fetch-only** (IMCCE conditions of use); see
 |---|---|
 | `octant-core` | Time (`JulianDate<Tdb>`), coordinates, frames, core errors. `no_std`, no dependencies. |
 | `octant-data` | `.octant` container, `DataStore`/`DataRoot`/`MmapStore`, SHA-256, path security. |
-| `octant-series` | Shared `sin`/`cos` kernels: AVX2 256-bit (4×`f64`) primary path, SSE4.1/scalar fallback, runtime dispatch. The workspace's only SIMD `unsafe` site. |
+| `octant-series` | Shared `sin`/`cos` kernels: AVX2 256-bit (4×`f64`) primary path, SSE4.1/scalar fallback, runtime dispatch. `no_std` works without `libm` via the portable polynomial up to `|x| <= 1e8`; `libm` is optional for platform-quality `sin`/`cos` beyond that. Holds the workspace's only SIMD `unsafe` module (`sincos/x86.rs`). |
 | `octant-vsop87` | VSOP87 semantics and evaluator, per-variant features. |
 | `octant-elp2000` | ELP2000-82B lunar theory evaluator (geocentric J2000). |
 | `octant-planetary` | VSOP2013/2010 and TOP2013/2010 planetary theories (heliocentric J2000). |
@@ -67,7 +67,13 @@ In a checkout the generated containers are already present:
 ```bash
 cargo xtask check            # VSOP87 schema-6 rev2 containers
 cargo xtask elp82b check     # ELP2000-82B schema-6 rev2 container
+
+# VSOP87 in this checkout
 export OCTANT_DATA_DIR="$PWD/data/vsop87/octant"
+
+# Moon: switch the root in this checkout (an explicit path must stay inside it).
+# The flat release archive uses one OCTANT_DATA_DIR for both VSOP87 and the Moon.
+export OCTANT_DATA_DIR="$PWD/data/elp82b/octant"
 export OCTANT_ELP82B_FILE="$PWD/data/elp82b/octant/elp82b.octant"
 ```
 
@@ -83,12 +89,18 @@ convert them into a scratch directory:
 scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
 cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant-planetary-out
 cargo xtask planetary check   --raw /tmp/octant-planetary-data --out /tmp/octant-planetary-out
+export OCTANT_DATA_DIR=/tmp/octant-planetary-out
+# Optional explicit path, confined to OCTANT_DATA_DIR:
 export OCTANT_PLANETARY_FILE=/tmp/octant-planetary-out/vsop2013.octant
 ```
 
 The Moon is read from `data/elp82b/octant/elp82b.octant`; point
-`OCTANT_ELP82B_FILE` at an explicit file or keep it next to the VSOP87
-containers under `OCTANT_DATA_DIR`.
+`OCTANT_DATA_DIR` at its directory or keep the containers together (as in the
+release archive). An explicit `OCTANT_ELP82B_FILE` must lie inside
+`OCTANT_DATA_DIR`; without `OCTANT_DATA_DIR` the loader returns
+`LoadError::DataDirRequiredForExplicitPath`, and paths escaping the root
+(absolute/`..`/symlinks) are rejected with `PathNotAllowed` or
+`SymlinkNotAllowed`.
 
 To install the release archive:
 
@@ -110,10 +122,15 @@ index, `NOTICE`, both `PROVENANCE` files and `SHA256SUMS`. It never contains
 VSOP2013/VSOP2010/TOP2013/TOP2010 data.
 
 `OCTANT_DATA_DIR` must contain `vsop87a.octant` … `vsop87e.octant`; add
-`elp82b.octant` there for the Moon. The manifests are provenance and inspection
-aids — the library does not read them at run time. Explicit per-variant paths
-(`OCTANT_VSOP87A_FILE` … `E`, `OCTANT_ELP82B_FILE`) are also accepted and must
-stay inside a data root. There is no implicit search and no network access.
+`elp82b.octant` (and, if you converted them, the planetary containers) there
+for the Moon. The manifests are provenance and inspection aids — the library
+does not read them at run time. Explicit per-variant paths
+(`OCTANT_VSOP87A_FILE` … `E`, `OCTANT_ELP82B_FILE`, `OCTANT_PLANETARY_FILE`)
+are also accepted, but only inside the canonical `OCTANT_DATA_DIR` root:
+`OCTANT_DATA_DIR` is required whenever one is set (otherwise
+`LoadError::DataDirRequiredForExplicitPath`), and escapes/symlinks are rejected
+with `PathNotAllowed`/`SymlinkNotAllowed`. There is no implicit search and no
+network access.
 
 Regenerate and verify the data (requires the vendored raw files):
 
@@ -185,7 +202,8 @@ println!(
 ```
 
 VSOP2013/VSOP2010/TOP2013/TOP2010 use `octant-planetary` with
-`OCTANT_PLANETARY_FILE` (fetch-only, see above).
+`OCTANT_PLANETARY_FILE` inside `OCTANT_DATA_DIR` (fetch-only, see above), or
+the bundled-name path through `OCTANT_DATA_DIR`.
 
 Mixed planetary and lunar systems use `octant::system` (feature `system`,
 default): one call evaluates a target list across several theories into a
@@ -233,8 +251,31 @@ The evaluator picks a kernel once per dataset. **AVX2 256-bit (4×`f64`) is the
 primary SIMD path** and `Strategy::Avx2` is selected first whenever the CPU has
 AVX2+FMA. SSE4.1 (2 lanes) and the portable scalar kernel are fallbacks for CPUs
 without AVX2, for `force-scalar` builds, and for arguments beyond the polynomial
-reduction limit (which take the libm/reference path). Measured on a Ryzen 5
-3500U (Zen+, `conservative` governor):
+reduction limit (which take the reference path: platform `sin`/`cos`, `libm`
+when enabled, or the portable fallback without `std`/`libm`).
+
+Current schema-6 revision-2 measurements on AMD Ryzen 5 3500U (Zen+), release
+profile, `scaling_governor = performance`, ~2.3–3.4 GHz, loadavg 3–5 on 8
+logical CPUs, 2026-12. The machine is noisy, so read the ratios:
+
+| Case | Before | Current | Speed-up |
+|---|---:|---:|---:|
+| VSOP87A Earth, `state` | 20.88 µs | 15.09 µs | 1.38× |
+| ELP2000 `state` | 168.0 µs | 143.2 µs | 1.17× |
+| Planetary Mercury, `state_with` | 938.9 µs | 725.7 µs | 1.29× |
+| Planetary Mercury, `state_batch[1]` | 1209.7 µs | 725.1 µs | 1.67× |
+| System 1 date, `Sequential` | 3.476 ms | 2.072 ms | 1.68× |
+| System 1 date, `Auto` | 2.011 ms | 1.955 ms | ~1.03× (within noise) |
+| System 64 dates, `Auto` | 82.59 ms | 73.63 ms | 1.12× |
+| System 1000 dates, `Auto` | 1.332 s | 1.127 s | 1.18× |
+
+Accuracy on the current build: the official `vsop87.chk` oracle passes all 420
+A–E records, and the planetary `.ctl` reference grid has a worst difference of
+5.03×10⁻¹¹ against a tolerance of 5.20×10⁻¹¹.
+
+The earlier v0.1 baseline below was measured on the same laptop with
+`scaling_governor = conservative` (max 2.1 GHz, 1.1–1.5 GHz during runs), so
+its absolute numbers are not directly comparable with the table above:
 
 | Case | Before | After |
 |---|---|---|
@@ -253,19 +294,32 @@ SIMD, for CI and debugging), `parallel` (`rayon` for `states_for_bodies_into`).
 The `sin`/`cos` kernels themselves live in `octant-series`, which is shared by
 VSOP87, ELP2000 and the planetary theories.
 
-The workspace has exactly two `unsafe` sites: `octant-data/src/mmap.rs` (the
-read-only memory map) and `octant-series/src/sincos/x86.rs` (the AVX2 primary
-kernel and its SSE4.1 fallback). Every other crate is `forbid(unsafe_code)`.
+The workspace keeps `unsafe` to three documented files (five
+`#[allow(unsafe_code)]` attributes): `octant-data/src/mmap.rs` (the read-only
+memory map, one allow), `octant-data/src/container.rs` (the checked zero-copy
+`F64Array`/`I16Array`/`U32Array::as_slice` helpers, three allows) and
+`octant-series/src/sincos/x86.rs` (the AVX2 primary kernel and its SSE4.1
+fallback, one allow). `octant-data` and `octant-series` use
+`#![deny(unsafe_code)]` with only those exceptions; every other crate is
+`#![forbid(unsafe_code)]`.
 
 For `no_std` targets pass the container bytes directly:
 
 ```toml
-octant = { version = "0.1", default-features = false, features = ["libm", "vsop87a"] }
+octant = { version = "0.1", default-features = false, features = ["vsop87a"] }
 ```
 
 ```rust
 let dataset = octant::vsop87::a::Dataset::from_bytes(&FLASH_DATA)?;
 ```
+
+`octant-series` and `octant-vsop87` no longer require `libm` in `no_std`:
+without `std` or `libm` the reference kernel falls back to the portable
+polynomial, accurate up to `LIMIT = 1e8` rad (the shipped VSOP87 argument
+bound is ~2.8e6). Add `libm` for platform-quality `sin`/`cos` beyond that limit.
+`octant-elp2000` and `octant-planetary` still require `libm` in `no_std`:
+their `math.rs` shims need `sqrt`/`atan2`, and the planetary crate also
+`hypot`/`powf`; both emit `compile_error!` without `std`/`libm`.
 
 See [`docs/data.md`](docs/data.md) for the data pipeline, validation rules,
 checksums and runtime security model, and [`docs/benchmarks.md`](docs/benchmarks.md)

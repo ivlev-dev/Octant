@@ -13,8 +13,12 @@ body and one coordinate component, identified by
 `(body_id, coordinate, series_id, alpha)`.
 
 All multi-byte values are little-endian. All offsets are absolute byte offsets
-from the beginning of the file. The file must be readable without alignment
-assumptions: decoders use `from_le_bytes` on byte slices.
+from the beginning of the file. Scalar decoders use `from_le_bytes` on byte
+slices, so the file can be read without alignment assumptions. The optional
+zero-copy `F64Array`/`I16Array`/`U32Array::as_slice` helpers in `octant-data`
+require native little-endian, whole elements and alignment; they return `None`
+otherwise, and callers fall back to the `from_le_bytes`/iterator path. Those
+three helpers are the only audited `unsafe` code in `container.rs`.
 
 ## 1. Terminology
 
@@ -437,11 +441,17 @@ a panic. The relevant `DataError` variants are `InvalidMagic`,
 `UnsupportedTermSize`, `UnsupportedBankVersion`, `BadBankFlags`, `BadBankMode`,
 `BadTimeUnit`, `UnsupportedFrame`, `UnsupportedCoordinateSystem`,
 `UnsupportedUnits`, `UnsupportedTimeScale`, `UnsupportedSeriesKind`,
+`MissingTheory`, `MissingBody`,
 `BadCoordinate`, `BadArgumentCount`, `BadArgumentId`, `BadArgumentPower`,
 `DuplicateArgument`, `BadCoefficientCount`, `BadCalibrationCount`,
 `BadCalibrationParameter`, `UnsupportedCalibrationKind`, `UnsupportedArgSet`,
 `UnsupportedParamSet`, `InvalidIndex`, `SectionOverlap`, `Unaligned`,
 `InconsistentValidity`, `NonFiniteTerm`, `Truncated` and `ChecksumMismatch`.
+The dataset-level planetary loader additionally returns
+`InvalidValidity { body_id }` for a non-finite/inverted stored window and
+`TheoryWindowMismatch { body_id }` when a stored boundary differs from the
+documented theory window by more than 400 days; the container parser rejects
+non-finite/inverted bounds earlier as `InvalidSection`.
 
 ## 10. Compatibility notes
 
