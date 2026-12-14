@@ -7,9 +7,10 @@
 use octant_core::{JulianDate, Tdb};
 use octant_data::ids::{SeriesKind, TermSchema};
 use octant_data::{Container, DataError, DataStore, Verify};
+use octant_series::KernelSet;
 
-use crate::eval::{Kernels, TERM_SIZE};
-use crate::{EvalError, eval};
+use crate::EvalError;
+use crate::eval::{self, TERM_SIZE};
 
 /// Highest `T` power emitted by VSOP87.
 pub(crate) const ALPHA_MAX: u8 = 5;
@@ -147,7 +148,7 @@ pub(crate) fn ensure_in_range(
 /// Scans only the body's contiguous section run and accumulates all six
 /// `T^alpha` series in one pass.
 pub(crate) fn position(
-    kernels: &Kernels,
+    kernel: KernelSet,
     container: &Container<'_>,
     body_id: u16,
     t: f64,
@@ -155,7 +156,7 @@ pub(crate) fn position(
     let mut position = [0.0; 3];
     for section in container.sections_for_body(body_id) {
         if let Some(slot) = coordinate_slot(section.coordinate) {
-            position[slot] += eval::position_terms(kernels, section.terms, t, section.alpha);
+            position[slot] += eval::position_terms(kernel, section.terms, t, section.alpha);
         }
     }
     position
@@ -166,7 +167,7 @@ pub(crate) fn position(
 /// Scans only the body's contiguous section run and accumulates position and
 /// analytical velocity in one pass.
 pub(crate) fn state(
-    kernels: &Kernels,
+    kernel: KernelSet,
     container: &Container<'_>,
     body_id: u16,
     t: f64,
@@ -175,7 +176,7 @@ pub(crate) fn state(
     let mut velocity = [0.0; 3];
     for section in container.sections_for_body(body_id) {
         if let Some(slot) = coordinate_slot(section.coordinate) {
-            let (p, v) = eval::state_terms(kernels, section.terms, t, section.alpha);
+            let (p, v) = eval::state_terms(kernel, section.terms, t, section.alpha);
             position[slot] += p;
             velocity[slot] += v;
         }
@@ -188,7 +189,7 @@ pub(crate) fn state(
 /// Each lane is summed in the same term order as [`state`], so the result only
 /// differs from four separate calls by the last bits of the `sin`/`cos` kernel.
 pub(crate) fn state4(
-    kernels: &Kernels,
+    kernel: KernelSet,
     container: &Container<'_>,
     body_id: u16,
     ts: [f64; 4],
@@ -197,7 +198,7 @@ pub(crate) fn state4(
     let mut velocity = [[0.0; 3]; 4];
     for section in container.sections_for_body(body_id) {
         if let Some(slot) = coordinate_slot(section.coordinate) {
-            let (p, v) = eval::state_terms4(kernels, section.terms, ts, section.alpha);
+            let (p, v) = eval::state_terms4(kernel, section.terms, ts, section.alpha);
             for lane in 0..4 {
                 position[lane][slot] += p[lane];
                 velocity[lane][slot] += v[lane];

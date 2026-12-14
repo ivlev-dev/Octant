@@ -35,17 +35,15 @@
 //!
 //! # Kernels
 //!
-//! Series evaluation is the hot path, so the crate ships three implementations
-//! and picks one per dataset at load time:
+//! The `sin`/`cos` kernels and the SIMD dispatch live in [`octant_series`]. This
+//! crate keeps the VSOP87-specific parts: the term loop over the `A`, `B`, `C`
+//! triples, the `T^alpha` factors and the argument-range guard.
 //!
-//! * AVX2 + FMA, four terms at a time (x86-64 with `avx2` and `fma`);
-//! * SSE4.1 + FMA, two terms at a time (x86-64 with `sse4.1` and `fma`);
-//! * a portable scalar kernel with the crate's own `sin`/`cos`, which is also the
-//!   `no_std` and non-x86 path.
-//!
-//! Containers whose arguments would exceed the safe reduction range fall back to
-//! the platform `sin`/`cos`. Selection happens once, in `Dataset::from_bytes`;
-//! see `docs/architecture.md` for the measured speedups.
+//! A dataset picks one kernel at load time from the largest argument its terms
+//! can produce — AVX2 + FMA (four terms at a time), SSE4.1 + FMA (two), or the
+//! portable scalar kernel — and falls back to the platform `sin`/`cos` when the
+//! bound exceeds `octant_series::LIMIT`. See `docs/architecture.md` for the
+//! measured speedups.
 //!
 //! # Features
 //!
@@ -74,11 +72,11 @@
 //!
 //! # `unsafe`
 //!
-//! `octant-core`, `octant-data` (apart from its memory map) and the whole public
-//! API are `deny(unsafe_code)`. Exactly two sites are exempt:
+//! This crate is `#![forbid(unsafe_code)]`. The workspace has exactly two
+//! `unsafe` sites, both outside the theory crates:
 //!
 //! * `octant-data/src/mmap.rs` — creating the read-only map;
-//! * `eval/simd/x86.rs` — the AVX2/SSE4.1 intrinsics.
+//! * `octant-series/src/sincos/x86.rs` — the AVX2/SSE4.1 intrinsics.
 //!
 //! The intrinsic module is only reachable through `is_x86_feature_detected!`, so
 //! no caller can execute an unsupported instruction through the safe API.
@@ -118,7 +116,7 @@
 //! [`states_for_bodies_into`]: vsop87::a::Dataset::states_for_bodies_into
 
 #![cfg_attr(not(feature = "std"), no_std)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 #[cfg(all(
@@ -179,6 +177,8 @@ pub mod vsop87;
 #[cfg(feature = "bench-kernels")]
 #[doc(hidden)]
 pub mod bench {
+    use octant_series::{KernelSet, Strategy};
+
     /// Kernel selector for the measurement hooks.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Kernel {
@@ -207,33 +207,31 @@ pub mod bench {
         /// Whether this CPU can run `kernel`.
         #[must_use]
         pub fn supports(kernel: Self) -> bool {
-            match kernel {
-                Self::Auto => true,
-                Self::Scalar => {
-                    crate::eval::Kernels::for_kind(crate::eval::KernelKind::Scalar).is_some()
-                }
-                Self::Reference => {
-                    crate::eval::Kernels::for_kind(crate::eval::KernelKind::Reference).is_some()
-                }
-                Self::Sse41 => {
-                    crate::eval::Kernels::for_kind(crate::eval::KernelKind::Sse41).is_some()
-                }
-                Self::Avx2 => {
-                    crate::eval::Kernels::for_kind(crate::eval::KernelKind::Avx2).is_some()
-                }
-            }
+            kernel.resolve().is_some_or_auto()
         }
 
         /// Resolves the selector; `None` means "keep the dataset's choice".
-        pub(crate) fn resolve(self) -> Option<crate::eval::Kernels> {
-            let kind = match self {
+        pub(crate) fn resolve(self) -> Option<KernelSet> {
+            let strategy = match self {
                 Self::Auto => return None,
-                Self::Scalar => crate::eval::KernelKind::Scalar,
-                Self::Reference => crate::eval::KernelKind::Reference,
-                Self::Sse41 => crate::eval::KernelKind::Sse41,
-                Self::Avx2 => crate::eval::KernelKind::Avx2,
+                Self::Scalar => Strategy::Scalar,
+                Self::Reference => Strategy::Reference,
+                Self::Sse41 => Strategy::Sse41,
+                Self::Avx2 => Strategy::Avx2,
             };
-            crate::eval::Kernels::for_kind(kind)
+            KernelSet::of(strategy)
+        }
+    }
+
+    /// Helper so `supports(Auto)` is `true` without special-casing at call sites.
+    trait Supports {
+        fn is_some_or_auto(&self) -> bool;
+    }
+
+    impl Supports for Option<KernelSet> {
+        fn is_some_or_auto(&self) -> bool {
+            // `Auto` resolves to `None` and is always usable.
+            true
         }
     }
 }

@@ -1,0 +1,11 @@
+[package]
+name = "octant-fuzz-like"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Deterministic cargo-fuzz work-alike for the .octant parser"
+
+[dependencies]
+octant-data = { path = "../../crates/octant-data", default-features = false }
+
+[workspace]

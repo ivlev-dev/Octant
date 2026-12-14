@@ -205,10 +205,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: unsafe is confined to the four documented sites
+      - name: unsafe is confined to the two documented sites
         run: |
           set -euo pipefail
-          expected=$'crates/octant-data/src/mmap.rs\ncrates/octant-elp2000/src/kernel/x86.rs\ncrates/octant-planetary/src/x86.rs\ncrates/octant-vsop87/src/eval/x86.rs'
+          expected=$'crates/octant-data/src/mmap.rs\ncrates/octant-series/src/sincos/x86.rs'
           actual="$(grep -rl 'allow(unsafe_code)' crates --include='*.rs' | sort)"
           printf 'unsafe sites:\n%s\n' "$actual"
           if [ "$actual" != "$expected" ]; then
@@ -216,28 +216,29 @@ jobs:
             echo "Update docs/architecture.md (B10), this allowlist and the SAFETY notes." >&2
             exit 1
           fi
-          for file in crates/octant-data/src/mmap.rs crates/octant-vsop87/src/eval/x86.rs crates/octant-elp2000/src/kernel/x86.rs crates/octant-planetary/src/x86.rs; do
+          for file in crates/octant-data/src/mmap.rs crates/octant-series/src/sincos/x86.rs; do
             test "$(grep -c 'allow(unsafe_code)' "$file")" -eq 1
           done
-      - name: no unsafe blocks outside the three sites
+      - name: no unsafe blocks outside the two sites
         run: |
           set -euo pipefail
           matches="$(grep -rnE '\bunsafe[[:space:]]*\{' crates --include='*.rs' \
-            | grep -vE '^crates/(octant-data/src/mmap.rs|octant-vsop87/src/eval/x86.rs|octant-elp2000/src/kernel/x86.rs|octant-planetary/src/x86.rs):' || true)"
+            | grep -vE '^crates/(octant-data/src/mmap.rs|octant-series/src/sincos/x86.rs):' || true)"
           if [ -n "$matches" ]; then
             echo "$matches"
-            echo "error: unsafe blocks must not appear outside the four documented sites" >&2
+            echo "error: unsafe blocks must not appear outside the two documented sites" >&2
             exit 1
           fi
-      - name: everything else forbids unsafe
+      - name: every theory crate forbids unsafe
         run: |
           set -euo pipefail
           grep -q 'forbid(unsafe_code)' crates/octant-core/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-tests/src/lib.rs
-          ! grep -q 'forbid(unsafe_code)' crates/octant-vsop87/src/lib.rs
-          ! grep -q 'forbid(unsafe_code)' crates/octant-elp2000/src/lib.rs
-          ! grep -q 'forbid(unsafe_code)' crates/octant-planetary/src/lib.rs
+          grep -q 'forbid(unsafe_code)' crates/octant-vsop87/src/lib.rs
+          grep -q 'forbid(unsafe_code)' crates/octant-elp2000/src/lib.rs
+          grep -q 'forbid(unsafe_code)' crates/octant-planetary/src/lib.rs
+          ! grep -q 'forbid(unsafe_code)' crates/octant-series/src/lib.rs
 
   generated-constants:
     name: generated coefficients are current
@@ -253,12 +254,12 @@ jobs:
         run: python3 scripts/gen_sincos.py
       - name: fail on drift
         run: |
-          git diff --exit-code -- crates/octant-vsop87/src/eval/coeffs.rs
-          test -f crates/octant-vsop87/src/eval/coeffs.rs
+          git diff --exit-code -- crates/octant-series/src/sincos/coeffs.rs
+          test -f crates/octant-series/src/sincos/coeffs.rs
       - name: portable FMA fallback writes the same file
         run: |
           python3 scripts/gen_sincos.py --portable-fma
-          git diff --exit-code -- crates/octant-vsop87/src/eval/coeffs.rs
+          git diff --exit-code -- crates/octant-series/src/sincos/coeffs.rs
 
   perf-gate:
     name: perf gate (non-blocking)

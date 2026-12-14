@@ -265,7 +265,7 @@ impl Body {
     #[must_use]
     pub fn rgm(self, theory: Theory) -> f64 {
         let index = usize::from(self.planet()) - 1;
-        crate::sincos::sqrt(theory.gm()[index] + theory.gm_sun())
+        crate::math::sqrt(theory.gm()[index] + theory.gm_sun())
     }
 }
 

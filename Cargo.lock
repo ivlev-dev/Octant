@@ -303,6 +303,7 @@ dependencies = [
  "libm",
  "octant-core",
  "octant-data",
+ "octant-series",
  "rayon",
 ]
 
@@ -313,7 +314,15 @@ dependencies = [
  "libm",
  "octant-core",
  "octant-data",
+ "octant-series",
  "rayon",
+]
+
+[[package]]
+name = "octant-series"
+version = "0.1.0"
+dependencies = [
+ "libm",
 ]
 
 [[package]]
@@ -333,6 +342,7 @@ dependencies = [
  "libm",
  "octant-core",
  "octant-data",
+ "octant-series",
  "rayon",
 ]
 

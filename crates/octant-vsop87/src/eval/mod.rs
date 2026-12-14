@@ -1,5 +1,4 @@
-//! Series evaluation: kernel selection, argument bookkeeping and the `T^alpha`
-//! factors.
+//! Series evaluation: the `T^alpha` bookkeeping around the shared kernels.
 //!
 //! A section stores `A`, `B`, `C` triples as little-endian `f64` values. Its
 //! contribution is `A * cos(B + C*T) * T^alpha`; the analytical derivative with
@@ -11,188 +10,23 @@
 //!
 //! and velocity in AU/day is `dP/dT / 365250`.
 //!
-//! # Kernels
-//!
-//! The three sums above are the only hot loop in the crate, so they are
-//! provided by selectable kernels:
-//!
-//! * [`scalar`] — portable, no `unsafe`, `no_std` compatible, own polynomial
-//!   `sin`/`cos`;
-//! * [`x86`] — AVX2+FMA (4 lanes) and SSE4.1+FMA (2 lanes) intrinsics, chosen at
-//!   run time with `is_x86_feature_detected!`;
-//! * [`reference`] — the platform `sin`/`cos`, used when a container's arguments
-//!   are outside the range the polynomial reduction supports, and as the
-//!   accuracy oracle in tests.
-//!
-//! Kernel choice is made once per dataset construction and stored as function
-//! pointers, so the hot path is a predictable indirect call per section.
-
-mod coeffs;
-mod reference;
-mod scalar;
-mod sincos;
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
-mod x86;
+//! The `sin`/`cos` calls and the SIMD dispatch come from [`octant_series`]; the
+//! term loop, the `T^alpha` factors and the argument-range guard are VSOP87's.
+//! A dataset picks its [`KernelSet`] once, at load time, from the largest
+//! argument its terms can produce.
 
 use octant_core::{DAYS_PER_JULIAN_MILLENNIUM, JD_J2000};
 use octant_data::Container;
+use octant_series::{KernelSet, TripleBank};
 
 /// Size of one term record in bytes for schema `V1` sections.
 pub(crate) const TERM_SIZE: usize = 24;
 
-/// Largest argument magnitude the fast kernels reduce accurately.
-///
-/// Two constraints meet here:
-///
-/// * `k = rint(x * 2/pi)` must be the true nearest integer, which needs
-///   `|k| * 2^-53` well below `0.5`;
-/// * the non-fused reduction (targets without hardware FMA) subtracts
-///   `|k| * 7.5e-8` from a value of the same magnitude, so its rounding error
-///   grows as `|k|`: `7e-18` at the VSOP87 limit, `4.4e-16` (2 ULP of unity) at
-///   `1e8`, and noticeably worse beyond that.
-///
-/// `1e8` therefore bounds *both* reduction paths at 2 ULP or better. For the
-/// shipped data the load-time bound above reaches `2.82e6` (VSOP87B), `2.50e6`
-/// (D) and `2.35e6` (A/C/E), while the actual maximum over terms at a body's
-/// validity edge is `1.9e6`, leaving a factor of 35. Anything beyond `1e8`
-/// falls back to [`reference`], whose `sin`/`cos` accept any finite argument.
-pub(crate) const MAX_SAFE_ARGUMENT: f64 = 100_000_000.0;
-
-/// Which kernel a [`Kernels`] value points at.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum KernelKind {
-    /// Portable scalar kernel.
-    Scalar,
-    /// Platform `sin`/`cos` reference kernel.
-    Reference,
-    /// SSE4.1 + FMA, two lanes.
-    ///
-    /// Only constructed where the SIMD kernels are compiled in, but named by
-    /// [`KernelKind::name`] on every target so that diagnostics and the
-    /// measurement hooks can report the full set.
-    #[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), allow(dead_code))]
-    Sse41,
-    /// AVX2 + FMA, four lanes.
-    #[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), allow(dead_code))]
-    Avx2,
-}
-
-impl KernelKind {
-    /// Stable name used by benchmarks and diagnostics.
-    pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Self::Scalar => "scalar",
-            Self::Reference => "reference",
-            Self::Sse41 => "sse4.1",
-            Self::Avx2 => "avx2",
-        }
-    }
-}
-
-/// One section's cosine and sine sums for four time arguments.
-type State4Fn = fn(&[u8], [f64; 4]) -> ([f64; 4], [f64; 4]);
-
-/// The selected per-section kernels.
-///
-/// Every function takes the raw term bytes of one section and returns the
-/// unnormalised cosine sum (`position`) and sine sum (`velocity` numerator);
-/// the `T^alpha` and derivative bookkeeping happens in [`state_terms`].
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Kernels {
-    kind: KernelKind,
-    state: fn(&[u8], f64) -> (f64, f64),
-    position: fn(&[u8], f64) -> f64,
-    state4: State4Fn,
-}
-
-impl Kernels {
-    /// Builds a kernel set; used by the per-implementation constants.
-    pub(crate) const fn new(
-        kind: KernelKind,
-        state: fn(&[u8], f64) -> (f64, f64),
-        position: fn(&[u8], f64) -> f64,
-        state4: State4Fn,
-    ) -> Self {
-        Self {
-            kind,
-            state,
-            position,
-            state4,
-        }
-    }
-
-    /// Picks the kernels for a validated container.
-    ///
-    /// Containers whose arguments could exceed [`MAX_SAFE_ARGUMENT`] use the
-    /// [`reference`] kernels: the polynomial reduction would silently lose
-    /// quadrant accuracy there, and a wrong ephemeris is worse than a slow one.
-    pub(crate) fn select(container: &Container<'_>) -> Self {
-        if max_argument(container) <= MAX_SAFE_ARGUMENT {
-            Self::detect()
-        } else {
-            reference::KERNELS
-        }
-    }
-
-    /// Returns the best kernel the current CPU supports.
-    fn detect() -> Self {
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        if !cfg!(feature = "force-scalar") {
-            if let Some(kernels) = x86::detect() {
-                return kernels;
-            }
-        }
-        scalar::KERNELS
-    }
-
-    /// Kind of the selected kernel.
-    pub(crate) const fn kind(self) -> KernelKind {
-        self.kind
-    }
-
-    /// Cosine sum of one section.
-    fn cosine_sum(self, terms: &[u8], t: f64) -> f64 {
-        (self.position)(terms, t)
-    }
-
-    /// Cosine and sine sums of one section.
-    fn sums(self, terms: &[u8], t: f64) -> (f64, f64) {
-        (self.state)(terms, t)
-    }
-
-    /// Cosine and sine sums of one section for four time arguments at once.
-    fn sums4(self, terms: &[u8], ts: [f64; 4]) -> ([f64; 4], [f64; 4]) {
-        (self.state4)(terms, ts)
-    }
-
-    /// Kernel set for an explicitly requested kind.
-    ///
-    /// Used by the measurement hook (`bench-kernels`) and by tests; returns
-    /// `None` when the CPU cannot run the requested kernel.
-    #[cfg(any(test, feature = "bench-kernels"))]
-    pub(crate) fn for_kind(kind: KernelKind) -> Option<Self> {
-        match kind {
-            KernelKind::Scalar => Some(scalar::KERNELS),
-            KernelKind::Reference => Some(reference::KERNELS),
-            KernelKind::Sse41 | KernelKind::Avx2 => {
-                #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-                {
-                    x86::for_kind(kind)
-                }
-                #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-                {
-                    None
-                }
-            }
-        }
-    }
-}
-
 /// Upper bound on `|B + C*T|` over every term of `container`.
 ///
-/// The bound is `max|B| + max|C| * max|T|`, which is conservative but exact
-/// enough for the range check; it costs one pass over the term bytes, the same
-/// order as the structural validation that already reads every term.
+/// The bound is `max|B| + max|C| * max|T|`: conservative, but it costs one pass
+/// over the term bytes, the same order as the structural validation that already
+/// reads every term.
 pub(crate) fn max_argument(container: &Container<'_>) -> f64 {
     let mut max_b = 0.0_f64;
     let mut max_c = 0.0_f64;
@@ -202,8 +36,8 @@ pub(crate) fn max_argument(container: &Container<'_>) -> f64 {
             .max(millennia(section.validity_start))
             .max(millennia(section.validity_end));
         for term in section.terms.chunks_exact(TERM_SIZE) {
-            max_b = max_b.max(scalar::read_term(term, 8).abs());
-            max_c = max_c.max(scalar::read_term(term, 16).abs());
+            max_b = max_b.max(read_term(term, 8).abs());
+            max_c = max_c.max(read_term(term, 16).abs());
         }
     }
     max_b + max_c * max_t
@@ -214,27 +48,69 @@ fn millennia(jd: f64) -> f64 {
     ((jd - JD_J2000) / DAYS_PER_JULIAN_MILLENNIUM).abs()
 }
 
+/// Reads a little-endian `f64` from a term record.
+#[inline(always)]
+pub(crate) fn read_term(term: &[u8], offset: usize) -> f64 {
+    let mut bytes = [0_u8; 8];
+    bytes.copy_from_slice(&term[offset..offset + 8]);
+    f64::from_le_bytes(bytes)
+}
+
+/// Fused multiply-add when the target has it, plain arithmetic otherwise.
+///
+/// The shared crate keeps the same helper private to its kernels; the `T^alpha`
+/// bookkeeping is the only other place that benefits from it.
+#[inline(always)]
+fn fma(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(all(feature = "std", target_feature = "fma"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(all(feature = "std", target_feature = "fma")))]
+    {
+        a * b + c
+    }
+}
+
+/// Evaluates `sum A cos(B + C*T)` for one section.
+///
+/// The term loop is the shared `term_schema` 1 kernel: four terms per vector,
+/// the coefficients read once and the accumulators kept in registers.
+pub(crate) fn cosine_sum(kernel: KernelSet, terms: &[u8], t: f64) -> f64 {
+    kernel.triple_cosine1(&TripleBank { terms }, t)
+}
+
+/// Evaluates `(sum A cos, sum A C sin)` for one section.
+pub(crate) fn sums(kernel: KernelSet, terms: &[u8], t: f64) -> (f64, f64) {
+    kernel.triple_epochs1(&TripleBank { terms }, t)
+}
+
 /// Evaluates `sum(A cos(B + C*T)) * T^alpha`.
-pub(crate) fn position_terms(kernels: &Kernels, terms: &[u8], t: f64, alpha: u8) -> f64 {
-    kernels.cosine_sum(terms, t) * integer_power(t, u32::from(alpha))
+pub(crate) fn position_terms(kernel: KernelSet, terms: &[u8], t: f64, alpha: u8) -> f64 {
+    cosine_sum(kernel, terms, t) * integer_power(t, u32::from(alpha))
 }
 
 /// Evaluates the position and its time derivative in AU/day.
 ///
 /// `alpha == 0` is handled without dividing by `T`, so `T = 0` is safe.
-pub(crate) fn state_terms(kernels: &Kernels, terms: &[u8], t: f64, alpha: u8) -> (f64, f64) {
-    let (cosine_sum, sine_sum) = kernels.sums(terms, t);
-    apply_alpha(cosine_sum, sine_sum, alpha, t)
+pub(crate) fn state_terms(kernel: KernelSet, terms: &[u8], t: f64, alpha: u8) -> (f64, f64) {
+    let (cosine, sine) = sums(kernel, terms, t);
+    apply_alpha(cosine, sine, alpha, t)
 }
 
 /// Evaluates the position and derivative for four time arguments at once.
+///
+/// The term loop is the shared `term_schema` 1 four-epoch kernel: the
+/// coefficients are read once and reused for all four dates, four lanes per
+/// AVX2 vector.
 pub(crate) fn state_terms4(
-    kernels: &Kernels,
+    kernel: KernelSet,
     terms: &[u8],
     ts: [f64; 4],
     alpha: u8,
 ) -> ([f64; 4], [f64; 4]) {
-    let (cosine_sums, sine_sums) = kernels.sums4(terms, ts);
+    let bank = TripleBank { terms };
+    let (cosine_sums, sine_sums) = kernel.triple_epochs4(&bank, ts);
     let mut position = [0.0; 4];
     let mut velocity = [0.0; 4];
     for lane in 0..4 {
@@ -253,7 +129,7 @@ fn apply_alpha(cosine_sum: f64, sine_sum: f64, alpha: u8, t: f64) -> (f64, f64) 
         -sine_sum
     } else {
         let lift = f64::from(alpha) * integer_power(t, u32::from(alpha) - 1);
-        sincos::fma(lift, cosine_sum, -(sine_sum * t_power))
+        fma(lift, cosine_sum, -(sine_sum * t_power))
     };
     (position, derivative / DAYS_PER_JULIAN_MILLENNIUM)
 }

@@ -186,3 +186,51 @@ Record machine, toolchain, governor, kernel name (`Dataset::kernel_name`) and th
 data archive SHA-256 next to any published numbers; absolute numbers are
 meaningless without them. This laptop throttles hard: a 15 % spread between runs
 is normal, which is why the design targets ratios.
+
+## Shared kernels (`octant-series`, v0.4)
+
+The `sin`/`cos` kernels, their coefficients, the range reduction and the SIMD
+dispatch moved out of the three theory crates into `octant-series`. The theory
+crates keep their own term loops and call `KernelSet::sin_cos_batch` once per
+32-term chunk; the workspace `unsafe` count dropped from four to two.
+
+Measured before/after on the same machine and data (minimum of several bursts;
+run-to-run spread on this laptop is ±5 %):
+
+| Case | before | after | delta |
+|---|---|---|---|
+| VSOP87A Earth `state` | 31.5 µs | 32.5 µs | +3.1 % |
+| VSOP87A Saturn `state` | 64.8 µs | 68.0 µs | +4.9 % |
+| VSOP87A Neptune `state` | 23.2 µs | 24.9 µs | +7.3 % |
+| VSOP87A Venus `state` | 21.0 µs | 23.7 µs | +12.9 % |
+| VSOP87A `states_for_bodies_into` (9 bodies) | 376 µs | 380 µs | +1.1 % |
+| VSOP87A `states_into` (12 epochs) | 293 µs | 327 µs | +12 % |
+| Planetary VSOP2013 all bodies (shared) | 5.19 ns/term | 5.68 ns/term | +9.4 % |
+| Planetary TOP2013 all bodies (shared) | 4.16 ns/term | 4.17 ns/term | +0.2 % |
+| Planetary VSOP2013 all bodies (dense, test-only) | 16.3 ns/term | 19.6 ns/term | +20 % |
+| ELP2000 `state` | 375 µs | 533 µs | **+42 %** |
+
+Why ELP2000 regresses: its phase accumulation multiplies 13 fundamental
+arguments into both the phase and the rate for every term — about 26 multiply-add
+pairs per term. The old kernel kept that in AVX2 registers four lanes wide; with
+the loop back in the theory crate (compiled for the baseline ISA) the same code
+runs two lanes wide at best and spills its phases through a buffer. The `sin`/`cos`
+part is unchanged (5.9 ns/term, measured in isolation); swapping the kernel for
+the portable one moves the state from 533 µs to 750 µs, which is what the
+out-of-line AVX2 batch buys back.
+
+The batch-by-date kernel (`states_into`) pays for three scratch buffers per
+chunk, which is the 12 %: it was previously fused with the coefficient loads. The
+per-body variation (`Venus` +13 % versus `Saturn` +5 %) follows the section
+count: short sections amortise the per-chunk buffer initialisation over fewer
+terms.
+
+Recovering ELP2000 requires one of:
+
+1. moving the ELP lane loop into `octant-series` as a shared multi-argument bank
+   kernel (the v2 bank layout is shared with the planetary theories anyway);
+2. allowing a third `unsafe` site for ELP's fused kernel;
+3. accepting the regression.
+
+Option 1 is the one that keeps the two-site invariant; it is a follow-up because
+the planetary argument table and batch traits are scheduled for the next stage.

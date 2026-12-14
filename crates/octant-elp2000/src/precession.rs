@@ -54,7 +54,7 @@ impl Precession {
         let qw_rate =
             Q[0] + t * (2.0 * Q[1] + t * (3.0 * Q[2] + t * (4.0 * Q[3] + t * 5.0 * Q[4])));
 
-        let s = crate::sincos::sqrt(1.0 - pw * pw - qw * qw);
+        let s = crate::math::sqrt(1.0 - pw * pw - qw * qw);
         let s_rate = -(pw * pw_rate + qw * qw_rate) / s;
 
         let pw2 = 1.0 - 2.0 * pw * pw;

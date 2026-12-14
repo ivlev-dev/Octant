@@ -8,7 +8,7 @@
 
 use octant_core::{Cartesian, State};
 
-use crate::sincos::{atan2, hypot, powf, sqrt};
+use crate::math::{atan2, hypot, powf, sqrt};
 use crate::theory::Theory;
 
 /// One full turn (rad).
@@ -51,9 +51,9 @@ pub(crate) fn ellxyz(element: &Elements, rgm: f64) -> Option<PlanetaryState> {
     let gl = xl % TAU;
     let gm = gl - atan2(xh, xk);
     let mut e = gl
-        + (ex - 0.125 * ex3) * crate::sincos::platform_sin_cos(gm).0
-        + 0.5 * ex2 * crate::sincos::platform_sin_cos(2.0 * gm).0
-        + 0.375 * ex3 * crate::sincos::platform_sin_cos(3.0 * gm).0;
+        + (ex - 0.125 * ex3) * crate::math::platform_sin_cos(gm).0
+        + 0.5 * ex2 * crate::math::platform_sin_cos(2.0 * gm).0
+        + 0.375 * ex3 * crate::math::platform_sin_cos(3.0 * gm).0;
 
     // The values of the *last* iteration, before its update: the Fortran leaves
     // the loop on `|dl| < 1e-15` and then uses `zteta`, `z3` and `rsa` as they
@@ -61,7 +61,7 @@ pub(crate) fn ellxyz(element: &Elements, rgm: f64) -> Option<PlanetaryState> {
     let mut state = (1.0_f64, 0.0_f64, 0.0_f64, 1.0_f64);
     let mut converged = false;
     for _ in 0..40 {
-        let (sin_e, cos_e) = crate::sincos::platform_sin_cos(e);
+        let (sin_e, cos_e) = crate::math::platform_sin_cos(e);
         let z3_re = xk * cos_e + xh * sin_e;
         let z3_im = xk * sin_e - xh * cos_e;
         let delta = gl - e + z3_im;
@@ -121,8 +121,8 @@ pub(crate) fn to_icrf(vector: [f64; 3], theory: Theory) -> [f64; 3] {
     let eps = theory.obliquity_deg().to_radians();
     let phi = (theory.pole_offset_arcsec() / 3600.0).to_radians();
     // `sin_cos` returns (sin, cos).
-    let (sin_eps, cos_eps) = crate::sincos::platform_sin_cos(eps);
-    let (sin_phi, cos_phi) = crate::sincos::platform_sin_cos(phi);
+    let (sin_eps, cos_eps) = crate::math::platform_sin_cos(eps);
+    let (sin_phi, cos_phi) = crate::math::platform_sin_cos(phi);
     [
         cos_phi * vector[0] - sin_phi * cos_eps * vector[1] + sin_phi * sin_eps * vector[2],
         sin_phi * vector[0] + cos_phi * cos_eps * vector[1] - cos_phi * sin_eps * vector[2],

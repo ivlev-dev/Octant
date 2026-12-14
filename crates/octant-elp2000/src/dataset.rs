@@ -39,6 +39,8 @@ pub const FILE_ENV: &str = "OCTANT_ELP82B_FILE";
 pub struct Elp82b<'a> {
     container: Container<'a>,
     series: Vec<SeriesView<'a>>,
+    /// Per-series effective amplitudes, derived once per dataset.
+    amplitudes: Vec<Vec<f64>>,
     linear: Option<LinearCache>,
     kernels: KernelKind,
     validity: (f64, f64),
@@ -98,6 +100,18 @@ impl<'a> Elp82b<'a> {
         for section in container.sections_for_body(BODY_ID) {
             series.push(decode_series(section)?);
         }
+        // The effective amplitude (the calibrated one) does not depend on the
+        // date, so materialise it once: the shared multi-argument bank kernel
+        // reads it as a plain `f64` column instead of re-deriving a calibation
+        // per term on every call.
+        let amplitudes: Vec<Vec<f64>> = series
+            .iter()
+            .map(|view| {
+                (0..view.count)
+                    .map(|index| view.effective_amplitude(index))
+                    .collect()
+            })
+            .collect();
         if series.is_empty() {
             return Err(DataError::MissingBody { body_id: BODY_ID });
         }
@@ -110,6 +124,7 @@ impl<'a> Elp82b<'a> {
         Ok(Self {
             container,
             series,
+            amplitudes,
             linear,
             kernels: KernelKind::select(),
             validity,
@@ -248,6 +263,11 @@ impl<'a> Elp82b<'a> {
     }
 
     #[inline]
+    /// The per-series effective amplitude columns.
+    pub(crate) fn amplitude_columns(&self) -> &[Vec<f64>] {
+        &self.amplitudes
+    }
+
     pub(crate) fn views(&self) -> &[SeriesView<'a>] {
         &self.series
     }
@@ -319,6 +339,7 @@ impl Clone for Elp82b<'_> {
         Self {
             container: self.container,
             series: self.series.clone(),
+            amplitudes: self.amplitudes.clone(),
             linear: self.linear.clone(),
             kernels: self.kernels,
             validity: self.validity,

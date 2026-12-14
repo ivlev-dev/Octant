@@ -1,0 +1,7 @@
+# Fuzz build output and generated corpora.
+target/
+corpus/
+artifacts/
+Cargo.lock
+fuzz_like/target/
+fuzz_like/Cargo.lock

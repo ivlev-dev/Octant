@@ -94,6 +94,7 @@ fn mean_longitude(t: f64) -> (f64, f64) {
 /// Evaluates all series at one date and returns the date-frame spherical sums.
 fn spherical(
     series: &[SeriesView<'_>],
+    amplitudes: &[Vec<f64>],
     linear: Option<&LinearCache>,
     phase_mode: PhaseMode,
     args: &Args,
@@ -109,7 +110,13 @@ fn spherical(
             continue;
         }
         let (argument_values, argument_rates) = args.for_max_power(view.arg_max_power);
-        let (sum, rate) = crate::kernel::accumulate(view, argument_values, argument_rates, kernel);
+        let (sum, rate) = crate::kernel::accumulate(
+            view,
+            &amplitudes[section],
+            argument_values,
+            argument_rates,
+            kernel,
+        );
         let (power, power_rate) = powers[usize::from(view.t_power)];
         components[usize::from(view.coordinate) - 1]
             .add(sum * power, rate * power + sum * power_rate);
@@ -138,6 +145,7 @@ pub(crate) fn state_at_century(
     let args = Args::new(t);
     let components = spherical(
         dataset.views(),
+        dataset.amplitude_columns(),
         dataset.linear(),
         phase_mode,
         &args,
@@ -159,8 +167,8 @@ fn assemble(components: [Component; 3], t: f64) -> CenturyState {
     let distance_rate = components[2].rate * scale;
 
     // Date-frame spherical -> date-frame Cartesian, with the analytic derivative.
-    let (sin_lambda, cos_lambda) = crate::sincos::sincos(longitude);
-    let (sin_beta, cos_beta) = crate::sincos::sincos(latitude);
+    let (sin_lambda, cos_lambda) = crate::math::sincos(longitude);
+    let (sin_beta, cos_beta) = crate::math::sincos(latitude);
     let cos_beta_cos_lambda = cos_beta * cos_lambda;
     let cos_beta_sin_lambda = cos_beta * sin_lambda;
 
@@ -192,14 +200,14 @@ pub(crate) fn spherical_from_cartesian(state: &CenturyState) -> crate::LunarStat
     let per_day = 1.0 / DAYS_PER_JULIAN_CENTURY;
 
     let rho2 = x * x + y * y;
-    let rho = crate::sincos::sqrt(rho2);
-    let radius = crate::sincos::sqrt(rho2 + z * z);
+    let rho = crate::math::sqrt(rho2);
+    let radius = crate::math::sqrt(rho2 + z * z);
 
-    let mut longitude = crate::sincos::atan2(y, x);
+    let mut longitude = crate::math::atan2(y, x);
     if longitude < 0.0 {
         longitude += core::f64::consts::TAU;
     }
-    let latitude = crate::sincos::atan2(z, rho);
+    let latitude = crate::math::atan2(z, rho);
 
     let radius_rate = (x * vx + y * vy + z * vz) / radius;
     let longitude_rate = if rho2 > 0.0 {

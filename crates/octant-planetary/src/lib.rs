@@ -92,7 +92,7 @@
 //! modes.
 
 #![cfg_attr(not(feature = "std"), no_std)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 extern crate alloc;
@@ -117,12 +117,10 @@ mod eval;
 #[cfg(all(feature = "std", any(feature = "mmap", feature = "copy-fallback")))]
 mod file;
 mod kernel;
+mod math;
 mod series;
-mod sincos;
 mod theory;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-mod x86;
-
 pub use dataset::{FILE_ENV, FILE_NAMES, PARALLEL_MIN_DATES, Planetary, Strategy, Workspace};
 pub use error::EvalError;
 pub use eval::{Elements, TAU, normalise};

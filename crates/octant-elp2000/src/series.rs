@@ -102,13 +102,6 @@ impl<'a> SeriesView<'a> {
         i16_at(self.multipliers, arg * self.count + index)
     }
 
-    /// Raw amplitude column bytes.
-    #[inline(always)]
-    #[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), allow(dead_code))]
-    pub(crate) fn amplitude_bytes(&self) -> &'a [u8] {
-        self.amplitudes
-    }
-
     /// Raw phase column bytes.
     #[inline(always)]
     pub(crate) fn phase_bytes(&self) -> &'a [u8] {
@@ -119,20 +112,6 @@ impl<'a> SeriesView<'a> {
     #[inline(always)]
     pub(crate) fn multiplier_bytes(&self) -> &'a [u8] {
         self.multipliers
-    }
-
-    /// Raw constant calibration-bias column, if calibrated.
-    #[inline(always)]
-    #[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), allow(dead_code))]
-    pub(crate) fn calibration_bias_bytes(&self) -> Option<&'a [u8]> {
-        self.calibration_bias
-    }
-
-    /// Raw calibration partial-derivative rows, if calibrated.
-    #[inline(always)]
-    #[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), allow(dead_code))]
-    pub(crate) fn calibration_partials_bytes(&self) -> Option<&'a [u8]> {
-        self.calibration_partials
     }
 
     /// Effective amplitude of term `index` for the fixed DE200/LE200 deltas.

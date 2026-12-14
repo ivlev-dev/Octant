@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generate the minimax (Remez) sine/cosine polynomial coefficients used by
-`octant-vsop87`.
+`octant-series`.
 
 Why this script exists
 ----------------------
@@ -49,7 +49,7 @@ written into the generated file.
 
 Usage
 -----
-    python3 scripts/gen_sincos.py            # write src/eval/coeffs.rs
+    python3 scripts/gen_sincos.py            # write src/sincos/coeffs.rs
     python3 scripts/gen_sincos.py --check    # print the accuracy report only
 """
 
@@ -72,7 +72,7 @@ PI = Decimal(
 U_MAX = (PI / 4) ** 2
 
 REPO = Path(__file__).resolve().parent.parent
-OUT = REPO / "crates" / "octant-vsop87" / "src" / "eval" / "coeffs.rs"
+OUT = REPO / "crates" / "octant-series" / "src" / "sincos" / "coeffs.rs"
 
 #: Degree of `S` and `C` in `u`.  Degree 5 keeps the kernel one FMA shorter and
 #: lands below 1 ulp (see the report printed by --check).  Raise both by one if a

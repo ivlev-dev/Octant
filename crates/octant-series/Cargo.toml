@@ -1,0 +1,26 @@
+[package]
+name = "octant-series"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Shared sine/cosine kernels and SIMD dispatch for Octant theories"
+keywords = ["astronomy", "simd", "no-std", "trigonometry"]
+categories = ["science", "no-std"]
+
+[dependencies]
+libm = { version = "=0.2.16", optional = true }
+
+[features]
+default = ["std", "simd"]
+std = []
+# Run-time SSE4.1/AVX2 dispatch. Requires `std` for `is_x86_feature_detected!`.
+simd = ["std"]
+# Never select a SIMD kernel. Only changes run-time selection, so the SIMD code
+# stays compiled and linted; CI uses it to exercise the portable path.
+force-scalar = []
+# `sin`/`cos` for `no_std` builds.
+libm = ["dep:libm"]
+
+[lints]
+workspace = true

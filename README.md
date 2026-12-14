@@ -37,6 +37,7 @@ data are **fetch-only** (IMCCE conditions of use); see
 |---|---|
 | `octant-core` | Time (`JulianDate<Tdb>`), coordinates, frames, core errors. `no_std`, no dependencies. |
 | `octant-data` | `.octant` container, `DataStore`/`DataRoot`/`MmapStore`, SHA-256, path security. |
+| `octant-series` | Shared `sin`/`cos` kernels, coefficients and SSE4.1/AVX2 dispatch. The workspace's only SIMD `unsafe` site. |
 | `octant-vsop87` | VSOP87 semantics and evaluator, per-variant features. |
 | `octant-elp2000` | ELP2000-82B lunar theory evaluator (geocentric J2000). |
 | `octant-planetary` | VSOP2013/2010 and TOP2013/2010 planetary theories (heliocentric J2000). |
@@ -166,6 +167,12 @@ budget.
 
 Features that affect performance: `simd` (default), `force-scalar` (never use
 SIMD, for CI and debugging), `parallel` (`rayon` for `states_for_bodies_into`).
+The `sin`/`cos` kernels themselves live in `octant-series`, which is shared by
+VSOP87, ELP2000 and the planetary theories.
+
+The workspace has exactly two `unsafe` sites: `octant-data/src/mmap.rs` (the
+read-only memory map) and `octant-series/src/sincos/x86.rs` (the AVX2/SSE4.1
+intrinsics). Every other crate is `forbid(unsafe_code)`.
 
 For `no_std` targets pass the container bytes directly:
 

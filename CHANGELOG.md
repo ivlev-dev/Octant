@@ -9,6 +9,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `octant-series`: shared `sin`/`cos` kernels with own Remez coefficients, a
+  two/three-constant `pi/2` reduction, SSE4.1 and AVX2 dispatch, a branch-free
+  scalar fallback and the platform `sin`/`cos` path for arguments beyond `1e8`.
+  Public API: `Strategy`, `KernelSet` (`sin_cos`, `sin_cos2`, `sin_cos4`,
+  `sin_cos_batch`), `sin_cos`/`sin_cos2`/`sin_cos4`/`reference_sin_cos`, `LIMIT`.
+- `octant-series/src/sincos/x86.rs` is now the workspace's only SIMD `unsafe`
+  site; `scripts/gen_sincos.py` writes its coefficients.
+
+### Changed
+
+- `octant-vsop87`, `octant-elp2000` and `octant-planetary` evaluate `sin`/`cos`
+  through `octant-series`; their duplicated kernels and `x86` modules are gone
+  and all three are now `#![forbid(unsafe_code)]`. The workspace therefore has
+  **two** `unsafe` sites instead of four (`octant-data/src/mmap.rs` and
+  `octant-series/src/sincos/x86.rs`).
+- `octant-vsop87` evaluates arguments in chunks of 32 terms through
+  `KernelSet::sin_cos_batch`; a call per four terms costs almost twice as much.
+- The public theory APIs are unchanged: `Dataset::kernel_name`, planetary
+  `KernelKind`, `Strategy`, the batch signatures and ELP's linear-phase cache all
+  keep their shape.
+
+### Performance
+
+- VSOP87: within 5 % of the previous fused kernel (Earth `state` 33 µs versus
+  31.5 µs; the single-body 6× speedup over v0.1 is preserved).
+- Planetary: within 7 % (5.55 ns/term versus 5.19 ns/term on VSOP2013).
+- ELP2000: **38 % slower** (519 µs versus 375 µs per state). Its per-term phase
+  accumulation multiplies 13 fundamental arguments into the phase and the rate,
+  which the old kernel did four lanes wide; the theory crate now compiles for the
+  baseline ISA, so that part runs two lanes wide at best. Moving ELP's lane loop
+  into `octant-series` (or allowing a third `unsafe` site) is required to
+  recover it; see `docs/benchmarks.md`.
+
+### Added (earlier)
+
 - `octant-planetary`: VSOP2013, VSOP2010, TOP2013 and TOP2010 from the schema-5
   `LinearPhaseBank`, 9 bodies (VSOP) and 5 (TOP), 5 745 234 terms over the four
   containers. Heliocentric ecliptic-J2000 states (au, au/day) and elliptic

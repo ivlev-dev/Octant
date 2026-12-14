@@ -124,22 +124,29 @@ Risk acceptance:
   purpose and provides the software "as is".
 - This NOTICE is not legal advice.
 
-## Generated data containers
+## Generated data containers and the release archive
 
-`data/vsop87/octant/*.octant` are byte-for-byte reproducible conversions of
-the raw VSOP87 series produced by `xtask`. They contain the same numerical
-coefficients as the source data (see `docs/container.md`) and are covered by
-the same attribution and public-domain risk statement above. They are not
-relicensed under MIT/Apache-2.0.
+`data/vsop87/octant/*.octant` and `data/elp82b/octant/elp82b.octant` are
+byte-for-byte reproducible conversions of the raw VSOP87 and ELP2000-82B series
+produced by `xtask`. They contain the same numerical coefficients as the source
+data (see `docs/container.md`) and are covered by the same attribution and
+public-domain risk statement above. They are not relicensed under
+MIT/Apache-2.0.
+
+The release archive `octant-data-v2.tar.zst` contains those six containers, both
+generated manifests, both `PROVENANCE` files and this NOTICE. It does **not**
+contain VSOP2013/VSOP2010/TOP2013/TOP2010 data, the fetch-only IMCCE series, any
+Fortran reference code or any executable. See `docs/data.md` for the exact file
+list and `docs/licenses.md` for the redistribution checklist.
 
 ## Generated numerical constants
 
-`crates/octant-vsop87/src/eval/coeffs.rs` contains the minimax sine/cosine
+`crates/octant-series/src/sincos/coeffs.rs` contains the minimax sine/cosine
 polynomial coefficients used by the evaluator. They are **generated** by
 `scripts/gen_sincos.py`, which is part of this repository and reproducible:
 
 ```bash
-python3 scripts/gen_sincos.py            # rewrites coeffs.rs
+python3 scripts/gen_sincos.py            # rewrites the octant-series coeffs.rs
 python3 scripts/gen_sincos.py --check    # prints the accuracy report only
 ```
 

@@ -1,0 +1,42 @@
+[package]
+name = "octant-data-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+octant-data = { path = "../crates/octant-data", default-features = false }
+
+[[bin]]
+name = "container"
+path = "fuzz_targets/container.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "container_v1"
+path = "fuzz_targets/container_v1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "container_v2"
+path = "fuzz_targets/container_v2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "container_schema5"
+path = "fuzz_targets/container_schema5.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

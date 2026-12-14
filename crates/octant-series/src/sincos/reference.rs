@@ -1,0 +1,54 @@
+//! Reference kernels: the platform `sin`/`cos` (or `libm` outside `std`).
+//!
+//! Used for datasets whose arguments can exceed [`LIMIT`](super::LIMIT) and as
+//! the numerical oracle of the tests. This is the only path that accepts any
+//! finite argument.
+
+use super::{KernelSet, Strategy};
+
+/// The reference kernel set.
+pub(crate) const KERNELS: KernelSet =
+    KernelSet::new(Strategy::Reference, sin_cos, sin_cos2, sin_cos4, batch);
+
+/// Evaluates every argument in `arguments`.
+pub(crate) fn batch(arguments: &[f64], sin: &mut [f64], cos: &mut [f64]) {
+    for (index, &x) in arguments.iter().enumerate() {
+        let (s, c) = sin_cos(x);
+        sin[index] = s;
+        cos[index] = c;
+    }
+}
+
+/// Platform sine and cosine.
+#[cfg(feature = "std")]
+#[inline]
+pub(crate) fn sin_cos(x: f64) -> (f64, f64) {
+    x.sin_cos()
+}
+
+/// Platform sine and cosine.
+#[cfg(all(not(feature = "std"), feature = "libm"))]
+#[inline]
+pub(crate) fn sin_cos(x: f64) -> (f64, f64) {
+    libm::sincos(x)
+}
+
+/// Two arguments, two platform calls.
+#[inline]
+#[must_use]
+pub(crate) fn sin_cos2(x: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+    let (s0, c0) = sin_cos(x[0]);
+    let (s1, c1) = sin_cos(x[1]);
+    ([s0, s1], [c0, c1])
+}
+
+/// Four arguments, four platform calls.
+#[inline]
+#[must_use]
+pub(crate) fn sin_cos4(x: [f64; 4]) -> ([f64; 4], [f64; 4]) {
+    let (s0, c0) = sin_cos(x[0]);
+    let (s1, c1) = sin_cos(x[1]);
+    let (s2, c2) = sin_cos(x[2]);
+    let (s3, c3) = sin_cos(x[3]);
+    ([s0, s1, s2, s3], [c0, c1, c2, c3])
+}

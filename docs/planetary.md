@@ -182,8 +182,8 @@ compiled and linted while CI exercises the portable path.
 
 ## `unsafe`
 
-The crate has exactly one `unsafe` site: `src/x86.rs` (AVX2 + FMA), guarded by
-`is_x86_feature_detected!` and `#[target_feature]`. It is temporary: once
-`octant-series` exists the sine/cosine kernels of VSOP87, ELP2000 and the
-planetary theories move there and the workspace count drops from four to two
-(`octant-data/src/mmap.rs` plus the shared kernel module).
+The crate is `forbid(unsafe_code)`. The `sin`/`cos` kernels and their
+AVX2/SSE4.1 dispatch moved to `octant-series`, which owns the workspace's only
+SIMD `unsafe` module; the workspace now has exactly two `unsafe` sites
+(`octant-data/src/mmap.rs` and `octant-series/src/sincos/x86.rs`). `KernelKind`
+remains the public vocabulary and maps onto a shared `KernelSet`.

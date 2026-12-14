@@ -10,7 +10,7 @@
 - **B1:** по умолчанию `position/state -> Result`, вне validity — `EvalError::OutOfRange`; экстраполяция только явным `extrapolate()`; clamp отсутствует.
 - **B2:** EMB (A) и Sun (E) — first-class тела; feature-флаги по вариантам.
 - **B6/B7:** mmap **везде** (bundled и пользовательские пути); core `forbid(unsafe_code)`; loader `deny(unsafe_code)` + ровно один `#[allow(unsafe_code)]`; checksum, fstat/TOCTOU, read-only, path allowlist, документированный SIGBUS. Copy fallback — опционально, не по умолчанию.
-- **B10 (v0.2/v0.3, SIMD):** ровно **четыре** unsafe-сайта в workspace: `octant-data/src/mmap.rs` (mmap), `octant-vsop87/src/eval/x86.rs` (AVX2/SSE4.1 intrinsics), `octant-elp2000/src/kernel/x86.rs` (AVX2+FMA intrinsics ELP) и `octant-planetary/src/x86.rs` (AVX2+FMA `sin`/`cos`, **временно**). Каждый — один `#[allow(unsafe_code)]` + SAFETY-комментарии; всё остальное `deny(unsafe_code)`. SIMD включается feature `simd` (default), отключается `force-scalar`, параллелизм — `parallel`. После выноса ядер в `octant-series` сайтов останется два (mmap + общий kernel). См. §6.3 и §9.1.
+- **B10 (v0.4, общие ядра):** ровно **два** unsafe-сайта в workspace: `octant-data/src/mmap.rs` (mmap) и `octant-series/src/sincos/x86.rs` (AVX2/SSE4.1 intrinsics). Каждый — один `#[allow(unsafe_code)]` + SAFETY-комментарии; всё остальное `forbid(unsafe_code)`, включая все теоретические крейты (`octant-vsop87`, `octant-elp2000`, `octant-planetary`). `sin`/`cos`, коэффициенты, редукция и dispatch живут в `octant-series`; в теориях остаются только их термовые циклы. SIMD включается feature `simd` (default), отключается `force-scalar`, параллелизм — `parallel`. См. §6.3 и §9.1.
 - **B5:** **VSOP87**-данные считаются public domain по решению пользователя; явной лицензии нет; `NOTICE` + атрибуция Bretagnon & Francou (1988); код MIT/Apache; данные не перелицензируются; риск зафиксирован. Для ELP82B/MPP02 статус отдельный (не предполагать public domain автоматически).
 - **B8:** отдельный data-архив `tar.zst` + manifest + `SHA256SUMS`; явный путь/`OCTANT_DATA_DIR`; данные не входят в `.crate`.
 - **Roadmap:** v0.1 VSOP87 A–E → v0.2 **ELP2000-82B** → v0.3 **VSOP2013+TOP2013+VSOP2010+TOP2010** (все четыре в одном крейте `octant-planetary`) → v0.4 `octant-series` (общие ядра) → v0.5 ELP/MPP02 (official-only) → v0.6 JPL DE.
@@ -74,6 +74,9 @@ Octant/
 │   ├── octant-core/
 │   │   ├── Cargo.toml
 │   │   └── src/{lib.rs,time.rs,coords.rs,frame.rs,error.rs}
+│   ├── octant-series/                   # общие sin/cos-ядра + SIMD dispatch
+│   │   ├── Cargo.toml
+│   │   └── src/{lib.rs,sincos/{mod,coeffs,portable,reference,x86,tests}.rs}
 │   ├── octant-data/
 │   │   ├── Cargo.toml
 │   │   └── src/
@@ -790,9 +793,9 @@ pub enum EvalError {
 
 ### 6.3. Вычислитель
 
-Разбит на слои: `eval/mod.rs` (выбор ядра, `T^α`, производная), `eval/sincos.rs`
-(портируемый sin/cos), `eval/coeffs.rs` (сгенерированные коэффициенты),
-`eval/scalar.rs`, `eval/reference.rs`, `eval/x86.rs` (intrinsics).
+Разбит на слои: `eval/mod.rs` (термовой цикл VSOP87, `T^α`, производная,
+проверка диапазона аргумента) и **`octant-series`** — общие `sin`/`cos`-ядра,
+коэффициенты, редукция и runtime-dispatch (`sincos/{mod,coeffs,portable,reference,x86}.rs`).
 
 ```rust
 pub(crate) fn position_terms(k: &Kernels, terms: &[u8], t: f64, alpha: u8) -> f64;
@@ -812,16 +815,20 @@ pub(crate) fn state_terms4(k: &Kernels, terms: &[u8], ts: [f64; 4], alpha: u8)
 
 | ядро | ширина | когда |
 |---|---|---|
-| `avx2` | 4 терма (256 бит) | x86-64 c `avx2`+`fma` (runtime) |
-| `sse4.1` | 2 терма (128 бит) | x86-64 c `sse4.1`+`fma` |
+| `avx2` | 4 аргумента (256 бит) | x86-64 c `avx2`+`fma` (runtime) |
+| `sse4.1` | 2 аргумента (128 бит) | x86-64 c `sse4.1`+`fma` |
 | `scalar` | 1 | no_std, не-x86, `force-scalar` |
 | `reference` | 1 (libm) | аргументы вне безопасного диапазона; оракул в тестах |
 
-- Выбор делается **один раз** в `Dataset::from_bytes` (`Kernels::select`), результат — три
-  указателя на функции в `Dataset`. В горячем цикле — предсказуемый непрямой вызов на секцию
-  (≤ 18 на тело).
-- Диспетчеризация: `is_x86_feature_detected!` внутри `x86::detect()`; `OnceLock` не нужен,
-  потому что `Kernels` — `Copy` и живёт в `Dataset`.
+Теории не вызывают `sin_cos` по одному значению: они собирают аргументы чанком
+(32–64 значения) и делают один `KernelSet::sin_cos_batch` — иначе накладные
+расходы вызова удваивают стоимость ядра.
+
+- Выбор делается **один раз** в `Dataset::from_bytes` (`KernelSet::select(max_argument)`),
+  результат — `KernelSet` (три указателя на функции) в `Dataset`. В горячем цикле —
+  предсказуемый непрямой вызов на чанк.
+- Диспетчеризация: `Strategy::select` внутри `octant-series` через `is_x86_feature_detected!`;
+  `OnceLock` не нужен, потому что `KernelSet` — `Copy` и живёт в `Dataset`.
 - `force-scalar` — runtime-переключатель (SIMD-код всё равно компилируется и линтуется);
   `simd = ["std"]`, потому что детекция требует `std`.
 - AVX-512 не реализован; структура `#[target_feature]` позволяет добавить ядро одной функцией.

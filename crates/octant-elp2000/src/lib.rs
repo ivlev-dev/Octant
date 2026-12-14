@@ -93,9 +93,12 @@
 //!
 //! # `unsafe`
 //!
-//! The crate is `deny(unsafe_code)` with exactly one exemption:
-//! `src/kernel/x86.rs` (AVX2/FMA intrinsics), the third documented unsafe site
-//! of the workspace. It is only reachable through `is_x86_feature_detected!`.
+//! The crate is `forbid(unsafe_code)`: the `sin`/`cos` kernels and their SIMD
+//! dispatch live in [`octant_series`], and this crate keeps only the ELP-specific
+//! term loop. The workspace has exactly two `unsafe` sites, both outside the
+//! theory crates: `octant-data/src/mmap.rs` (memory mapping) and
+//! `octant-series/src/sincos/x86.rs` (AVX2/SSE4.1 intrinsics, only reachable
+//! through `is_x86_feature_detected!`).
 //!
 //! # Numerical reproducibility
 //!
@@ -103,7 +106,7 @@
 //! (`cargo xtask elp82b check`). Evaluation is **not** required to be
 //! bit-identical across platforms or kernels: kernels use fused multiply-add
 //! where available, different summation orders, and their own `sin`/`cos`
-//! polynomials (0.5 ULP scalar, 1.0 ULP vector). Tests therefore compare with
+//! polynomials (1 ULP of unity for every kernel). Tests therefore compare with
 //! tolerances; the measured spread between any two kernels is below
 //! `2e-9` km on the shipped data.
 //!
@@ -134,7 +137,7 @@
 //! ```
 
 #![cfg_attr(not(feature = "std"), no_std)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 extern crate alloc;
@@ -158,10 +161,10 @@ mod eval;
 #[cfg(all(feature = "std", any(feature = "mmap", feature = "copy-fallback")))]
 mod file;
 mod kernel;
+mod math;
 mod model;
 mod precession;
 mod series;
-mod sincos;
 
 pub use dataset::{
     BODY_ID, Elp82b, Extrapolating, FILE_ENV, FILE_NAME, FRAME, PARALLEL_MIN_DATES, THEORY_ID,
