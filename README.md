@@ -182,6 +182,37 @@ println!(
 VSOP2013/VSOP2010/TOP2013/TOP2010 use `octant-planetary` with
 `OCTANT_PLANETARY_FILE` (fetch-only, see above).
 
+Mixed planetary and lunar systems use `octant::system` (feature `system`,
+default): one call evaluates a target list across several theories into a
+date-major matrix.
+
+```rust
+use octant::JulianDate;
+use octant::planetary::{Body, Theory};
+use octant::system::{Parallelism, System, SystemState, Target};
+
+// Datasets opened as in the examples above: VSOP2013, TOP2013 and ELP2000-82B.
+let system = System::new()
+    .with_planetary(Theory::Vsop2013, &vsop2013)
+    .with_planetary(Theory::Top2013, &top2013)
+    .with_moon(&moon);
+
+let targets = [
+    Target::planet(Theory::Vsop2013, Body::Mars),
+    Target::planet(Theory::Top2013, Body::Neptune),
+    Target::moon(),
+];
+let dates = [JulianDate::J2000];
+let mut out = vec![SystemState::default(); targets.len() * dates.len()];
+system.states_batch(&targets, &dates, &mut out, Parallelism::Auto)?;
+// out[date * targets.len() + target]
+```
+
+`Parallelism::{Auto, Dates, Targets, Both}` spreads the work over rayon when the
+`parallel` feature is on and there are at least two dates, targets or pairs;
+`Dates` groups targets by theory so one shared workspace serves each container.
+See [`docs/system.md`](docs/system.md) for the layout, error and atomicity rules.
+
 ## Performance
 
 The evaluator picks a kernel once per dataset. **AVX2 256-bit (4×`f64`) is the

@@ -47,9 +47,13 @@
 //! # Batch evaluation
 //!
 //! [`Planetary::state_batch`] writes into a caller-provided slice and validates
-//! every date before writing; [`Planetary::states_batch`] fills a date-major
-//! matrix over all bodies. With the `parallel` feature and at least
-//! [`PARALLEL_MIN_DATES`] dates the work runs on a rayon pool.
+//! every date before writing; [`Planetary::states_for_bodies_at`] evaluates a
+//! chosen set of bodies at one date, and
+//! [`Planetary::states_for_bodies_batch`] fills the date-major matrix of that set
+//! (the order of the `bodies` slice is the order inside a date block).
+//! [`Planetary::states_batch`] is that matrix over every body in the container.
+//! With the `parallel` feature and at least [`PARALLEL_MIN_DATES`] dates the
+//! matrix is spread over a rayon pool, one worker per date block.
 //!
 //! # Data
 //!

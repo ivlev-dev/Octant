@@ -280,6 +280,7 @@ dependencies = [
  "octant-elp2000",
  "octant-planetary",
  "octant-vsop87",
+ "rayon",
 ]
 
 [[package]]

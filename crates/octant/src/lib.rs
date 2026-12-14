@@ -10,6 +10,7 @@
 //! * [`octant_elp2000`] — the Moon, re-exported as [`elp2000`];
 //! * [`octant_planetary`] — VSOP2013/2010 and TOP2013/2010, re-exported as
 //!   [`planetary`].
+//! * [`system`] — planets and the Moon in one call (`system` feature).
 //!
 //! # Quick start
 //!
@@ -53,6 +54,34 @@
 //! # }
 //! ```
 //!
+//! # Mixed systems
+//!
+//! With the `system` feature one [`System`](system::System) registers the
+//! planetary containers and the Moon, and evaluates a mixed target list into a
+//! date-major matrix:
+//!
+//! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # #[cfg(all(feature = "system", feature = "mmap"))]
+//! # {
+//! use octant::JulianDate;
+//! use octant::planetary::{Body, Theory};
+//! use octant::system::{Parallelism, System, SystemState, Target};
+//!
+//! let system = System::new();
+//! let targets = [Target::planet(Theory::Vsop2013, Body::Mars), Target::moon()];
+//! let dates = [JulianDate::J2000];
+//! let mut out = vec![SystemState::default(); targets.len() * dates.len()];
+//! // Register the datasets first, then evaluate the mixed target list.
+//! system.states_batch(&targets, &dates, &mut out, Parallelism::Auto)?;
+//! # }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! See [`system`] for the full API, the date-major layout and the parallelism
+//! modes.
+//!
 //! # `no_std`
 //!
 //! Disable default features and enable `libm` plus the variants you need; then
@@ -89,6 +118,9 @@ pub use octant_elp2000 as elp2000;
 
 #[cfg(feature = "planetary")]
 pub use octant_planetary as planetary;
+
+#[cfg(feature = "system")]
+pub mod system;
 
 #[cfg(feature = "std")]
 use std::path::Path;

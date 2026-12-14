@@ -529,13 +529,71 @@ impl<'a> Planetary<'a> {
         Ok(())
     }
 
+    /// States of a chosen set of bodies at one date.
+    ///
+    /// `out[i]` receives `bodies[i]`, so the two slices must have the same
+    /// length; the order of `bodies` is the order of the output. Every body is
+    /// resolved and the date validated **before** the first write, so an error
+    /// leaves `out` untouched. The call shares one [`Workspace`] across the
+    /// bodies and evaluates each body's shared argument table once.
+    ///
+    /// # Errors
+    ///
+    /// [`EvalError::LengthMismatch`] when the slices differ in length,
+    /// [`EvalError::UnsupportedBody`] for a body the theory does not carry
+    /// (reported before any range error), or the first range/degenerate error.
+    pub fn states_for_bodies_at(
+        &self,
+        bodies: &[Body],
+        time: JulianDate<Tdb>,
+        out: &mut [State<Cartesian>],
+    ) -> Result<(), EvalError> {
+        if bodies.len() != out.len() {
+            return Err(EvalError::LengthMismatch {
+                expected: bodies.len(),
+                found: out.len(),
+            });
+        }
+        let jd = time.to_jd();
+        for &body in bodies {
+            self.checked(body, jd)?;
+        }
+
+        let mut workspace = Workspace::new();
+        self.eval_block(&|index| bodies[index], time, out, &mut workspace)
+    }
+
+    /// States of a chosen set of bodies at many dates, date-major.
+    ///
+    /// `out` must hold `times.len() * bodies.len()` states; the block for date
+    /// `i` starts at `i * bodies.len()` and `out[i * bodies.len() + j]` receives
+    /// `bodies[j]`. Length, body support and every date's validity window are
+    /// checked before the first write, so an error leaves `out` untouched. With
+    /// the `parallel` feature and at least [`PARALLEL_MIN_DATES`] dates the date
+    /// blocks are spread over a rayon pool, one workspace per worker; otherwise
+    /// one workspace serves the whole loop.
+    ///
+    /// # Errors
+    ///
+    /// [`EvalError::LengthMismatch`], [`EvalError::UnsupportedBody`] for a body
+    /// the theory does not carry (reported before any range error), or the
+    /// first range/degenerate error.
+    pub fn states_for_bodies_batch(
+        &self,
+        bodies: &[Body],
+        times: &[JulianDate<Tdb>],
+        out: &mut [State<Cartesian>],
+    ) -> Result<(), EvalError> {
+        self.states_matrix(bodies.len(), times, out, |index| bodies[index])
+    }
+
     /// States of every body at every date, date-major.
     ///
     /// `out` must hold `times.len() * bodies().len()` states; the block for
     /// date `i` starts at `i * bodies().len()` and follows [`Planetary::bodies`]
-    /// order. With the `parallel` feature and at least [`PARALLEL_MIN_DATES`]
-    /// dates the date blocks are spread over a rayon pool, one workspace per
-    /// worker.
+    /// order. This is [`Planetary::states_for_bodies_batch`] over
+    /// [`Planetary::bodies`]: the same validation order, the same date-major
+    /// layout and the same rayon pool for long time series.
     ///
     /// # Errors
     ///
@@ -545,18 +603,43 @@ impl<'a> Planetary<'a> {
         times: &[JulianDate<Tdb>],
         out: &mut [State<Cartesian>],
     ) -> Result<(), EvalError> {
-        let bodies = self.bodies.len();
-        let expected = times.len().saturating_mul(bodies);
+        self.states_matrix(self.bodies.len(), times, out, |index| {
+            self.bodies[index].body
+        })
+    }
+
+    /// Shared body of the matrix APIs: `width` states per date, `body_at` names
+    /// the body of each slot.
+    fn states_matrix(
+        &self,
+        width: usize,
+        times: &[JulianDate<Tdb>],
+        out: &mut [State<Cartesian>],
+        body_at: impl Fn(usize) -> Body + Sync,
+    ) -> Result<(), EvalError> {
+        let expected = times.len().saturating_mul(width);
         if out.len() != expected {
             return Err(EvalError::LengthMismatch {
                 expected,
                 found: out.len(),
             });
         }
-        for time in times {
-            for data in &self.bodies {
-                self.check_range(data.body, data, time.to_jd())?;
+        // Body support is settled for the whole call first, then every
+        // (date, body) window: both run before the first write.
+        for index in 0..width {
+            let body = body_at(index);
+            if self.body(body).is_none() {
+                return Err(EvalError::UnsupportedBody { body_id: body.id() });
             }
+        }
+        for &time in times {
+            let jd = time.to_jd();
+            for index in 0..width {
+                self.checked(body_at(index), jd)?;
+            }
+        }
+        if expected == 0 {
+            return Ok(());
         }
 
         #[cfg(feature = "parallel")]
@@ -564,23 +647,37 @@ impl<'a> Planetary<'a> {
             use rayon::prelude::*;
             // A date's block is contiguous, so the chunks are disjoint and the
             // workers never contend.
-            out.par_chunks_mut(bodies)
+            out.par_chunks_mut(width)
                 .zip(times.par_iter())
                 .try_for_each_init(Workspace::new, |workspace, (chunk, &time)| {
-                    for (slot, data) in chunk.iter_mut().zip(&self.bodies) {
-                        *slot = self.state_unchecked(data, time, workspace)?;
-                    }
-                    Ok::<(), EvalError>(())
+                    self.eval_block(&body_at, time, chunk, workspace)
                 })?;
             return Ok(());
         }
 
         let mut workspace = Workspace::new();
-        for (date, &time) in times.iter().enumerate() {
-            let start = date * bodies;
-            for (index, data) in self.bodies.iter().enumerate() {
-                out[start + index] = self.state_unchecked(data, time, &mut workspace)?;
-            }
+        for (chunk, &time) in out.chunks_mut(width).zip(times) {
+            self.eval_block(&body_at, time, chunk, &mut workspace)?;
+        }
+        Ok(())
+    }
+
+    /// Evaluates one date block; the caller validated lengths and dates.
+    fn eval_block<F: Fn(usize) -> Body + ?Sized>(
+        &self,
+        body_at: &F,
+        time: JulianDate<Tdb>,
+        chunk: &mut [State<Cartesian>],
+        workspace: &mut Workspace,
+    ) -> Result<(), EvalError> {
+        for (index, slot) in chunk.iter_mut().enumerate() {
+            let body = body_at(index);
+            // `states_matrix` proved the body is present; the check keeps the
+            // helper total without an unwrap.
+            let data = self
+                .body(body)
+                .ok_or(EvalError::UnsupportedBody { body_id: body.id() })?;
+            *slot = self.state_unchecked(data, time, workspace)?;
         }
         Ok(())
     }
