@@ -1,0 +1,77 @@
+# Numerical test against the official IMCCE VSOP2013 / VSOP2010 / TOP2013 /
+# TOP2010 series.
+#
+# The IMCCE data are licence-restricted: the FTP header states "THE USE OF THESE
+# DATA IS SUBJECTED TO CONDITIONS" and https://www.imcce.fr/mentions-legales
+# requires authorisation to reproduce them. The series are therefore never
+# committed, vendored, cached or uploaded: every run downloads them into
+# /tmp/octant-planetary-data, converts them into /tmp/octant-planetary-out, and
+# both directories die with the runner.
+#
+# Pull-request CI stays data-free and runs `tests/reference_synthetic.rs`
+# (known coefficients, independent Kepler solution) plus the structural tests.
+# This workflow is the only place that touches the official `.ctl` grids. It
+# runs weekly and on demand; see docs/data.md §8 and docs/planetary.md.
+name: planetary reference
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Mondays, 03:23 UTC. The upstream series change rarely; weekly is enough.
+    - cron: '23 3 * * 1'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUSTUP_TOOLCHAIN: 1.100.1
+
+jobs:
+  reference:
+    name: official .ctl reference
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: License notice (IMCCE data stay in /tmp)
+        run: |
+          cat <<'EOF'
+          The IMCCE planetary series are fetch-only and must not be redistributed.
+          This job downloads them into /tmp/octant-planetary-data and writes the
+          containers into /tmp/octant-planetary-out. Neither directory is
+          committed, cached or uploaded as an artifact. See NOTICE, docs/licenses.md
+          and https://www.imcce.fr/mentions-legales.
+          EOF
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      # Caches only build artifacts. The data directories are under /tmp and are
+      # deliberately outside the cache.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Fetch the IMCCE series into /tmp
+        run: ./scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
+
+      - name: Convert to schema-5 containers in /tmp
+        run: cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant-planetary-out
+
+      # `tests/reference.rs` is a no-op when the data are absent, so fail here
+      # instead of silently passing a skipped run.
+      - name: All four containers must exist
+        run: |
+          set -euo pipefail
+          for theory in vsop2013 vsop2010 top2013 top2010; do
+            test -s "/tmp/octant-planetary-out/$theory.octant"
+          done
+          ls -l /tmp/octant-planetary-out
+
+      - name: Compare against the official .ctl grids and long-range vectors
+        env:
+          OCTANT_PLANETARY_DIR: /tmp/octant-planetary-out
+          OCTANT_PLANETARY_DATA: /tmp/octant-planetary-data
+        run: cargo test -p octant-planetary --release --test reference --locked -- --nocapture

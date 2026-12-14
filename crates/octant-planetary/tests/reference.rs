@@ -8,6 +8,10 @@
 //! * `OCTANT_PLANETARY_DATA` (default `/tmp/opencode/planetary/full`) holds the
 //!   official `.ctl` files fetched by `scripts/fetch-planetary-data.sh`.
 //!
+//! Because it needs the fetch-only data it is **not** a pull-request gate:
+//! `.github/workflows/planetary-reference.yml` runs it weekly and on demand,
+//! while PR CI uses the data-free `reference_synthetic.rs` and `structural.rs`.
+//!
 //! Run it with:
 //!
 //! ```text

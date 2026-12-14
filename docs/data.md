@@ -268,6 +268,50 @@ the requested scratch directory. The converter refuses to write its output
 inside a repository. IMCCE requires authorisation to reproduce these data and
 restricts commercial/professional use; see [`licenses.md`](licenses.md) §4.
 
+### CI: synthetic in pull requests, official in the scheduled run
+
+The official series are large (~700 MB of raw files) and licence-restricted, so
+they are not a pull-request dependency. The numerical coverage is split:
+
+| suite | data | runs |
+|---|---|---|
+| `crates/octant-planetary/tests/structural.rs` | generated in memory | every push/PR (`ci.yml`) |
+| `crates/octant-planetary/tests/reference_synthetic.rs` | generated in memory | every push/PR (`ci.yml`) |
+| `crates/octant-planetary/tests/reference.rs` | official `.ctl` + converted containers | `.github/workflows/planetary-reference.yml` (weekly + `workflow_dispatch`) |
+
+`reference_synthetic.rs` builds a schema-5 container from fixed coefficients:
+one constant argument and three periodic ones, shared by 18 terms across all six
+elements (`a, l, k, h, q, p`) and both time powers. It checks the elements
+against a hand sum over the shared argument table and the state against an
+independent classical Kepler solution; the published Pluto `.ctl` vector pins
+the element convention. A regression in the argument gather or in `ELLXYZ`
+therefore fails without any IMCCE file. The structural test keeps the container
+parser, schema and validation errors covered.
+
+The scheduled/manual workflow exists because the official `.ctl` grids and the
+long-range Chebyshev vectors are the only external numerical oracle. It
+downloads the raw series into `/tmp`, converts them into `/tmp`, runs
+`tests/reference.rs`, and uploads nothing: no data is committed, cached or
+redistributed. `tests/reference.rs` is a no-op when the data are absent, so the
+workflow also asserts that all four containers exist.
+
+Local equivalent (everything outside the repository):
+
+```bash
+scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
+cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant-planetary-out
+
+# official .ctl grid + long-range vectors (the scheduled workflow)
+OCTANT_PLANETARY_DIR=/tmp/octant-planetary-out \
+OCTANT_PLANETARY_DATA=/tmp/octant-planetary-data \
+  cargo test -p octant-planetary --release --test reference -- --nocapture
+
+# data-free suites used by pull-request CI
+cargo test -p octant-planetary --test structural --test reference_synthetic
+
+rm -rf /tmp/octant-planetary-data /tmp/octant-planetary-out
+```
+
 ## 9. Fuzzing and integrity checks
 
 ```bash

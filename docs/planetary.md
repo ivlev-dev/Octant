@@ -157,6 +157,16 @@ indistinguishable from exact. Against the 245 Chebyshev state vectors of
 **1.280×10⁻⁹ au** (Neptune) and 4.814×10⁻⁹ au for Pluto, which is the
 Chebyshev fit itself; the series evaluation is far more accurate.
 
+This comparison needs the official IMCCE files, so it is **not** part of
+pull-request CI. It runs in the weekly/manual `planetary-reference` workflow;
+see [Data](#data-fetch-only-do-not-redistribute).
+
+The pull-request gate is data-free: `tests/structural.rs` covers the container
+parser and validation, and `tests/reference_synthetic.rs` evaluates a schema-5
+container with fixed coefficients (four shared arguments over 18 terms, all six
+elements and two time powers) against a hand-summed element table and an
+independent classical Kepler solution.
+
 ## Performance
 
 VSOP2013, all nine bodies at one date, 11 dates of the `.ctl` grid, Ryzen 5
@@ -194,7 +204,6 @@ Reproduce with:
 
 ```bash
 cargo bench -p octant-planetary
-OCTANT_PLANETARY_DIR=/tmp/opencode/planetary-out cargo test -p octant-planetary --test reference -- --nocapture
 ```
 
 ## Data: fetch-only, do not redistribute
@@ -212,6 +221,37 @@ export OCTANT_DATA_DIR=/tmp/octant-planetary-out
 `scripts/fetch-planetary-data.sh` pins every URL and SHA-256 and prints the
 conditions; `cargo xtask planetary convert` refuses to write inside a
 repository. See `NOTICE` for the attribution.
+
+### CI: data-free in pull requests, official in the scheduled run
+
+Pull-request CI never downloads the series. It runs `tests/structural.rs` and
+`tests/reference_synthetic.rs`: the latter builds a schema-5 container with
+known coefficients (four shared arguments over 18 terms, all six elements and
+both time powers), checks the elements against a hand sum and the state against
+an independent Kepler solution. `tests/reference.rs` compiles but is a no-op
+when the data are absent.
+
+The official `.ctl` comparison runs in
+`.github/workflows/planetary-reference.yml`, scheduled weekly and available via
+*Run workflow*. It fetches and converts under `/tmp`, then runs
+`tests/reference` against the `.ctl` grids and the long-range Chebyshev vectors.
+Nothing is committed, cached or uploaded, because the IMCCE conditions forbid
+redistribution.
+
+Local equivalent:
+
+```bash
+scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
+cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant-planetary-out
+
+# what the scheduled workflow runs
+OCTANT_PLANETARY_DIR=/tmp/octant-planetary-out \
+OCTANT_PLANETARY_DATA=/tmp/octant-planetary-data \
+  cargo test -p octant-planetary --release --test reference -- --nocapture
+
+# data-free pull-request suites
+cargo test -p octant-planetary --test structural --test reference_synthetic
+```
 
 The four container names are on the `DataRoot` name allowlist
 (`octant_data::path::ALLOWED_FILE_NAMES`), so `File::open`/`open_from_env` find
