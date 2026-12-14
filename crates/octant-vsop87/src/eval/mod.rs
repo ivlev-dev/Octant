@@ -19,6 +19,9 @@ use octant_core::{DAYS_PER_JULIAN_MILLENNIUM, JD_J2000};
 use octant_data::Container;
 use octant_series::{KernelSet, TripleBank};
 
+#[cfg(feature = "prepared")]
+use octant_series::TripleSoa;
+
 /// Size of one term record in bytes for schema `V1` sections.
 pub(crate) const TERM_SIZE: usize = 24;
 
@@ -111,6 +114,48 @@ pub(crate) fn state_terms4(
 ) -> ([f64; 4], [f64; 4]) {
     let bank = TripleBank { terms };
     let (cosine_sums, sine_sums) = kernel.triple_epochs4(&bank, ts);
+    let mut position = [0.0; 4];
+    let mut velocity = [0.0; 4];
+    for lane in 0..4 {
+        let (p, v) = apply_alpha(cosine_sums[lane], sine_sums[lane], alpha, ts[lane]);
+        position[lane] = p;
+        velocity[lane] = v;
+    }
+    (position, velocity)
+}
+
+/// Evaluates `sum(A cos(B + C*T)) * T^alpha` for a SoA section.
+#[cfg(feature = "prepared")]
+pub(crate) fn position_terms_soa(
+    kernel: KernelSet,
+    bank: &TripleSoa<'_>,
+    t: f64,
+    alpha: u8,
+) -> f64 {
+    kernel.triple_soa_cosine1(bank, t) * integer_power(t, u32::from(alpha))
+}
+
+/// Evaluates the position and its time derivative for a SoA section.
+#[cfg(feature = "prepared")]
+pub(crate) fn state_terms_soa(
+    kernel: KernelSet,
+    bank: &TripleSoa<'_>,
+    t: f64,
+    alpha: u8,
+) -> (f64, f64) {
+    let (cosine, sine) = kernel.triple_soa_epochs1(bank, t);
+    apply_alpha(cosine, sine, alpha, t)
+}
+
+/// Evaluates the position and derivative of a SoA section for four dates.
+#[cfg(feature = "prepared")]
+pub(crate) fn state_terms4_soa(
+    kernel: KernelSet,
+    bank: &TripleSoa<'_>,
+    ts: [f64; 4],
+    alpha: u8,
+) -> ([f64; 4], [f64; 4]) {
+    let (cosine_sums, sine_sums) = kernel.triple_soa_epochs4(bank, ts);
     let mut position = [0.0; 4];
     let mut velocity = [0.0; 4];
     for lane in 0..4 {

@@ -30,6 +30,7 @@ default = [
     "planetary",
     "system",
     "parallel",
+    "prepared",
 ]
 std = ["octant-data/std", "octant-vsop87/std", "octant-elp2000?/std", "octant-planetary?/std"]
 mmap = ["std", "octant-vsop87/mmap", "octant-elp2000?/mmap", "octant-planetary?/mmap"]
@@ -39,6 +40,8 @@ simd = ["std", "octant-vsop87/simd", "octant-elp2000?/simd", "octant-planetary?/
 force-scalar = ["octant-vsop87/force-scalar", "octant-elp2000?/force-scalar", "octant-planetary?/force-scalar"]
 parallel = ["std", "dep:rayon", "octant-vsop87/parallel", "octant-elp2000?/parallel", "octant-planetary?/parallel"]
 bench-kernels = ["octant-vsop87/bench-kernels", "octant-elp2000?/bench-kernels", "octant-planetary?/bench-kernels"]
+# Opt-in SoA prepared dataset for VSOP87 (`Dataset::prepare`).
+prepared = ["octant-vsop87/prepared"]
 elp2000 = ["dep:octant-elp2000", "octant-elp2000/linear-phase"]
 planetary = ["dep:octant-planetary"]
 # Mixed-theory systems: planets plus the Moon in one call.

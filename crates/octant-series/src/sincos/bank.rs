@@ -163,6 +163,45 @@ impl TripleBank<'_> {
     }
 }
 
+/// A `term_schema` 1 section stored as three `f64` columns.
+///
+/// The same coefficients as [`TripleBank`], transposed by the caller. A caller
+/// that evaluates a section many times (the VSOP87 prepared dataset) pays one
+/// `AoS -> SoA` copy at load time and then never transposes four term records
+/// per vector again: the AVX2 kernel loads the three columns directly.
+///
+/// # Accuracy
+///
+/// The one-epoch kernels iterate whole terms in the same order as the
+/// [`TripleBank`] kernels and use the same expressions, so a SoA sum is
+/// bit-identical to the AoS sum for the same strategy. The four-epoch kernels
+/// fold the same terms and differ from the AoS four-epoch kernel only in the
+/// last bits (which side of the horizontal sum the scalar tail lands on). The
+/// crate's tests pin both.
+#[derive(Clone, Copy, Debug)]
+pub struct TripleSoa<'a> {
+    /// `A` column: one amplitude per term.
+    pub a: &'a [f64],
+    /// `B` column: one phase offset per term.
+    pub b: &'a [f64],
+    /// `C` column: one frequency per term.
+    pub c: &'a [f64],
+}
+
+impl TripleSoa<'_> {
+    /// Number of terms; all three columns must have this length.
+    #[must_use]
+    pub const fn count(&self) -> usize {
+        self.a.len()
+    }
+
+    /// Checks that the three columns have the same length.
+    #[must_use]
+    pub const fn is_consistent(&self) -> bool {
+        self.a.len() == self.b.len() && self.a.len() == self.c.len()
+    }
+}
+
 impl KernelSet {
     /// `(sum A*cos(B + C*t), sum A*C*sin(B + C*t))` at one epoch.
     ///
@@ -212,6 +251,78 @@ impl KernelSet {
         let _ = self;
         triple_epochs4_portable(bank, epochs)
     }
+
+    /// `(sum A*cos(B + C*t), sum A*C*sin(B + C*t))` at one epoch, SoA columns.
+    ///
+    /// Four terms per vector without a transpose: `a`, `b` and `c` are loaded
+    /// straight from their columns. Bit-identical to
+    /// [`KernelSet::triple_epochs1`] for the same strategy.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the three columns have different lengths.
+    #[inline]
+    #[must_use]
+    pub fn triple_soa_epochs1(self, bank: &TripleSoa<'_>, t: f64) -> (f64, f64) {
+        assert!(bank.is_consistent(), "inconsistent triple SoA columns");
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        {
+            if let Some(result) = super::x86::triple_soa_epochs1(self.strategy(), bank, t, true) {
+                return result;
+            }
+        }
+        let _ = self;
+        triple_soa_epochs1_portable(bank, t)
+    }
+
+    /// `sum A*cos(B + C*t)` at one epoch, SoA columns.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the three columns have different lengths.
+    #[inline]
+    #[must_use]
+    pub fn triple_soa_cosine1(self, bank: &TripleSoa<'_>, t: f64) -> f64 {
+        assert!(bank.is_consistent(), "inconsistent triple SoA columns");
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        {
+            if let Some((cosine, _)) =
+                super::x86::triple_soa_epochs1(self.strategy(), bank, t, false)
+            {
+                return cosine;
+            }
+        }
+        let _ = self;
+        triple_soa_epochs1_portable(bank, t).0
+    }
+
+    /// Per-epoch `(sum A*cos, sum A*C*sin)`, SoA columns.
+    ///
+    /// The result of lane `e` corresponds to `epochs[e]`; the coefficients are
+    /// read once for all four dates. When the section length is a multiple of
+    /// four the vector groups match the single-epoch kernel bit for bit; a
+    /// scalar tail changes the summation order by the last bits only.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the three columns have different lengths.
+    #[inline]
+    #[must_use]
+    pub fn triple_soa_epochs4(
+        self,
+        bank: &TripleSoa<'_>,
+        epochs: [f64; 4],
+    ) -> ([f64; 4], [f64; 4]) {
+        assert!(bank.is_consistent(), "inconsistent triple SoA columns");
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        {
+            if let Some(result) = super::x86::triple_soa_epochs4(self.strategy(), bank, epochs) {
+                return result;
+            }
+        }
+        let _ = self;
+        triple_soa_epochs4_portable(bank, epochs)
+    }
 }
 
 /// Reads the `f64` at `offset` from a term record.
@@ -257,6 +368,48 @@ pub(crate) fn triple_epochs4_portable(
         let amplitude = triple_value(bank.terms, base);
         let phase0 = triple_value(bank.terms, base + 8);
         let frequency = triple_value(bank.terms, base + 16);
+        let carrier = amplitude * frequency;
+        for lane in 0..4 {
+            let (sin, cos) = super::portable::sin_cos(phase0 + frequency * epochs[lane]);
+            cosine[lane] += amplitude * cos;
+            sine[lane] += carrier * sin;
+        }
+    }
+    (cosine, sine)
+}
+
+/// Portable one-epoch evaluation of a triple SoA bank.
+///
+/// Same expressions and term order as [`triple_epochs1_portable`], so the two
+/// agree bit for bit.
+pub(crate) fn triple_soa_epochs1_portable(bank: &TripleSoa<'_>, t: f64) -> (f64, f64) {
+    let mut cosine = 0.0;
+    let mut sine = 0.0;
+    for index in 0..bank.count() {
+        let amplitude = bank.a[index];
+        let frequency = bank.c[index];
+        let (sin, cos) = super::portable::sin_cos(bank.b[index] + frequency * t);
+        cosine += amplitude * cos;
+        sine += amplitude * frequency * sin;
+    }
+    (cosine, sine)
+}
+
+/// Portable four-epoch evaluation of a triple SoA bank.
+///
+/// Each lane accumulates the terms in the same order as
+/// [`triple_soa_epochs1_portable`], so the lanes agree bit for bit with four
+/// single-epoch calls.
+pub(crate) fn triple_soa_epochs4_portable(
+    bank: &TripleSoa<'_>,
+    epochs: [f64; 4],
+) -> ([f64; 4], [f64; 4]) {
+    let mut cosine = [0.0_f64; 4];
+    let mut sine = [0.0_f64; 4];
+    for index in 0..bank.count() {
+        let amplitude = bank.a[index];
+        let phase0 = bank.b[index];
+        let frequency = bank.c[index];
         let carrier = amplitude * frequency;
         for lane in 0..4 {
             let (sin, cos) = super::portable::sin_cos(phase0 + frequency * epochs[lane]);

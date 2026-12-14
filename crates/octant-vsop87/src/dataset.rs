@@ -208,7 +208,7 @@ pub(crate) fn state4(
     core::array::from_fn(|lane| (position[lane], velocity[lane]))
 }
 
-const fn coordinate_slot(coordinate: u8) -> Option<usize> {
+pub(crate) const fn coordinate_slot(coordinate: u8) -> Option<usize> {
     match coordinate {
         1 => Some(0),
         2 => Some(1),

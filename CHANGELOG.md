@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `octant-series`: `TripleSoa` — the `term_schema` 1 (`A`, `B`, `C`) bank as
+  three `f64` columns — with `KernelSet::triple_soa_epochs1`,
+  `triple_soa_cosine1` and `triple_soa_epochs4`. AVX2 256-bit loads the columns
+  in place (no 3×4 transpose), SSE4.1 runs two terms per vector, and the
+  portable kernel stays available in `no_std`. Same accuracy as the AoS bank.
+- `octant-vsop87`: opt-in `prepared` feature (default). `Dataset::prepare` and
+  `File::prepared` copy every term into three `f64` columns once (24 bytes per
+  term) and return a `PreparedDataset` with `position`, `state`, `states_into`
+  and `states_for_bodies_into`; metadata, validity intervals, body, coordinate
+  and `alpha` bookkeeping are preserved. The default `Dataset` is unchanged.
+- `octant-tests`: prepared-dataset integration tests (every variant, both batch
+  entry points, all 420 oracle records, `parallel` on and off) and a
+  `prepared` criterion bench.
 - `octant-series`: shared `sin`/`cos` kernels with own Remez coefficients, a
   two/three-constant `pi/2` reduction, SSE4.1 and AVX2 dispatch, a branch-free
   scalar fallback and the platform `sin`/`cos` path for arguments beyond `1e8`.
@@ -32,6 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- VSOP87 prepared dataset (`prepared` feature): one-body `state` is **13–18 %**
+  faster with AVX2 (Earth 24.2 → 20.3 µs, Venus 16.0 → 13.6 µs, Saturn
+  47.2 → 41.0 µs, ~15 % on average) and **1.5–2×** faster with `force-scalar`.
+  A 64-date `states_into` batch is neutral (±2 %): it keeps four epochs in the
+  four lanes and never transposed the term records.
 - VSOP87: within 5 % of the previous fused kernel (Earth `state` 33 µs versus
   31.5 µs; the single-body 6× speedup over v0.1 is preserved).
 - Planetary: within 7 % (5.55 ns/term versus 5.19 ns/term on VSOP2013).

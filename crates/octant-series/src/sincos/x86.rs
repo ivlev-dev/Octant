@@ -785,3 +785,214 @@ pub(super) fn triple_epochs1(
         _ => None,
     }
 }
+
+// ------------------------------------------------------ triple SoA banks
+
+/// `(sum A*cos, sum A*C*sin)` for a SoA triple bank, four terms per vector.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn triple_soa_sums_avx2(
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    t: f64,
+    with_sine: bool,
+) -> (f64, f64) {
+    // SAFETY: `avx2` + `fma` are guaranteed by this function's contract. The
+    // caller checked that the three columns have equal length, the loop keeps
+    // every 4-lane load inside them, and all accesses are unaligned.
+    unsafe {
+        let count = a.len();
+        let time = _mm256_set1_pd(t);
+        let mut cosine = _mm256_setzero_pd();
+        let mut sine = _mm256_setzero_pd();
+        let mut index = 0;
+        while index + 4 <= count {
+            let amplitude = _mm256_loadu_pd(a.as_ptr().add(index));
+            let phase0 = _mm256_loadu_pd(b.as_ptr().add(index));
+            let frequency = _mm256_loadu_pd(c.as_ptr().add(index));
+            let phase = _mm256_fmadd_pd(frequency, time, phase0);
+            let (sin, cos) = sincos4(phase);
+            cosine = _mm256_fmadd_pd(amplitude, cos, cosine);
+            if with_sine {
+                sine = _mm256_fmadd_pd(_mm256_mul_pd(amplitude, frequency), sin, sine);
+            }
+            index += 4;
+        }
+        let mut total = hsum4(cosine);
+        let mut total_sine = hsum4(sine);
+        while index < count {
+            let amplitude = a[index];
+            let frequency = c[index];
+            let (sin, cos) = crate::sincos::portable::sin_cos(b[index] + frequency * t);
+            total += amplitude * cos;
+            total_sine += amplitude * frequency * sin;
+            index += 1;
+        }
+        (total, total_sine)
+    }
+}
+
+/// Per-epoch sums of a SoA triple bank, four terms per vector per epoch.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn triple_soa_epochs4_avx2(
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    epochs: [f64; 4],
+) -> ([f64; 4], [f64; 4]) {
+    // SAFETY: `avx2` + `fma` are guaranteed by this function's contract; the
+    // columns have equal length (checked by the caller) and every 4-lane load
+    // stays inside them.
+    unsafe {
+        let count = a.len();
+        let mut cosine = [_mm256_setzero_pd(); 4];
+        let mut sine = [_mm256_setzero_pd(); 4];
+        let mut index = 0;
+        while index + 4 <= count {
+            let amplitude = _mm256_loadu_pd(a.as_ptr().add(index));
+            let phase0 = _mm256_loadu_pd(b.as_ptr().add(index));
+            let frequency = _mm256_loadu_pd(c.as_ptr().add(index));
+            let carrier = _mm256_mul_pd(amplitude, frequency);
+            let mut lane = 0;
+            while lane < 4 {
+                let time = _mm256_set1_pd(epochs[lane]);
+                let phase = _mm256_fmadd_pd(frequency, time, phase0);
+                let (sin, cos) = sincos4(phase);
+                cosine[lane] = _mm256_fmadd_pd(amplitude, cos, cosine[lane]);
+                sine[lane] = _mm256_fmadd_pd(carrier, sin, sine[lane]);
+                lane += 1;
+            }
+            index += 4;
+        }
+        let mut out_cosine = [0.0; 4];
+        let mut out_sine = [0.0; 4];
+        let mut lane = 0;
+        while lane < 4 {
+            out_cosine[lane] = hsum4(cosine[lane]);
+            out_sine[lane] = hsum4(sine[lane]);
+            lane += 1;
+        }
+        while index < count {
+            // At most three leftover terms. They go through the same fused
+            // phase and the same `sincos4` as the vector body, so the lane
+            // matches the AoS four-epoch kernel up to the summation order.
+            let amplitude = a[index];
+            let phase0 = b[index];
+            let frequency = c[index];
+            let carrier = amplitude * frequency;
+            let time = _mm256_set1_pd(frequency);
+            let base = _mm256_set1_pd(phase0);
+            let mut lane = 0;
+            while lane < 4 {
+                let phase = _mm256_fmadd_pd(time, _mm256_set1_pd(epochs[lane]), base);
+                let (sin, cos) = sincos4(phase);
+                let cos = _mm_cvtsd_f64(_mm256_castpd256_pd128(cos));
+                let sin = _mm_cvtsd_f64(_mm256_castpd256_pd128(sin));
+                out_cosine[lane] += amplitude * cos;
+                out_sine[lane] += carrier * sin;
+                lane += 1;
+            }
+            index += 1;
+        }
+        (out_cosine, out_sine)
+    }
+}
+
+/// `(sum A*cos, sum A*C*sin)` for a SoA triple bank, two terms per vector.
+#[target_feature(enable = "sse4.1,fma")]
+unsafe fn triple_soa_sums_sse41(
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    t: f64,
+    with_sine: bool,
+) -> (f64, f64) {
+    // SAFETY: `sse4.1` + `fma` are guaranteed by this function's contract. The
+    // caller checked that the three columns have equal length, the loop keeps
+    // every 2-lane load inside them, and all accesses are unaligned.
+    unsafe {
+        let count = a.len();
+        let time = _mm_set1_pd(t);
+        let mut cosine = _mm_setzero_pd();
+        let mut sine = _mm_setzero_pd();
+        let mut index = 0;
+        while index + 2 <= count {
+            let amplitude = _mm_loadu_pd(a.as_ptr().add(index));
+            let phase0 = _mm_loadu_pd(b.as_ptr().add(index));
+            let frequency = _mm_loadu_pd(c.as_ptr().add(index));
+            let phase = _mm_fmadd_pd(frequency, time, phase0);
+            let (sin, cos) = sse::sincos2_inner(phase);
+            cosine = _mm_fmadd_pd(amplitude, cos, cosine);
+            if with_sine {
+                sine = _mm_fmadd_pd(_mm_mul_pd(amplitude, frequency), sin, sine);
+            }
+            index += 2;
+        }
+        let mut total = hsum2(cosine);
+        let mut total_sine = hsum2(sine);
+        while index < count {
+            let amplitude = a[index];
+            let frequency = c[index];
+            let (sin, cos) = crate::sincos::portable::sin_cos(b[index] + frequency * t);
+            total += amplitude * cos;
+            total_sine += amplitude * frequency * sin;
+            index += 1;
+        }
+        (total, total_sine)
+    }
+}
+
+/// Runs the one-epoch triple SoA bank with `strategy`, or `None` when it is not
+/// a SIMD kernel this CPU can run.
+pub(super) fn triple_soa_epochs1(
+    strategy: Strategy,
+    bank: &crate::sincos::bank::TripleSoa<'_>,
+    t: f64,
+    with_sine: bool,
+) -> Option<(f64, f64)> {
+    match strategy {
+        Strategy::Avx2 if avx2_available() => {
+            // SAFETY: `triple_soa_sums_avx2` requires `avx2` + `fma`, confirmed
+            // above; the caller checked the column lengths.
+            Some(unsafe { triple_soa_sums_avx2(bank.a, bank.b, bank.c, t, with_sine) })
+        }
+        Strategy::Sse41 if sse41_available() => {
+            // SAFETY: `triple_soa_sums_sse41` requires `sse4.1` + `fma`,
+            // confirmed above; the caller checked the column lengths.
+            Some(unsafe { triple_soa_sums_sse41(bank.a, bank.b, bank.c, t, with_sine) })
+        }
+        _ => None,
+    }
+}
+
+/// Runs the four-epoch triple SoA bank with `strategy`, or `None` when it is not
+/// a SIMD kernel this CPU can run.
+///
+/// The SSE4.1 tier has no four-lane form and runs four one-epoch passes, which
+/// keeps every lane identical to a single-epoch call.
+pub(super) fn triple_soa_epochs4(
+    strategy: Strategy,
+    bank: &crate::sincos::bank::TripleSoa<'_>,
+    epochs: [f64; 4],
+) -> Option<([f64; 4], [f64; 4])> {
+    match strategy {
+        Strategy::Avx2 if avx2_available() => {
+            // SAFETY: `triple_soa_epochs4_avx2` requires `avx2` + `fma`,
+            // confirmed above; the columns are equal length.
+            Some(unsafe { triple_soa_epochs4_avx2(bank.a, bank.b, bank.c, epochs) })
+        }
+        Strategy::Sse41 if sse41_available() => {
+            let mut cosine = [0.0; 4];
+            let mut sine = [0.0; 4];
+            for lane in 0..4 {
+                // SAFETY: `sse4.1` + `fma` confirmed above; same column check.
+                let (cos, sin) =
+                    unsafe { triple_soa_sums_sse41(bank.a, bank.b, bank.c, epochs[lane], true) };
+                cosine[lane] = cos;
+                sine[lane] = sin;
+            }
+            Some((cosine, sine))
+        }
+        _ => None,
+    }
+}

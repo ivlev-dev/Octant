@@ -33,6 +33,49 @@
 //! Length mismatches are reported as [`EvalError::LengthMismatch`]; the output is
 //! only written after every input has been validated.
 //!
+//! # Prepared datasets
+//!
+//! `Dataset::prepare` (feature `prepared`, on by default) copies every
+//! `A`, `B`, `C` triple into three `f64` columns once and returns a
+//! `PreparedDataset` with the same queries. The copy costs 24 bytes per term —
+//! the same as the container's `AoS` payload — plus one small plan vector per
+//! body, so a variant that ships ~43 000 terms needs ~1 MiB of extra heap,
+//! hence the allocator requirement (no `std` needed: `no_std` + `alloc` works).
+//!
+//! Why: the shared kernel otherwise transposes four `(A, B, C)` records into the
+//! three vectors it needs for every AVX2 step, and the portable kernel decodes
+//! each `f64` byte by byte. With the columns stored separately the kernel loads
+//! them in place, and the per-call section decode disappears. On the reference
+//! laptop that is **+15 %** for one-body `state` with AVX2 (Earth 16 %, Venus
+//! 15 %, Saturn 13–18 % across runs) and **1.5–2×** with `force-scalar`; a
+//! 64-date batch stays **neutral (±2 %)**, because it already keeps four epochs
+//! in the four lanes and never transposed anything. The default `Dataset` is unchanged: it stays
+//! zero-copy, works on `no_std` without an allocator and remains the right
+//! choice for a single evaluation or a memory-tight target.
+//!
+//! Results match the borrowed dataset to the last bits: the terms are summed in
+//! file order with the same `T^alpha` bookkeeping, and the tests pin position,
+//! velocity, both batch entry points and the 420 oracle records.
+//!
+//! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # #[cfg(all(feature = "vsop87a", feature = "mmap", feature = "prepared"))]
+//! # {
+//! use octant_core::JulianDate;
+//! use octant_vsop87::vsop87::a::{Body, File};
+//!
+//! let file = File::open_from_env()?;
+//! // One copy of the terms, then every epoch reads the SoA columns.
+//! let prepared = file.prepared()?;
+//! for _ in 0..1_000 {
+//!     let state = prepared.state(Body::Earth, JulianDate::J2000)?;
+//!     let _ = state;
+//! }
+//! # }
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Kernels
 //!
 //! The `sin`/`cos` kernels and the SIMD dispatch live in [`octant_series`]. This
@@ -55,6 +98,7 @@
 //! | `simd` | yes | compile the AVX2/SSE4.1 kernels and dispatch at run time |
 //! | `force-scalar` | no | never select a SIMD kernel, even when `simd` is on |
 //! | `parallel` | no | evaluate batches of bodies with `rayon` |
+//! | `prepared` | yes | opt-in SoA prepared dataset (`Dataset::prepare`); needs an allocator |
 //! | `libm` | no | `sin`/`cos` for `no_std` builds |
 //! | `vsop87a` … `vsop87e` | yes | the variants listed above |
 //!
@@ -119,6 +163,11 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+// The prepared dataset owns its term columns, so it needs an allocator even in
+// `no_std` builds.
+#[cfg(feature = "prepared")]
+extern crate alloc;
+
 #[cfg(all(
     not(feature = "std"),
     not(feature = "libm"),
@@ -163,6 +212,18 @@ mod dataset;
     feature = "vsop87e"
 ))]
 mod eval;
+
+#[cfg(all(
+    feature = "prepared",
+    any(
+        feature = "vsop87a",
+        feature = "vsop87b",
+        feature = "vsop87c",
+        feature = "vsop87d",
+        feature = "vsop87e"
+    )
+))]
+mod prepared;
 
 #[cfg(all(feature = "std", any(feature = "mmap", feature = "copy-fallback")))]
 mod file;

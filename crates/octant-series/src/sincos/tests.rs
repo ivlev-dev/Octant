@@ -1,5 +1,6 @@
 //! Accuracy, consistency and dispatch tests.
 
+use super::bank::{TripleBank, TripleSoa};
 use super::*;
 
 /// Distance between adjacent floats, measured upwards like `f64::EPSILON`.
@@ -342,4 +343,192 @@ fn linear_phase_rate_matches_a_central_difference() {
 fn linear_phase_rejects_mismatched_slices() {
     let kernel = KernelSet::select(0.0);
     let _ = kernel.linear_phase(&[0.0], &[0.0, 1.0], &[1.0], true, 0.0);
+}
+
+/// Serialises `(A, B, C)` triples into a `term_schema` 1 payload.
+fn triple_bytes(terms: &[(f64, f64, f64)]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(terms.len() * 24);
+    for (a, b, c) in terms {
+        for value in [a, b, c] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// Splits `(A, B, C)` triples into the three SoA columns.
+fn triple_columns(terms: &[(f64, f64, f64)]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    (
+        terms.iter().map(|term| term.0).collect(),
+        terms.iter().map(|term| term.1).collect(),
+        terms.iter().map(|term| term.2).collect(),
+    )
+}
+
+/// VSOP87-like triples: amplitudes near unity, phases in `[-3.2, 3.2)` and
+/// frequencies of the order the theory uses.
+fn triple_terms(count: usize) -> Vec<(f64, f64, f64)> {
+    let amplitude = samples(count, 1.0, 0x1111 + count as u64);
+    let phase = samples(count, 3.2, 0x2222 + count as u64);
+    let frequency = samples(count, 1.0e3, 0x3333 + count as u64);
+    (0..count)
+        .map(|index| (amplitude[index], phase[index], frequency[index]))
+        .collect()
+}
+
+#[test]
+fn triple_soa_matches_the_aos_bank_bit_for_bit() {
+    // Every residue of four plus the scalar tail; 257 crosses several vectors.
+    for count in [0_usize, 1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 64, 257] {
+        let terms = triple_terms(count);
+        let bytes = triple_bytes(&terms);
+        let (a, b, c) = triple_columns(&terms);
+        let aos = TripleBank { terms: &bytes };
+        let soa = TripleSoa {
+            a: &a,
+            b: &b,
+            c: &c,
+        };
+        assert!(soa.is_consistent());
+        assert_eq!(soa.count(), count);
+
+        for kernel in kernels() {
+            // The AoS `triple_epochs1` has no SSE4.1 tier (it falls back to the
+            // portable kernel) while the SoA one has, so that pair is compared
+            // with the crate's SIMD tolerance instead of bit equality.
+            let same_path = kernel.strategy() != Strategy::Sse41;
+            for t in [0.0_f64, 0.37, -2.0, 6.0] {
+                let (cosine, sine) = kernel.triple_epochs1(&aos, t);
+                let (soa_cosine, soa_sine) = kernel.triple_soa_epochs1(&soa, t);
+                if same_path {
+                    assert_eq!(
+                        cosine.to_bits(),
+                        soa_cosine.to_bits(),
+                        "{} count={count} t={t}: cosine",
+                        kernel.name()
+                    );
+                    assert_eq!(
+                        sine.to_bits(),
+                        soa_sine.to_bits(),
+                        "{} count={count} t={t}: sine",
+                        kernel.name()
+                    );
+                } else {
+                    let scale = cosine.abs().max(sine.abs()).max(1.0);
+                    assert!(
+                        (soa_cosine - cosine).abs() <= 1e-10 * scale,
+                        "{} count={count} t={t}: cosine {} vs {}",
+                        kernel.name(),
+                        soa_cosine,
+                        cosine
+                    );
+                    assert!(
+                        (soa_sine - sine).abs() <= 1e-10 * scale,
+                        "{} count={count} t={t}: sine {} vs {}",
+                        kernel.name(),
+                        soa_sine,
+                        sine
+                    );
+                }
+                if same_path {
+                    assert_eq!(
+                        kernel.triple_cosine1(&aos, t).to_bits(),
+                        kernel.triple_soa_cosine1(&soa, t).to_bits(),
+                        "{} count={count} t={t}: cosine-only",
+                        kernel.name()
+                    );
+                }
+            }
+
+            let epochs = [0.0_f64, 0.5, -1.25, 6.0];
+            let (cosine, sine) = kernel.triple_epochs4(&aos, epochs);
+            let (soa_cosine, soa_sine) = kernel.triple_soa_epochs4(&soa, epochs);
+            for lane in 0..4 {
+                // The AoS kernel has no scalar tail, so a section whose length
+                // is not a multiple of four folds the leftovers before the
+                // horizontal sum instead of after it: last bits only. The SSE
+                // tier is looser: the AoS four-epoch kernel is portable there.
+                let scale = cosine[lane].abs().max(sine[lane].abs()).max(1.0);
+                let allowed = if same_path { 1e-13 } else { 1e-10 };
+                assert!(
+                    (soa_cosine[lane] - cosine[lane]).abs() <= allowed * scale,
+                    "{} count={count} lane {lane}: cosine {} vs {}",
+                    kernel.name(),
+                    soa_cosine[lane],
+                    cosine[lane]
+                );
+                assert!(
+                    (soa_sine[lane] - sine[lane]).abs() <= allowed * scale,
+                    "{} count={count} lane {lane}: sine {} vs {}",
+                    kernel.name(),
+                    soa_sine[lane],
+                    sine[lane]
+                );
+                // A whole number of vector groups runs the identical operation
+                // sequence, so the four-epoch form must match four one-epoch
+                // calls bit for bit. (With a tail the tail is scalar in both
+                // forms but reaches `sin`/`cos` differently, which is the
+                // documented kernel spread.)
+                if count % 4 == 0 && same_path {
+                    let (single_cosine, single_sine) =
+                        kernel.triple_soa_epochs1(&soa, epochs[lane]);
+                    assert_eq!(
+                        soa_cosine[lane].to_bits(),
+                        single_cosine.to_bits(),
+                        "{} count={count} lane {lane}: four-epoch cosine",
+                        kernel.name()
+                    );
+                    assert_eq!(
+                        soa_sine[lane].to_bits(),
+                        single_sine.to_bits(),
+                        "{} count={count} lane {lane}: four-epoch sine",
+                        kernel.name()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn triple_soa_handles_unaligned_columns() {
+    // A prepared dataset slices one large allocation, so a section can start at
+    // any `f64` offset. The kernels must not assume a 32-byte alignment.
+    let terms = triple_terms(37);
+    let (a, b, c) = triple_columns(&terms);
+    let mut storage_a = vec![0.0_f64; a.len() + 1];
+    storage_a[1..].copy_from_slice(&a);
+    let shifted = TripleSoa {
+        a: &storage_a[1..],
+        b: &b,
+        c: &c,
+    };
+    let aligned = TripleSoa {
+        a: &a,
+        b: &b,
+        c: &c,
+    };
+    for kernel in kernels() {
+        assert_eq!(
+            kernel.triple_soa_epochs1(&aligned, 1.25),
+            kernel.triple_soa_epochs1(&shifted, 1.25),
+            "{}",
+            kernel.name()
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "inconsistent triple SoA columns")]
+fn triple_soa_rejects_mismatched_columns() {
+    let kernel = KernelSet::select(0.0);
+    let a = [1.0, 2.0];
+    let _ = kernel.triple_soa_epochs1(
+        &TripleSoa {
+            a: &a,
+            b: &a,
+            c: &a[..1],
+        },
+        0.0,
+    );
 }

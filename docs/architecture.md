@@ -737,6 +737,28 @@ pub mod a {
                                       out: &mut [State<Cartesian>]) -> Result<(), EvalError>;
 
         pub fn extrapolate(&self) -> Extrapolating<'_>;
+
+        /// Opt-in: один раз копирует термы в SoA-колонки (feature `prepared`).
+        #[cfg(feature = "prepared")]
+        pub fn prepare(&self) -> PreparedDataset<'a>;
+    }
+
+    /// Датасет с термами в трёх колонках `f64`; тот же API запросов.
+    #[cfg(feature = "prepared")]
+    pub struct PreparedDataset<'a> { /* Dataset<'a> + SoA-колонки */ }
+    impl PreparedDataset<'_> {
+        pub fn container(&self) -> &Container<'_>;
+        pub fn kernel_name(&self) -> &'static str;
+        pub fn term_count(&self) -> usize;
+        pub fn column_bytes(&self) -> usize;
+        pub fn position(&self, body: Body, time: JulianDate<Tdb>)
+            -> Result<Cartesian, EvalError>;
+        pub fn state(&self, body: Body, time: JulianDate<Tdb>)
+            -> Result<State<Cartesian>, EvalError>;
+        pub fn states_into(&self, body: Body, times: &[JulianDate<Tdb>],
+                           out: &mut [State<Cartesian>]) -> Result<(), EvalError>;
+        pub fn states_for_bodies_into(&self, bodies: &[Body], time: JulianDate<Tdb>,
+                                      out: &mut [State<Cartesian>]) -> Result<(), EvalError>;
     }
 
     pub struct Extrapolating<'a> { dataset: &'a Dataset<'a> }
@@ -762,6 +784,10 @@ pub mod a {
         pub fn open_from_env() -> Result<Self, LoadError>;
 
         pub fn dataset(&self) -> Result<Dataset<'_>, DataError>;
+
+        /// `dataset()` + `prepare()` одним вызовом.
+        #[cfg(feature = "prepared")]
+        pub fn prepared(&self) -> Result<PreparedDataset<'_>, DataError>;
     }
 }
 ```
@@ -877,6 +903,37 @@ pub(crate) fn state_terms4(k: &Kernels, terms: &[u8], ts: [f64; 4], alpha: u8)
 | `avx2` / `sse4.1` | ≤ 5.7e-14 (A/C/E); ≤ 1.6e-10 абс. на компоненте `L ≈ 9e4` рад в B/D (1.7e-15 отн.) | ≤ 2.1e-16 |
 | `scalar` (без FMA) | ≤ 7.3e-12 | ≤ 2.3e-13 |
 
+#### 6.3.3. Prepared (SoA) dataset
+
+Обычный `Dataset` читает термы из контейнера как есть: `term_schema v1` —
+24-байтовые `(A, B, C)` записи, и AVX2-ядро каждый шаг транспонирует четыре
+записи в три 256-битных вектора (`load_triples4`: 6 загрузок, 6 `shuffle`,
+3 `insertf128`). Плюс на каждый вызов `position/state` заново декодируются
+секции тела.
+
+`Dataset::prepare()` (feature `prepared`, требует `std`) один раз:
+
+- копирует все термы в три общих `Vec<f64>` (`a`, `b`, `c`), по элементу на
+  терм — те же 24 байта на терм, что и в контейнере; диапазон секции —
+  `Range<usize>` в план-векторе;
+- строит план: на тело — `validity`, на секцию — `coordinate`, `alpha`,
+  диапазон колонок. Метаданные, frame/units/time_scale и валидность остаются
+  контейнерными.
+
+Оценка: `KernelSet::triple_soa_epochs1/4` в `octant-series` (`TripleSoa`):
+AVX2 256-bit (4 терма на вектор без транспонирования), SSE4.1 128-bit
+(2 терма; четырёхэпоховая форма — четыре однопроходных вызова), scalar для
+`no_std`/`force-scalar`. Точность: однопроходное скалярное и AVX2-ядро
+**бит-идентичны** AoS-ядру той же стратегии; четырёхэпоховая SoA-форма
+отличается от AoS-формы только порядком свёртки хвоста (последние биты).
+
+Что это даёт (Ryzen 5 3500U, release, AVX2+FMA): `state` на одну дату
+**+15 %** (Earth 16 %, Venus 15 %, Saturn 13–18 % по прогонам); батч на 64 даты
+— **±2 %**: там транспонирования нет (четыре эпохи лежат в четырёх линиях), и SoA
+нечего убрать из горячего цикла. С `force-scalar` prepared быстрее в 1.5–2×
+(скалярное ядро декодирует `f64` побайтно, а колонки — готовые срезы `f64`).
+Default `Dataset` — zero-copy, без аллокатора — не меняется.
+
 ### 6.4. Features
 
 `octant-data`:
@@ -893,7 +950,7 @@ copy-fallback = ["std"]
 
 ```toml
 [features]
-default = ["std", "mmap", "simd", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
+default = ["std", "mmap", "simd", "prepared", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
 std = ["octant-data/std"]
 mmap = ["std", "octant-data/mmap"]
 copy-fallback = ["std", "octant-data/copy-fallback"]
@@ -901,6 +958,7 @@ libm = ["dep:libm"]
 simd = ["std"]              # AVX2 primary + SSE4.1/scalar fallback, runtime dispatch
 force-scalar = []           # never select SIMD (code stays compiled and linted)
 parallel = ["std", "dep:rayon"]
+prepared = []               # opt-in SoA prepared dataset; needs an allocator
 bench-kernels = []          # measurement hooks for benches/tests, not stable API
 vsop87a = []
 vsop87b = []
@@ -913,7 +971,7 @@ vsop87e = []
 
 ```toml
 [features]
-default = ["std", "mmap", "simd", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
+default = ["std", "mmap", "simd", "prepared", "vsop87a", "vsop87b", "vsop87c", "vsop87d", "vsop87e"]
 std = ["octant-vsop87/std"]
 mmap = ["octant-vsop87/mmap"]
 copy-fallback = ["octant-vsop87/copy-fallback"]
@@ -921,6 +979,7 @@ libm = ["octant-vsop87/libm"]
 simd = ["std", "octant-vsop87/simd"]
 force-scalar = ["octant-vsop87/force-scalar"]
 parallel = ["std", "octant-vsop87/parallel"]
+prepared = ["octant-vsop87/prepared"]
 bench-kernels = ["octant-vsop87/bench-kernels"]
 vsop87a = ["octant-vsop87/vsop87a"]
 vsop87b = ["octant-vsop87/vsop87b"]
@@ -935,6 +994,10 @@ vsop87e = ["octant-vsop87/vsop87e"]
   в runtime-выборе, поэтому `--all-features` остаётся валидной конфигурацией.
 - `parallel` — `rayon` для `states_for_bodies_into`; результат бит-идентичен
   однопоточному, т.к. партиционирование идёт по телам.
+- `prepared` (default) — `Dataset::prepare()`/`File::prepared()`: opt-in
+  SoA-копия термов (§6.3.3). Копия 24 байта на терм; нужен аллокатор (`std` или
+  `no_std` + `alloc`). Default `Dataset` остаётся zero-copy и работает без
+  аллокатора.
 - `mmap` — default loader; `copy-fallback` — opt-in, не default.
 - no_std: `default-features = false, features = ["libm", "vsop87a"]` + `&[u8]`.
 - std без mmap: `features = ["std", "vsop87a"]` + `Dataset::from_bytes`/`from_store`; `File` mmap-методы недоступны.
@@ -1199,6 +1262,17 @@ term_offset = 128+...
 - EMB (A) не имеет пары в B/C/D; проверяется oracle/собственной выборкой.
 - Допуск `1e-9`.
 
+### 10.3a. Prepared dataset (`tests/prepared.rs`)
+
+- `Dataset::prepare()` против `Dataset` для всех вариантов/тел/эпох: позиция,
+  скорость, `position`-only — допуск `1e-12` (фактически бит-идентично).
+- Метаданные, `theory_id`, validity и `kernel_name` совпадают; `term_count` и
+  `column_bytes` = 24 байта на терм.
+- `OutOfRange` совпадает; `states_into` (длины 1..=9) и
+  `states_for_bodies_into` совпадают с одиночными вызовами (второй —
+  бит-идентичен), в том числе с `--features parallel`.
+- Те же 420 записей `vsop87.chk` через prepared (`oracle.rs`).
+
 ### 10.4. Производная (`tests/derivative.rs`)
 
 - `state.velocity` vs центральная разность `position(T±h)`, `h=1e-7` тысячелетий (~0.0365 дня), делитель `2h*365250`; допуск `1e-6`.
@@ -1258,6 +1332,8 @@ term_offset = 128+...
 - `black_box`.
 - mmap vs optional copy load; SHA256 cost.
 - no_std/libm — опционально.
+- `benches/prepared.rs` — prepared (SoA) против borrowed на 1 дату и 64 даты
+  (Earth/Venus/Saturn); группы `prepared/one-date`, `prepared/dates-64`.
 
 CI: `cargo bench --no-run`.
 

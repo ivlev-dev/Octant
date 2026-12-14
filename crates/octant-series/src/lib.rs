@@ -87,5 +87,5 @@ const _: fn(f64) -> f64 = libm::sin;
 
 pub mod sincos;
 
-pub use sincos::bank::{MultiArgBank, TripleBank};
+pub use sincos::bank::{MultiArgBank, TripleBank, TripleSoa};
 pub use sincos::{KernelSet, LIMIT, Strategy, reference_sin_cos, sin_cos, sin_cos2, sin_cos4};

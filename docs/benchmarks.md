@@ -15,6 +15,7 @@ cargo bench -p octant-tests -- a/j2000/state/Earth            # one case
 cargo bench -p octant-tests -- 'A/(kernels|batch)'            # new groups only
 cargo bench -p octant-tests --no-default-features             # portable kernels only
 cargo bench -p octant-tests --bench system                    # composite System (needs planetary + ELP data)
+cargo bench -p octant-tests --bench prepared                  # prepared (SoA) vs borrowed dataset
 ```
 
 `-p octant-vsop87` has no bench target and runs nothing; use `octant-tests`.
@@ -119,6 +120,51 @@ latency-bound enough for SMT to add ~10 % more.
 The date batch runs four epochs per pass: it loads each `A`, `B`, `C` once and
 keeps the four epochs in the four lanes, so it needs no 3×4 transpose. It reaches
 138 Mterm/s versus 113 Mterm/s for the single-epoch kernel.
+
+### Prepared (SoA) dataset (variant A)
+
+`crates/octant-tests/benches/prepared.rs` compares `Dataset::state` and
+`Dataset::states_into` against the opt-in `PreparedDataset` from
+`Dataset::prepare`:
+
+```bash
+cargo bench -p octant-tests --bench prepared
+cargo bench -p octant-tests --bench prepared -- --sample-size 40 --measurement-time 2.5
+```
+
+`prepare` copies every term into three `f64` columns once (24 bytes per term,
+~1 MiB for ~43 000 terms) and removes both the per-call section decode and the
+per-vector `AoS -> SoA` transpose. Same machine and build as above; ratios are
+the stable part, the absolute times move with the governor.
+
+| Case | borrowed (AoS) | prepared (SoA) | delta |
+|---|---:|---:|---:|
+| Earth `state`, 1 date (3 538 terms) | 24.2 µs | 20.3 µs | **+16.0 %** |
+| Venus `state`, 1 date (2 357 terms) | 16.0 µs | 13.6 µs | **+14.5 %** |
+| Saturn `state`, 1 date (7 512 terms) | 47.2 µs | 41.0 µs | **+13.1 %** |
+| Earth `states_into`, 64 dates | 1.141 ms | 1.167 ms | −2 % |
+| Venus `states_into`, 64 dates | 807 µs | 795 µs | +1 % |
+| Saturn `states_into`, 64 dates | 2.476 ms | 2.499 ms | −1 % |
+
+The single-date gain is the transpose the kernel no longer performs: on this
+Zen+ APU the polynomial dominates the loop, so ~15 % is what a transpose costs
+there (a desktop Zen 2+ splits 256-bit ops differently and the share can grow).
+Repeat runs move Saturn between 13 % and 18 %; the three-body average stays at
+**~15 %**. The 64-date batch is **neutral by construction**: it already keeps
+four epochs in the four lanes, so there was never a transpose to remove — only
+the section decode, which is small next to the `sin`/`cos` work and is offset by
+the plan indirection. The batch therefore stays a wash, not a win; do not expect
+the single-date number there.
+
+`--features force-scalar` is where the copy pays the most: on the portable kernel
+each term is decoded byte by byte (`f64::from_le_bytes` from eight `u8` loads),
+while the prepared columns are plain `f64` slices.
+
+| Case, `force-scalar` | borrowed | prepared | delta |
+|---|---:|---:|---:|
+| Earth `state`, 1 date | 122.7 µs | 79.3 µs | **+35 %** |
+| Venus `state`, 1 date | 88.1 µs | 44.9 µs | **+49 %** |
+| Saturn `state`, 1 date | 287.7 µs | 146.6 µs | **+49 %** |
 
 ### Planetary series (VSOP2013, schema 5)
 
