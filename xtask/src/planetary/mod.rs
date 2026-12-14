@@ -1,9 +1,9 @@
-//! VSOP/TOP planetary converters (`term_schema = 6`, revision 2 by default).
+//! VSOP/TOP planetary converters (`term_schema = 6`, revision 2).
 //!
 //! Commands:
 //!
 //! ```text
-//! cargo xtask planetary convert --raw <dir> --out <dir> [--theory vsop2013] [--schema5]
+//! cargo xtask planetary convert --raw <dir> --out <dir> [--theory vsop2013]
 //! cargo xtask planetary check   --raw <dir> --out <dir> [--theory vsop2013] [--quick]
 //! cargo xtask planetary dump    <file.octant> [--terms <section>]
 //! ```
@@ -11,9 +11,7 @@
 //! Four analytical theories are supported: VSOP2013, VSOP2010, TOP2013 and
 //! TOP2010. Each container stores elliptic elements (`a`, `l`, `k`, `h`, `q`,
 //! `p`) as linear-phase banks; `convert` writes the unified revision-2
-//! `OCTBANK3` bank (`bank_version = 2`) by default. `--schema5` keeps the
-//! legacy layout for rebuilding an old container; `ELLXYZ` is evaluated by the
-//! library.
+//! `OCTBANK3` bank (`bank_version = 2`); `ELLXYZ` is evaluated by the library.
 //!
 //! **Licensing.** The raw files come from IMCCE and their use is restricted.
 //! They are deliberately not vendored: provide `--raw` with a scratch directory
@@ -41,10 +39,6 @@ pub struct Config {
     pub raw_dir: PathBuf,
     /// Output directory for containers.
     pub out_dir: PathBuf,
-    /// Keep the 17 multipliers as a provenance plane.
-    pub with_args: bool,
-    /// Term layout written by `convert`; detected from disk by `check`.
-    pub layout: writer::Layout,
 }
 
 const USAGE: &str = "\
@@ -59,19 +53,15 @@ options:
   --raw <dir>             raw IMCCE directory (required; not in the repository)
   --out <dir>             output directory (required; must be outside the repo)
   --theory <name|all>     vsop2013, vsop2010, top2013, top2010 (default: all)
-  --with-args             store the 17 multipliers as a provenance plane
-                          (convert only; check and dump detect it automatically)
-  --schema6               write the unified schema-6 revision 2 layout
-                          (default): a 192-byte OCTBANK3 bank
-                          (`bank_version = 2`, LINEAR|SHARED_TABLE) with one
-                          phi0/phi1 table per body plus S, C and u32 argument
-                          indices (20 B/term instead of 32 B/term)
-  --schema5               legacy: write the schema-5 OCTBANK2 layout
-                          (32 B/term); only for rebuilding an old container
   --quick                 check only: skip the numerical .ctl/long-range/LBR
                           comparisons (raw hashes, rebuild, layout, manifest)
   --terms <index>         dump all terms of one section (dump only)
   -h, --help              print this help
+
+`convert` writes the only supported layout: the unified schema-6 revision-2
+`OCTBANK3` bank (`bank_version = 2`), a 192-byte header with one shared
+phi0/phi1 table per body plus S, C and u32 argument indices (20 B/term). The
+legacy schema-5 and schema-6 revision-1 layouts are not written.
 
 The raw files are licensed by IMCCE and must not be committed. Fetch them with
 `scripts/fetch-planetary-data.sh <dir>`; the script also prints the conditions.
@@ -88,20 +78,14 @@ pub fn run_cli(arguments: &[String]) -> Result<String, String> {
     let mut out: Option<PathBuf> = None;
     let mut theory_name: Option<String> = None;
     let mut terms: Option<usize> = None;
-    let mut with_args = false;
     let mut quick = false;
-    let mut schema5 = false;
-    let mut schema6 = false;
 
     let mut index = 0;
     while index < arguments.len() {
         let argument = &arguments[index];
         match argument.as_str() {
             "-h" | "--help" => return Ok(USAGE.to_string()),
-            "--with-args" => with_args = true,
             "--quick" => quick = true,
-            "--schema5" => schema5 = true,
-            "--schema6" => schema6 = true,
             "--raw" => {
                 index += 1;
                 raw = Some(PathBuf::from(require_value(arguments, index, "--raw")?));
@@ -148,20 +132,9 @@ pub fn run_cli(arguments: &[String]) -> Result<String, String> {
             if terms.is_some() {
                 return Err("--terms is only valid for dump".to_string());
             }
-            if schema5 && schema6 {
-                return Err("--schema5 and --schema6 are mutually exclusive".to_string());
-            }
             let config = Config {
                 raw_dir: require_dir(raw.clone(), "--raw", USAGE)?,
                 out_dir: require_dir(out.clone(), "--out", USAGE)?,
-                with_args,
-                // Revision 2 is the canonical layout; `--schema5` is a legacy
-                // escape hatch for rebuilding an old container.
-                layout: if schema5 {
-                    writer::Layout::Schema5
-                } else {
-                    writer::Layout::Schema6
-                },
             };
             guard_outside_repository(&config.out_dir)?;
             match command.as_str() {
@@ -281,6 +254,15 @@ mod tests {
             .expect_err("raw and out are required");
         assert!(error.contains("--raw"), "{error}");
         assert!(!error.contains("unknown option"), "{error}");
+    }
+
+    #[test]
+    fn legacy_layout_flags_are_rejected() {
+        for flag in ["--schema5", "--with-args", "--schema6"] {
+            let error = run_cli(&["convert".to_string(), flag.to_string()])
+                .expect_err("removed flag must be rejected");
+            assert!(error.contains("unknown option"), "{flag}: {error}");
+        }
     }
 
     #[test]

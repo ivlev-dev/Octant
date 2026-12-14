@@ -29,8 +29,8 @@ pub fn run(
     theories: &[&'static Theory],
     quick: bool,
 ) -> Result<String, String> {
-    // The on-disk containers decide the layout: `check` must reproduce exactly
-    // what `convert` wrote, including the optional provenance plane.
+    // The on-disk containers must be the canonical revision 2: `check`
+    // rebuilds exactly what `convert` writes.
     let mut on_disk: Vec<Vec<u8>> = Vec::with_capacity(theories.len());
     for theory in theories {
         let path = config.out_dir.join(convert::container_name(theory));
@@ -42,10 +42,16 @@ pub fn run(
         })?;
         on_disk.push(bytes);
     }
-    let with_args = detect_multipliers(&on_disk, theories)?;
     let layout = detect_layout(&on_disk, theories)?;
+    if layout.is_rev1() {
+        return Err(format!(
+            "legacy schema-6 revision 1 container in {}; rebuild it with \
+             `cargo xtask planetary convert`",
+            config.out_dir.display()
+        ));
+    }
 
-    let output = convert::build_outputs(&config.raw_dir, theories, with_args, layout)?;
+    let output = convert::build_outputs(&config.raw_dir, theories)?;
     let mut report = String::new();
     report.push_str("planetary check\n");
     report.push_str(&format!(
@@ -63,14 +69,6 @@ pub fn run(
             "full mode: .ctl, long-range and LBR references"
         }
     ));
-    report.push_str(&format!(
-        "  multipliers: {}\n",
-        if with_args {
-            "with provenance"
-        } else {
-            "plain (none)"
-        }
-    ));
 
     let mut worst_all = 0.0_f64;
     let mut total_bytes = 0_u64;
@@ -79,13 +77,8 @@ pub fn run(
         let path = config.out_dir.join(&theory.file);
         let committed = on_disk[index].clone();
         if committed != theory.built.bytes {
-            let hint = if committed.len() != theory.built.bytes.len() {
-                "\n(the container was probably built with a different --with-args setting)"
-            } else {
-                ""
-            };
             return Err(format!(
-                "{}: on-disk container differs from a fresh build ({} vs {} bytes){hint}",
+                "{}: on-disk container differs from a fresh build ({} vs {} bytes)",
                 path.display(),
                 committed.len(),
                 theory.built.bytes.len()
@@ -395,30 +388,6 @@ pub fn run(
     Ok(report)
 }
 
-/// Reads the multiplier flag from every container and rejects a mixed set.
-fn detect_multipliers(
-    containers: &[Vec<u8>],
-    theories: &[&'static Theory],
-) -> Result<bool, String> {
-    let mut detected: Option<bool> = None;
-    for (bytes, theory) in containers.iter().zip(theories) {
-        let with_args = writer::uses_multipliers(bytes);
-        match detected {
-            None => detected = Some(with_args),
-            Some(previous) if previous != with_args => {
-                return Err(format!(
-                    "containers disagree on the multiplier plane ({} is {}); rebuild all \
-                     theories with the same --with-args setting",
-                    theory.name,
-                    if with_args { "with" } else { "without" }
-                ));
-            }
-            Some(_) => {}
-        }
-    }
-    Ok(detected.unwrap_or(false))
-}
-
 /// Reads the term layout from every container and rejects a mixed set.
 fn detect_layout(
     containers: &[Vec<u8>],
@@ -433,7 +402,7 @@ fn detect_layout(
             Some(previous) if previous != layout => {
                 return Err(format!(
                     "containers disagree on the term layout ({} is {}); rebuild all \
-                     theories with the same --schema5/--schema6 setting",
+                     theories with `cargo xtask planetary convert`",
                     theory.name,
                     layout.name()
                 ));

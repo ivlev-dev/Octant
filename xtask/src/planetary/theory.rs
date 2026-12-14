@@ -107,8 +107,6 @@ pub mod container {
     pub const FORMAT_VERSION: u16 = 2;
     /// Section record length.
     pub const SECTION_LEN: usize = 112;
-    /// `term_schema` identifier.
-    pub const TERM_SCHEMA: u16 = 5;
     /// `term_schema` identifier of the shared-argument layout.
     pub const TERM_SCHEMA_SHARED: u16 = 6;
     /// `coordinate_system` identifier (elliptic elements).

@@ -5,7 +5,7 @@ Mercury..Pluto from a schema-6 revision-2 `.octant` container and converts the
 elliptic elements to heliocentric states with the reference `ELLXYZ` algorithm.
 
 Schema-6 revision 2 is the only layout `octant-planetary` loads.
-`cargo xtask planetary convert` writes it by default; schema 5 and schema-6
+`cargo xtask planetary convert` writes it; schema 5 and schema-6
 revision 1 are legacy layouts and are rejected when the dataset is built.
 
 | theory | fitted to | bodies | container |
@@ -116,15 +116,16 @@ The `(φ0, φ1)` pairs are deduplicated in the file: one table per body plus a
 `u32` index per term. The bank is the 192-byte `OCTBANK3` header
 (`bank_version = 2`, `time_unit = 1` for Julian millennia,
 `bank_mode = 1` linear-shared) with `S`, `C` and the index per term, i.e.
-20 bytes per term instead of 32 in schema 5. The loader reads the table
-zero-copy instead of rebuilding it, and the evaluated values are
-**bit-identical** to schema 5 (see `tests/schema6.rs`).
+20 bytes per term instead of 32 in the legacy 32-byte layout. The loader reads
+the table zero-copy instead of rebuilding it; `tests/schema6.rs` covers the
+revision-2 layout, the shared-table bookkeeping and the bit-identical
+`Shared`/`Dense` strategies.
 
 Schema 5 and schema-6 revision 1 are legacy layouts and `octant-planetary` does
 not load them: `Planetary::from_bytes`/`File::dataset` fail with
 `DataError::UnsupportedTermSchema` or `DataError::UnsupportedBankVersion`.
-`cargo xtask planetary convert --schema5` exists only to rebuild a legacy
-container for archival comparison; it is not a supported input format.
+`convert` only writes revision 2, so a legacy container must be rebuilt before
+it can be used.
 
 | theory | terms | shared args | schema 5 | schema-6 rev 2 |
 |---|---:|---:|---:|---:|
@@ -263,9 +264,8 @@ cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant
 export OCTANT_DATA_DIR=/tmp/octant-planetary-out
 ```
 
-`convert` writes schema-6 revision-2 containers by default. `--schema5` is a
-legacy escape hatch for rebuilding an old container: `octant-planetary` will
-not load the result. `scripts/fetch-planetary-data.sh` pins every URL and
+`convert` writes schema-6 revision-2 containers; there is no flag to write a
+legacy layout. `scripts/fetch-planetary-data.sh` pins every URL and
 SHA-256 and prints the conditions; `cargo xtask planetary convert` refuses to
 write inside a repository. See `NOTICE` for the attribution.
 

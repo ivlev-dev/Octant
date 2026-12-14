@@ -113,8 +113,9 @@ fn sections() -> Vec<support::Section> {
 
 fn dataset() -> Planetary<'static> {
     let (theory_id, arg_set_id, param_set_id) = support::vsop2013();
-    let bytes: &'static [u8] =
-        Box::leak(support::build(theory_id, arg_set_id, param_set_id, &sections()).into_boxed_slice());
+    let bytes: &'static [u8] = Box::leak(
+        support::build(theory_id, arg_set_id, param_set_id, &sections()).into_boxed_slice(),
+    );
     Planetary::from_bytes(bytes).expect("parse")
 }
 
@@ -167,7 +168,12 @@ fn metadata_matches_the_shared_terms() {
     assert_eq!(dataset.bodies(), vec![Body::Jupiter, Body::Saturn]);
     for &body in &[Body::Jupiter, Body::Saturn] {
         let expected: usize = TERMS.iter().filter(|term| term.0 == body.id()).count();
-        assert_eq!(dataset.term_count_of(body), Some(expected), "{}", body.name());
+        assert_eq!(
+            dataset.term_count_of(body),
+            Some(expected),
+            "{}",
+            body.name()
+        );
         assert_eq!(
             dataset.validity(body),
             Some(Theory::Vsop2013.validity_jd(body))
@@ -219,7 +225,10 @@ fn real_revision_two_containers_are_structurally_current() {
     let mut loaded = 0_usize;
     for theory in [Theory::Vsop2013, Theory::Top2013] {
         let Ok(bytes) = std::fs::read(dir.join(theory.file_name())) else {
-            eprintln!("skipping {}: container not present in {dir:?}", theory.name());
+            eprintln!(
+                "skipping {}: container not present in {dir:?}",
+                theory.name()
+            );
             continue;
         };
         let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());

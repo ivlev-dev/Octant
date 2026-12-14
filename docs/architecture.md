@@ -123,7 +123,7 @@ Octant/
 │   │   ├── src/
 │   │   │   ├── lib.rs                   # Planetary, Strategy, Workspace, features
 │   │   │   ├── dataset.rs               # container validation, state/state_batch
-│   │   │   ├── series.rs                # shared/dense accumulation over schema-5 bank
+│   │   │   ├── series.rs                # shared/dense accumulation over schema-6 rev2 bank
 │   │   │   ├── theory.rs                # GM sets, validity windows, Body/Theory
 │   │   │   ├── eval.rs                  # ELLXYZ, normalise, ICRF rotation
 │   │   │   ├── kernel.rs                # scalar/shared/libm dispatch
@@ -442,8 +442,15 @@ pub enum TimeScale { Tdb = 1, Tt = 2, Utc = 3 }
 pub enum SeriesKind { Cosine = 1 } // A*cos(B+C*T)*T^alpha
 
 #[non_exhaustive]
-pub enum TermSchema { V1 = 1 } // A,B,C f64
+pub enum TermSchema {
+    V1 = 1,                // A, B, C f64 (24 B, AoS) — VSOP87
+    Bank = 3,              // 80-byte header + SoA column planes — ELP2000-82B
+    SharedLinearPhase = 6, // OCTBANK3, revision 1 (128 B) / revision 2 (192 B)
+}
 ```
+
+`term_schema` принимает только `1`, `3`, `6`; ранние прототипы `2` и `5`
+удалены, неизвестное значение → `DataError::UnsupportedTermSchema`.
 
 - `theory_id` — **на вариант**: VSOP87A..E — разные ID. Это убирает неоднозначность `body_id` и позволяет грузить только нужный файл.
 - `body_id` — глобальный реестр; официальный код VSOP87 `9` маппится в `EMB` (A) или `SUN` (E); B/C/D кода 9 не имеют.
@@ -538,7 +545,7 @@ pub enum TermSchema { V1 = 1 } // A,B,C f64
 Вклад: `A * cos(B + C*T) * T^alpha`.
 Термы одной секции непрерывны, в порядке исходного файла (для VSOP87 — по убыванию `|S| + |K|`).
 
-- `term_schema`/`term_size` — extension point. Будущая схема v2 может добавить мультипликаторы/дополнительные поля; неизвестная схема → `DataError::UnsupportedTermSchema`.
+- `term_schema`/`term_size` — extension point. Schema 3 (ELP SoA bank) и schema 6 (shared linear-phase) добавляют мультипликаторы, калибровку и общую таблицу аргументов (§5.7); неизвестная схема → `DataError::UnsupportedTermSchema`.
 - `alpha` хранится в секции, не в каждом терме.
 - `A/B/C` — f64; `alpha` 0..5 для VSOP87.
 
@@ -562,30 +569,46 @@ pub enum TermSchema { V1 = 1 } // A,B,C f64
 1. Длина ≥ 128; magic; `format_version`; endianness marker; `header_len`.
 2. Диспетчеризация по `format_version`:
    - `1` — section 64 B, `term_schema=1` (VSOP87);
-   - `2` — section 112 B, `term_schema` 1 или 2 (ELP и будущие multi-arg).
+   - `2` — section 112 B, `term_schema` 1, 3 или 6 (ELP, planetary).
 3. `total_len == bytes.len()`; выравнивание; `section_table` bounds; `section_count` без overflow.
-4. Каждая секция: enum-значения, `body_id`, `alpha`, `term_schema/term_size`, `term_len == term_count*term_size`, `term_offset` bounds/alignment, `validity`, непересечение.
-5. Для v2: section extension (`arg_count/coef_count/arg_ids/arg_max_power/cal/period`), `term_size == align8(2*arg_count + 16 + 8*coef_count + cal_bytes + period_bytes)`.
+4. Каждая секция: enum-значения, `body_id`, `alpha`, `term_schema/term_size`, `term_len == term_count*term_size` для schema 1 (у банков `term_size == 0`, `term_len` — длина банка), `term_offset` bounds/alignment, `validity`, непересечение.
+5. Для v2: section extension (`arg_count/coef_count/arg_ids/arg_max_power/cal/period`); `term_size == 0` для schema-3/6 банков, extension-поля проверяются по своей схеме.
 6. `payload_sha256` (если `Verify::Payload`).
 7. `metadata` bounds.
 8. Все арифметики — checked; ошибки — `DataError`, без паник.
 9. `Container` не знает теорий; семантические проверки (набор тел, frame/coord для теории) — в теории-крейте.
 
-### 5.7. Container v2 и `term_schema v2` (ELP2000-82B; MPP02 later)
+### 5.7. Container v2 и term schema 3/6 (ELP2000-82B; VSOP/TOP; MPP02 later)
 
-**v1 не меняется.** VSOP87 A–E остаются `format_version=1`, section 64 B, term 24 B. v2 — тот же header/magic/endianness/`payload_sha256`/`total_len`, но section **112 B** и term schema 2. Reader диспетчеризует по `format_version`; v1-файлы читаются без изменений.
+**v1 не меняется.** VSOP87 A–E остаются `format_version=1`, section 64 B, term 24 B (`term_schema = 1`). v2 — тот же header/magic/endianness/`payload_sha256`/`total_len`, но section **112 B**. Reader диспетчеризует по `format_version`; v1-файлы читаются без изменений.
+
+Текущее состояние `term_schema` (источник истины — [`container.md`](container.md) §4–§6):
+
+| id | раскладка | используется |
+|---:|---|---|
+| `1` | AoS, 24 B: `A`, `B`, `C` f64 | VSOP87 A–E (`format_version = 1`) |
+| `3` | SoA bank: 80-байтный header + колонки | ELP2000-82B (`elp82b.octant`) |
+| `6` | `OCTBANK3`: revision 1 (128 B) / revision 2 (192 B) shared linear-phase | VSOP2013/2010 и TOP2013/2010 — **revision 2 каноническая** |
+
+- `term_schema = 2` и `term_schema = 5` (ранние прототипы) удалены; контейнер
+  с таким значением отвергается как `UnsupportedTermSchema`.
+- План: ELP2000-82B переводится на schema 6 (multi-argument `bank_mode = 3`
+  для main problem, linear `bank_mode = 1` для возмущений), VSOP87 остаётся
+  на schema 1 (linear-phase форма — возможная будущая миграция).
+- Schema-6 revision 1 читается до финального перехода, но `xtask` её не пишет.
 
 #### v2 section — 112 байт
 
 Первые 64 байта совпадают с v1 (§5.2), со значениями:
 
-- `term_schema = 2`;
-- `kind = 2` (multi-arg sine) или `3` (multi-arg cosine);
-- `units = ArcsecKm` (4) для ELP;
-- `coordinate_system = LBR` (2);
-- `frame = GeocentricEclipticJ2000` (4);
+- `term_schema = 3` (ELP, SoA bank) или `6` (planetary, `OCTBANK3`);
+- `kind = 2` (multi-arg sine) или `3` (multi-arg cosine) для ELP; `1` для cosine;
+- `units = ArcsecKm` (4) для ELP, `AuRadElements` (2) для планет;
+- `coordinate_system = LBR` (2) для ELP, `Elements` (3) для планет;
+- `frame = GeocentricEclipticJ2000` (4) для ELP;
 - `alpha` = **амплитудная** степень `t_power`: ELP82B 0..2; MPP02 0..3;
-- `term_size` — вычисляемый (см. ниже).
+- `term_size = 0` — термы лежат в банке своей схемы, а не в записях
+  фиксированного размера.
 
 Extension 64..112:
 
@@ -620,27 +643,24 @@ Extension 64..112:
 
 `cal_kind=1` — main problem ELP82B; `cal_count=5`; процедура — из официального Fortran/PS, не угадывается.
 
-#### v2 term
+#### v2 term banks
 
-`term_size = align8(2*arg_count + 16 + 8*coef_count + cal_bytes + period_bytes)`, где
-`cal_bytes = 8 + 8*cal_count`, если `cal_count > 0`, иначе 0;
-`period_bytes = 8`, если `has_period != 0`, иначе 0.
-
-| offset | size | field |
-|---:|---:|---|
-| 0 | 2×`arg_count` | `multipliers: [i16; arg_count]` LE |
-| 2×`arg_count` | 8 | `A: f64` LE — **сырая** амплитуда |
-| 2×`arg_count`+8 | 8 | `B: f64` LE — фаза, rad |
-| 2×`arg_count`+16 | 8×`coef_count` | `coefs: [f64; coef_count]` (B1..B6) |
-| … | 8 | `cal.b: f64` — номинальная калиброванная амплитуда (если `cal_count>0`) |
-| … | 8×`cal_count` | `cal.partials: [f64; cal_count]` (если `cal_count>0`) |
-| … | 8 | `period_years: f64` (если `has_period`) |
-| … | pad | до `term_size` |
+- **schema 3 (ELP2000-82B):** SoA-банк с 80-байтным header и колонками
+  `A` (сырая амплитуда), `B` (фаза, rad), `C` (линейный коэффициент),
+  `multipliers` (`i16 × arg_count`), `coefs` (B1..B6), `cal.b`,
+  `cal.partials`, `period_years` (опционально).
+  Точная раскладка — [`container.md`](container.md) §5.
+- **schema 6 (planetary):** 192-байтный `OCTBANK3` header
+  (`bank_version = 2`, `LINEAR|SHARED_TABLE`), одна таблица `(φ0, φ1)` на
+  тело, `S`/`C` f64 и `idx` u32 на терм — 20 B/term плюс 16 B на уникальный
+  аргумент. Revision 1 — тот же банк со 128-байтным header без
+  `bank_version`.
 
 Вклад:
 
-- `kind=2`: `A_eff * sin(B + Σ i_j * arg_j(t)) * T^t_power`;
-- `kind=3`: `A_eff * cos(B + Σ i_j * arg_j(t)) * T^t_power`.
+- schema 3, `kind=2`: `A_eff * sin(B + Σ i_j * arg_j(t)) * T^t_power`;
+- schema 3, `kind=3`: `A_eff * cos(B + Σ i_j * arg_j(t)) * T^t_power`;
+- schema 6: `S·sin(φ0 + φ1·T) + C·cos(φ0 + φ1·T)`, умноженное на `T^alpha`.
 
 `A_eff`:
 - если `cal_count=0`: `A_eff = A`;
@@ -1362,7 +1382,7 @@ CI: `cargo bench --no-run`.
 
 1. **v0.1 — VSOP87 A–E.** Контейнер v1; self-contained; no_std/`&[u8]`; mmap.
 2. **v0.2 — ELP2000-82B.** IMCCE, 36 официальных файлов, 37 872 терма; v2 container; Moon; arcsec/km; аргументы D,l′,l,F + планетные; main args до t^4, возмущения t^0..t^1, амплитуда t^0..t^2.
-3. **v0.3 — VSOP2013 + VSOP2010 + TOP2013 + TOP2010.** Один крейт `octant-planetary`, schema-5 linear-phase; официальные `.dat` — **fetch-only**, в репозиторий/архив не входят.
+3. **v0.3 — VSOP2013 + VSOP2010 + TOP2013 + TOP2010.** Один крейт `octant-planetary`, schema-6 revision-2 linear-phase (реализовано); официальные `.dat` — **fetch-only**, в репозиторий/архив не входят.
 4. **v0.4 — `octant-series`.** Общие `sin`/`cos`-ядра и SIMD dispatch; теории без собственного `unsafe` (реализовано в `9109b42`).
 5. **v0.5 — ELP/MPP02.** Позже; **только официальный SYRTE/IMCCE источник**; 6 файлов; параметры LLR/DE405/DE406; GitHub-зеркало — только сверка.
 6. **v0.6 — JPL DE.** SPK/бинарные ядра; отдельный loader; не смешивать с ELP/VSOP.
@@ -1378,8 +1398,13 @@ CI: `cargo bench --no-run`.
   - `body_id` глобальные (Pluto=11, etc.);
   - `frame` J2000; `time_scale` TDB;
   - `validity` по документации теории;
-  - `term_schema = 1` (A/B/C/alpha) после преобразования `S/K` + мультипликаторов в `A/B/C`; при необходимости — v2.
-- ELP использует v2 container с `term_schema=3` (SoA bank, §5.7); раскладка `term_schema=5` описывает линейные фазы возмущений и зарезервирована под будущую ревизию конвертера.
+  - `term_schema = 6` revision 2 (реализовано, v0.3): 192-байтный `OCTBANK3`
+    с одной таблицей `(φ0, φ1)` на тело.
+- ELP использует v2 container с `term_schema=3` (SoA bank, §5.7); план —
+  schema 6 revision 2: main problem в multi-argument `bank_mode = 3`,
+  возмущения — в linear `bank_mode = 1`.
+- VSOP87 остаётся на `term_schema = 1` (A/B/C/alpha); перевод на schema 6 —
+  возможная будущая оптимизация, не требование.
 - `term_schema`/`term_size` — extension point; неизвестная схема → `DataError::UnsupportedTermSchema`.
 - **B9:** спецификация парсинга официальных `.dat` VSOP2013/TOP2013 — **v0.3**, VSOP2010/TOP2010 — **v0.4**. В v0.2 — только ELP82B; в v0.1 — только VSOP87.
 

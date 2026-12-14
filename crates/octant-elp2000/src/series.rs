@@ -18,8 +18,9 @@
 //! so `phi0`/`phi1`/`A_eff` can be precomputed at load time and the hot loop
 //! degenerates to two multiply-adds, one `sin_cos`, and two multiply-adds for
 //! the derivative — the same reduction the official `ELP82B_2` performs with its
-//! `zone`/`per*` arrays, and the shape of `octant-data`'s `LinearPhaseBank`
-//! (`term_schema = 5`). The cache is built by [`crate::Elp82b::from_bytes`] with
+//! `zone`/`per*` arrays, and the shape of the schema-6 revision-2 shared
+//! linear-phase bank (`bank_mode = 1`, one `(phi0, phi1)` table per body). The
+//! cache is built by [`crate::Elp82b::from_bytes`] with
 //! the `linear-phase` feature (default) and costs about 845 KiB for the shipped
 //! data.
 

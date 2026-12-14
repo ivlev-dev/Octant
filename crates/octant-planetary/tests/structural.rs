@@ -132,8 +132,8 @@ fn rejects_the_legacy_schema_five_layout() {
         }],
         |record| record[8..10].copy_from_slice(&5_u16.to_le_bytes()),
     );
-    // A revision-2 bank under `term_schema = 5` is not a valid schema-5 bank,
-    // so the generic reader rejects it before the planetary checks run.
+    // `term_schema = 5` is unsupported, so the generic reader rejects the
+    // container before the planetary checks run.
     assert!(Planetary::from_bytes(&bytes).is_err());
 }
 

@@ -263,26 +263,24 @@ archive, not in any crate and not in the fuzz corpus:
 
 ```bash
 ./scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
-# schema-6 revision 2 is the default and the only layout the crate loads
+# schema-6 revision 2 is the only layout `convert` writes
 cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant-planetary-out
-# legacy only: rebuild a schema-5 container for archival comparison
-cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant-planetary-s5 --schema5
 # point OCTANT_DATA_DIR or OCTANT_PLANETARY_FILE at the chosen directory
 ```
 
 `convert` writes the unified revision-2 `OCTBANK3` bank (`bank_version = 2`): a
 192-byte header, `time_unit = 1` (Julian millennium), `bank_mode = 1`
 (linear-shared), the deduplicated `(φ0, φ1)` table once per body and `S`, `C`
-plus a `u32` index per term (20 bytes per term instead of 32). The four
-containers total 121.04 MiB (126.93 MB): VSOP2013 57.64 MB, VSOP2010 55.84 MB,
-TOP2013 7.43 MB, TOP2010 6.02 MB, down from 176.0 MiB in schema 5. The series
-and the evaluated values are bit-identical to schema 5.
-`cargo xtask planetary check` detects the layout of the on-disk containers, so
-it verifies whichever one was written. `dump <file>` prints the `term_schema`
-and, with `--terms`, the size of a section's shared table.
+plus a `u32` index per term (20 bytes per term). The four containers total
+121.04 MiB (126.93 MB): VSOP2013 57.64 MB, VSOP2010 55.84 MB, TOP2013 7.43 MB,
+TOP2010 6.02 MB (the legacy 32-byte layout was 176.0 MiB). The series are
+unchanged from the legacy layout.
+`cargo xtask planetary check` rejects a legacy schema-6 revision-1 container and
+asks for a rebuild, so it always verifies revision 2. `dump <file>` prints the
+`term_schema` and, with `--terms`, the size of a section's shared table.
 
-Schema 5 and schema-6 revision 1 are legacy: `--schema5` exists only to rebuild
-an old container, and `octant-planetary` rejects both layouts at load time.
+Schema 5 and schema-6 revision 1 are legacy and not written any more:
+`octant-planetary` rejects both layouts at load time.
 Tests and benchmarks use `OCTANT_PLANETARY_DIR` and default to
 `/tmp/opencode/planetary-schema6rv2`; the scheduled workflow converts to
 revision 2 under `/tmp` as well.

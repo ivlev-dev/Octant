@@ -46,8 +46,6 @@ pub struct Series {
     pub alpha: u8,
     /// Terms in file order (descending amplitude).
     pub terms: Vec<Term>,
-    /// Provenance multipliers, present only with `--with-args`.
-    pub multipliers: Option<Vec<[i32; 17]>>,
 }
 
 /// Parsed series of one body.
@@ -121,7 +119,7 @@ pub struct ParseStats {
 }
 
 /// Parses every file of a theory.
-pub fn parse_dataset(raw_dir: &Path, theory: &Theory, with_args: bool) -> Result<Dataset, String> {
+pub fn parse_dataset(raw_dir: &Path, theory: &Theory) -> Result<Dataset, String> {
     let mut bodies = Vec::with_capacity(theory.planets.len());
     let mut stats = ParseStats::default();
 
@@ -132,7 +130,7 @@ pub fn parse_dataset(raw_dir: &Path, theory: &Theory, with_args: bool) -> Result
         if theory.is_top() {
             continue;
         }
-        let body = parse_vsop_file(raw_dir, file, theory, planet, with_args, &mut stats)?;
+        let body = parse_vsop_file(raw_dir, file, theory, planet, &mut stats)?;
         bodies.push(body);
     }
 
@@ -140,7 +138,7 @@ pub fn parse_dataset(raw_dir: &Path, theory: &Theory, with_args: bool) -> Result
         let file = theory
             .file_for(theory.planets[0])
             .ok_or_else(|| format!("{}: no TOP file", theory.name))?;
-        let mut all = parse_top_file(raw_dir, file, theory, with_args, &mut stats)?;
+        let mut all = parse_top_file(raw_dir, file, theory, &mut stats)?;
         for &planet in theory.planets {
             match all.iter().position(|body| body.planet == planet) {
                 Some(index) => bodies.push(all.swap_remove(index)),
@@ -166,13 +164,12 @@ fn parse_vsop_file(
     file: &str,
     theory: &Theory,
     planet: u16,
-    with_args: bool,
     stats: &mut ParseStats,
 ) -> Result<BodyData, String> {
     let path = raw_dir.join(file);
     let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     stats.bytes += bytes.len();
-    parse_vsop(&bytes, file, theory, planet, with_args, stats)
+    parse_vsop(&bytes, file, theory, planet, stats)
 }
 
 /// Parses the VSOP body of one file.
@@ -181,7 +178,6 @@ fn parse_vsop(
     file: &str,
     theory: &Theory,
     planet: u16,
-    with_args: bool,
     stats: &mut ParseStats,
 ) -> Result<BodyData, String> {
     let mut series: Vec<Series> = Vec::new();
@@ -231,7 +227,6 @@ fn parse_vsop(
                 coord: u8::try_from(iv).unwrap_or(0),
                 alpha: u8::try_from(it).unwrap_or(0),
                 terms: Vec::new(),
-                multipliers: with_args.then(Vec::new),
             });
             current = Some(series.len() - 1);
             stats.series += 1;
@@ -264,9 +259,6 @@ fn parse_vsop(
         let c = dec(&line[92..116]);
         let series = &mut series[slot];
         series.terms.push(Term { phi0, phi1, s, c });
-        if let Some(store) = series.multipliers.as_mut() {
-            store.push(multipliers);
-        }
         stats.terms += 1;
     }
 
@@ -322,13 +314,12 @@ fn parse_top_file(
     raw_dir: &Path,
     file: &str,
     theory: &Theory,
-    with_args: bool,
     stats: &mut ParseStats,
 ) -> Result<Vec<BodyData>, String> {
     let path = raw_dir.join(file);
     let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     stats.bytes += bytes.len();
-    parse_top(&bytes, file, theory, with_args, stats)
+    parse_top(&bytes, file, theory, stats)
 }
 
 /// Parses the TOP body of one file.
@@ -336,7 +327,6 @@ fn parse_top(
     bytes: &[u8],
     file: &str,
     theory: &Theory,
-    with_args: bool,
     stats: &mut ParseStats,
 ) -> Result<Vec<BodyData>, String> {
     let mu = theory.mu();
@@ -393,7 +383,6 @@ fn parse_top(
                 coord: u8::try_from(iv).unwrap_or(0),
                 alpha: u8::try_from(it).unwrap_or(0),
                 terms: Vec::new(),
-                multipliers: with_args.then(Vec::new),
             });
             current = Some((body_index, bodies[body_index].series.len() - 1));
             stats.series += 1;
@@ -420,11 +409,6 @@ fn parse_top(
             s,
             c,
         });
-        if let Some(store) = series.multipliers.as_mut() {
-            let mut row = [0_i32; 17];
-            row[0] = multiplier;
-            store.push(row);
-        }
         stats.terms += 1;
     }
 

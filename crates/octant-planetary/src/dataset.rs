@@ -142,10 +142,10 @@ impl<'a> Planetary<'a> {
     /// # Errors
     ///
     /// Returns [`DataError`] for a malformed container, a theory outside
-    /// VSOP2013/VSOP2010/TOP2013/TOP2010, a section layout other than a
-    /// linear-phase bank (schema 5 or 6), a mismatched frame/coordinate system/units/
-    /// argument set/parameter set, a missing or unknown body, or sections of one
-    /// body that disagree on their validity window.
+    /// VSOP2013/VSOP2010/TOP2013/TOP2010, a section layout other than the
+    /// schema-6 revision-2 linear-phase bank, a mismatched frame/coordinate
+    /// system/units/argument set/parameter set, a missing or unknown body, or
+    /// sections of one body that disagree on their validity window.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
         Self::build(Container::parse(bytes, Verify::Payload)?)
     }
@@ -185,9 +185,9 @@ impl<'a> Planetary<'a> {
 
         for section in container.sections() {
             validate_section(&section, theory)?;
-            let unit = section
-                .time_unit()
-                .ok_or(DataError::BadTimeUnit { found: section.time_unit_id() })?;
+            let unit = section.time_unit().ok_or(DataError::BadTimeUnit {
+                found: section.time_unit_id(),
+            })?;
             match time_unit {
                 None => time_unit = Some(unit),
                 Some(previous) if previous != unit => {
