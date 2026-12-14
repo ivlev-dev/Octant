@@ -1,0 +1,123 @@
+//! Batch evaluation: equality with the scalar path, length checks, parallel path.
+
+use octant_core::{JulianDate, Tdb};
+use octant_elp2000::{Elp82b, EvalError, LunarState, PARALLEL_MIN_DATES};
+
+const DATA: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../data/elp82b/octant/elp82b.octant"
+);
+
+fn dataset() -> Option<Elp82b<'static>> {
+    let bytes: &'static [u8] = Box::leak(std::fs::read(DATA).ok()?.into_boxed_slice());
+    Elp82b::from_bytes(bytes).ok()
+}
+
+fn empty() -> LunarState {
+    LunarState {
+        longitude_arcsec: 0.0,
+        latitude_arcsec: 0.0,
+        distance_km: 0.0,
+        longitude_rate_arcsec_per_day: 0.0,
+        latitude_rate_arcsec_per_day: 0.0,
+        distance_rate_km_per_day: 0.0,
+    }
+}
+
+#[test]
+fn batch_equals_scalar() {
+    let Some(dataset) = dataset() else {
+        return;
+    };
+    let times: Vec<f64> = (0..512)
+        .map(|index| 2_451_545.0 - 12_000.0 + f64::from(index) * 47.3)
+        .collect();
+    let dates: Vec<JulianDate<Tdb>> = times
+        .iter()
+        .map(|&jd| JulianDate::from_jd(jd).expect("finite"))
+        .collect();
+    let mut batch = vec![empty(); dates.len()];
+    dataset.state_batch(&dates, &mut batch).expect("batch");
+
+    for (&time, batch) in dates.iter().zip(&batch) {
+        let scalar = dataset.state(time).expect("scalar");
+        assert_eq!(batch.distance_km, scalar.distance_km);
+        assert_eq!(batch.longitude_arcsec, scalar.longitude_arcsec);
+        assert_eq!(batch.latitude_arcsec, scalar.latitude_arcsec);
+        assert_eq!(
+            batch.distance_rate_km_per_day,
+            scalar.distance_rate_km_per_day
+        );
+    }
+}
+
+#[test]
+fn batch_rejects_a_length_mismatch_without_writing() {
+    let Some(dataset) = dataset() else {
+        return;
+    };
+    let dates = [
+        JulianDate::<Tdb>::J2000,
+        JulianDate::<Tdb>::from_jd(2_451_546.0).expect("finite"),
+    ];
+    let mut out = vec![empty(); 3];
+    match dataset.state_batch(&dates, &mut out) {
+        Err(EvalError::LengthMismatch { expected, found }) => {
+            assert_eq!((expected, found), (2, 3));
+        }
+        other => panic!("expected LengthMismatch, got {other:?}"),
+    }
+    // Nothing was written.
+    assert!(out.iter().all(|state| state.distance_km == 0.0));
+}
+
+#[test]
+fn batch_rejects_out_of_range_before_writing() {
+    let Some(dataset) = dataset() else {
+        return;
+    };
+    let (start, _) = dataset.validity();
+    let dates = [
+        JulianDate::<Tdb>::J2000,
+        JulianDate::<Tdb>::from_jd(start - 1.0).expect("finite"),
+    ];
+    let mut out = vec![empty(); 2];
+    assert!(matches!(
+        dataset.state_batch(&dates, &mut out),
+        Err(EvalError::OutOfRange { .. })
+    ));
+    assert!(out.iter().all(|state| state.distance_km == 0.0));
+}
+
+#[test]
+fn long_batch_covers_the_parallel_path() {
+    let Some(dataset) = dataset() else {
+        return;
+    };
+    // Twice the parallel threshold, so the rayon path runs under `parallel`.
+    let count = PARALLEL_MIN_DATES * 2;
+    let dates: Vec<JulianDate<Tdb>> = (0..count)
+        .map(|index| {
+            let jd = 2_400_000.0 + f64::from(index as u32) * 13.7;
+            JulianDate::from_jd(jd).expect("finite")
+        })
+        .collect();
+    let mut batch = vec![empty(); count];
+    dataset.state_batch(&dates, &mut batch).expect("batch");
+    for (index, (&time, batch)) in dates.iter().zip(&batch).enumerate() {
+        if index % 97 != 0 {
+            continue; // spot check, the full pass is covered by `batch_equals_scalar`
+        }
+        let scalar = dataset.state(time).expect("scalar");
+        assert_eq!(batch.distance_km, scalar.distance_km);
+    }
+}
+
+#[test]
+fn empty_batch_is_valid() {
+    let Some(dataset) = dataset() else {
+        return;
+    };
+    let mut out: Vec<LunarState> = Vec::new();
+    dataset.state_batch(&[], &mut out).expect("empty batch");
+}

@@ -9,6 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `octant-elp2000`: the ELP2000-82B lunar theory, evaluated from the v2
+  `elp82b.octant` container (36 sections, 37 872 terms) through the existing
+  `octant-data` reader. Geocentric spherical (`LunarState`, arcseconds/km) and
+  Cartesian (`LunarCartesianState`, km and km/day) states in the mean dynamical
+  ecliptic/equinox of J2000, with Table G/H calibration
+  (`B2 = dA/dDELG`, `B3 = dA/dDELE`, `B4 = dA/dDELEP`), analytical velocities
+  through the notice's `P/Q` precession matrix, `state_batch`, `extrapolate()`
+  and a `SeriesAudit` view.
+- ELP accuracy: notice Table H `5.241e-6` km; official `ELP82B_2` grid
+  (5 280 dates) `2.636e-6` km over 1800–2200 and `1.951e-5` km over
+  `J2000 ± 4000` years (median `1.493e-7` km); kernel spread `≤1.2e-9` km.
+- ELP kernels: AVX2+FMA four-term lanes with a vectorised `sin_cos` (third
+  audited `unsafe` site, `crates/octant-elp2000/src/kernel/x86.rs`), portable
+  four-lane and scalar fallbacks, runtime dispatch, `force-scalar`, `simd`,
+  `linear-phase` (perturbation phases reduced to `phi0 + phi1·t` at load) and
+  `parallel` (`state_batch` on a rayon pool). Measured `374 µs` per state
+  (4.9× the official Fortran) and `86 µs` per state for a 1 024-date parallel
+  batch.
+- `octant` facade: `elp2000` feature (default) re-exporting `octant_elp2000`.
+- `docs/elp2000.md`; `scripts/elp82b-reference.sh` regenerates the official
+  Fortran comparison grid without vendoring the Fortran sources.
+- `xtask elp82b`: the calibration golden value for the ELP3 `0 0 1 0` term now
+  uses the official `-20905.35504324328` (the ELP3 `-2A·DELNU/3` distance scale
+  applies to every distance term; the previous regression test passed
+  `distance = false`).
+- `octant-data`: `elp82b.octant` added to the bundled path allowlist.
+
 - Workspace skeleton: `octant-core`, `octant-data`, `octant-vsop87`, `octant`
   and `octant-tests`.
 - `xtask` converter from the official fixed-width VSOP87 files to the
@@ -17,7 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Data packaging script producing `octant-data-v1.tar.zst` with manifest,
   checksums, NOTICE and provenance.
 - CI: formatting, clippy, tests, docs, data reproducibility, feature matrix,
-  `no_std` build and crate-content checks.
+  `no_std` build and crate-content checks; the unsafe audit now pins three
+  sites (mmap, VSOP87 SIMD, ELP SIMD).
 - Root documentation, license files and data attribution (`NOTICE`).
 
 ### Performance

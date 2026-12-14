@@ -277,6 +277,7 @@ version = "0.1.0"
 dependencies = [
  "octant-core",
  "octant-data",
+ "octant-elp2000",
  "octant-vsop87",
 ]
 
@@ -292,6 +293,16 @@ dependencies = [
  "memmap2",
  "octant-core",
  "sha2",
+]
+
+[[package]]
+name = "octant-elp2000"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "octant-core",
+ "octant-data",
+ "rayon",
 ]
 
 [[package]]

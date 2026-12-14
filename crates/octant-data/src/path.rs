@@ -11,6 +11,7 @@ pub const ALLOWED_FILE_NAMES: &[&str] = &[
     "vsop87c.octant",
     "vsop87d.octant",
     "vsop87e.octant",
+    "elp82b.octant",
 ];
 
 /// Returns whether `name` is one of the bundled container file names.

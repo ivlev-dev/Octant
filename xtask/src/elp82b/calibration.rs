@@ -29,6 +29,14 @@
 //! correct official values are `22639.585779999783` and
 //! `385000.5289868033`; they reproduce the official check values of the
 //! notice's Table H to better than `1e-5 km` (see the reference test).
+//!
+//! **ELP3 distance scale:** the reference Fortran applies
+//! `coef(1) -= 2*coef(1)*delnu/3` to *every* term of the distance file, not only
+//! to the constant term. The stored partials for ELP3 already include it in
+//! `partials[0]`, so `effective_amplitude` must be called with `distance = true`
+//! for any ELP3 term. For `-20905.32206` with multipliers `0 0 1 0` this is the
+//! difference between the official `-20905.355043243278` (printed by the
+//! instrumented reference) and `-20905.35504771612`, which omits the scale.
 
 use std::f64::consts::PI;
 
@@ -127,10 +135,22 @@ mod tests {
             1e-9
         ));
 
-        // ELP3, `0 0 1 0`: a large distance harmonic.
+        // ELP3, `0 0 1 0`: a large distance harmonic. `distance = true` because
+        // the reference Fortran applies the ELP3 scale to every term.
         let coefs = [6_888.23, -35.83, -380_331.74, 22.31, 1.77, 0.0];
-        let effective = effective_amplitude(&coefs, -20_905.322_06, false);
-        assert!(close(effective, -20_905.355_047_716_12, 1e-9));
+        let effective = effective_amplitude(&coefs, -20_905.322_06, true);
+        assert!(close(effective, -20_905.355_043_243_28, 1e-9));
+        let computed = partials(&coefs, -20_905.322_06, true);
+        assert!(close(
+            from_partials(-20_905.322_06, &computed),
+            effective,
+            1e-9
+        ));
+        // Dropping the distance scale shifts the amplitude by 2A*delnu/3 and is
+        // the mistake this regression test guards against.
+        let unscaled = effective_amplitude(&coefs, -20_905.322_06, false);
+        assert!(close(unscaled, -20_905.355_047_716_12, 1e-9));
+        assert!((effective - unscaled).abs() > 1e-6);
     }
 
     #[test]

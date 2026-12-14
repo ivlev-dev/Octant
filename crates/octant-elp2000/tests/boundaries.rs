@@ -1,0 +1,129 @@
+//! Validity boundaries, extrapolation and the spherical/Cartesian agreement.
+
+use octant_core::{JulianDate, Tdb};
+use octant_elp2000::{BODY_ID, Elp82b, EvalError};
+
+const DATA: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../data/elp82b/octant/elp82b.octant"
+);
+
+fn dataset() -> Option<Elp82b<'static>> {
+    let bytes: &'static [u8] = Box::leak(std::fs::read(DATA).ok()?.into_boxed_slice());
+    Elp82b::from_bytes(bytes).ok()
+}
+
+fn jd(value: f64) -> JulianDate<Tdb> {
+    JulianDate::from_jd(value).expect("finite date")
+}
+
+#[test]
+fn closed_interval_is_accepted() {
+    let Some(dataset) = dataset() else {
+        return;
+    };
+    let (start, end) = dataset.validity();
+    assert!(dataset.state(jd(start)).is_ok());
+    assert!(dataset.state(jd(end)).is_ok());
+    assert!(dataset.state_cartesian(jd(start)).is_ok());
+    assert!(dataset.extrapolate().state(jd(start)).distance_km > 300_000.0);
+}
+
+#[test]
+fn outside_the_interval_is_rejected_with_the_bounds() {
+    let Some(dataset) = dataset() else {
+        return;
+    };
+    let (start, end) = dataset.validity();
+    for requested in [start - 1.0, end + 1.0, start - 10_000.0] {
+        match dataset.state_cartesian(jd(requested)) {
+            Err(EvalError::OutOfRange {
+                body_id,
+                start_jd,
+                end_jd,
+                jd,
+            }) => {
+                assert_eq!(body_id, BODY_ID);
+                assert_eq!(start_jd, start);
+                assert_eq!(end_jd, end);
+                assert_eq!(jd, requested);
+            }
+            other => panic!("expected OutOfRange at {requested}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn extrapolation_is_explicit_and_continuous() {
+    let Some(dataset) = dataset() else {
+        return;
+    };
+    let (start, _) = dataset.validity();
+    let inside = dataset.extrapolate().state_cartesian(jd(start));
+    let outside = dataset.extrapolate().state_cartesian(jd(start - 1.0));
+    // One day outside must not jump: the Moon moves ~13 degrees per day.
+    let step = ((outside.x_km - inside.x_km).powi(2)
+        + (outside.y_km - inside.y_km).powi(2)
+        + (outside.z_km - inside.z_km).powi(2))
+    .sqrt();
+    assert!((80_000.0..110_000.0).contains(&step), "step {step} km/day");
+}
+
+#[test]
+fn spherical_and_cartesian_describe_the_same_state() {
+    let Some(dataset) = dataset() else {
+        return;
+    };
+    for time in [2_400_000.5, 2_451_545.0, 2_500_000.5] {
+        let spherical = dataset.state(jd(time)).expect("in range");
+        let cartesian = dataset.state_cartesian(jd(time)).expect("in range");
+        assert!(
+            (spherical.distance_km - {
+                let [x, y, z] = cartesian.position();
+                (x * x + y * y + z * z).sqrt()
+            })
+            .abs()
+                < 1e-6
+        );
+
+        let lambda = spherical.longitude_arcsec / 206_264.806_247_096_36;
+        let beta = spherical.latitude_arcsec / 206_264.806_247_096_36;
+        let rebuilt = [
+            spherical.distance_km * beta.cos() * lambda.cos(),
+            spherical.distance_km * beta.cos() * lambda.sin(),
+            spherical.distance_km * beta.sin(),
+        ];
+        for (rebuilt, expected) in rebuilt.iter().zip(cartesian.position()) {
+            assert!((rebuilt - expected).abs() < 1e-6);
+        }
+        // Longitude is normalised to [0, 1 296 000) arcseconds = [0, 360).
+        assert!((0.0..1_296_000.0).contains(&spherical.longitude_arcsec));
+        assert!(spherical.latitude_arcsec.abs() < 20_000.0);
+    }
+}
+
+#[test]
+fn velocity_is_the_position_derivative() {
+    let Some(dataset) = dataset() else {
+        return;
+    };
+    for time in [2_400_000.5, 2_451_545.0, 2_500_000.5] {
+        let state = dataset.state_cartesian(jd(time)).expect("in range");
+        // Central differences at h and h/2, then Richardson extrapolation.
+        let central = |step: f64, component: usize| {
+            let before = dataset.extrapolate().state_cartesian(jd(time - step));
+            let after = dataset.extrapolate().state_cartesian(jd(time + step));
+            (after.position()[component] - before.position()[component]) / (2.0 * step)
+        };
+        for component in 0..3 {
+            let coarse = central(0.04, component);
+            let fine = central(0.02, component);
+            let extrapolated = (4.0 * fine - coarse) / 3.0;
+            assert!(
+                (extrapolated - state.velocity()[component]).abs() < 5e-3,
+                "component {component} at {time}: {extrapolated} vs {}",
+                state.velocity()[component]
+            );
+        }
+    }
+}

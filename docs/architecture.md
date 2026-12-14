@@ -10,7 +10,7 @@
 - **B1:** по умолчанию `position/state -> Result`, вне validity — `EvalError::OutOfRange`; экстраполяция только явным `extrapolate()`; clamp отсутствует.
 - **B2:** EMB (A) и Sun (E) — first-class тела; feature-флаги по вариантам.
 - **B6/B7:** mmap **везде** (bundled и пользовательские пути); core `forbid(unsafe_code)`; loader `deny(unsafe_code)` + ровно один `#[allow(unsafe_code)]`; checksum, fstat/TOCTOU, read-only, path allowlist, документированный SIGBUS. Copy fallback — опционально, не по умолчанию.
-- **B10 (v0.2, SIMD):** ровно **два** unsafe-сайта в workspace: `octant-data/src/mmap.rs` (mmap) и `octant-vsop87/src/eval/x86.rs` (AVX2/SSE4.1 intrinsics). Каждый — один `#[allow(unsafe_code)]` + SAFETY-комментарии; всё остальное `deny(unsafe_code)`. SIMD включается feature `simd` (default), отключается `force-scalar`, параллелизм — `parallel`. См. §6.3.
+- **B10 (v0.2, SIMD):** ровно **три** unsafe-сайта в workspace: `octant-data/src/mmap.rs` (mmap), `octant-vsop87/src/eval/x86.rs` (AVX2/SSE4.1 intrinsics) и `octant-elp2000/src/kernel/x86.rs` (AVX2+FMA intrinsics ELP). Каждый — один `#[allow(unsafe_code)]` + SAFETY-комментарии; всё остальное `deny(unsafe_code)`. SIMD включается feature `simd` (default), отключается `force-scalar`, параллелизм — `parallel`. См. §6.3.
 - **B5:** **VSOP87**-данные считаются public domain по решению пользователя; явной лицензии нет; `NOTICE` + атрибуция Bretagnon & Francou (1988); код MIT/Apache; данные не перелицензируются; риск зафиксирован. Для ELP82B/MPP02 статус отдельный (не предполагать public domain автоматически).
 - **B8:** отдельный data-архив `tar.zst` + manifest + `SHA256SUMS`; явный путь/`OCTANT_DATA_DIR`; данные не входят в `.crate`.
 - **Roadmap:** v0.1 VSOP87 A–E → v0.2 **ELP2000-82B** → v0.3 VSOP2013+TOP2013 → v0.4 VSOP2010+TOP2010 → v0.5 ELP/MPP02 (official-only) → v0.6 JPL DE.
@@ -101,6 +101,20 @@ Octant/
 │   │   │   ├── dataset.rs               # generic VSOP87 dataset over container
 │   │   │   └── vsop87/{mod.rs,a.rs,b.rs,c.rs,d.rs,e.rs}
 │   │   └── tests/{format.rs,oracle.rs,consistency.rs,derivative.rs,security.rs}
+│   ├── octant-elp2000/
+│   │   ├── Cargo.toml
+│   │   ├── src/
+│   │   │   ├── lib.rs                   # Elp82b, LunarState, features, bench hooks
+│   │   │   ├── dataset.rs               # v2 validation, state/state_batch, Extrapolating
+│   │   │   ├── series.rs                # SeriesView, SeriesAudit, linear-phase cache
+│   │   │   ├── model.rs / args.rs       # constants, argument polynomials, calibration
+│   │   │   ├── precession.rs            # P/Q matrix and its derivative
+│   │   │   ├── eval.rs                  # spherical sums, assembly, conversions
+│   │   │   ├── sincos.rs                # portable sin/cos (Cody–Waite + fdlibm)
+│   │   │   ├── kernel/{mod.rs,x86.rs}   # lanes/scalar dispatch; unsafe-сайт №3 (AVX2+FMA)
+│   │   │   └── file.rs                  # std mmap/copy loader
+│   │   ├── benches/elp82b.rs
+│   │   └── tests/{structural,table_h,fortran_grid,kernels,batch,boundaries,libm_smoke}.rs
 │   ├── octant-tests/
 │   │   └── benches/eval.rs
 │   └── octant/
@@ -1059,9 +1073,10 @@ term_offset = 128+...
 - `octant-core`: `#![forbid(unsafe_code)]`.
 - `octant-vsop87`: `#![deny(unsafe_code)]`; **ровно один** `#[allow(unsafe_code)]` — модуль `src/eval/x86.rs` (AVX2/SSE4.1 kernels). Внутри модуля каждая `#[target_feature]`-функция несёт SAFETY-комментарий, а сам модуль достижим только через `is_x86_feature_detected!` (`detect`/`for_kind`), поэтому безопасный API не может выполнить неподдерживаемую инструкцию.
 - `octant-data`: `#![deny(unsafe_code)]`; **ровно один** `#[allow(unsafe_code)]` — на функцию создания read-only mmap в `src/mmap.rs`; внутри один `unsafe`-блок вокруг `MmapOptions::map`/аналога.
+- `octant-elp2000`: `#![deny(unsafe_code)]`; **ровно один** `#[allow(unsafe_code)]` — модуль `src/kernel/x86.rs` (AVX2+FMA kernels ELP). Внутри — `#[target_feature]`-функции с SAFETY-комментариями и `#![allow(unsafe_op_in_unsafe_fn)]` (MSRV 1.85 vs 1.86+); модуль достижим только через `is_x86_feature_detected!` (`kernel::x86::available`/`KernelKind::select`), поэтому безопасный API не может выполнить неподдерживаемую инструкцию.
 - `MmapStore` — только read-only mapping; никаких `map_mut`, `flush`, записи.
 - `CopyStore` (optional feature) не использует unsafe.
-- CI `unsafe-audit`: `unsafe` только в `octant-data/src/mmap.rs` и `octant-vsop87/src/eval/x86.rs`, по одному allow в каждом.
+- CI `unsafe-audit`: `unsafe` только в `octant-data/src/mmap.rs`, `octant-vsop87/src/eval/x86.rs` и `octant-elp2000/src/kernel/x86.rs`, по одному allow в каждом.
 
 ### 9.2. MMAP и trust boundary (B6/B7)
 
@@ -1143,7 +1158,7 @@ term_offset = 128+...
 - `File::open` (mmap) и `File::open_copy` (optional copy-fallback) дают одинаковые результаты.
 - Copy fallback (feature) — те же результаты; off by default.
 - `OutOfRange` на границах и вне; `extrapolate()` явно.
-- `unsafe` audit: ровно два allow — mmap.rs и eval/x86.rs.
+- `unsafe` audit: ровно три allow — mmap.rs, eval/x86.rs и elp2000/kernel/x86.rs.
 - SIGBUS не тестируется разрушающе; документирован.
 
 ### 10.7. Feature matrix / no_std
@@ -1192,13 +1207,13 @@ CI: `cargo bench --no-run`.
 3. `data` — `cargo xtask check` + `git diff --exit-code`.
 4. `test` — `cargo test --workspace --all-features`.
 5. `test-libm` — oracle на libm-пути.
-6. `no-std` — `thumbv7em-none-eabihf` с `libm,vsop87a`.
+6. `no-std` — `thumbv7em-none-eabihf` с `libm,vsop87a`, отдельно `octant-elp2000` с `libm,linear-phase`.
 7. `feature-matrix` — каждый вариант, std без mmap, mmap, copy-fallback, без вариантов.
 8. `msrv` — 1.82.
 9. `docs` — rustdoc `-D warnings`.
 10. `bench-build` — `cargo bench --no-run`.
 11. `package-size` — `cargo package --list`/размер; raw/`.octant` не в `.crate`.
-12. `unsafe-audit` — `unsafe` только в `octant-data/src/mmap.rs` и `octant-vsop87/src/eval/x86.rs`, по одному `#[allow(unsafe_code)]`.
+12. `unsafe-audit` — `unsafe` только в `octant-data/src/mmap.rs`, `octant-vsop87/src/eval/x86.rs` и `octant-elp2000/src/kernel/x86.rs`, по одному `#[allow(unsafe_code)]`.
 
 ---
 
@@ -1225,7 +1240,7 @@ CI: `cargo bench --no-run`.
   - `frame` J2000; `time_scale` TDB;
   - `validity` по документации теории;
   - `term_schema = 1` (A/B/C/alpha) после преобразования `S/K` + мультипликаторов в `A/B/C`; при необходимости — v2.
-- ELP использует v2 container/`term_schema=2` (§5.7).
+- ELP использует v2 container с `term_schema=3` (SoA bank, §5.7); раскладка `term_schema=5` описывает линейные фазы возмущений и зарезервирована под будущую ревизию конвертера.
 - `term_schema`/`term_size` — extension point; неизвестная схема → `DataError::UnsupportedTermSchema`.
 - **B9:** спецификация парсинга официальных `.dat` VSOP2013/TOP2013 — **v0.3**, VSOP2010/TOP2010 — **v0.4**. В v0.2 — только ELP82B; в v0.1 — только VSOP87.
 
@@ -1236,21 +1251,25 @@ CI: `cargo bench --no-run`.
 - **Порядок аргументов в файлах: D, l′, l, F** (подтверждено ELP1/ELP2); не D,F,l,l′ из README. Базис 13 аргументов: `D, lp, l, F, Me, Ve, EM, Ma, Ju, Sa, Ur, Ne, zeta`.
 - **Степени разделены:** `t_power` (амплитуда) — `t^0..t^2`; `arg_max_power` (полином аргументов) — main до `t^4`, возмущения `t^0..t^1`; `t^3` в ELP82B нет.
 - **Layouts:** A (ELP1–3) 99 символов; B (ELP4–9, 22–36) 45; C (ELP10–21) 63. Всего **37 872 терма**.
-- **Main problem calibration:** сырая амплитуда требует калибровки по официальному Fortran/PS; примеры: `22639.55″ → 22639.38868″`, `385000.52719 км → 385000.518662 км`. В v2 — `cal.b` (калиброванная) и `cal.partials` (DELNU/DELNP/DELG/DELE/DELEP); `A` остаётся сырой. Формулу не угадывать.
+- **Main problem calibration:** сырая амплитуда требует калибровки по официальному Fortran/PS. Официальные значения (Table G/H, проверено компиляцией `ELP82B_1`): `22639.55″ → 22639.585779999783″`, `385000.52719 км → 385000.5289868033 км`, `-20905.32206 км → -20905.35504324328 км`. Research-примеры `22639.38868`/`385000.518662` ошибочны (DELG применён к столбцу производной по `e`). В v2 — `cal.b` и `cal.partials` (DELNU/DELNP/DELG/DELE/DELEP; `B2=dA/dDELG`, `B3=dA/dDELE`, `B4=dA/dDELEP`, `-2A·DELNU/3` для всех термов ELP3); `A` остаётся сырой.
 - **Третья числовая колонка B/C** — период в годах; официальный Fortran её не читает; хранить опционально (`has_period`, `period_years`) для provenance/валидации.
 - Контейнер: `theory_id=10`, `body_id=Moon (12)`, `frame=GeocentricEclipticJ2000`, `coordinates=LBR`, `units=ArcsecKm`, `time_scale=TDB`; v2 section/term schema (см. §5.7); `arg_set=1`, `param_set=1`.
 - `xtask` converter: 36 файлов → `elp82b.octant` + manifest; строгий парсер layouts A/B/C (`4i3/5i3/11i3`) + phase/amplitude/coefs; проверка `arg_ids`, `A/cal`, `B1..B6`, `t_power`, `arg_max_power`, `period_years`, сортировка/диапазоны; **фаза ELP82B в градусах → радианы**; arcsec/km сохраняются; raw-текст — provenance.
-- API (future):
+- API (**реализовано в v0.2**, подробности — [`elp2000.md`](elp2000.md)):
   ```rust
   // octant-elp2000
-  pub struct Elp82b<'a> { /* Container + v2 checks */ }
+  pub struct Elp82b<'a> { /* Container + v2 checks + kernels + linear-phase cache */ }
   impl Elp82b<'a> {
       pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError>;
+      pub fn from_store<S: DataStore + ?Sized>(store: &'a S) -> Result<Self, DataError>;
       pub fn state(&self, time: JulianDate<Tdb>) -> Result<LunarState, EvalError>;
+      pub fn state_cartesian(&self, time: JulianDate<Tdb>) -> Result<LunarCartesianState, EvalError>;
+      pub fn state_batch(&self, times: &[JulianDate<Tdb>], out: &mut [LunarState]) -> Result<(), EvalError>;
       pub fn extrapolate(&self) -> Extrapolating<'_>;
+      pub fn validity(&self) -> (f64, f64);
   }
   ```
-  `LunarState` — теория-локальный тип с явными единицами (arcsec/km или конвертация в km); **не** выдавать молча `Cartesian` в AU.
+  `LunarState`/`LunarCartesianState` — теория-локальные типы с явными единицами (arcsec/km и km; km/day); **не** выдавать молча `Cartesian` в AU. `EvalError::{OutOfRange, LengthMismatch}`; ядро AVX2+FMA с `force-scalar`/`simd`/`parallel`, линейные фазы — feature `linear-phase`.
 - Validity — из официального notice ELP2000-82B; в v0.2 заполнить и документировать (исторические времена).
 - Лицензирование: официальные данные IMCCE; явной лицензии нет — не предполагать public domain автоматически; **вендорить только данные, не Fortran/бинарники**; `NOTICE`/`PROVENANCE`, атрибуция; запрос в IMCCE; код MIT/Apache.
 
@@ -1321,7 +1340,7 @@ CI: `cargo bench --no-run`.
 | mmap на экзотических платформах | нет `MmapStore` | `mmap` feature; optional `copy-fallback`; no_std slice |
 | mmap SIGBUS/изменение файла | падение/мусор | read-only, fstat/TOCTOU, checksum, immutable data dir; риск документирован |
 | Path traversal/symlink | чтение чужого файла | `DataRoot`, path allowlist, `O_NOFOLLOW`/reparse check |
-| Два unsafe-блока | аудит | `deny(unsafe_code)`, по одному allow в mmap.rs и eval/x86.rs |
+| Три unsafe-блока | аудит | `deny(unsafe_code)`, по одному allow в mmap.rs, eval/x86.rs и elp2000/kernel/x86.rs |
 | SHA256 больших файлов | startup cost | v0.1 full; future header/per-section checks |
 | Неверный `theory_id`/`body_id` | чужие данные | numeric registry + semantic checks |
 | `OutOfRange` строг | нельзя считать вне | `extrapolate()`; validity в manifest; no clamp |
@@ -1372,7 +1391,7 @@ DoD v0.1:
 - [ ] `cargo xtask check` + `git diff --exit-code`: raw→`.octant`/manifest байт-в-байт; SHA256/структура сходятся.
 - [ ] `cargo doc` без warnings.
 - [ ] package-size: raw/`.octant` не в `.crate`.
-- [ ] unsafe audit: ровно два allow — `octant-data/src/mmap.rs` и `octant-vsop87/src/eval/x86.rs`.
+- [ ] unsafe audit: ровно три allow — `octant-data/src/mmap.rs`, `octant-vsop87/src/eval/x86.rs` и `octant-elp2000/src/kernel/x86.rs`.
 - [ ] `NOTICE`/`PROVENANCE` с атрибуцией; данные не перелицензированы.
 - [ ] Нет `TODO`/заглушек/отладочных принтов.
 - [ ] Коммиты Conventional Commits на русском.

@@ -111,6 +111,16 @@ jobs:
             cmd: cargo test -p octant-tests --test oracle --locked
           - name: vsop87 libm smoke test
             cmd: cargo test -p octant-vsop87 --no-default-features --features libm,vsop87a --test libm_smoke --locked
+          - name: elp2000 libm smoke test
+            cmd: cargo test -p octant-elp2000 --no-default-features --features libm --test libm_smoke --locked
+          - name: elp2000 libm + linear phase
+            cmd: cargo test -p octant-elp2000 --no-default-features --features libm,linear-phase --test libm_smoke --locked
+          - name: elp2000 portable kernels (no simd)
+            cmd: cargo test -p octant-elp2000 --no-default-features --features std,mmap,linear-phase --locked
+          - name: elp2000 parallel batch
+            cmd: cargo test -p octant-elp2000 --features parallel --test batch --test kernels --locked
+          - name: elp2000 cross-kernel
+            cmd: cargo test -p octant-elp2000 --features bench-kernels --test kernels --locked
           - name: portable kernels only (no simd code)
             cmd: cargo test -p octant-vsop87 --no-default-features --features std,force-scalar,vsop87a --locked
           - name: force scalar dispatch
@@ -137,6 +147,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p octant-data --no-default-features --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features libm,vsop87a --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant-elp2000 --no-default-features --features libm,linear-phase --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant --no-default-features --features libm,elp2000,vsop87a --target thumbv7em-none-eabihf --locked
 
   msrv:
     name: MSRV 1.85
@@ -162,6 +174,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo bench -p octant-tests --no-run --locked
       - run: cargo bench -p octant-tests --no-run --features parallel --locked
+      - run: cargo bench -p octant-elp2000 --no-run --locked
+      - run: cargo bench -p octant-elp2000 --no-run --features bench-kernels --locked
 
   package-size:
     name: crate contents
@@ -179,10 +193,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: unsafe is confined to the two documented sites
+      - name: unsafe is confined to the three documented sites
         run: |
           set -euo pipefail
-          expected=$'crates/octant-data/src/mmap.rs\ncrates/octant-vsop87/src/eval/x86.rs'
+          expected=$'crates/octant-data/src/mmap.rs\ncrates/octant-elp2000/src/kernel/x86.rs\ncrates/octant-vsop87/src/eval/x86.rs'
           actual="$(grep -rl 'allow(unsafe_code)' crates --include='*.rs' | sort)"
           printf 'unsafe sites:\n%s\n' "$actual"
           if [ "$actual" != "$expected" ]; then
@@ -190,17 +204,17 @@ jobs:
             echo "Update docs/architecture.md (B10), this allowlist and the SAFETY notes." >&2
             exit 1
           fi
-          for file in crates/octant-data/src/mmap.rs crates/octant-vsop87/src/eval/x86.rs; do
+          for file in crates/octant-data/src/mmap.rs crates/octant-vsop87/src/eval/x86.rs crates/octant-elp2000/src/kernel/x86.rs; do
             test "$(grep -c 'allow(unsafe_code)' "$file")" -eq 1
           done
-      - name: no unsafe blocks outside the two sites
+      - name: no unsafe blocks outside the three sites
         run: |
           set -euo pipefail
           matches="$(grep -rnE '\bunsafe[[:space:]]*\{' crates --include='*.rs' \
-            | grep -vE '^crates/(octant-data/src/mmap.rs|octant-vsop87/src/eval/x86.rs):' || true)"
+            | grep -vE '^crates/(octant-data/src/mmap.rs|octant-vsop87/src/eval/x86.rs|octant-elp2000/src/kernel/x86.rs):' || true)"
           if [ -n "$matches" ]; then
             echo "$matches"
-            echo "error: unsafe blocks must not appear outside the two documented sites" >&2
+            echo "error: unsafe blocks must not appear outside the three documented sites" >&2
             exit 1
           fi
       - name: everything else forbids unsafe
@@ -210,6 +224,7 @@ jobs:
           grep -q 'forbid(unsafe_code)' crates/octant/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-tests/src/lib.rs
           ! grep -q 'forbid(unsafe_code)' crates/octant-vsop87/src/lib.rs
+          ! grep -q 'forbid(unsafe_code)' crates/octant-elp2000/src/lib.rs
 
   generated-constants:
     name: generated coefficients are current

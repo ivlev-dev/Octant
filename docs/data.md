@@ -1,5 +1,9 @@
 # VSOP87 data pipeline
 
+The ELP2000-82B data under `data/elp82b/` are converted by `cargo xtask elp82b
+convert` and verified by `cargo xtask elp82b check`; their pipeline, provenance
+and accuracy are documented in [`elp2000.md`](elp2000.md).
+
 Everything here is offline and reproducible. The raw files are vendored
 byte-for-byte; the converter never edits them.
 

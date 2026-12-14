@@ -1,0 +1,506 @@
+//! Validated ELP2000-82B dataset and its public evaluation API.
+//!
+//! The container is a v2 file with 36 `term_schema = 3` (SoA bank) sections,
+//! `theory_id = 10`, `frame = 4` (geocentric ecliptic J2000),
+//! `coordinate_system = 2` (LBR), `units = 4` (arcsec, arcsec, km),
+//! `time_scale = 1` (TDB), `arg_set = 1` (ELP82B), `param_set = 1`
+//! (DE200/LE200) and one section per ELP file (`series_id = 1..36`).
+
+use alloc::vec::Vec;
+
+use octant_core::{Frame, JulianDate, Tdb};
+use octant_data::ids::{
+    CoordinateSystem, TimeScale, Units, arg_set, body_id, param_set, theory_id,
+};
+use octant_data::{Container, DataError, DataStore, Verify};
+
+use crate::EvalError;
+use crate::eval::{self, PhaseMode};
+use crate::kernel::KernelKind;
+use crate::model::ARG_COUNT;
+use crate::series::{KIND_COSINE, KIND_SINE, LinearCache, SeriesAudit, SeriesView};
+
+/// `theory_id` of ELP2000-82B.
+pub const THEORY_ID: u16 = theory_id::ELP2000_82B;
+/// `body_id` of the Moon.
+pub const BODY_ID: u16 = body_id::MOON;
+/// Reference frame of the theory: geocentric ecliptic J2000.
+pub const FRAME: Frame = Frame::GeocentricEclipticJ2000;
+/// Bundled container file name.
+pub const FILE_NAME: &str = "elp82b.octant";
+/// Environment variable that points at an explicit `elp82b.octant`.
+pub const FILE_ENV: &str = "OCTANT_ELP82B_FILE";
+
+/// A validated ELP2000-82B dataset.
+///
+/// Construction validates the container, decodes the 36 series and (with the
+/// `linear-phase` feature) precomputes the perturbation phases. Evaluation
+/// itself allocates nothing.
+pub struct Elp82b<'a> {
+    container: Container<'a>,
+    series: Vec<SeriesView<'a>>,
+    linear: Option<LinearCache>,
+    kernels: KernelKind,
+    validity: (f64, f64),
+}
+
+impl<'a> Elp82b<'a> {
+    /// Parses and validates a complete `elp82b.octant` payload.
+    ///
+    /// The payload SHA-256 is verified; [`Elp82b::from_store`] and the
+    /// `std`-only file loader verify the file once and then parse the header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataError`] for a malformed container, a wrong theory, frame,
+    /// coordinate system, units, time scale, argument set or parameter set, a
+    /// missing Moon body, or a term layout other than an SoA bank.
+    pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
+        Self::build(Container::parse(bytes, Verify::Payload)?)
+    }
+
+    /// Parses and validates a container from any [`DataStore`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Elp82b::from_bytes`].
+    pub fn from_store<S>(store: &'a S) -> Result<Self, DataError>
+    where
+        S: DataStore + ?Sized,
+    {
+        Self::from_bytes(store.as_bytes())
+    }
+
+    /// Parses a container whose payload checksum was already verified.
+    ///
+    /// Structural and theory-level validation still run.
+    #[cfg(all(feature = "std", any(feature = "mmap", feature = "copy-fallback")))]
+    pub(crate) fn from_verified_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
+        Self::build(Container::parse(bytes, Verify::HeaderOnly)?)
+    }
+
+    fn build(container: Container<'a>) -> Result<Self, DataError> {
+        let header = container.header();
+        if header.theory_id != THEORY_ID {
+            return Err(DataError::MissingTheory {
+                expected: THEORY_ID,
+                found: header.theory_id,
+            });
+        }
+        if !container.has_body(BODY_ID) {
+            return Err(DataError::MissingBody { body_id: BODY_ID });
+        }
+        let validity = container
+            .body_validity(BODY_ID)
+            .ok_or(DataError::MissingBody { body_id: BODY_ID })?;
+
+        let mut series = Vec::with_capacity(container.section_count());
+        for section in container.sections_for_body(BODY_ID) {
+            series.push(decode_series(section)?);
+        }
+        if series.is_empty() {
+            return Err(DataError::MissingBody { body_id: BODY_ID });
+        }
+
+        #[cfg(feature = "linear-phase")]
+        let linear = Some(LinearCache::build(&series));
+        #[cfg(not(feature = "linear-phase"))]
+        let linear = None;
+
+        Ok(Self {
+            container,
+            series,
+            linear,
+            kernels: KernelKind::select(),
+            validity,
+        })
+    }
+
+    /// Returns the underlying container.
+    #[must_use]
+    pub fn container(&self) -> &Container<'a> {
+        &self.container
+    }
+
+    /// Returns the validity interval stored in the container, TDB Julian dates.
+    #[must_use]
+    pub fn validity(&self) -> (f64, f64) {
+        self.validity
+    }
+
+    /// Returns the number of series (36 for the official data).
+    #[must_use]
+    pub fn series_count(&self) -> usize {
+        self.series.len()
+    }
+
+    /// Returns the total number of terms (37 872 for the official data).
+    #[must_use]
+    pub fn term_count(&self) -> usize {
+        self.series.iter().map(|series| series.count).sum()
+    }
+
+    /// Returns the name of the kernel selected for this dataset.
+    #[must_use]
+    pub fn kernel_name(&self) -> &'static str {
+        self.kernels.name()
+    }
+
+    /// Evaluates the geocentric spherical state in the J2000 ecliptic frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::OutOfRange`] when `time` is outside the validity
+    /// interval; use [`Elp82b::extrapolate`] for an explicit opt-out.
+    pub fn state(&self, time: JulianDate<Tdb>) -> Result<crate::LunarState, EvalError> {
+        self.check(time)?;
+        Ok(self.state_unchecked(time))
+    }
+
+    /// Evaluates the geocentric Cartesian state in the J2000 ecliptic frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::OutOfRange`] when `time` is outside the validity
+    /// interval.
+    pub fn state_cartesian(
+        &self,
+        time: JulianDate<Tdb>,
+    ) -> Result<crate::LunarCartesianState, EvalError> {
+        self.check(time)?;
+        Ok(self.state_cartesian_unchecked(time))
+    }
+
+    /// Evaluates a batch of geocentric spherical states.
+    ///
+    /// Every date is range-checked before any output is written, so a failed
+    /// call leaves `out` untouched. With the `parallel` feature and at least
+    /// [`PARALLEL_MIN_DATES`] dates the work is spread over a rayon pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::LengthMismatch`] when the slices differ in length,
+    /// or [`EvalError::OutOfRange`] for the first date outside the validity
+    /// interval.
+    pub fn state_batch(
+        &self,
+        times: &[JulianDate<Tdb>],
+        out: &mut [crate::LunarState],
+    ) -> Result<(), EvalError> {
+        if times.len() != out.len() {
+            return Err(EvalError::LengthMismatch {
+                expected: times.len(),
+                found: out.len(),
+            });
+        }
+        for &time in times {
+            self.check(time)?;
+        }
+        self.state_batch_validated(times, out);
+        Ok(())
+    }
+
+    /// Returns the explicit extrapolating view.
+    #[must_use]
+    pub fn extrapolate(&self) -> Extrapolating<'_> {
+        Extrapolating { dataset: self }
+    }
+
+    /// Returns the audit view of one ELP series, if present.
+    #[must_use]
+    pub fn series(&self, series_id: u16) -> Option<SeriesAudit<'_>> {
+        self.series
+            .iter()
+            .find(|series| series.series_id == series_id)
+            .map(|series| SeriesAudit { series })
+    }
+
+    /// Returns the number of terms carried by the linear-phase cache.
+    ///
+    /// Zero when the `linear-phase` feature is off.
+    #[must_use]
+    pub fn linear_terms(&self) -> usize {
+        self.linear.as_ref().map_or(0, LinearCache::term_count)
+    }
+
+    /// Evaluates the Cartesian state with an explicit kernel and phase mode.
+    ///
+    /// Only available with the `bench-kernels` measurement feature.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::OutOfRange`] like [`Elp82b::state_cartesian`].
+    #[cfg(feature = "bench-kernels")]
+    pub fn state_cartesian_with(
+        &self,
+        time: JulianDate<Tdb>,
+        kernel: crate::bench::Kernel,
+        phases: crate::bench::Phases,
+    ) -> Result<crate::LunarCartesianState, EvalError> {
+        self.check(time)?;
+        let kind = KernelKind::from_bench(kernel).unwrap_or(self.kernels);
+        let mode = match phases {
+            crate::bench::Phases::Auto => PhaseMode::Auto,
+            crate::bench::Phases::Direct => PhaseMode::Direct,
+        };
+        let century = eval::state_at_century(self, time.julian_centuries(), mode, kind);
+        Ok(eval::cartesian_from_century(&century))
+    }
+
+    #[inline]
+    pub(crate) fn views(&self) -> &[SeriesView<'a>] {
+        &self.series
+    }
+
+    #[inline]
+    pub(crate) fn linear(&self) -> Option<&LinearCache> {
+        self.linear.as_ref()
+    }
+
+    #[inline]
+    fn check(&self, time: JulianDate<Tdb>) -> Result<(), EvalError> {
+        let jd = time.to_jd();
+        let (start_jd, end_jd) = self.validity;
+        if jd < start_jd || jd > end_jd {
+            return Err(EvalError::OutOfRange {
+                body_id: BODY_ID,
+                start_jd,
+                end_jd,
+                jd,
+            });
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn state_unchecked(&self, time: JulianDate<Tdb>) -> crate::LunarState {
+        eval::spherical_from_cartesian(&eval::state_at_century(
+            self,
+            time.julian_centuries(),
+            PhaseMode::Auto,
+            self.kernels,
+        ))
+    }
+
+    #[inline]
+    fn state_cartesian_unchecked(&self, time: JulianDate<Tdb>) -> crate::LunarCartesianState {
+        eval::cartesian_from_century(&eval::state_at_century(
+            self,
+            time.julian_centuries(),
+            PhaseMode::Auto,
+            self.kernels,
+        ))
+    }
+
+    fn state_batch_validated(&self, times: &[JulianDate<Tdb>], out: &mut [crate::LunarState]) {
+        #[cfg(feature = "parallel")]
+        if times.len() >= PARALLEL_MIN_DATES {
+            use rayon::prelude::*;
+            times
+                .par_iter()
+                .zip(out.par_iter_mut())
+                .for_each(|(&time, slot)| {
+                    *slot = self.state_unchecked(time);
+                });
+            return;
+        }
+
+        for (&time, slot) in times.iter().zip(out.iter_mut()) {
+            *slot = self.state_unchecked(time);
+        }
+    }
+}
+
+/// Minimum batch length for the `parallel` feature to spread work over a pool.
+pub const PARALLEL_MIN_DATES: usize = 128;
+
+impl Clone for Elp82b<'_> {
+    fn clone(&self) -> Self {
+        Self {
+            container: self.container,
+            series: self.series.clone(),
+            linear: self.linear.clone(),
+            kernels: self.kernels,
+            validity: self.validity,
+        }
+    }
+}
+
+impl core::fmt::Debug for Elp82b<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Elp82b")
+            .field("series", &self.series.len())
+            .field("terms", &self.term_count())
+            .field("kernel", &self.kernels.name())
+            .field("validity", &self.validity)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Extrapolating evaluator: skips the validity check.
+#[derive(Clone, Copy)]
+pub struct Extrapolating<'a> {
+    dataset: &'a Elp82b<'a>,
+}
+
+impl core::fmt::Debug for Extrapolating<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Extrapolating").finish_non_exhaustive()
+    }
+}
+
+impl Extrapolating<'_> {
+    /// Evaluates the spherical state without a validity check.
+    #[must_use]
+    pub fn state(&self, time: JulianDate<Tdb>) -> crate::LunarState {
+        self.dataset.state_unchecked(time)
+    }
+
+    /// Evaluates the Cartesian state without a validity check.
+    #[must_use]
+    pub fn state_cartesian(&self, time: JulianDate<Tdb>) -> crate::LunarCartesianState {
+        self.dataset.state_cartesian_unchecked(time)
+    }
+}
+
+fn decode_series<'a>(section: octant_data::Section<'a>) -> Result<SeriesView<'a>, DataError> {
+    if section.frame != FRAME.id() {
+        return Err(DataError::UnsupportedFrame {
+            found: section.frame,
+        });
+    }
+    if section.coordinate_system != CoordinateSystem::Lbr.id() {
+        return Err(DataError::UnsupportedCoordinateSystem {
+            found: section.coordinate_system,
+        });
+    }
+    if section.units != Units::ArcsecKm.id() {
+        return Err(DataError::UnsupportedUnits {
+            found: section.units,
+        });
+    }
+    if section.time_scale != TimeScale::Tdb.id() {
+        return Err(DataError::UnsupportedTimeScale {
+            found: section.time_scale,
+        });
+    }
+    if section.arg_set != arg_set::ELP2000_82B {
+        return Err(DataError::UnsupportedArgSet {
+            found: section.arg_set,
+        });
+    }
+    if section.param_set != param_set::ELP82B_DE200 {
+        return Err(DataError::UnsupportedParamSet {
+            found: section.param_set,
+        });
+    }
+    if !(1..=3).contains(&section.coordinate) {
+        return Err(DataError::BadCoordinate {
+            found: section.coordinate,
+        });
+    }
+    if section.kind != KIND_SINE && section.kind != KIND_COSINE {
+        return Err(DataError::UnsupportedSeriesKind {
+            found: section.kind,
+        });
+    }
+    if section.alpha > 2 {
+        return Err(DataError::InvalidSection);
+    }
+    let arg_count = usize::from(section.arg_count);
+    if !(1..=ARG_COUNT).contains(&arg_count) {
+        return Err(DataError::BadArgumentCount {
+            found: section.arg_count,
+        });
+    }
+    let mut arg_ids = [0_u8; ARG_COUNT];
+    arg_ids.copy_from_slice(&section.arg_ids[..ARG_COUNT]);
+    for (position, &id) in arg_ids[..arg_count].iter().enumerate() {
+        if usize::from(id) >= ARG_COUNT {
+            return Err(DataError::BadArgumentId { found: id });
+        }
+        if arg_ids[..position].contains(&id) {
+            return Err(DataError::DuplicateArgument { id });
+        }
+    }
+    // ELP82B has degree-4 (main) and degree-1 (perturbations) argument
+    // polynomials; a degree-0 section would silently use the linear form.
+    if !(1..=4).contains(&section.arg_max_power) {
+        return Err(DataError::BadArgumentPower {
+            found: section.arg_max_power,
+        });
+    }
+
+    let bank = section.term_bank()?;
+    if usize::from(bank.arg_count()) != arg_count {
+        return Err(DataError::InvalidSection);
+    }
+    if bank.calibration_count() != section.cal.count {
+        return Err(DataError::InvalidSection);
+    }
+    if section.cal.count != 0 && section.cal.count != 5 {
+        return Err(DataError::BadCalibrationCount {
+            found: section.cal.count,
+        });
+    }
+    if section.cal.count > 0 && section.coef_count != 6 {
+        return Err(DataError::BadCoefficientCount {
+            found: section.coef_count,
+        });
+    }
+    let Some(view) = SeriesView::from_section(section, &bank) else {
+        return Err(DataError::CorruptSection);
+    };
+    Ok(view)
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+
+    fn bytes() -> Option<Vec<u8>> {
+        std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/elp82b/octant/elp82b.octant"
+        ))
+        .ok()
+    }
+
+    #[test]
+    fn official_container_decodes() {
+        let Some(bytes) = bytes() else {
+            return;
+        };
+        let dataset = Elp82b::from_bytes(&bytes).expect("container");
+        assert_eq!(dataset.series_count(), 36);
+        assert_eq!(dataset.term_count(), 37_872);
+        assert_eq!(dataset.validity(), (990_545.0, 3_912_545.0));
+        let elp1 = dataset.series(1).expect("ELP1");
+        assert_eq!(elp1.arg_names(), vec!["D", "lp", "l", "F"]);
+        assert_eq!(elp1.arg_max_power(), 4);
+        assert!(elp1.find_term(&[0, 0, 1, 0]).is_some());
+        let elp10 = dataset.series(10).expect("ELP10");
+        assert_eq!(elp10.len(), 14_328);
+        assert_eq!(elp10.arg_ids().len(), 11);
+        assert_eq!(dataset.kernel_name(), dataset.kernel_name());
+    }
+
+    #[test]
+    fn rejects_a_foreign_theory() {
+        let Some(bytes) = bytes() else {
+            return;
+        };
+        let mut tampered = bytes.clone();
+        // `theory_id` lives at offset 20 and is *not* covered by the payload
+        // checksum (the header is validated structurally), so a foreign theory
+        // is reported by the theory-level check.
+        tampered[20] = 1;
+        tampered[21] = 0;
+        match Elp82b::from_bytes(&tampered) {
+            Err(DataError::MissingTheory { expected, found }) => {
+                assert_eq!((expected, found), (THEORY_ID, 1));
+            }
+            other => panic!("expected MissingTheory, got {other:?}"),
+        }
+    }
+}

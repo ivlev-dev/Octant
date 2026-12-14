@@ -4,6 +4,7 @@ members = [
     "crates/octant-core",
     "crates/octant-data",
     "crates/octant-vsop87",
+    "crates/octant-elp2000",
     "crates/octant",
     "crates/octant-tests",
 ]

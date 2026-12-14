@@ -1,8 +1,9 @@
 # Octant
 
-Analytical planetary ephemerides in Rust, built around a single self-describing
-data container. Version 0.1 targets the VSOP87 A–E solutions: heliocentric and
-barycentric positions plus analytic velocities, in AU and radians.
+Analytical ephemerides in Rust, built around a single self-describing data
+container. v0.1 covers the VSOP87 A–E planetary solutions (heliocentric and
+barycentric positions plus analytic velocities, AU and radians); v0.2 adds the
+ELP2000-82B lunar theory (geocentric arcseconds/kilometres, J2000 ecliptic).
 
 The library does not ship numerical data inside Rust crates. Data is installed
 separately (release archive, or the vendored tree during development) and is
@@ -14,8 +15,15 @@ v0.1 implements the VSOP87 A–E solutions: the unified `.octant` container, a
 read-only mmap loader with path allowlisting and checksums, and positions plus
 analytic velocities for the nine VSOP87 bodies (including EMB and the Sun).
 The data pipeline is reproducible and the integration suite covers the official
-`vsop87.chk` oracle. See [`docs/architecture.md`](docs/architecture.md) for the
-design and [`docs/container.md`](docs/container.md) for the binary format.
+`vsop87.chk` oracle.
+
+v0.2 adds `octant-elp2000`: the ELP2000-82B lunar theory from the official 36
+files (37 872 terms) in the same container format, with calibration against
+DE200/LE200, the notice's Table H oracle, an AVX2+FMA kernel, a portable
+`no_std` path and an optional rayon batch. See
+[`docs/elp2000.md`](docs/elp2000.md) for units, accuracy and provenance, and
+[`docs/architecture.md`](docs/architecture.md) for the design and
+[`docs/container.md`](docs/container.md) for the binary format.
 
 ## Workspace
 
@@ -24,6 +32,7 @@ design and [`docs/container.md`](docs/container.md) for the binary format.
 | `octant-core` | Time (`JulianDate<Tdb>`), coordinates, frames, core errors. `no_std`, no dependencies. |
 | `octant-data` | `.octant` container, `DataStore`/`DataRoot`/`MmapStore`, SHA-256, path security. |
 | `octant-vsop87` | VSOP87 semantics and evaluator, per-variant features. |
+| `octant-elp2000` | ELP2000-82B lunar theory evaluator (geocentric J2000). |
 | `octant` | Facade that re-exports the stable API. |
 | `octant-tests` | Cross-crate integration tests. |
 | `xtask` | Standalone data converter/checker/packager (not published). |
@@ -45,9 +54,14 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 In a checkout the generated containers are already present:
 
 ```bash
-cargo xtask check
+cargo xtask check            # VSOP87 containers
+cargo xtask elp82b check     # ELP2000-82B container
 export OCTANT_DATA_DIR="$PWD/data/vsop87/octant"
 ```
+
+The Moon is read from `data/elp82b/octant/elp82b.octant`; point
+`OCTANT_ELP82B_FILE` at an explicit file or keep it next to the VSOP87
+containers under `OCTANT_DATA_DIR`.
 
 To install a release archive:
 

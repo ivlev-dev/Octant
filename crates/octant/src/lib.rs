@@ -29,7 +29,26 @@
 //!
 //! Data files are not bundled into the crate. Download the data archive,
 //! unpack it, and point `OCTANT_DATA_DIR` (or an explicit path) at the
-//! directory containing `vsop87a.octant` … `vsop87e.octant`.
+//! directory containing `vsop87a.octant` … `vsop87e.octant` and
+//! `elp82b.octant`.
+//!
+//! # Moon
+//!
+//! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # #[cfg(all(feature = "elp2000", feature = "mmap"))]
+//! # {
+//! use octant::JulianDate;
+//! use octant::elp2000::{Elp82b, File};
+//!
+//! let file = File::open_from_env()?;
+//! let moon = file.dataset()?;
+//! let state = moon.state_cartesian(JulianDate::J2000)?;
+//! # let _ = state;
+//! # }
+//! # Ok(())
+//! # }
+//! ```
 //!
 //! # `no_std`
 //!
@@ -61,6 +80,9 @@ pub use octant_data::{
 pub use octant_data::{DEFAULT_MAX_FILE_SIZE, DataRoot, LoadError};
 pub use octant_vsop87::EvalError;
 pub use octant_vsop87::vsop87;
+
+#[cfg(feature = "elp2000")]
+pub use octant_elp2000 as elp2000;
 
 #[cfg(feature = "std")]
 use std::path::Path;
@@ -119,6 +141,14 @@ mod tests {
     fn vsop87_a_is_reexported() {
         assert_eq!(vsop87::a::Body::Earth.body_id(), 3);
         assert_eq!(vsop87::a::THEORY_ID, 1);
+    }
+
+    #[cfg(feature = "elp2000")]
+    #[test]
+    fn elp2000_is_reexported() {
+        assert_eq!(elp2000::THEORY_ID, 10);
+        assert_eq!(elp2000::BODY_ID, 12);
+        assert_eq!(elp2000::FRAME, Frame::GeocentricEclipticJ2000);
     }
 
     #[cfg(feature = "std")]
