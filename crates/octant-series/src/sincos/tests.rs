@@ -366,3 +366,61 @@ fn linear_phase_rejects_mismatched_slices() {
     let kernel = KernelSet::select(0.0);
     let _ = kernel.linear_phase(&[0.0], &[0.0, 1.0], &[1.0], true, 0.0);
 }
+
+#[test]
+fn four_date_batch_matches_single_calls_and_term_sum_grouping() {
+    const ARGS: usize = 7;
+    const TERMS: usize = 37;
+    let dates = [0.0_f64, 0.7, -1.3, 2.1];
+    let mut phases = std::vec::Vec::with_capacity(ARGS * 4);
+    for arg in 0..ARGS {
+        for (date, &t) in dates.iter().enumerate() {
+            phases.push(0.1 * arg as f64 + 0.23 * date as f64 + t);
+        }
+    }
+    let sine: std::vec::Vec<f64> = (0..TERMS)
+        .map(|i| ((i * 7 + 3) % 19) as f64 * 0.25 - 1.5)
+        .collect();
+    let cosine: std::vec::Vec<f64> = (0..TERMS)
+        .map(|i| ((i * 11 + 5) % 23) as f64 * 0.2 - 2.0)
+        .collect();
+    let index: std::vec::Vec<u32> = (0..TERMS).map(|i| ((i * 5 + 1) % ARGS) as u32).collect();
+
+    for kernel in kernels() {
+        let mut trig = [FourDateTrig::zero(); ARGS];
+        kernel.sin_cos_4dates(&phases, &mut trig);
+        for arg in 0..ARGS {
+            for date in 0..4 {
+                let (sin, cos) = kernel.sin_cos(phases[arg * 4 + date]);
+                assert_eq!(
+                    trig[arg].sin()[date].to_bits(),
+                    sin.to_bits(),
+                    "{} sin arg {arg} date {date}",
+                    kernel.name()
+                );
+                assert_eq!(
+                    trig[arg].cos()[date].to_bits(),
+                    cos.to_bits(),
+                    "{} cos arg {arg} date {date}",
+                    kernel.name()
+                );
+            }
+        }
+
+        let sums = kernel.sum_terms_4dates(&sine, &cosine, &index, &trig);
+        for date in 0..4 {
+            let mut acc = [0.0_f64; 4];
+            for term in 0..TERMS {
+                let row = &trig[index[term] as usize].values;
+                acc[term & 3] += sine[term] * row[date] + cosine[term] * row[4 + date];
+            }
+            let expected = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+            assert_eq!(
+                sums[date].to_bits(),
+                expected.to_bits(),
+                "{} sum date {date}",
+                kernel.name()
+            );
+        }
+    }
+}

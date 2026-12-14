@@ -121,8 +121,16 @@
 //! inside a date block). [`Planetary::states_batch`] is that matrix over every
 //! body in the container. With the `parallel` feature and at least
 //! [`PARALLEL_MIN_DATES`] (128) dates, `state_batch`, `states_batch` and
-//! `states_for_bodies_batch` spread date blocks over a rayon pool, one worker
-//! per date block; `states_for_bodies_at`/`_with` are always sequential.
+//! `states_for_bodies_batch` use a rayon pool; `states_for_bodies_at`/`_with`
+//! are always sequential. For [`Strategy::Shared`] the pool works on the
+//! sections of one four-date block around a single shared argument table (so
+//! the table is not duplicated per worker), while [`Strategy::Dense`] spreads
+//! date blocks over the pool directly. The batch paths evaluate four dates as
+//! four lanes: one sweep over the shared term planes serves the whole group
+//! instead of one sweep per date, and a trailing group of fewer than four dates
+//! uses the single-date path. The blocked path keeps the same term
+//! accumulation order per date, so batch results remain bit-identical to
+//! per-date calls.
 //!
 //! `Planetary` is immutable after construction, so a shared reference can be
 //! used from several threads and each output slot depends on exactly one

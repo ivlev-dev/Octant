@@ -15,9 +15,11 @@
 //!   ([`Strategy::Reference`]) or [`Strategy::Auto`] for the
 //!   CPU-dependent selection performed by [`Strategy::select`].
 //! * [`KernelSet`] is a resolved strategy plus function pointers for one, two,
-//!   four and batched arguments, plus a linear-phase bank entry point. It is
-//!   cheap to copy and should be resolved once per dataset or theory, not per
-//!   call.
+//!   four and batched arguments, four-date per-argument batches, and a
+//!   linear-phase bank entry point. [`FourDateTrig`] is the cache-line-aligned
+//!   four-date table row consumed by [`KernelSet::sum_terms_4dates`], which
+//!   sweeps a linear term bank once for four dates. A kernel set is cheap to
+//!   copy and should be resolved once per dataset or theory, not per call.
 //! * The free functions [`sin_cos`], [`sin_cos2`] and [`sin_cos4`] always use
 //!   the portable scalar polynomial; they do not consult the CPU or any feature.
 //! * [`reference_sin_cos`] uses the platform (`std`), `libm` or the portable
@@ -158,4 +160,6 @@ const _: fn(f64) -> f64 = libm::sin;
 pub mod sincos;
 
 pub use sincos::bank::MultiArgBank;
-pub use sincos::{KernelSet, LIMIT, Strategy, reference_sin_cos, sin_cos, sin_cos2, sin_cos4};
+pub use sincos::{
+    FourDateTrig, KernelSet, LIMIT, Strategy, reference_sin_cos, sin_cos, sin_cos2, sin_cos4,
+};

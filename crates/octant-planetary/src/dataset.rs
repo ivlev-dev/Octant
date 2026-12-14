@@ -23,7 +23,7 @@ use octant_data::ids::{
 use octant_data::{
     Container, DataError, DataStore, F64Array, SCHEMA6_BANK_VERSION, Schema6View, Verify,
 };
-use octant_series::KernelSet;
+use octant_series::{FourDateTrig, KernelSet};
 
 use crate::error::EvalError;
 use crate::eval::{self, Elements};
@@ -104,13 +104,17 @@ pub enum Strategy {
 /// Scratch buffers reused across evaluations.
 ///
 /// The shared strategy writes the distinct-argument `sin`/`cos` table into
-/// these buffers. One workspace belongs to one thread at a time (`&mut
-/// Workspace` serialises access; it is not internally synchronised). With
-/// `std`, [`Planetary::state`], [`Planetary::elements`] and the batch entry
-/// points use a thread-local workspace internally and allocate nothing after
-/// the first call on that thread. Without `std`, pass a caller-owned workspace
-/// to [`Planetary::state_with`], [`Planetary::elements_with`] or
-/// [`Planetary::states_for_bodies_at_with`] to avoid allocating per call.
+/// these buffers; the batch entry points also keep the four-date blocked
+/// phase and `sin`/`cos` tables here. One workspace belongs to one thread at a
+/// time (`&mut Workspace` serialises access; it is not internally
+/// synchronised). The parallel shared path keeps one argument table in the
+/// calling thread's workspace and shares it read-only with the pool's section
+/// workers. With `std`, [`Planetary::state`], [`Planetary::elements`] and the
+/// batch entry points use a thread-local workspace internally and allocate
+/// nothing after the first call on that thread. Without `std`, pass a
+/// caller-owned workspace to [`Planetary::state_with`],
+/// [`Planetary::elements_with`] or [`Planetary::states_for_bodies_at_with`] to
+/// avoid allocating per call.
 ///
 /// # Examples
 ///
@@ -129,6 +133,14 @@ pub struct Workspace {
     trig: Vec<[f64; 2]>,
     /// Phase buffer fed to the batch `sin`/`cos` kernel.
     phases: Vec<f64>,
+    /// Four-date phase buffer laid out as `[argument][date]`.
+    phases4: Vec<f64>,
+    /// Four-date interleaved `[sin(d0..d3), cos(d0..d3)]` rows, one per
+    /// distinct argument, so the blocked term pass reads each argument once.
+    trig4: Vec<FourDateTrig>,
+    /// Per-section four-date sums for the parallel blocked path.
+    #[cfg(feature = "parallel")]
+    section_sums: Vec<[f64; 4]>,
 }
 
 impl Workspace {
@@ -142,6 +154,10 @@ impl Workspace {
             cos: Vec::new(),
             trig: Vec::new(),
             phases: Vec::new(),
+            phases4: Vec::new(),
+            trig4: Vec::new(),
+            #[cfg(feature = "parallel")]
+            section_sums: Vec::new(),
         }
     }
 
@@ -153,8 +169,13 @@ impl Workspace {
             cos: Vec::with_capacity(arguments),
             trig: Vec::with_capacity(arguments),
             phases: Vec::with_capacity(arguments),
+            phases4: Vec::with_capacity(arguments.saturating_mul(4)),
+            trig4: Vec::with_capacity(arguments),
+            #[cfg(feature = "parallel")]
+            section_sums: Vec::new(),
         };
         workspace.ensure(arguments);
+        workspace.ensure_4dates(arguments);
         workspace
     }
 
@@ -172,14 +193,32 @@ impl Workspace {
             self.phases.resize(arguments, 0.0);
         }
     }
+
+    fn ensure_4dates(&mut self, arguments: usize) {
+        let phases = arguments.saturating_mul(4);
+        if self.trig4.len() < arguments {
+            self.trig4.resize(arguments, FourDateTrig::zero());
+        }
+        if self.phases4.len() < phases {
+            self.phases4.resize(phases, 0.0);
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    fn ensure_section_sums(&mut self, sections: usize) {
+        if self.section_sums.len() < sections {
+            self.section_sums.resize(sections, [0.0; 4]);
+        }
+    }
 }
 
 // Per-thread scratch buffer for the allocation-free calls.
 //
 // `state()`, `elements()` and the batch methods reuse it, so a call allocates
-// nothing after the first call on that thread. In the `parallel` path every
-// rayon worker has its own thread-local workspace, likewise reused across
-// calls.
+// nothing after the first call on that thread. Dense or date-block rayon tasks
+// each get their own thread-local workspace, likewise reused across calls; the
+// shared parallel path keeps the four-date table on the calling thread and
+// lends it to section workers read-only.
 #[cfg(feature = "std")]
 std::thread_local! {
     static SCRATCH: core::cell::RefCell<Workspace> =
@@ -778,10 +817,14 @@ impl<'a> Planetary<'a> {
     /// error leaves `out` untouched; an evaluation-time
     /// [`EvalError::Degenerate`] can only occur after earlier slots were
     /// written. Results are bit-identical to calling [`Planetary::state`] for
-    /// each date. With the `parallel` feature and at least
-    /// [`PARALLEL_MIN_DATES`] (128) dates the work is spread over a rayon pool
-    /// and the library sizes the global pool to physical cores if it initializes
-    /// it first.
+    /// each date. Consecutive groups of four dates are evaluated together: the
+    /// shared term planes are swept once per group for the four dates as four
+    /// lanes, while a trailing group of fewer than four dates uses the
+    /// single-date path. With the `parallel` feature and at least
+    /// [`PARALLEL_MIN_DATES`] (128) dates the shared strategy fans the section
+    /// sums of each four-date block out over a rayon pool around one shared
+    /// argument table, and the library sizes the global pool to physical cores
+    /// if it initializes it first.
     ///
     /// # Errors
     ///
@@ -811,22 +854,89 @@ impl<'a> Planetary<'a> {
         if times.len() >= PARALLEL_MIN_DATES {
             use rayon::prelude::*;
             ensure_parallel_pool();
-            out.par_iter_mut()
-                .zip(times.par_iter())
-                .try_for_each(|(slot, &time)| {
-                    *slot =
-                        self.with_scratch(|workspace| self.state_unchecked(data, time, workspace))?;
+            if matches!(self.strategy, Strategy::Shared) {
+                self.with_scratch(|workspace| {
+                    for (slots, times_chunk) in out.chunks_mut(4).zip(times.chunks(4)) {
+                        self.eval_state_chunk_parallel(data, times_chunk, slots, workspace)?;
+                    }
                     Ok::<(), EvalError>(())
                 })?;
+            } else {
+                out.par_chunks_mut(4)
+                    .zip(times.par_chunks(4))
+                    .try_for_each(|(slots, times_chunk)| {
+                        self.with_scratch(|workspace| {
+                            self.eval_state_chunk(data, times_chunk, slots, workspace)
+                        })
+                    })?;
+            }
             return Ok(());
         }
 
         self.with_scratch(|workspace| {
-            for (slot, &time) in out.iter_mut().zip(times) {
-                *slot = self.state_unchecked(data, time, workspace)?;
+            for (slots, times_chunk) in out.chunks_mut(4).zip(times.chunks(4)) {
+                self.eval_state_chunk(data, times_chunk, slots, workspace)?;
             }
             Ok(())
         })
+    }
+
+    /// Evaluates one chunk of at most four dates for a single body.
+    fn eval_state_chunk(
+        &self,
+        data: &BodyData<'a>,
+        times: &[JulianDate<Tdb>],
+        slots: &mut [State<Cartesian>],
+        workspace: &mut Workspace,
+    ) -> Result<(), EvalError> {
+        if slots.len() == 4 && matches!(self.strategy, Strategy::Shared) {
+            let mut t = [0.0_f64; 4];
+            for (date, &time) in times.iter().enumerate() {
+                t[date] = self.time_variable(time);
+            }
+            let elements = self.elements_4dates(data, t, workspace);
+            for (date, (slot, &time)) in slots.iter_mut().zip(times).enumerate() {
+                *slot = eval::ellxyz(&elements[date], data.rgm).ok_or(EvalError::Degenerate {
+                    body_id: data.body.id(),
+                    jd: time.to_jd(),
+                })?;
+            }
+            return Ok(());
+        }
+        for (slot, &time) in slots.iter_mut().zip(times) {
+            *slot = self.state_unchecked(data, time, workspace)?;
+        }
+        Ok(())
+    }
+
+    /// Evaluates one shared-strategy chunk of four dates with section-level
+    /// parallelism around a single shared `trig4` table.
+    #[cfg(feature = "parallel")]
+    fn eval_state_chunk_parallel(
+        &self,
+        data: &BodyData<'a>,
+        times: &[JulianDate<Tdb>],
+        slots: &mut [State<Cartesian>],
+        workspace: &mut Workspace,
+    ) -> Result<(), EvalError> {
+        if slots.len() == 4 {
+            let mut t = [0.0_f64; 4];
+            for (date, &time) in times.iter().enumerate() {
+                t[date] = self.time_variable(time);
+            }
+            let elements = self.elements_4dates_parallel(data, t, workspace);
+            for (date, (slot, &time)) in slots.iter_mut().zip(times).enumerate() {
+                *slot = eval::ellxyz(&elements[date], data.rgm).ok_or(EvalError::Degenerate {
+                    body_id: data.body.id(),
+                    jd: time.to_jd(),
+                })?;
+            }
+            return Ok(());
+        }
+        for (slot, &time) in slots.iter_mut().zip(times) {
+            *slot = self.state_unchecked(data, time, workspace)?;
+        }
+        Ok(())
     }
 
     /// States of a chosen set of bodies at one date.
@@ -888,7 +998,13 @@ impl<'a> Planetary<'a> {
             self.checked(body, jd)?;
         }
 
-        self.eval_block(&|index| bodies[index], time, out, workspace)
+        self.eval_matrix_block(
+            &|index| bodies[index],
+            bodies.len(),
+            &[time],
+            out,
+            workspace,
+        )
     }
 
     /// States of a chosen set of bodies at many dates, date-major.
@@ -898,12 +1014,16 @@ impl<'a> Planetary<'a> {
     /// `bodies[j]`. Length, body support and every date's validity window are
     /// checked before the first write, so those errors leave `out` untouched
     /// (a later [`EvalError::Degenerate`] can follow partial writes). With the
-    /// `parallel` feature and at least [`PARALLEL_MIN_DATES`] dates the date
-    /// blocks are spread over a rayon pool, one thread-local workspace per
-    /// worker; otherwise one workspace serves the whole loop. When the library
-    /// initializes the global rayon pool first it sizes it to physical cores
-    /// (honouring `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` and an
-    /// already-initialized application pool).
+    /// `parallel` feature and at least [`PARALLEL_MIN_DATES`] dates the
+    /// [`Strategy::Shared`] path parallelises the section sums of each
+    /// four-date block around one shared argument table; [`Strategy::Dense`]
+    /// spreads the date blocks themselves over the pool. Otherwise one
+    /// workspace serves the whole loop. Groups of four dates are evaluated
+    /// together per body so the shared term planes are read once per group
+    /// instead of once per date. When the library initializes the global rayon
+    /// pool first it sizes it to physical cores (honouring
+    /// `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` and an already-initialized
+    /// application pool).
     ///
     /// # Errors
     ///
@@ -925,9 +1045,10 @@ impl<'a> Planetary<'a> {
     /// date `i` starts at `i * bodies().len()` and follows [`Planetary::bodies`]
     /// order. This is [`Planetary::states_for_bodies_batch`] over
     /// [`Planetary::bodies`]: the same validation order, the same date-major
-    /// layout and the same rayon pool for long time series. The matrix width is
-    /// the number of bodies present in the container (`9` for VSOP, `5` for
-    /// TOP); verify `out.len() == times.len() * dataset.bodies().len()`.
+    /// layout and the same pooled four-date blocking for long time series. The
+    /// matrix width is the number of bodies present in the container (`9` for
+    /// VSOP, `5` for TOP); verify
+    /// `out.len() == times.len() * dataset.bodies().len()`.
     ///
     /// # Errors
     ///
@@ -977,44 +1098,140 @@ impl<'a> Planetary<'a> {
             return Ok(());
         }
 
+        let stride = width.saturating_mul(4);
+
         #[cfg(feature = "parallel")]
         if times.len() >= PARALLEL_MIN_DATES {
             use rayon::prelude::*;
             ensure_parallel_pool();
-            // A date's block is contiguous, so the chunks are disjoint and the
-            // workers never contend.
-            out.par_chunks_mut(width)
-                .zip(times.par_iter())
-                .try_for_each(|(chunk, &time)| {
-                    self.with_scratch(|workspace| self.eval_block(&body_at, time, chunk, workspace))
+            if matches!(self.strategy, Strategy::Shared) {
+                self.with_scratch(|workspace| {
+                    for (chunk, times_chunk) in out.chunks_mut(stride).zip(times.chunks(4)) {
+                        self.eval_matrix_block_parallel(
+                            &body_at,
+                            width,
+                            times_chunk,
+                            chunk,
+                            workspace,
+                        )?;
+                    }
+                    Ok::<(), EvalError>(())
                 })?;
+            } else {
+                // Four consecutive date blocks are contiguous, so the chunks
+                // are disjoint and the workers never contend.
+                out.par_chunks_mut(stride)
+                    .zip(times.par_chunks(4))
+                    .try_for_each(|(chunk, times_chunk)| {
+                        self.with_scratch(|workspace| {
+                            self.eval_matrix_block(&body_at, width, times_chunk, chunk, workspace)
+                        })
+                    })?;
+            }
             return Ok(());
         }
 
         self.with_scratch(|workspace| {
-            for (chunk, &time) in out.chunks_mut(width).zip(times) {
-                self.eval_block(&body_at, time, chunk, workspace)?;
+            for (chunk, times_chunk) in out.chunks_mut(stride).zip(times.chunks(4)) {
+                self.eval_matrix_block(&body_at, width, times_chunk, chunk, workspace)?;
             }
             Ok(())
         })
     }
 
-    /// Evaluates one date block; the caller validated lengths and dates.
-    fn eval_block<F: Fn(usize) -> Body + ?Sized>(
+    /// Evaluates a block of one to four dates for every body slot.
+    ///
+    /// `chunk` is date-major with `width` slots per date. Four-date blocks of
+    /// the shared strategy are evaluated body-major so each body sweeps its
+    /// term planes once for the four dates; any other shape uses the
+    /// single-date path.
+    fn eval_matrix_block<F: Fn(usize) -> Body + ?Sized>(
         &self,
         body_at: &F,
-        time: JulianDate<Tdb>,
+        width: usize,
+        times: &[JulianDate<Tdb>],
         chunk: &mut [State<Cartesian>],
         workspace: &mut Workspace,
     ) -> Result<(), EvalError> {
-        for (index, slot) in chunk.iter_mut().enumerate() {
-            let body = body_at(index);
-            // `states_matrix` proved the body is present; the check keeps the
-            // helper total without an unwrap.
-            let data = self
-                .body(body)
-                .ok_or(EvalError::UnsupportedBody { body_id: body.id() })?;
-            *slot = self.state_unchecked(data, time, workspace)?;
+        if times.len() == 4 && matches!(self.strategy, Strategy::Shared) {
+            let mut t = [0.0_f64; 4];
+            for (date, &time) in times.iter().enumerate() {
+                t[date] = self.time_variable(time);
+            }
+            for index in 0..width {
+                let body = body_at(index);
+                // `states_matrix` proved the body is present; the check keeps
+                // the helper total without an unwrap.
+                let data = self
+                    .body(body)
+                    .ok_or(EvalError::UnsupportedBody { body_id: body.id() })?;
+                let elements = self.elements_4dates(data, t, workspace);
+                for (date, &time) in times.iter().enumerate() {
+                    let state =
+                        eval::ellxyz(&elements[date], data.rgm).ok_or(EvalError::Degenerate {
+                            body_id: data.body.id(),
+                            jd: time.to_jd(),
+                        })?;
+                    chunk[date * width + index] = state;
+                }
+            }
+            return Ok(());
+        }
+        for (date, &time) in times.iter().enumerate() {
+            let base = date * width;
+            for index in 0..width {
+                let body = body_at(index);
+                let data = self
+                    .body(body)
+                    .ok_or(EvalError::UnsupportedBody { body_id: body.id() })?;
+                chunk[base + index] = self.state_unchecked(data, time, workspace)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates a four-date matrix block with section-level parallelism per
+    /// body around one shared `trig4` table.
+    #[cfg(feature = "parallel")]
+    fn eval_matrix_block_parallel<F: Fn(usize) -> Body + ?Sized>(
+        &self,
+        body_at: &F,
+        width: usize,
+        times: &[JulianDate<Tdb>],
+        chunk: &mut [State<Cartesian>],
+        workspace: &mut Workspace,
+    ) -> Result<(), EvalError> {
+        if times.len() == 4 {
+            let mut t = [0.0_f64; 4];
+            for (date, &time) in times.iter().enumerate() {
+                t[date] = self.time_variable(time);
+            }
+            for index in 0..width {
+                let body = body_at(index);
+                let data = self
+                    .body(body)
+                    .ok_or(EvalError::UnsupportedBody { body_id: body.id() })?;
+                let elements = self.elements_4dates_parallel(data, t, workspace);
+                for (date, &time) in times.iter().enumerate() {
+                    let state =
+                        eval::ellxyz(&elements[date], data.rgm).ok_or(EvalError::Degenerate {
+                            body_id: data.body.id(),
+                            jd: time.to_jd(),
+                        })?;
+                    chunk[date * width + index] = state;
+                }
+            }
+            return Ok(());
+        }
+        for (date, &time) in times.iter().enumerate() {
+            let base = date * width;
+            for index in 0..width {
+                let body = body_at(index);
+                let data = self
+                    .body(body)
+                    .ok_or(EvalError::UnsupportedBody { body_id: body.id() })?;
+                chunk[base + index] = self.state_unchecked(data, time, workspace)?;
+            }
         }
         Ok(())
     }
@@ -1064,6 +1281,66 @@ impl<'a> Planetary<'a> {
                 data.elements_shared(t, &workspace.trig)
             }
         }
+    }
+
+    /// Elements of one body at four dates in one blocked shared pass.
+    fn elements_4dates(
+        &self,
+        data: &BodyData<'a>,
+        times: [f64; 4],
+        workspace: &mut Workspace,
+    ) -> [Elements; 4] {
+        match self.strategy {
+            Strategy::Dense => {
+                let mut out = [[0.0_f64; 6]; 4];
+                for date in 0..4 {
+                    out[date] = data.elements_dense(times[date], self.kernels);
+                }
+                out
+            }
+            Strategy::Shared => {
+                let count = data.arguments.len();
+                workspace.ensure_4dates(count);
+                fill_trig_4dates(
+                    self.kernels,
+                    data.arguments.phase0,
+                    data.arguments.phase1,
+                    times,
+                    count,
+                    workspace,
+                );
+                data.elements_shared_4dates(times, &workspace.trig4, self.kernels)
+            }
+        }
+    }
+
+    /// Four-date elements for the parallel shared path: one trig table per
+    /// four-date block is shared by all section workers in the pool.
+    #[cfg(feature = "parallel")]
+    fn elements_4dates_parallel(
+        &self,
+        data: &BodyData<'a>,
+        times: [f64; 4],
+        workspace: &mut Workspace,
+    ) -> [Elements; 4] {
+        let count = data.arguments.len();
+        workspace.ensure_4dates(count);
+        let sections = data.sections.len();
+        workspace.ensure_section_sums(sections);
+        fill_trig_4dates_parallel(
+            self.kernels,
+            data.arguments.phase0,
+            data.arguments.phase1,
+            times,
+            count,
+            workspace,
+        );
+        data.section_sums_4dates_parallel(
+            &workspace.trig4,
+            self.kernels,
+            &mut workspace.section_sums[..sections],
+        );
+        data.elements_4dates_from_sums(times, &workspace.section_sums[..sections])
     }
 
     /// The independent variable of `time` in the container's time unit.
@@ -1173,6 +1450,84 @@ fn fill_trig_planes(
     for index in 0..count {
         workspace.trig[index] = [workspace.sin[index], workspace.cos[index]];
     }
+}
+
+/// Fills the workspace four-date `sin`/`cos` table for `count` distinct
+/// arguments and four date variables; `trig4[row]` holds
+/// `[sin(d0..d3), cos(d0..d3)]` for argument `row`.
+fn fill_trig_4dates(
+    kernels: KernelSet,
+    phase0: F64Array<'_>,
+    phase1: F64Array<'_>,
+    times: [f64; 4],
+    count: usize,
+    workspace: &mut Workspace,
+) {
+    let mut phases = phase0
+        .as_bytes()
+        .chunks_exact(8)
+        .zip(phase1.as_bytes().chunks_exact(8));
+    for argument in 0..count {
+        let (p0, p1) = match phases.next() {
+            Some((left, right)) => (read_f64(left), read_f64(right)),
+            None => (0.0, 0.0),
+        };
+        let base = argument * 4;
+        for date in 0..4 {
+            workspace.phases4[base + date] = p0 + p1 * times[date];
+        }
+    }
+    kernels.sin_cos_4dates(
+        &workspace.phases4[..count * 4],
+        &mut workspace.trig4[..count],
+    );
+}
+
+/// Parallel variant of [`fill_trig_4dates`]: phase generation and the
+/// four-date `sin`/`cos` kernel run over disjoint argument chunks, so the rows
+/// are produced exactly like the sequential fill.
+#[cfg(feature = "parallel")]
+fn fill_trig_4dates_parallel(
+    kernels: KernelSet,
+    phase0: F64Array<'_>,
+    phase1: F64Array<'_>,
+    times: [f64; 4],
+    count: usize,
+    workspace: &mut Workspace,
+) {
+    use rayon::prelude::*;
+    if count == 0 {
+        return;
+    }
+    /// Arguments per worker chunk; keeps the parallel fill coarse enough that
+    /// the fork/join overhead stays below the phase and kernel work.
+    const CHUNK: usize = 4096;
+    let phase0 = phase0.as_bytes();
+    let phase1 = phase1.as_bytes();
+    let phases = &mut workspace.phases4[..count * 4];
+    let trigs = &mut workspace.trig4[..count];
+    trigs
+        .par_chunks_mut(CHUNK)
+        .zip(phases.par_chunks_mut(CHUNK * 4))
+        .enumerate()
+        .for_each(|(chunk_index, (trig_chunk, phase_chunk))| {
+            let start = chunk_index * CHUNK;
+            for argument in 0..trig_chunk.len() {
+                let offset = (start + argument) * 8;
+                let (p0, p1) = match (
+                    phase0.get(offset..offset + 8),
+                    phase1.get(offset..offset + 8),
+                ) {
+                    (Some(p0), Some(p1)) => (read_f64(p0), read_f64(p1)),
+                    _ => (0.0, 0.0),
+                };
+                let base = argument * 4;
+                for (date, &t) in times.iter().enumerate() {
+                    phase_chunk[base + date] = p0 + p1 * t;
+                }
+            }
+            kernels.sin_cos_4dates(phase_chunk, trig_chunk);
+        });
 }
 
 /// Rejects sections that do not belong to a planetary schema-6 revision-2

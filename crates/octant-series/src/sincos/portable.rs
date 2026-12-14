@@ -38,7 +38,7 @@
 
 use super::coeffs::{COS_0, COS_1, COS_2, COS_3, COS_4, COS_5};
 use super::coeffs::{SIN_0, SIN_1, SIN_2, SIN_3, SIN_4, SIN_5};
-use super::{KernelSet, Strategy};
+use super::{FourDateTrig, KernelSet, Strategy};
 
 /// `2/pi`, correctly rounded to `f64`.
 pub(crate) const FRAC_2_PI: f64 = 0.636_619_772_367_581_3;
@@ -87,7 +87,7 @@ pub(crate) fn fma(a: f64, b: f64, c: f64) -> f64 {
 
 /// The portable kernel set.
 pub(crate) const KERNELS: KernelSet =
-    KernelSet::new(Strategy::Scalar, sin_cos, sin_cos2, sin_cos4, batch);
+    KernelSet::new(Strategy::Scalar, sin_cos, sin_cos2, sin_cos4, batch, batch4);
 
 /// `sum A*trig(phi0 + phi1*t)` and its rate, one term at a time.
 pub(crate) fn linear_phase(
@@ -122,6 +122,42 @@ pub(crate) fn batch(arguments: &[f64], sin: &mut [f64], cos: &mut [f64]) {
         sin[index] = s;
         cos[index] = c;
     }
+}
+
+/// Evaluates four dates per argument into interleaved `(sin4, cos4)` rows.
+pub(crate) fn batch4(arguments: &[f64], out: &mut [FourDateTrig]) {
+    for (argument, row) in out.iter_mut().enumerate() {
+        let base = argument * 4;
+        for date in 0..4 {
+            let (sin, cos) = sin_cos(arguments[base + date]);
+            row.values[date] = sin;
+            row.values[4 + date] = cos;
+        }
+    }
+}
+
+/// Sums a shared linear term bank for four dates with the scalar grouping.
+pub(crate) fn sum_terms_4dates(
+    sine: &[f64],
+    cosine: &[f64],
+    index: &[u32],
+    trig: &[FourDateTrig],
+) -> [f64; 4] {
+    let mut acc = [[0.0_f64; 4]; 4];
+    for term in 0..sine.len() {
+        let row = &trig[index[term] as usize].values;
+        let s = sine[term];
+        let c = cosine[term];
+        let lane = term & 3;
+        for date in 0..4 {
+            acc[lane][date] += s * row[date] + c * row[4 + date];
+        }
+    }
+    let mut out = [0.0_f64; 4];
+    for date in 0..4 {
+        out[date] = (acc[0][date] + acc[1][date]) + (acc[2][date] + acc[3][date]);
+    }
+    out
 }
 
 /// Sine and cosine of `x`.

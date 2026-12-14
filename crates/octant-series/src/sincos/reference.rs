@@ -6,11 +6,17 @@
 //! that accepts any finite argument; without either it falls back to the
 //! portable polynomial, which is accurate up to [`LIMIT`](super::LIMIT).
 
-use super::{KernelSet, Strategy};
+use super::{FourDateTrig, KernelSet, Strategy};
 
 /// The reference kernel set.
-pub(crate) const KERNELS: KernelSet =
-    KernelSet::new(Strategy::Reference, sin_cos, sin_cos2, sin_cos4, batch);
+pub(crate) const KERNELS: KernelSet = KernelSet::new(
+    Strategy::Reference,
+    sin_cos,
+    sin_cos2,
+    sin_cos4,
+    batch,
+    batch4,
+);
 
 /// Evaluates every argument in `arguments`.
 pub(crate) fn batch(arguments: &[f64], sin: &mut [f64], cos: &mut [f64]) {
@@ -18,6 +24,18 @@ pub(crate) fn batch(arguments: &[f64], sin: &mut [f64], cos: &mut [f64]) {
         let (s, c) = sin_cos(x);
         sin[index] = s;
         cos[index] = c;
+    }
+}
+
+/// Evaluates four dates per argument with platform calls.
+pub(crate) fn batch4(arguments: &[f64], out: &mut [FourDateTrig]) {
+    for (argument, row) in out.iter_mut().enumerate() {
+        let base = argument * 4;
+        for date in 0..4 {
+            let (sin, cos) = sin_cos(arguments[base + date]);
+            row.values[date] = sin;
+            row.values[4 + date] = cos;
+        }
     }
 }
 

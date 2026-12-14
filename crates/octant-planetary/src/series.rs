@@ -27,6 +27,17 @@
 //! That order is not cosmetic: at `|t| = 6.5` the mean longitude reaches
 //! 1.5e5 rad (one ULP is 3e-11 rad), so adding every term into the large
 //! accumulator instead costs about 7e-10 rad and 2e-10 au in position.
+//!
+//! # Multi-date blocking
+//!
+//! The batch entry points evaluate four dates together as four lanes of one
+//! [`BodyData::elements_shared_4dates`] pass: the term planes `S`, `C` and
+//! `index` are read once per four dates, the phase planes are read once to
+//! produce a `4 × arguments` table, and the shared `sin`/`cos` kernel fills one
+//! date-interleaved row per argument. The summation keeps the same per-date
+//! four-lane term grouping as [`BodyData::elements_shared`], so the blocked
+//! path is bit-identical to four single-date calls. A trailing group of fewer
+//! than four dates uses the single-date path.
 
 use alloc::vec::Vec;
 
@@ -34,7 +45,7 @@ use octant_data::{F64Array, U32Array};
 
 use crate::eval::{Elements, normalise};
 use crate::theory::Body;
-use octant_series::KernelSet;
+use octant_series::{FourDateTrig, KernelSet};
 
 /// Number of terms evaluated per sine/cosine call.
 pub(crate) const LANES: usize = 4;
@@ -165,6 +176,125 @@ impl BodyData<'_> {
         out
     }
 
+    /// Elements at four dates in one blocked pass over the shared table.
+    ///
+    /// `times` holds the four date variables `t` in the section time unit and
+    /// `trig` must hold `self.arguments.len()` rows of
+    /// `[sin(d0..d3), cos(d0..d3)]` (the layout of
+    /// [`octant_series::KernelSet::sin_cos_4dates`]). The result is
+    /// bit-identical to calling [`BodyData::elements_shared`] once per date.
+    pub(crate) fn elements_shared_4dates(
+        &self,
+        times: [f64; 4],
+        trig: &[FourDateTrig],
+        kernel: KernelSet,
+    ) -> [Elements; 4] {
+        let mut powers = [[1.0_f64; 4]; 21];
+        for alpha in 1..21 {
+            for date in 0..4 {
+                powers[alpha][date] = times[date] * powers[alpha - 1][date];
+            }
+        }
+        let mut out = [[0.0_f64; 6]; 4];
+        for section in &self.sections {
+            let coordinate = usize::from(section.coordinate) - 1;
+            let count = section
+                .len()
+                .min(section.sine.len())
+                .min(section.cosine.len());
+            let sums = if let (Some(sine), Some(cosine), Some(index)) = (
+                section.sine.as_slice(),
+                section.cosine.as_slice(),
+                section.index.as_slice(),
+            ) {
+                kernel.sum_terms_4dates(&sine[..count], &cosine[..count], &index[..count], trig)
+            } else {
+                sum_terms_planes_4dates(section.sine, section.cosine, section.index, count, trig)
+            };
+            let alpha = usize::from(section.alpha);
+            for date in 0..4 {
+                out[date][coordinate] += powers[alpha][date] * sums[date];
+            }
+        }
+        for elements in &mut out {
+            elements[1] = normalise(elements[1]);
+        }
+        out
+    }
+
+    /// Combines precomputed per-section four-date sums into elements.
+    ///
+    /// `sums[section_index]` is the result of one section's
+    /// [`KernelSet::sum_terms_4dates`] pass. Sections are folded in container
+    /// order exactly like [`BodyData::elements_shared_4dates`], so computing the
+    /// sums in parallel yields bit-identical output.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn elements_4dates_from_sums(
+        &self,
+        times: [f64; 4],
+        sums: &[[f64; 4]],
+    ) -> [Elements; 4] {
+        let mut powers = [[1.0_f64; 4]; 21];
+        for alpha in 1..21 {
+            for date in 0..4 {
+                powers[alpha][date] = times[date] * powers[alpha - 1][date];
+            }
+        }
+        let mut out = [[0.0_f64; 6]; 4];
+        for (section, sums) in self.sections.iter().zip(sums) {
+            let coordinate = usize::from(section.coordinate) - 1;
+            let alpha = usize::from(section.alpha);
+            for date in 0..4 {
+                out[date][coordinate] += powers[alpha][date] * sums[date];
+            }
+        }
+        for elements in &mut out {
+            elements[1] = normalise(elements[1]);
+        }
+        out
+    }
+
+    /// Computes every section's four-date sum in parallel across the shared
+    /// argument table.
+    ///
+    /// Each section writes its own slot of `sums`; the caller folds the slots
+    /// in container order. This keeps one four-date `trig` table shared by all
+    /// workers instead of one larger table per worker, which is what makes the
+    /// parallel batch path scale on small shared caches.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn section_sums_4dates_parallel(
+        &self,
+        trig: &[FourDateTrig],
+        kernel: KernelSet,
+        sums: &mut [[f64; 4]],
+    ) {
+        use rayon::prelude::*;
+        self.sections
+            .par_iter()
+            .zip(sums.par_iter_mut())
+            .for_each(|(section, slot)| {
+                let count = section
+                    .len()
+                    .min(section.sine.len())
+                    .min(section.cosine.len());
+                *slot = if let (Some(sine), Some(cosine), Some(index)) = (
+                    section.sine.as_slice(),
+                    section.cosine.as_slice(),
+                    section.index.as_slice(),
+                ) {
+                    kernel.sum_terms_4dates(&sine[..count], &cosine[..count], &index[..count], trig)
+                } else {
+                    sum_terms_planes_4dates(
+                        section.sine,
+                        section.cosine,
+                        section.index,
+                        count,
+                        trig,
+                    )
+                };
+            });
+    }
+
     /// Elements at `t` with four consecutive terms per kernel call.
     pub(crate) fn elements_dense(&self, t: f64, kernel: KernelSet) -> Elements {
         let mut powers = [1.0_f64; 21];
@@ -286,6 +416,36 @@ fn sum_terms_planes(
         *lane_acc += s * sc[0] + c * sc[1];
     }
     fold_acc(acc)
+}
+
+/// Byte-plane fallback for targets or buffers that are not zero-copy native
+/// slices (big-endian or unaligned planes), for four dates at once.
+/// Same grouping and fold order as the native four-date sum.
+#[inline]
+fn sum_terms_planes_4dates(
+    sine: F64Array<'_>,
+    cosine: F64Array<'_>,
+    index: U32Array<'_>,
+    count: usize,
+    trig: &[FourDateTrig],
+) -> [f64; 4] {
+    let mut acc = [[0.0_f64; 4]; LANES];
+    for term in 0..count {
+        let row = &trig[index.get(term).unwrap_or(0) as usize];
+        let sin = row.sin();
+        let cos = row.cos();
+        let s = sine.get(term).unwrap_or(0.0);
+        let c = cosine.get(term).unwrap_or(0.0);
+        let lane = term % LANES;
+        for date in 0..4 {
+            acc[lane][date] += s * sin[date] + c * cos[date];
+        }
+    }
+    let mut out = [0.0_f64; 4];
+    for date in 0..4 {
+        out[date] = fold_acc([acc[0][date], acc[1][date], acc[2][date], acc[3][date]]);
+    }
+    out
 }
 
 /// Reads the next little-endian `f64` from a chunk iterator.

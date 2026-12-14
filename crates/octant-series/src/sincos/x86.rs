@@ -28,7 +28,7 @@ use core::arch::x86_64::*;
 use super::coeffs::{COS_0, COS_1, COS_2, COS_3, COS_4, COS_5};
 use super::coeffs::{SIN_0, SIN_1, SIN_2, SIN_3, SIN_4, SIN_5};
 use super::portable::{FRAC_2_PI, PIO2_HI, PIO2_LO};
-use super::{KernelSet, Strategy};
+use super::{FourDateTrig, KernelSet, Strategy};
 
 /// Returns whether AVX2 and FMA are available at run time.
 #[must_use]
@@ -240,6 +240,48 @@ fn batch(arguments: &[f64], sin: &mut [f64], cos: &mut [f64]) {
     unsafe { batch_avx2(arguments, sin, cos) }
 }
 
+/// Evaluates four dates per argument into interleaved `(sin4, cos4)` rows.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn batch4_avx2(arguments: &[f64], out: &mut [FourDateTrig]) {
+    // SAFETY: `avx2` + `fma` are guaranteed by this function's contract. The
+    // safe wrapper checks `arguments.len() == out.len() * 4`; each row is
+    // 64-byte aligned, every load and store stays inside the slices, and all
+    // accesses are unaligned (arguments are not over-aligned).
+    unsafe {
+        let count = out.len();
+        let argp = arguments.as_ptr();
+        let outp = out.as_mut_ptr();
+        let mut index = 0;
+        while index + 2 <= count {
+            let xa = _mm256_loadu_pd(argp.add(index * 4));
+            let xb = _mm256_loadu_pd(argp.add(index * 4 + 4));
+            let ((sa, ca), (sb, cb)) = sincos4_pair(xa, xb);
+            let pa = (*outp.add(index)).values.as_mut_ptr();
+            let pb = (*outp.add(index + 1)).values.as_mut_ptr();
+            _mm256_store_pd(pa, sa);
+            _mm256_store_pd(pa.add(4), ca);
+            _mm256_store_pd(pb, sb);
+            _mm256_store_pd(pb.add(4), cb);
+            index += 2;
+        }
+        if index < count {
+            let x = _mm256_loadu_pd(argp.add(index * 4));
+            let (sin, cos) = sincos4(x);
+            let p = (*outp.add(index)).values.as_mut_ptr();
+            _mm256_store_pd(p, sin);
+            _mm256_store_pd(p.add(4), cos);
+        }
+    }
+}
+
+/// Safe wrapper for [`batch4_avx2`].
+fn batch4(arguments: &[f64], out: &mut [FourDateTrig]) {
+    debug_assert!(avx2_available());
+    // SAFETY: reachable only through a kernel set built by `avx2()`, which
+    // checked `avx2` + `fma`; the wrapper keeps the lengths equal.
+    unsafe { batch4_avx2(arguments, out) }
+}
+
 /// Four arguments, four results.
 fn four(x: [f64; 4]) -> ([f64; 4], [f64; 4]) {
     debug_assert!(avx2_available());
@@ -282,7 +324,14 @@ fn two(x: [f64; 2]) -> ([f64; 2], [f64; 2]) {
 /// The AVX2 kernel set, when this CPU supports it.
 pub(crate) fn avx2() -> Option<KernelSet> {
     if avx2_available() && sse41_available() {
-        Some(KernelSet::new(Strategy::Avx2, one, two, four, batch))
+        Some(KernelSet::new(
+            Strategy::Avx2,
+            one,
+            two,
+            four,
+            batch,
+            batch4,
+        ))
     } else {
         None
     }
@@ -436,6 +485,36 @@ mod sse {
         unsafe { batch_sse(arguments, sin, cos) }
     }
 
+    /// Evaluates four dates per argument into interleaved `(sin4, cos4)` rows.
+    #[target_feature(enable = "sse4.1,fma")]
+    unsafe fn batch4_sse(arguments: &[f64], out: &mut [FourDateTrig]) {
+        // SAFETY: `sse4.1` + `fma` are guaranteed by this function's contract;
+        // the safe wrapper checks `arguments.len() == out.len() * 4` and every
+        // load/store stays inside the slices; each row is 64-byte aligned, so
+        // the aligned 128-bit stores are valid.
+        unsafe {
+            let argp = arguments.as_ptr();
+            for (index, row) in out.iter_mut().enumerate() {
+                let base = argp.add(index * 4);
+                let (s_lo, c_lo) = sincos2(_mm_loadu_pd(base));
+                let (s_hi, c_hi) = sincos2(_mm_loadu_pd(base.add(2)));
+                let p = row.values.as_mut_ptr();
+                _mm_store_pd(p, s_lo);
+                _mm_store_pd(p.add(2), s_hi);
+                _mm_store_pd(p.add(4), c_lo);
+                _mm_store_pd(p.add(6), c_hi);
+            }
+        }
+    }
+
+    /// Safe wrapper for [`batch4_sse`].
+    pub(super) fn batch4(arguments: &[f64], out: &mut [FourDateTrig]) {
+        debug_assert!(sse41_available());
+        // SAFETY: reachable only through a kernel set built by `sse41()`/`avx2()`,
+        // which checked `sse4.1` + `fma`.
+        unsafe { batch4_sse(arguments, out) }
+    }
+
     /// Four arguments as two 128-bit calls.
     pub(super) fn four(x: [f64; 4]) -> ([f64; 4], [f64; 4]) {
         let (sin_lo, cos_lo) = two([x[0], x[1]]);
@@ -456,9 +535,267 @@ pub(crate) fn sse41() -> Option<KernelSet> {
             sse::two,
             sse::four,
             sse::batch,
+            sse::batch4,
         ))
     } else {
         None
+    }
+}
+
+// ----------------------------------------------------- four-date term sums
+
+/// Adds one term to the four-date accumulators of a term lane.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn accumulate4_avx2(acc: __m256d, s: f64, c: f64, row: &FourDateTrig) -> __m256d {
+    // SAFETY: `avx2` is guaranteed by the caller's contract; `row` is 64-byte
+    // aligned and holds eight `f64`, so both aligned 32-byte loads are inside
+    // it.
+    unsafe {
+        let sin = _mm256_load_pd(row.values.as_ptr());
+        let cos = _mm256_load_pd(row.values.as_ptr().add(4));
+        let term = _mm256_add_pd(
+            _mm256_mul_pd(_mm256_set1_pd(s), sin),
+            _mm256_mul_pd(_mm256_set1_pd(c), cos),
+        );
+        _mm256_add_pd(acc, term)
+    }
+}
+
+/// Sums a shared linear term bank for four dates in one AVX2 term pass.
+#[target_feature(enable = "avx2")]
+unsafe fn sum_terms_4dates_avx2(
+    sine: &[f64],
+    cosine: &[f64],
+    index: &[u32],
+    trig: &[FourDateTrig],
+) -> [f64; 4] {
+    // SAFETY: `avx2` is guaranteed by this function's contract; the safe
+    // wrapper checked the three plane lengths, the loop keeps every load inside
+    // them, and indexing `trig` bounds-checks each argument index.
+    unsafe {
+        let count = sine.len();
+        let sp = sine.as_ptr();
+        let cp = cosine.as_ptr();
+        let ip = index.as_ptr();
+        let zero = _mm256_setzero_pd();
+        let mut acc0 = zero;
+        let mut acc1 = zero;
+        let mut acc2 = zero;
+        let mut acc3 = zero;
+        // The term order is fixed but argument indices are irregular, so the
+        // trig gather is a random stream over a table larger than L2. Prefetch
+        // the row a few terms ahead to hide the L3 latency while the four
+        // independent accumulators keep the arithmetic pipeline busy.
+        // 48 term rows are about 3 KiB ahead, which fits in L1 alongside the
+        // active accumulator state and hides a typical L3 hit latency.
+        const PREFETCH_TERMS: usize = 48;
+        let prefetch_end = PREFETCH_TERMS.min(count);
+        for ahead in 0..prefetch_end {
+            let row = &trig[*ip.add(ahead) as usize];
+            _mm_prefetch(row.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+        }
+        let mut term = 0;
+        while term + 4 <= count {
+            let ahead = term + PREFETCH_TERMS;
+            if ahead + 3 < count {
+                let row0 = &trig[*ip.add(ahead) as usize];
+                let row1 = &trig[*ip.add(ahead + 1) as usize];
+                let row2 = &trig[*ip.add(ahead + 2) as usize];
+                let row3 = &trig[*ip.add(ahead + 3) as usize];
+                _mm_prefetch(row0.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row1.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row2.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row3.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+            }
+            acc0 = accumulate4_avx2(
+                acc0,
+                *sp.add(term),
+                *cp.add(term),
+                &trig[*ip.add(term) as usize],
+            );
+            acc1 = accumulate4_avx2(
+                acc1,
+                *sp.add(term + 1),
+                *cp.add(term + 1),
+                &trig[*ip.add(term + 1) as usize],
+            );
+            acc2 = accumulate4_avx2(
+                acc2,
+                *sp.add(term + 2),
+                *cp.add(term + 2),
+                &trig[*ip.add(term + 2) as usize],
+            );
+            acc3 = accumulate4_avx2(
+                acc3,
+                *sp.add(term + 3),
+                *cp.add(term + 3),
+                &trig[*ip.add(term + 3) as usize],
+            );
+            term += 4;
+        }
+        let remaining = count - term;
+        if remaining > 0 {
+            acc0 = accumulate4_avx2(
+                acc0,
+                *sp.add(term),
+                *cp.add(term),
+                &trig[*ip.add(term) as usize],
+            );
+        }
+        if remaining > 1 {
+            acc1 = accumulate4_avx2(
+                acc1,
+                *sp.add(term + 1),
+                *cp.add(term + 1),
+                &trig[*ip.add(term + 1) as usize],
+            );
+        }
+        if remaining > 2 {
+            acc2 = accumulate4_avx2(
+                acc2,
+                *sp.add(term + 2),
+                *cp.add(term + 2),
+                &trig[*ip.add(term + 2) as usize],
+            );
+        }
+        let total = _mm256_add_pd(_mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3));
+        let mut out = [0.0_f64; 4];
+        _mm256_storeu_pd(out.as_mut_ptr(), total);
+        out
+    }
+}
+
+/// Adds one term to the four-date accumulators of a term lane (two 128-bit
+/// halves for dates 0..1 and 2..3).
+#[inline]
+#[target_feature(enable = "sse4.1")]
+unsafe fn accumulate4_sse41(
+    acc: (__m128d, __m128d),
+    s: f64,
+    c: f64,
+    row: &FourDateTrig,
+) -> (__m128d, __m128d) {
+    // SAFETY: `sse4.1` is guaranteed by the caller's contract; `row` is
+    // 64-byte aligned and holds eight `f64`, so all four aligned 16-byte loads
+    // are inside it.
+    unsafe {
+        let sv = _mm_set1_pd(s);
+        let cv = _mm_set1_pd(c);
+        let sin_lo = _mm_load_pd(row.values.as_ptr());
+        let sin_hi = _mm_load_pd(row.values.as_ptr().add(2));
+        let cos_lo = _mm_load_pd(row.values.as_ptr().add(4));
+        let cos_hi = _mm_load_pd(row.values.as_ptr().add(6));
+        let term_lo = _mm_add_pd(_mm_mul_pd(sv, sin_lo), _mm_mul_pd(cv, cos_lo));
+        let term_hi = _mm_add_pd(_mm_mul_pd(sv, sin_hi), _mm_mul_pd(cv, cos_hi));
+        (_mm_add_pd(acc.0, term_lo), _mm_add_pd(acc.1, term_hi))
+    }
+}
+
+/// Sums a shared linear term bank for four dates in one SSE4.1 term pass.
+#[target_feature(enable = "sse4.1")]
+unsafe fn sum_terms_4dates_sse41(
+    sine: &[f64],
+    cosine: &[f64],
+    index: &[u32],
+    trig: &[FourDateTrig],
+) -> [f64; 4] {
+    // SAFETY: `sse4.1` is guaranteed by this function's contract; the safe
+    // wrapper checked the plane lengths and indexing `trig` bounds-checks each
+    // argument index.
+    unsafe {
+        let count = sine.len();
+        let sp = sine.as_ptr();
+        let cp = cosine.as_ptr();
+        let ip = index.as_ptr();
+        let zero = _mm_setzero_pd();
+        let mut acc0 = (zero, zero);
+        let mut acc1 = (zero, zero);
+        let mut acc2 = (zero, zero);
+        let mut acc3 = (zero, zero);
+        let mut term = 0;
+        while term + 4 <= count {
+            acc0 = accumulate4_sse41(
+                acc0,
+                *sp.add(term),
+                *cp.add(term),
+                &trig[*ip.add(term) as usize],
+            );
+            acc1 = accumulate4_sse41(
+                acc1,
+                *sp.add(term + 1),
+                *cp.add(term + 1),
+                &trig[*ip.add(term + 1) as usize],
+            );
+            acc2 = accumulate4_sse41(
+                acc2,
+                *sp.add(term + 2),
+                *cp.add(term + 2),
+                &trig[*ip.add(term + 2) as usize],
+            );
+            acc3 = accumulate4_sse41(
+                acc3,
+                *sp.add(term + 3),
+                *cp.add(term + 3),
+                &trig[*ip.add(term + 3) as usize],
+            );
+            term += 4;
+        }
+        let remaining = count - term;
+        if remaining > 0 {
+            acc0 = accumulate4_sse41(
+                acc0,
+                *sp.add(term),
+                *cp.add(term),
+                &trig[*ip.add(term) as usize],
+            );
+        }
+        if remaining > 1 {
+            acc1 = accumulate4_sse41(
+                acc1,
+                *sp.add(term + 1),
+                *cp.add(term + 1),
+                &trig[*ip.add(term + 1) as usize],
+            );
+        }
+        if remaining > 2 {
+            acc2 = accumulate4_sse41(
+                acc2,
+                *sp.add(term + 2),
+                *cp.add(term + 2),
+                &trig[*ip.add(term + 2) as usize],
+            );
+        }
+        let lo = _mm_add_pd(_mm_add_pd(acc0.0, acc1.0), _mm_add_pd(acc2.0, acc3.0));
+        let hi = _mm_add_pd(_mm_add_pd(acc0.1, acc1.1), _mm_add_pd(acc2.1, acc3.1));
+        let mut out = [0.0_f64; 4];
+        _mm_storeu_pd(out.as_mut_ptr(), lo);
+        _mm_storeu_pd(out.as_mut_ptr().add(2), hi);
+        out
+    }
+}
+
+/// Runs the four-date term sum with `strategy`, or returns `None` when the
+/// strategy is not a SIMD kernel this CPU can run.
+pub(super) fn sum_terms_4dates(
+    strategy: Strategy,
+    sine: &[f64],
+    cosine: &[f64],
+    index: &[u32],
+    trig: &[FourDateTrig],
+) -> Option<[f64; 4]> {
+    match strategy {
+        Strategy::Avx2 if avx2_available() => {
+            // SAFETY: `avx2` is available, confirmed above, and the safe wrapper
+            // in `KernelSet::sum_terms_4dates` checked the plane lengths.
+            Some(unsafe { sum_terms_4dates_avx2(sine, cosine, index, trig) })
+        }
+        Strategy::Sse41 if sse41_available() => {
+            // SAFETY: `sse4.1` is available, confirmed above, and the safe
+            // wrapper checked the plane lengths.
+            Some(unsafe { sum_terms_4dates_sse41(sine, cosine, index, trig) })
+        }
+        _ => None,
     }
 }
 

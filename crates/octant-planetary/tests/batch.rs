@@ -451,3 +451,51 @@ fn parallel_subset_matrix_matches_the_sequential_one() {
         assert_eq!(left.velocity.z.to_bits(), right.velocity.z.to_bits());
     }
 }
+
+#[test]
+fn blocked_batches_match_individual_states_including_tails_and_repeats() {
+    let dataset = mixed_dataset();
+    let bodies = [Body::Jupiter, Body::Mercury, Body::Jupiter, Body::Mars];
+    let times: Vec<JulianDate<Tdb>> = (0..9)
+        .map(|index| jd(2_411_545.0 + f64::from(index) * 700.0))
+        .collect();
+
+    // Single body over blocks of 4 plus a tail.
+    let mut single = vec![zero(); times.len()];
+    dataset
+        .state_batch(Body::Mercury, &times, &mut single)
+        .expect("single body batch");
+    for (slot, &time) in single.iter().zip(&times) {
+        let expected = dataset.state(Body::Mercury, time).expect("state");
+        assert_eq!(slot.position.x.to_bits(), expected.position.x.to_bits());
+        assert_eq!(slot.velocity.z.to_bits(), expected.velocity.z.to_bits());
+    }
+
+    // Date-major matrix with repeated bodies, blocks of 4 plus a tail.
+    let mut matrix = vec![zero(); times.len() * bodies.len()];
+    dataset
+        .states_for_bodies_batch(&bodies, &times, &mut matrix)
+        .expect("matrix");
+    for (date, &time) in times.iter().enumerate() {
+        for (index, &body) in bodies.iter().enumerate() {
+            let expected = dataset.state(body, time).expect("state");
+            let slot = &matrix[date * bodies.len() + index];
+            assert_eq!(slot.position.x.to_bits(), expected.position.x.to_bits());
+            assert_eq!(slot.velocity.y.to_bits(), expected.velocity.y.to_bits());
+        }
+    }
+
+    // The same matrix through the all-bodies entry point must agree bitwise.
+    let all_bodies = dataset.bodies();
+    let mut all = vec![zero(); times.len() * all_bodies.len()];
+    dataset.states_batch(&times, &mut all).expect("all bodies");
+    for (date, &time) in times.iter().enumerate() {
+        for (index, &body) in all_bodies.iter().enumerate() {
+            let expected = dataset.state(body, time).expect("state");
+            assert_eq!(
+                all[date * all_bodies.len() + index].position.x.to_bits(),
+                expected.position.x.to_bits()
+            );
+        }
+    }
+}
