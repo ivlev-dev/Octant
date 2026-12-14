@@ -32,11 +32,4 @@ test = false
 doc = false
 bench = false
 
-[[bin]]
-name = "container_schema5"
-path = "fuzz_targets/container_schema5.rs"
-test = false
-doc = false
-bench = false
-
 [workspace]

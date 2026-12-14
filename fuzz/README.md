@@ -19,9 +19,8 @@ fuzz/
 │   ├── common.rs              parse + walk every accessor, edit-script helper
 │   ├── container.rs           arbitrary bytes, all versions and schemas
 │   ├── container_v1.rs        edit script over vsop87a.octant (v1, schema 1)
-│   ├── container_v2.rs        edit script over elp82b.octant (v2, schema 3)
-│   └── container_schema5.rs   edit script over synthetic OCTBANK2 fixtures
-├── seeds/                     two generated schema-5 containers (committed)
+│   └── container_v2.rs        edit script over elp82b.octant (v2, schema 3)
+├── seeds/                     two legacy schema-5 containers (committed)
 ├── scripts/make-corpus.py     deterministic corpus and fixture generator
 ├── fuzz_like/                 standalone harness used when cargo-fuzz is absent
 └── run-fuzz-like.sh           one-command fallback runner
@@ -35,7 +34,7 @@ fuzz/
 | v1 prefix / field edits | `container_v1`, `container` | 128-byte header, 64-byte section records, 24-byte terms, payload SHA |
 | v2 prefix / field edits | `container_v2`, `container` | 112-byte section records, v2 extension, calibration and period fields |
 | schema 3 bank | `container_v2` | `OCTBANK` header, `a/b/c/m/coef/cal/period` offsets, overlap rejection |
-| schema 5 bank | `container_schema5` | `OCTBANK2` header, `phi0/phi1/S/C` planes, optional `i32` multiplier plane, 64-byte padding |
+| removed schemas 2 and 5 | `container` | the parser rejects them with `UnsupportedTermSchema` |
 | every truncation | corpus prefixes + `edit_seed` | short reads, mmap length changes, `total_len` mismatch |
 
 The corpus generator writes prefixes at every structural boundary: 0..128 and
@@ -55,7 +54,6 @@ python3 fuzz/scripts/make-corpus.py
 cargo +nightly fuzz run container        -- -dict=fuzz/octant.dict -max_total_time=300
 cargo +nightly fuzz run container_v1     -- -dict=fuzz/octant.dict -max_total_time=300
 cargo +nightly fuzz run container_v2     -- -dict=fuzz/octant.dict -max_total_time=300
-cargo +nightly fuzz run container_schema5 -- -dict=fuzz/octant.dict -max_total_time=300
 ```
 
 The per-target corpus directories are `fuzz/corpus/<target>`. The generator
@@ -97,9 +95,11 @@ absence of bugs.
 ## Seeds and reproducibility
 
 `fuzz/scripts/make-corpus.py` copies the committed containers byte-for-byte and
-generates the two schema-5 fixtures. The VSOP2013/VSOP2010/TOP2013/TOP2010
+generates the two legacy schema-5 fixtures. The VSOP2013/VSOP2010/TOP2013/TOP2010
 series are **not** used: they are fetch-only under IMCCE conditions and must
-never be committed, not even as fuzz seeds. See `docs/licenses.md`.
+never be committed, not even as fuzz seeds. See `docs/licenses.md`. The parser
+no longer supports schema 5, so those fixtures now only exercise the
+`UnsupportedTermSchema` rejection path.
 
 Generated corpora are ignored by git; the two schema-5 fixtures under
 `fuzz/seeds/` are committed so the cargo-fuzz targets build from a fresh clone

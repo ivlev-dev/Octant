@@ -11,9 +11,9 @@
 //! * **v2** (`format_version = 2`, 112-byte section records) adds `series_id`
 //!   and the multi-argument extension (`arg_set`, `arg_count`, `arg_ids`,
 //!   `coef_count`, calibration and period metadata). It carries term schemas
-//!   `1`, `2`, `3`, `5` and `6`; schema 6 has two bank revisions, the legacy
-//!   128-byte shared bank and the unified 192-byte revision 2 (see
-//!   [`Schema6Bank`]). See the module-level item documentation.
+//!   `1`, `3` and `6`; schema 6 has two bank revisions, the legacy 128-byte
+//!   shared bank and the unified 192-byte revision 2 (see [`Schema6Bank`]).
+//!   See the module-level item documentation.
 //!
 //! v1 files are read exactly as before; v2 is strictly additive.
 
@@ -50,12 +50,6 @@ pub const BANK_HEADER_LEN: usize = 80;
 
 /// Magic bytes at the start of a schema-3 SoA term bank.
 pub const BANK_MAGIC: [u8; 8] = *b"OCTBANK\0";
-
-/// Size of the linear-phase SoA bank header in bytes (schema 5).
-pub const LINEAR_PHASE_BANK_HEADER_LEN: usize = 128;
-
-/// Magic bytes at the start of a schema-5 linear-phase bank.
-pub const LINEAR_PHASE_BANK_MAGIC: [u8; 8] = *b"OCTBANK2";
 
 /// Size of the shared-argument bank header in bytes (schema 6, revision 1).
 pub const SHARED_BANK_HEADER_LEN: usize = 128;
@@ -242,7 +236,7 @@ pub struct Section<'a> {
     /// legacy fallback at offset 15 is used. A value of zero in both slots is
     /// rejected with [`DataError::BadCoordinate`].
     pub coordinate: u8,
-    /// Size of one term record in bytes; zero for the SoA banks (schemas 3, 5
+    /// Size of one term record in bytes; zero for the SoA banks (schemas 3
     /// and 6).
     pub term_size: u16,
     /// Validity interval start as a Julian date in `time_scale`.
@@ -464,13 +458,7 @@ impl<'a> Section<'a> {
     pub fn terms_view(&self) -> Result<TermView<'a>, DataError> {
         match self.term_schema {
             x if x == TermSchema::V1.id() => Ok(TermView::Aos(self.terms)),
-            x if x == TermSchema::MultiArg.id() => Ok(TermView::MultiArg(
-                MultiArgTerms::parse(self).ok_or(DataError::CorruptSection)?,
-            )),
             x if x == TermSchema::Bank.id() => Ok(TermView::Bank(self.term_bank()?)),
-            x if x == TermSchema::LinearPhase.id() => Ok(TermView::LinearPhase(
-                LinearPhaseBank::parse(self.terms, self.term_count)?,
-            )),
             x if x == TermSchema::SharedLinearPhase.id() => {
                 let bank = self.schema6_bank()?;
                 if bank.revision() == 0 {
@@ -974,34 +962,6 @@ impl<'a> Container<'a> {
                     }
                 }
             }
-            TermSchema::MultiArg => {
-                if section.arg_count == 0 {
-                    return Err(DataError::BadArgumentCount { found: 0 });
-                }
-                let expected_size = multi_arg_term_size(
-                    section.arg_count,
-                    section.coef_count,
-                    section.cal.count,
-                    section.has_period,
-                )
-                .ok_or(DataError::CorruptSection)?;
-                if usize::from(section.term_size) != expected_size {
-                    return Err(DataError::UnsupportedTermSize {
-                        found: section.term_size,
-                    });
-                }
-                let terms = MultiArgTerms::parse(section).ok_or(DataError::CorruptSection)?;
-                let expected = section
-                    .term_count
-                    .checked_mul(u64::from(section.term_size))
-                    .ok_or(DataError::InvalidSection)?;
-                if expected != section.term_len {
-                    return Err(DataError::InvalidSection);
-                }
-                if !terms.all_finite() {
-                    return Err(non_finite(section));
-                }
-            }
             TermSchema::Bank => {
                 if section.term_size != 0 {
                     return Err(DataError::UnsupportedTermSize {
@@ -1016,17 +976,6 @@ impl<'a> Container<'a> {
                     section.cal.count,
                     section.has_period,
                 )?;
-                if !bank.all_finite() {
-                    return Err(non_finite(section));
-                }
-            }
-            TermSchema::LinearPhase => {
-                if section.term_size != 0 {
-                    return Err(DataError::UnsupportedTermSize {
-                        found: section.term_size,
-                    });
-                }
-                let bank = LinearPhaseBank::parse(section.terms, section.term_count)?;
                 if !bank.all_finite() {
                     return Err(non_finite(section));
                 }
@@ -1408,97 +1357,6 @@ impl Iterator for I16Iter<'_> {
 
 impl ExactSizeIterator for I16Iter<'_> {}
 
-/// Read-only view of a little-endian `i32` column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct I32Array<'a> {
-    bytes: &'a [u8],
-}
-
-impl<'a> I32Array<'a> {
-    /// Wraps a byte slice holding consecutive little-endian `i32` values.
-    #[must_use]
-    pub const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes }
-    }
-
-    /// Returns the number of elements in the array.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.bytes.len() / 4
-    }
-
-    /// Returns whether the array is empty.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.bytes.len() < 4
-    }
-
-    /// Returns the raw underlying bytes.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &'a [u8] {
-        self.bytes
-    }
-
-    /// Returns the element at `index`, or `None` when out of bounds.
-    #[must_use]
-    pub fn get(&self, index: usize) -> Option<i32> {
-        let offset = index.checked_mul(4)?;
-        let raw: [u8; 4] = self
-            .bytes
-            .get(offset..offset.checked_add(4)?)?
-            .try_into()
-            .ok()?;
-        Some(i32::from_le_bytes(raw))
-    }
-
-    /// Iterates over the elements.
-    #[must_use]
-    pub const fn iter(&self) -> I32Iter<'a> {
-        I32Iter {
-            bytes: self.bytes,
-            index: 0,
-        }
-    }
-}
-
-impl<'a> IntoIterator for I32Array<'a> {
-    type Item = i32;
-    type IntoIter = I32Iter<'a>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
-/// Iterator over an [`I32Array`].
-#[derive(Clone, Copy, Debug)]
-pub struct I32Iter<'a> {
-    bytes: &'a [u8],
-    index: usize,
-}
-
-impl Iterator for I32Iter<'_> {
-    type Item = i32;
-
-    fn next(&mut self) -> Option<i32> {
-        let offset = self.index.checked_mul(4)?;
-        let raw: [u8; 4] = self
-            .bytes
-            .get(offset..offset.checked_add(4)?)?
-            .try_into()
-            .ok()?;
-        self.index += 1;
-        Some(i32::from_le_bytes(raw))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = (self.bytes.len() / 4).saturating_sub(self.index);
-        (remaining, Some(remaining))
-    }
-}
-
-impl ExactSizeIterator for I32Iter<'_> {}
-
 /// Read-only view of a little-endian `u32` column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct U32Array<'a> {
@@ -1586,532 +1444,12 @@ impl ExactSizeIterator for U32Iter<'_> {}
 pub enum TermView<'a> {
     /// `term_schema = 1`: 24-byte `A`, `B`, `C` records (v1 layout).
     Aos(&'a [u8]),
-    /// `term_schema = 2`: variable-size multi-argument AoS records.
-    MultiArg(MultiArgTerms<'a>),
     /// `term_schema = 3`: SoA term bank.
     Bank(TermBank<'a>),
-    /// `term_schema = 5`: linear-phase SoA bank.
-    LinearPhase(LinearPhaseBank<'a>),
     /// `term_schema = 6`: shared-argument linear-phase bank (revision 1).
     SharedLinearPhase(SharedLinearPhaseBank<'a>),
     /// `term_schema = 6`: unified revision-2 bank, linear or multi-argument.
     Schema6(Schema6Bank<'a>),
-}
-
-/// Returns the record size of a multi-argument term (`term_schema = 2`).
-///
-/// The size is `align8(2*arg_count + 16 + 8*coef_count + cal_bytes +
-/// period_bytes)`, matching the wire layout of [`MultiArgTerms`].
-/// Returns `None` on arithmetic overflow.
-#[must_use]
-pub fn multi_arg_term_size(
-    arg_count: u8,
-    coef_count: u8,
-    cal_count: u8,
-    has_period: bool,
-) -> Option<usize> {
-    let mut size = usize::from(arg_count).checked_mul(2)?;
-    size = size.checked_add(16)?;
-    size = size.checked_add(usize::from(coef_count).checked_mul(8)?)?;
-    if cal_count > 0 {
-        size = size
-            .checked_add(8)?
-            .checked_add(usize::from(cal_count).checked_mul(8)?)?;
-    }
-    if has_period {
-        size = size.checked_add(8)?;
-    }
-    align8(size)
-}
-
-/// AoS multi-argument terms (`term_schema = 2`).
-///
-/// Record layout, relative to the start of each term:
-///
-/// ```text
-/// 0                    2*arg_count   multipliers: [i16; arg_count]
-/// 2*arg_count          +8            A: f64 (raw amplitude)
-/// 2*arg_count + 8      +8            B: f64 (phase, rad)
-/// 2*arg_count + 16     +8*coef_count coefs: [f64; coef_count]
-/// ...                  +8            cal.b (only when cal_count > 0)
-/// ...                  +8*cal_count  cal.partials (only when cal_count > 0)
-/// ...                  +8            period_years (only when has_period)
-/// ...                  padding       up to align8(total)
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MultiArgTerms<'a> {
-    raw: &'a [u8],
-    count: usize,
-    arg_count: u8,
-    coef_count: u8,
-    cal_count: u8,
-    has_period: bool,
-    term_size: usize,
-    amplitude_offset: usize,
-    phase_offset: usize,
-    coefficient_offset: usize,
-    calibration_offset: usize,
-    period_offset: usize,
-}
-
-impl<'a> MultiArgTerms<'a> {
-    fn parse(section: &Section<'a>) -> Option<Self> {
-        let count = usize::try_from(section.term_count).ok()?;
-        let arg_count = usize::from(section.arg_count);
-        let coef_count = usize::from(section.coef_count);
-        let cal_count = usize::from(section.cal.count);
-        let mut offset = arg_count.checked_mul(2)?;
-
-        let amplitude_offset = offset;
-        offset = offset.checked_add(8)?;
-        let phase_offset = offset;
-        offset = offset.checked_add(8)?;
-        let coefficient_offset = offset;
-        offset = offset.checked_add(coef_count.checked_mul(8)?)?;
-        let calibration_offset = offset;
-        if cal_count > 0 {
-            offset = offset
-                .checked_add(8)?
-                .checked_add(cal_count.checked_mul(8)?)?;
-        }
-        let period_offset = offset;
-        if section.has_period {
-            offset = offset.checked_add(8)?;
-        }
-        let term_size = align8(offset)?;
-        if term_size != usize::from(section.term_size) {
-            return None;
-        }
-        let total = count.checked_mul(term_size)?;
-
-        Some(Self {
-            raw: section.terms.get(..total)?,
-            count,
-            arg_count: section.arg_count,
-            coef_count: section.coef_count,
-            cal_count: section.cal.count,
-            has_period: section.has_period,
-            term_size: usize::from(section.term_size),
-            amplitude_offset,
-            phase_offset,
-            coefficient_offset,
-            calibration_offset,
-            period_offset,
-        })
-    }
-
-    /// Returns the number of terms.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.count
-    }
-
-    /// Returns whether the view holds no terms.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    /// Returns the record size in bytes.
-    #[must_use]
-    pub const fn term_size(&self) -> usize {
-        self.term_size
-    }
-
-    /// Returns the number of fundamental arguments per term.
-    #[must_use]
-    pub const fn arg_count(&self) -> u8 {
-        self.arg_count
-    }
-
-    /// Returns the number of stored source coefficients per term.
-    #[must_use]
-    pub const fn coefficient_count(&self) -> u8 {
-        self.coef_count
-    }
-
-    /// Returns the number of calibration partial derivatives per term.
-    #[must_use]
-    pub const fn calibration_count(&self) -> u8 {
-        self.cal_count
-    }
-
-    /// Returns whether every term stores a period in years.
-    #[must_use]
-    pub const fn has_period(&self) -> bool {
-        self.has_period
-    }
-
-    /// Returns the raw term bytes.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &'a [u8] {
-        self.raw
-    }
-
-    fn term(&self, index: usize) -> Option<&'a [u8]> {
-        if index >= self.count {
-            return None;
-        }
-        let start = index.checked_mul(self.term_size)?;
-        self.raw.get(start..start.checked_add(self.term_size)?)
-    }
-
-    /// Returns multiplier `arg` of term `index`.
-    #[must_use]
-    pub fn multiplier(&self, index: usize, arg: usize) -> Option<i16> {
-        if arg >= usize::from(self.arg_count) {
-            return None;
-        }
-        let term = self.term(index)?;
-        let offset = arg.checked_mul(2)?;
-        let raw: [u8; 2] = term.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
-        Some(i16::from_le_bytes(raw))
-    }
-
-    /// Returns the raw amplitude `A` of term `index`.
-    #[must_use]
-    pub fn amplitude(&self, index: usize) -> Option<f64> {
-        read_f64(self.term(index)?, self.amplitude_offset)
-    }
-
-    /// Returns the phase `B` of term `index`.
-    #[must_use]
-    pub fn phase(&self, index: usize) -> Option<f64> {
-        read_f64(self.term(index)?, self.phase_offset)
-    }
-
-    /// Returns source coefficient `coef` of term `index`.
-    #[must_use]
-    pub fn coefficient(&self, index: usize, coef: usize) -> Option<f64> {
-        if coef >= usize::from(self.coef_count) {
-            return None;
-        }
-        let offset = self.coefficient_offset.checked_add(coef.checked_mul(8)?)?;
-        read_f64(self.term(index)?, offset)
-    }
-
-    /// Returns the constant calibration bias of term `index`.
-    #[must_use]
-    pub fn calibration_bias(&self, index: usize) -> Option<f64> {
-        if self.cal_count == 0 {
-            return None;
-        }
-        read_f64(self.term(index)?, self.calibration_offset)
-    }
-
-    /// Returns calibration partial `partial` of term `index`.
-    #[must_use]
-    pub fn calibration_partial(&self, index: usize, partial: usize) -> Option<f64> {
-        if partial >= usize::from(self.cal_count) {
-            return None;
-        }
-        let offset = self
-            .calibration_offset
-            .checked_add(8)?
-            .checked_add(partial.checked_mul(8)?)?;
-        read_f64(self.term(index)?, offset)
-    }
-
-    /// Returns the optional period in years of term `index`.
-    #[must_use]
-    pub fn period(&self, index: usize) -> Option<f64> {
-        if !self.has_period {
-            return None;
-        }
-        read_f64(self.term(index)?, self.period_offset)
-    }
-
-    fn all_finite(&self) -> bool {
-        for index in 0..self.count {
-            let Some(term) = self.term(index) else {
-                return false;
-            };
-            let check = |offset: usize| read_f64(term, offset).is_some_and(f64::is_finite);
-            if !check(self.amplitude_offset) || !check(self.phase_offset) {
-                return false;
-            }
-            for coef in 0..usize::from(self.coef_count) {
-                if !check(self.coefficient_offset + coef * 8) {
-                    return false;
-                }
-            }
-            if self.cal_count > 0 {
-                if !check(self.calibration_offset) {
-                    return false;
-                }
-                for partial in 0..usize::from(self.cal_count) {
-                    if !check(self.calibration_offset + 8 + partial * 8) {
-                        return false;
-                    }
-                }
-            }
-            if self.has_period && !check(self.period_offset) {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-/// Zero-copy linear-phase SoA bank (`term_schema = 5`).
-///
-/// The bank starts with a 128-byte header (`OCTBANK2` magic) followed by four
-/// required `f64` planes (`phi0`, `phi1`, `S`, `C`) and an optional `i32`
-/// multiplier plane. The contribution of term `i` is
-/// `(S_i*sin(phi0_i + phi1_i*T) + C_i*cos(phi0_i + phi1_i*T)) * T^alpha`,
-/// where `T` is the theory time argument owned by the theory crate.
-///
-/// Header layout, relative to the bank start:
-///
-/// | Offset | Size | Field |
-/// |---:|---:|---|
-/// | 0 | 8 | magic `OCTBANK2` |
-/// | 8 | 8 | `count`, must equal the section `term_count` |
-/// | 16 | 8 | `phi0_off` |
-/// | 24 | 8 | `phi1_off` |
-/// | 32 | 8 | `s_off` |
-/// | 40 | 8 | `c_off` |
-/// | 48 | 8 | `m_off` (`0` when absent) |
-/// | 56 | 8 | flags (bit 0: multiplier plane present) |
-/// | 64 | 8 | `bank_len`, must equal `term_len` |
-/// | 72 | 56 | reserved (zero) |
-///
-/// Planes are 8-aligned and follow the header. The multiplier plane stores
-/// `17 * count` little-endian `i32` values as `m[j*count + i]` for provenance.
-/// The reference converter pads `bank_len` up to 64 bytes, so up to 63 bytes
-/// of trailing zero padding are accepted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LinearPhaseBank<'a> {
-    count: usize,
-    bank_len: usize,
-    phase0: F64Array<'a>,
-    phase1: F64Array<'a>,
-    sine: F64Array<'a>,
-    cosine: F64Array<'a>,
-    multipliers: Option<I32Array<'a>>,
-}
-
-impl<'a> LinearPhaseBank<'a> {
-    fn parse(bytes: &'a [u8], term_count: u64) -> Result<Self, DataError> {
-        let count = usize::try_from(term_count).map_err(|_| DataError::InvalidSection)?;
-        let header = bytes
-            .get(..LINEAR_PHASE_BANK_HEADER_LEN)
-            .ok_or(DataError::CorruptSection)?;
-        if header.get(..LINEAR_PHASE_BANK_MAGIC.len()) != Some(LINEAR_PHASE_BANK_MAGIC.as_slice()) {
-            return Err(DataError::CorruptSection);
-        }
-        if read_u64(header, 8) != Some(term_count) {
-            return Err(DataError::CorruptSection);
-        }
-        let flags = read_u64(header, 56).ok_or(DataError::CorruptSection)?;
-        if flags & !1 != 0 {
-            return Err(DataError::CorruptSection);
-        }
-        let bank_len = usize::try_from(read_u64(header, 64).ok_or(DataError::CorruptSection)?)
-            .map_err(|_| DataError::CorruptSection)?;
-        if bank_len != bytes.len() || bank_len % 8 != 0 {
-            return Err(DataError::CorruptSection);
-        }
-        if header.get(72..LINEAR_PHASE_BANK_HEADER_LEN) != Some([0_u8; 56].as_slice()) {
-            return Err(DataError::CorruptSection);
-        }
-
-        let mut ranges = BankRanges::new();
-        let phase0 = linear_plane(
-            bytes,
-            &mut ranges,
-            read_u64(header, 16).ok_or(DataError::CorruptSection)?,
-            count,
-            8,
-        )?;
-        let phase1 = linear_plane(
-            bytes,
-            &mut ranges,
-            read_u64(header, 24).ok_or(DataError::CorruptSection)?,
-            count,
-            8,
-        )?;
-        let sine = linear_plane(
-            bytes,
-            &mut ranges,
-            read_u64(header, 32).ok_or(DataError::CorruptSection)?,
-            count,
-            8,
-        )?;
-        let cosine = linear_plane(
-            bytes,
-            &mut ranges,
-            read_u64(header, 40).ok_or(DataError::CorruptSection)?,
-            count,
-            8,
-        )?;
-        let multipliers = if flags & 1 == 0 {
-            if read_u64(header, 48) != Some(0) {
-                return Err(DataError::CorruptSection);
-            }
-            None
-        } else {
-            let offset = read_u64(header, 48).ok_or(DataError::CorruptSection)?;
-            Some(I32Array::new(linear_plane(
-                bytes,
-                &mut ranges,
-                offset,
-                count
-                    .checked_mul(MAX_ARGUMENTS)
-                    .ok_or(DataError::CorruptSection)?,
-                4,
-            )?))
-        };
-
-        let end = ranges.end();
-        if bytes.len() < end || bytes.len() - end >= 64 {
-            return Err(DataError::CorruptSection);
-        }
-
-        Ok(Self {
-            count,
-            bank_len,
-            phase0: F64Array::new(phase0),
-            phase1: F64Array::new(phase1),
-            sine: F64Array::new(sine),
-            cosine: F64Array::new(cosine),
-            multipliers,
-        })
-    }
-
-    /// Returns the number of terms.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.count
-    }
-
-    /// Returns whether the bank holds no terms.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    /// Returns the total bank size in bytes, including trailing padding.
-    #[must_use]
-    pub const fn bank_len(&self) -> usize {
-        self.bank_len
-    }
-
-    /// Returns whether the multiplier plane is present.
-    #[must_use]
-    pub const fn has_multipliers(&self) -> bool {
-        self.multipliers.is_some()
-    }
-
-    /// Returns the `phi0` plane.
-    #[must_use]
-    pub const fn phase0_plane(&self) -> F64Array<'a> {
-        self.phase0
-    }
-
-    /// Returns the `phi1` plane.
-    #[must_use]
-    pub const fn phase1_plane(&self) -> F64Array<'a> {
-        self.phase1
-    }
-
-    /// Returns the sine amplitude plane `S`.
-    #[must_use]
-    pub const fn sine_plane(&self) -> F64Array<'a> {
-        self.sine
-    }
-
-    /// Returns the cosine amplitude plane `C`.
-    #[must_use]
-    pub const fn cosine_plane(&self) -> F64Array<'a> {
-        self.cosine
-    }
-
-    /// Returns the optional provenance multiplier plane.
-    #[must_use]
-    pub const fn multiplier_plane(&self) -> Option<I32Array<'a>> {
-        self.multipliers
-    }
-
-    /// Returns the phase at `T = 0` of term `index`.
-    #[must_use]
-    pub fn phase0(&self, index: usize) -> Option<f64> {
-        self.phase0.get(index)
-    }
-
-    /// Returns the phase rate of term `index`.
-    #[must_use]
-    pub fn phase1(&self, index: usize) -> Option<f64> {
-        self.phase1.get(index)
-    }
-
-    /// Returns the sine amplitude of term `index`.
-    #[must_use]
-    pub fn sine(&self, index: usize) -> Option<f64> {
-        self.sine.get(index)
-    }
-
-    /// Returns the cosine amplitude of term `index`.
-    #[must_use]
-    pub fn cosine(&self, index: usize) -> Option<f64> {
-        self.cosine.get(index)
-    }
-
-    /// Returns multiplier `argument` of term `index`.
-    #[must_use]
-    pub fn multiplier(&self, index: usize, argument: usize) -> Option<i32> {
-        if argument >= MAX_ARGUMENTS {
-            return None;
-        }
-        self.multipliers?
-            .get(argument.checked_mul(self.count)?.checked_add(index)?)
-    }
-
-    /// Returns term `index` as a decoded record.
-    #[must_use]
-    pub fn term(&self, index: usize) -> Option<LinearPhaseTerm> {
-        Some(LinearPhaseTerm {
-            s: self.sine.get(index)?,
-            c: self.cosine.get(index)?,
-            phase0: self.phase0.get(index)?,
-            phase1: self.phase1.get(index)?,
-        })
-    }
-
-    /// Iterates over the decoded terms.
-    #[must_use]
-    pub const fn iter(&self) -> LinearPhaseIter<'a> {
-        LinearPhaseIter {
-            bank: *self,
-            index: 0,
-        }
-    }
-
-    fn all_finite(&self) -> bool {
-        self.phase0
-            .iter()
-            .chain(self.phase1.iter())
-            .chain(self.sine.iter())
-            .chain(self.cosine.iter())
-            .all(f64::is_finite)
-    }
-}
-
-fn linear_plane<'a>(
-    bytes: &'a [u8],
-    ranges: &mut BankRanges,
-    offset: u64,
-    count: usize,
-    item_size: usize,
-) -> Result<&'a [u8], DataError> {
-    plane_at(
-        bytes,
-        ranges,
-        offset,
-        count,
-        item_size,
-        LINEAR_PHASE_BANK_HEADER_LEN,
-    )
 }
 
 /// Resolves one `count`-element plane that must start at or after `min_offset`.
@@ -2138,43 +1476,6 @@ fn plane_at<'a>(
     ranges.push((start, end))?;
     Ok(slice)
 }
-
-/// One decoded linear-phase term.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LinearPhaseTerm {
-    /// Sine amplitude `S`.
-    pub s: f64,
-    /// Cosine amplitude `C`.
-    pub c: f64,
-    /// Phase at `T = 0`, radians.
-    pub phase0: f64,
-    /// Phase rate per time unit, radians.
-    pub phase1: f64,
-}
-
-/// Iterator over [`LinearPhaseBank`].
-#[derive(Clone, Copy, Debug)]
-pub struct LinearPhaseIter<'a> {
-    bank: LinearPhaseBank<'a>,
-    index: usize,
-}
-
-impl Iterator for LinearPhaseIter<'_> {
-    type Item = LinearPhaseTerm;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let term = self.bank.term(self.index)?;
-        self.index += 1;
-        Some(term)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.bank.count.saturating_sub(self.index);
-        (remaining, Some(remaining))
-    }
-}
-
-impl ExactSizeIterator for LinearPhaseIter<'_> {}
 
 /// Zero-copy schema-6 bank (`term_schema = 6`), revision 1 or revision 2.
 ///
@@ -3955,10 +3256,6 @@ impl Header {
     }
 }
 
-fn align8(value: usize) -> Option<usize> {
-    value.checked_add(7).map(|value| value & !7)
-}
-
 fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
     let raw: [u8; 2] = bytes.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
     Some(u16::from_le_bytes(raw))
@@ -4248,11 +3545,13 @@ mod tests {
         write_u16(&mut bytes, HEADER_LEN + 4, 99);
         assert!(Container::parse(&bytes, Verify::HeaderOnly).is_err());
         let mut bytes = build(1, &[one_section()]);
-        write_u16(&mut bytes, HEADER_LEN + 8, 2);
-        assert!(matches!(
-            Container::parse(&bytes, Verify::HeaderOnly),
-            Err(DataError::UnsupportedTermSchema { .. })
-        ));
+        for schema in [2_u16, 5] {
+            write_u16(&mut bytes, HEADER_LEN + 8, schema);
+            assert!(matches!(
+                Container::parse(&bytes, Verify::HeaderOnly),
+                Err(DataError::UnsupportedTermSchema { found }) if found == schema
+            ));
+        }
         let mut bytes = build(1, &[one_section()]);
         write_u16(&mut bytes, HEADER_LEN + 12, 32);
         assert!(matches!(

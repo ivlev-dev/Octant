@@ -11,9 +11,8 @@ use octant_data::ids::{
 };
 use octant_data::{
     BANK_HEADER_LEN, BANK_MAGIC, Container, DataError, FORMAT_VERSION, FORMAT_VERSION_V2,
-    HEADER_LEN, LINEAR_PHASE_BANK_HEADER_LEN, LINEAR_PHASE_BANK_MAGIC, SECTION_LEN, SECTION_LEN_V2,
-    SHARED_ARGUMENT_LEN, SHARED_BANK_HEADER_LEN, SHARED_BANK_MAGIC, TERM_SIZE, TermView, Verify,
-    multi_arg_term_size,
+    HEADER_LEN, SECTION_LEN, SECTION_LEN_V2, SHARED_ARGUMENT_LEN, SHARED_BANK_HEADER_LEN,
+    SHARED_BANK_MAGIC, TERM_SIZE, TermView, Verify,
 };
 
 const BODY_MOON: u16 = 12;
@@ -385,90 +384,11 @@ fn vsop_bank() -> BankPayload {
 }
 
 // ---------------------------------------------------------------------------
-// Linear-phase bank and multi-arg builders
+// Shared-argument bank builder
 // ---------------------------------------------------------------------------
 
 fn align64(value: usize) -> usize {
     (value + 63) & !63
-}
-
-/// Builds a prototype-compatible `OCTBANK2` bank with four 64-byte aligned
-/// `f64` planes and an optional `i32` multiplier plane (`17 * count` values).
-fn linear_bank(terms: &[(f64, f64, f64, f64)], multipliers: Option<&[[i32; 17]]>) -> Vec<u8> {
-    let count = terms.len();
-    let mut cursor = LINEAR_PHASE_BANK_HEADER_LEN;
-    let mut offsets = [0_usize; 4];
-    for offset in &mut offsets {
-        cursor = align64(cursor);
-        *offset = cursor;
-        cursor += count * 8;
-    }
-    let multiplier_offset = if multipliers.is_some() {
-        cursor = align64(cursor);
-        let here = cursor;
-        cursor += count * 17 * 4;
-        here
-    } else {
-        0
-    };
-    let bank_len = align64(cursor);
-
-    let mut bytes = vec![0_u8; bank_len];
-    bytes[..8].copy_from_slice(&LINEAR_PHASE_BANK_MAGIC);
-    write_u64(&mut bytes, 8, count as u64);
-    for (index, offset) in offsets.iter().enumerate() {
-        write_u64(&mut bytes, 16 + index * 8, *offset as u64);
-    }
-    write_u64(&mut bytes, 48, multiplier_offset as u64);
-    write_u64(&mut bytes, 56, u64::from(multipliers.is_some()));
-    write_u64(&mut bytes, 64, bank_len as u64);
-
-    for (index, (phase0, phase1, s, c)) in terms.iter().enumerate() {
-        write_f64(&mut bytes, offsets[0] + index * 8, *phase0);
-        write_f64(&mut bytes, offsets[1] + index * 8, *phase1);
-        write_f64(&mut bytes, offsets[2] + index * 8, *s);
-        write_f64(&mut bytes, offsets[3] + index * 8, *c);
-    }
-    if let Some(rows) = multipliers {
-        for (index, row) in rows.iter().enumerate() {
-            for (argument, value) in row.iter().enumerate() {
-                let at = multiplier_offset + (argument * count + index) * 4;
-                bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-            }
-        }
-    }
-    bytes
-}
-
-fn linear_section(
-    terms: &[(f64, f64, f64, f64)],
-    multipliers: Option<&[[i32; 17]]>,
-    coordinate: u8,
-    alpha: u8,
-) -> SectionSpec {
-    SectionSpec {
-        body_id: 1,
-        coordinate_system: 3,
-        units: 2,
-        coordinate,
-        series_id: 0,
-        alpha,
-        kind: SeriesKind::Sine.id(),
-        term_schema: TermSchema::LinearPhase.id(),
-        arg_set: arg_set::VSOP2013,
-        param_set: param_set::INPOP10A,
-        arg_count: 2,
-        arg_max_power: 1,
-        arg_ids: arg_ids([argument_id::MERCURY, argument_id::MU]),
-        coef_count: 0,
-        cal_kind: 0,
-        cal_count: 0,
-        cal_param_ids: [0; 8],
-        has_period: false,
-        term_size: 0,
-        term_count: terms.len() as u64,
-        payload: linear_bank(terms, multipliers),
-    }
 }
 
 /// Builds an `OCTBANK3` shared-argument bank.
@@ -548,88 +468,6 @@ fn shared_section(
         term_count: terms.len() as u64,
         payload: shared_bank(arguments, terms, own_table),
     }
-}
-
-struct MultiTerm {
-    multipliers: [i16; 3],
-    amplitude: f64,
-    phase: f64,
-    coefficients: [f64; 2],
-    calibration_bias: f64,
-    calibration_partials: [f64; 2],
-    period: f64,
-}
-
-fn multi_arg_payload(terms: &[MultiTerm], term_size: usize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(terms.len() * term_size);
-    for term in terms {
-        let mut record = vec![0_u8; term_size];
-        for (index, value) in term.multipliers.iter().enumerate() {
-            record[index * 2..index * 2 + 2].copy_from_slice(&value.to_le_bytes());
-        }
-        write_f64(&mut record, 6, term.amplitude);
-        write_f64(&mut record, 14, term.phase);
-        write_f64(&mut record, 22, term.coefficients[0]);
-        write_f64(&mut record, 30, term.coefficients[1]);
-        write_f64(&mut record, 38, term.calibration_bias);
-        write_f64(&mut record, 46, term.calibration_partials[0]);
-        write_f64(&mut record, 54, term.calibration_partials[1]);
-        write_f64(&mut record, 62, term.period);
-        bytes.extend_from_slice(&record);
-    }
-    bytes
-}
-
-fn multi_arg_section() -> (SectionSpec, usize) {
-    let arg_count = 3_u8;
-    let coef_count = 2_u8;
-    let cal_count = 2_u8;
-    let term_size = multi_arg_term_size(arg_count, coef_count, cal_count, true).expect("size");
-    let terms = [
-        MultiTerm {
-            multipliers: [1, -1, 2],
-            amplitude: 12.5,
-            phase: 0.25,
-            coefficients: [1.0, 2.0],
-            calibration_bias: 0.5,
-            calibration_partials: [0.01, 0.02],
-            period: 6_798.383,
-        },
-        MultiTerm {
-            multipliers: [0, 1, 0],
-            amplitude: -3.5,
-            phase: -0.5,
-            coefficients: [3.0, 4.0],
-            calibration_bias: -0.5,
-            calibration_partials: [-0.01, -0.02],
-            period: 3_399.191,
-        },
-    ];
-    let payload = multi_arg_payload(&terms, term_size);
-    let spec = SectionSpec {
-        body_id: BODY_MOON,
-        coordinate_system: 2,
-        units: UNITS_ARCSEC_KM,
-        coordinate: 1,
-        series_id: 3,
-        alpha: 1,
-        kind: SeriesKind::Sine.id(),
-        term_schema: TermSchema::MultiArg.id(),
-        arg_set: arg_set::ELP2000_82B,
-        param_set: param_set::ELP82B_DE200,
-        arg_count,
-        arg_max_power: 1,
-        arg_ids: arg_ids([argument_id::D, argument_id::LP, argument_id::F]),
-        coef_count,
-        cal_kind: calibration_kind::ELP82B_MAIN,
-        cal_count,
-        cal_param_ids: cal_ids([calibration_param_id::DELNU, calibration_param_id::DELNP]),
-        has_period: true,
-        term_size: term_size as u16,
-        term_count: terms.len() as u64,
-        payload,
-    };
-    (spec, term_size)
 }
 
 // ---------------------------------------------------------------------------
@@ -740,74 +578,6 @@ fn parses_vsop_style_term_bank() {
     assert_eq!(bank.amplitude(0), Some(-1.0));
     assert_eq!(bank.phase(1), Some(1.0));
     assert_eq!(bank.linear_coefficient(2), Some(0.3));
-}
-
-#[test]
-fn parses_linear_phase_bank() {
-    // (phi0, phi1, S, C)
-    let terms = [(0.0, 0.5, 1.5, -0.25), (1.0, -0.25, -2.0, 3.0)];
-    let mut rows = [[0_i32; 17]; 2];
-    rows[0][0] = 1;
-    rows[0][1] = -1;
-    rows[1][0] = 0;
-    rows[1][1] = 2;
-    let section = linear_section(&terms, Some(&rows), 6, 2);
-    let bytes = build_v2(&[section], &[]);
-    let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
-    let parsed = container.section(0).expect("section");
-    assert_eq!(parsed.coordinate_system, 3);
-    assert_eq!(parsed.units, 2);
-    assert_eq!(parsed.coordinate, 6);
-    assert_eq!(parsed.coordinate_system, 3);
-    assert_eq!(parsed.term_size, 0);
-    assert_eq!(parsed.term_schema, TermSchema::LinearPhase.id());
-    assert_eq!(parsed.series_id, 0);
-    assert_eq!(parsed.key(), (1, 6, 0, 2));
-
-    let TermView::LinearPhase(bank) = parsed.terms_view().expect("view") else {
-        panic!("expected linear-phase view");
-    };
-    assert_eq!(bank.len(), 2);
-    assert!(bank.has_multipliers());
-    assert_eq!(bank.bank_len(), 576);
-    assert_eq!(bank.phase0(0), Some(0.0));
-    assert_eq!(bank.phase1(0), Some(0.5));
-    assert_eq!(bank.sine(0), Some(1.5));
-    assert_eq!(bank.cosine(0), Some(-0.25));
-    assert_eq!(bank.multiplier(0, 0), Some(1));
-    assert_eq!(bank.multiplier(0, 1), Some(-1));
-    assert_eq!(bank.multiplier(1, 1), Some(2));
-    assert_eq!(bank.multiplier(1, 2), Some(0));
-    assert_eq!(bank.multiplier(0, 17), None);
-    assert_eq!(bank.phase0_plane().len(), 2);
-    assert_eq!(bank.sine_plane().get(1), Some(-2.0));
-
-    let first = bank.term(0).expect("term");
-    assert_eq!(first.s, 1.5);
-    assert_eq!(first.c, -0.25);
-    assert_eq!(first.phase0, 0.0);
-    assert_eq!(first.phase1, 0.5);
-    let collected: Vec<_> = bank.iter().collect();
-    assert_eq!(collected.len(), 2);
-    assert_eq!(collected[1].s, -2.0);
-    assert_eq!(collected[1].phase1, -0.25);
-    assert!(bank.term(2).is_none());
-}
-
-#[test]
-fn linear_phase_bank_without_multipliers() {
-    let terms = [(0.0, 1.0, 2.0, 3.0)];
-    let section = linear_section(&terms, None, 1, 0);
-    let bytes = build_v2(&[section], &[]);
-    let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
-    let parsed = container.section(0).expect("section");
-    let TermView::LinearPhase(bank) = parsed.terms_view().expect("view") else {
-        panic!("expected linear-phase view");
-    };
-    assert!(!bank.has_multipliers());
-    assert_eq!(bank.multiplier(0, 0), None);
-    assert_eq!(bank.sine(0), Some(2.0));
-    assert_eq!(bank.bank_len(), 384);
 }
 
 #[test]
@@ -934,35 +704,6 @@ fn shared_linear_phase_rejects_a_table_outside_the_owner_bank() {
     let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
     bytes[56..88].copy_from_slice(&digest);
     assert!(Container::parse(&bytes, Verify::Payload).is_err());
-}
-
-#[test]
-fn parses_multi_arg_schema() {
-    let (section, term_size) = multi_arg_section();
-    assert_eq!(term_size, 72);
-    let bytes = build_v2(&[section], &[]);
-    let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
-    let parsed = container.section(0).expect("section");
-    assert_eq!(parsed.term_schema, TermSchema::MultiArg.id());
-    assert_eq!(parsed.term_size as usize, term_size);
-    assert_eq!(parsed.alpha, 1);
-
-    let TermView::MultiArg(view) = parsed.terms_view().expect("view") else {
-        panic!("expected multi-arg view");
-    };
-    assert_eq!(view.len(), 2);
-    assert_eq!(view.term_size(), 72);
-    assert!(view.has_period());
-    assert_eq!(view.multiplier(0, 0), Some(1));
-    assert_eq!(view.multiplier(0, 1), Some(-1));
-    assert_eq!(view.multiplier(0, 2), Some(2));
-    assert_eq!(view.multiplier(0, 3), None);
-    assert_eq!(view.amplitude(0), Some(12.5));
-    assert_eq!(view.phase(0), Some(0.25));
-    assert_eq!(view.coefficient(0, 1), Some(2.0));
-    assert_eq!(view.calibration_bias(1), Some(-0.5));
-    assert_eq!(view.calibration_partial(0, 1), Some(0.02));
-    assert_eq!(view.period(1), Some(3_399.191));
 }
 
 #[test]
@@ -1179,81 +920,27 @@ fn v2_rejects_extension_fields_on_argument_free_schemas() {
 }
 
 #[test]
-fn v2_rejects_multi_arg_schema_without_arguments() {
-    let (mut section, _) = multi_arg_section();
-    section.arg_count = 0;
-    section.arg_ids = [0; 17];
-    let bytes = build_v2(&[section], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::BadArgumentCount { found: 0 })
-    ));
-}
-
-#[test]
-fn v2_rejects_corrupt_linear_phase_bank() {
-    let terms = [(0.0, 1.0, 2.0, 3.0)];
-    let base = || linear_bank(&terms, None);
-    let check = |payload: Vec<u8>| {
-        let mut section = linear_section(&terms, None, 1, 0);
-        section.payload = payload;
+fn v2_rejects_removed_term_schemas() {
+    // Schemas 2 (multi-argument AoS) and 5 (linear-phase bank) were removed;
+    // both are reported as unknown rather than parsed.
+    for schema in [2_u16, 5] {
+        let mut section = SectionSpec::bank(vsop_bank());
+        section.term_schema = schema;
         let bytes = build_v2(&[section], &[]);
-        matches!(
-            Container::parse(&bytes, Verify::HeaderOnly),
-            Err(DataError::CorruptSection)
-        )
-    };
-
-    let mut payload = base();
-    payload[..8].copy_from_slice(b"BADBANK2");
-    assert!(check(payload));
-
-    let mut payload = base();
-    write_u64(&mut payload, 8, 99);
-    assert!(check(payload));
-
-    let mut payload = base();
-    write_u64(&mut payload, 56, 2);
-    assert!(check(payload));
-
-    let mut payload = base();
-    write_u64(&mut payload, 48, 128);
-    assert!(check(payload));
-
-    let mut payload = base();
-    write_u64(&mut payload, 16, 132);
-    assert!(check(payload));
-
-    let mut payload = base();
-    let phase0 = read_u64(&payload, 16);
-    write_u64(&mut payload, 24, phase0);
-    assert!(check(payload));
-
-    let mut payload = base();
-    let wrong_len = payload.len() as u64 + 64;
-    write_u64(&mut payload, 64, wrong_len);
-    assert!(check(payload));
-
-    let mut payload = base();
-    let past_end = payload.len() as u64;
-    write_u64(&mut payload, 32, past_end);
-    assert!(check(payload));
-
-    let mut payload = base();
-    payload.extend_from_slice(&[0_u8; 64]);
-    let len = payload.len() as u64;
-    write_u64(&mut payload, 64, len);
-    assert!(check(payload));
-
-    let mut payload = base();
-    payload[72] = 1;
-    assert!(check(payload));
+        assert_eq!(
+            Container::parse(&bytes, Verify::HeaderOnly).unwrap_err(),
+            DataError::UnsupportedTermSchema { found: schema }
+        );
+    }
 }
 
 #[test]
 fn v2_rejects_coordinate_outside_elements() {
-    let terms = [(0.0, 1.0, 2.0, 3.0)];
-    let section = linear_section(&terms, None, 6, 0);
+    // A schema-3 bank in elliptic-element coordinates has six components.
+    let mut section = SectionSpec::bank(vsop_bank());
+    section.coordinate_system = 3;
+    section.units = 2;
+    section.coordinate = 6;
     let mut bytes = build_v2(&[section], &[]);
     // Elliptic elements have six components; seven is invalid.
     bytes[HEADER_LEN + 11] = 7;
@@ -1276,40 +963,6 @@ fn v2_rejects_nan_in_bank() {
     assert!(matches!(
         Container::parse(&bytes, Verify::HeaderOnly),
         Err(DataError::NonFiniteTerm { .. })
-    ));
-}
-
-#[test]
-fn v2_rejects_non_finite_linear_phase() {
-    // (phi0, phi1, S, C): an infinite cosine amplitude.
-    let terms = [(0.0, 1.0, 2.0, f64::INFINITY)];
-    let section = linear_section(&terms, None, 1, 0);
-    let bytes = build_v2(&[section], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::NonFiniteTerm { .. })
-    ));
-}
-
-#[test]
-fn v2_rejects_non_finite_multi_arg_term() {
-    let (mut section, _) = multi_arg_section();
-    write_f64(&mut section.payload, 6, f64::NAN);
-    let bytes = build_v2(&[section], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::NonFiniteTerm { .. })
-    ));
-}
-
-#[test]
-fn v2_rejects_wrong_multi_arg_term_size() {
-    let (mut section, term_size) = multi_arg_section();
-    section.term_size = (term_size + 8) as u16;
-    let bytes = build_v2(&[section], &[]);
-    assert!(matches!(
-        Container::parse(&bytes, Verify::HeaderOnly),
-        Err(DataError::UnsupportedTermSize { .. })
     ));
 }
 
@@ -1597,45 +1250,6 @@ fn real_v1_containers_still_parse() {
 }
 
 #[test]
-fn prototype_planetary_containers_parse_when_available() {
-    let Ok(dir) = std::env::var("OCTANT_PROTO_DATA") else {
-        eprintln!("skipping: OCTANT_PROTO_DATA is not set");
-        return;
-    };
-    let entries = std::fs::read_dir(&dir).expect("prototype directory");
-    let mut parsed = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
-        if !name.starts_with("out-") || !name.ends_with(".octant") {
-            continue;
-        }
-        let bytes = std::fs::read(&path).expect("read prototype container");
-        let container = Container::parse(&bytes, Verify::Payload).expect("valid container");
-        assert_eq!(container.header().format_version, FORMAT_VERSION_V2);
-        assert!(container.section_count() > 0);
-        for section in container.sections() {
-            assert_eq!(section.term_schema, TermSchema::LinearPhase.id());
-            assert_eq!(section.term_size, 0);
-            assert_eq!(section.coordinate_system, 3);
-            assert_eq!(section.units, 2);
-            let TermView::LinearPhase(bank) = section.terms_view().expect("term view") else {
-                panic!("unexpected layout in {}", path.display());
-            };
-            assert_eq!(bank.len() as u64, section.term_count);
-            assert!(bank.sine(0).is_some());
-            assert!(bank.phase1(0).is_some());
-            assert_eq!(bank.bank_len() as u64, section.term_len);
-        }
-        parsed += 1;
-    }
-    assert!(parsed > 0, "no prototype containers in {dir}");
-}
-
-#[test]
 fn real_elp_container_parses_when_present() {
     let path = data_path("elp82b/octant/elp82b.octant");
     if !path.is_file() {
@@ -1660,10 +1274,6 @@ fn real_elp_container_parses_when_present() {
             TermView::Bank(bank) => {
                 assert_eq!(bank.len() as u64, section.term_count);
                 assert!(bank.amplitude(0).is_some());
-            }
-            TermView::MultiArg(view) => {
-                assert_eq!(view.len() as u64, section.term_count);
-                assert!(view.amplitude(0).is_some());
             }
             other => panic!("unexpected ELP layout: {other:?}"),
         }

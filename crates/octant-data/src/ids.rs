@@ -168,15 +168,15 @@ impl TimeScale {
 /// Kind of series stored in a section.
 ///
 /// The meaning of a kind is schema-relative. Kind `2` is a multi-argument
-/// sine for schemas 2/3 and the `S*sin(F) + C*cos(F)` linear-phase combination
-/// for schema 5; kind `3` is a multi-argument cosine.
+/// sine for schema 3 and the `S*sin(F) + C*cos(F)` linear-phase combination
+/// for schema 6; kind `3` is a multi-argument cosine.
 #[repr(u8)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SeriesKind {
     /// Cosine series `A * cos(B + C*T) * T^alpha` (v1 layout).
     Cosine = 1,
-    /// Multi-argument sine, or `S*sin(F) + C*cos(F)` for schemas 5 and 6.
+    /// Multi-argument sine, or `S*sin(F) + C*cos(F)` for schema 6.
     Sine = 2,
     /// Multi-argument cosine series `A * cos(B + Σ m_j*arg_j) * T^alpha`.
     MultiArgCosine = 3,
@@ -208,13 +208,8 @@ impl SeriesKind {
 pub enum TermSchema {
     /// Version 1: three little-endian `f64` values `A`, `B`, `C` (24 bytes).
     V1 = 1,
-    /// Multi-argument AoS terms with a variable record size.
-    MultiArg = 2,
     /// SoA term bank with an 80-byte header and column arrays.
     Bank = 3,
-    /// Linear-phase SoA bank with `phi0`, `phi1`, `S` and `C` planes
-    /// (128-byte bank header).
-    LinearPhase = 5,
     /// Shared-argument linear-phase bank, revision 1 (128-byte header), or the
     /// unified revision-2 bank (192-byte header) with linear shared, linear
     /// per-term and multi-argument modes.
@@ -233,9 +228,7 @@ impl TermSchema {
     pub const fn from_id(id: u16) -> Option<Self> {
         match id {
             1 => Some(Self::V1),
-            2 => Some(Self::MultiArg),
             3 => Some(Self::Bank),
-            5 => Some(Self::LinearPhase),
             6 => Some(Self::SharedLinearPhase),
             _ => None,
         }
@@ -457,7 +450,7 @@ mod tests {
             let units = Units::from_id(id).expect("known units");
             assert_eq!(units.id(), id);
         }
-        for id in [1_u16, 2, 3, 5, 6] {
+        for id in [1_u16, 3, 6] {
             let schema = TermSchema::from_id(id).expect("known term schema");
             assert_eq!(schema.id(), id);
         }
@@ -492,7 +485,9 @@ mod tests {
         assert_eq!(SeriesKind::from_id(0), None);
         assert_eq!(SeriesKind::from_id(4), None);
         assert_eq!(TermSchema::from_id(0), None);
+        assert_eq!(TermSchema::from_id(2), None);
         assert_eq!(TermSchema::from_id(4), None);
+        assert_eq!(TermSchema::from_id(5), None);
         assert_eq!(argument_id::COUNT, 19);
         assert_eq!(argument_id::MU as usize, argument_id::COUNT - 1);
         assert_eq!(calibration_param_id::COUNT, 5);

@@ -172,7 +172,7 @@ arithmetic overflows `usize` on a 32-bit target.
 infinite loop.
 
 **Mitigation.** The parser is `no_std`, allocation-free, contains no `unsafe`,
-and validates in the order documented in `docs/container.md` §13: magic,
+and validates in the order documented in `docs/container.md` §12: magic,
 version, endianness, header length, `total_len == bytes.len()`, 8-byte
 alignment, section-table bounds, per-section enums and validity, term bounds and
 non-overlap, v2 extension fields, key ordering, per-body consistency, payload
@@ -180,7 +180,7 @@ digest, metadata bounds. All size arithmetic is checked (`checked_mul`,
 `checked_add`, `try_from`); every slice access goes through `get(..)`.
 `term_offset` must not decrease across sections, so term ranges are disjoint.
 Bank planes must be 8-aligned, inside `term_len`, non-overlapping and match the
-declared counts; schemas 3 and 5 reject non-finite `f64` values. Malformed input
+declared counts; schemas 3 and 6 reject non-finite `f64` values. Malformed input
 maps to a typed `DataError`, never to a panic.
 
 **Residual.** Validation is hand-written. A missing check is a bug; the fuzz
@@ -217,10 +217,11 @@ evaluator produces `NaN` silently.
 if the caller loops on non-finite values.
 
 **Mitigation.** Every stored `f64` is checked with `is_finite` during
-validation: schema 1 terms, multi-argument terms, schema-3 bank planes and
-schema-5 planes. Validity bounds must be finite and ordered. Calibration counts
-and parameter identifiers are validated. The evaluator itself does not accept
-out-of-window dates unless the caller explicitly asks for extrapolation.
+validation: schema 1 terms, schema-3 bank planes and schema-6 planes (linear,
+shared, per-term and multi-argument). Validity bounds must be finite and ordered.
+Calibration counts and parameter identifiers are validated. The evaluator itself
+does not accept out-of-window dates unless the caller explicitly asks for
+extrapolation.
 
 **Residual.** Finite but numerically hostile coefficients (for example large
 multipliers) can still produce large angles. The evaluator handles argument
@@ -228,7 +229,7 @@ reduction; extreme inputs are a correctness concern for the theory crate, not a
 memory-safety one.
 
 **Evidence.** `validate_section`, `TermBank::all_finite`,
-`LinearPhaseBank::all_finite`, `MultiArgTerms::all_finite`.
+`Schema6Bank::all_finite`.
 
 ### T-08 — Archive tampering and authenticity
 
@@ -372,7 +373,7 @@ silently dropped.
 **Residual.** A future schema added without bumping `format_version` would be
 read as an unknown schema and rejected (`UnsupportedTermSchema`), not guessed.
 
-**Evidence.** `Header::parse`, `validate_section`, `docs/container.md` §14.
+**Evidence.** `Header::parse`, `validate_section`, `docs/container.md` §12.
 
 ### T-14 — Change after checksum verification
 

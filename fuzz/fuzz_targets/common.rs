@@ -4,7 +4,7 @@
 //! test is that no byte sequence makes the parser or its typed accessors panic,
 //! read out of bounds or hang. Errors are fine, panics are not.
 
-use octant_data::{Container, TermView, Verify};
+use octant_data::{Container, Schema6View, TermView, Verify};
 
 /// Parses `data`, then exercises every public accessor reachable from a
 /// successfully validated container. `Verify::HeaderOnly` is used because a
@@ -52,26 +52,6 @@ fn walk_terms(view: &TermView<'_>) {
         TermView::Aos(bytes) => {
             let _ = bytes.len();
         }
-        TermView::MultiArg(terms) => {
-            let arg_count = usize::from(terms.arg_count());
-            let coef_count = usize::from(terms.coefficient_count());
-            let cal_count = usize::from(terms.calibration_count());
-            for index in 0..=terms.len() {
-                let _ = terms.amplitude(index);
-                let _ = terms.phase(index);
-                let _ = terms.calibration_bias(index);
-                let _ = terms.period(index);
-                for argument in 0..=arg_count {
-                    let _ = terms.multiplier(index, argument);
-                }
-                for coef in 0..=coef_count {
-                    let _ = terms.coefficient(index, coef);
-                }
-                for partial in 0..=cal_count {
-                    let _ = terms.calibration_partial(index, partial);
-                }
-            }
-        }
         TermView::Bank(bank) => {
             let arg_count = usize::from(bank.arg_count());
             let coef_count = usize::from(bank.coefficient_count());
@@ -112,30 +92,85 @@ fn walk_terms(view: &TermView<'_>) {
                 }
             }
         }
-        TermView::LinearPhase(bank) => {
-            for plane in [
-                bank.phase0_plane(),
-                bank.phase1_plane(),
-                bank.sine_plane(),
-                bank.cosine_plane(),
-            ] {
-                for index in 0..=plane.len() {
-                    let _ = plane.get(index);
-                }
+        TermView::SharedLinearPhase(bank) => {
+            let indices = bank.index_plane();
+            for index in 0..=indices.len() {
+                let _ = indices.get(index);
             }
-            if let Some(plane) = bank.multiplier_plane() {
+            for plane in [bank.sine_plane(), bank.cosine_plane()] {
                 for index in 0..=plane.len() {
                     let _ = plane.get(index);
                 }
             }
             for index in 0..=bank.len() {
-                let _ = bank.phase0(index);
-                let _ = bank.phase1(index);
                 let _ = bank.sine(index);
                 let _ = bank.cosine(index);
+                let _ = bank.argument_index(index);
                 let _ = bank.term(index);
-                for argument in 0..=17 {
-                    let _ = bank.multiplier(index, argument);
+            }
+            for argument in 0..=bank.argument_count() {
+                let _ = bank.argument(argument);
+            }
+        }
+        TermView::Schema6(bank) => {
+            let _ = bank.revision();
+            let _ = bank.is_multi_arg();
+            match bank.view() {
+                Schema6View::Linear(view) => {
+                    for plane in [
+                        view.sine_plane(),
+                        view.cosine_plane(),
+                        view.phase0_plane(),
+                        view.phase1_plane(),
+                    ] {
+                        for index in 0..=plane.len() {
+                            let _ = plane.get(index);
+                        }
+                    }
+                    for index in 0..=view.len() {
+                        let _ = view.sine(index);
+                        let _ = view.cosine(index);
+                        let _ = view.argument(index);
+                        let _ = view.term(index);
+                    }
+                    for argument in 0..=view.argument_count() {
+                        let _ = view.shared_argument(argument);
+                    }
+                }
+                Schema6View::MultiArg(view) => {
+                    let arg_count = usize::from(view.arg_count());
+                    let coef_count = usize::from(view.coefficient_count());
+                    let cal_count = usize::from(view.calibration_count());
+                    for plane in [
+                        Some(view.amplitude_plane()),
+                        Some(view.phase_plane()),
+                        view.coefficient_plane(),
+                        view.calibration_bias_plane(),
+                        view.calibration_partial_plane(),
+                        view.period_plane(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        for index in 0..=plane.len() {
+                            let _ = plane.get(index);
+                        }
+                    }
+                    for index in 0..=view.len() {
+                        let _ = view.amplitude(index);
+                        let _ = view.phase(index);
+                        let _ = view.term(index);
+                        let _ = view.period(index);
+                        for argument in 0..=arg_count {
+                            let _ = view.multiplier(index, argument);
+                        }
+                        for coef in 0..=coef_count {
+                            let _ = view.coefficient(index, coef);
+                        }
+                        for partial in 0..=cal_count {
+                            let _ = view.calibration_partial(index, partial);
+                        }
+                    }
                 }
             }
         }

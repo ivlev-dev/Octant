@@ -44,7 +44,7 @@
 //!
 //! ```text
 //! v1: header (128 B) | section table (64 B × N) | terms (24 B × count) | metadata
-//! v2: header (128 B) | section table (112 B × N) | terms (schema 1/2/3/5/6) | metadata
+//! v2: header (128 B) | section table (112 B × N) | terms (schema 1/3/6) | metadata
 //! ```
 //!
 //! All multi-byte values are little-endian. v2 adds `series_id`, `time_unit`,
@@ -75,14 +75,12 @@ pub use container::{
     BANK_FLAG_LINEAR, BANK_FLAG_MULTI_ARG, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE,
     BANK_FLAGS_KNOWN, BANK_HEADER_LEN, BANK_MAGIC, COORDINATE_OFFSET, Calibration, Container,
     ENDIANNESS_MARKER, F64Array, F64Iter, FORMAT_VERSION, FORMAT_VERSION_V2, HEADER_LEN, Header,
-    I16Array, I16Iter, I32Array, I32Iter, LATEST_FORMAT_VERSION, LINEAR_PHASE_BANK_HEADER_LEN,
-    LINEAR_PHASE_BANK_MAGIC, LinearIter, LinearPhaseBank, LinearPhaseIter, LinearPhaseTerm,
-    LinearTerm, LinearView, MAGIC, MAX_ARGUMENTS, MAX_CALIBRATION_PARAMS, MAX_COEFFICIENTS,
-    MultiArgIter, MultiArgTerm, MultiArgTerms, MultiArgView, SCHEMA6_BANK_HEADER_LEN,
-    SCHEMA6_BANK_VERSION, SECTION_LEN, SECTION_LEN_V2, SHARED_ARGUMENT_LEN, SHARED_BANK_HEADER_LEN,
-    SHARED_BANK_MAGIC, Schema6Bank, Schema6View, Section, Sections, SharedLinearPhaseBank,
-    SharedLinearPhaseIter, SharedLinearPhaseTerm, SharedTable, TERM_SIZE, TermBank, TermView,
-    U32Array, U32Iter, Verify, multi_arg_term_size,
+    I16Array, I16Iter, LATEST_FORMAT_VERSION, LinearIter, LinearTerm, LinearView, MAGIC,
+    MAX_ARGUMENTS, MAX_CALIBRATION_PARAMS, MAX_COEFFICIENTS, MultiArgIter, MultiArgTerm,
+    MultiArgView, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN, SECTION_LEN_V2,
+    SHARED_ARGUMENT_LEN, SHARED_BANK_HEADER_LEN, SHARED_BANK_MAGIC, Schema6Bank, Schema6View,
+    Section, Sections, SharedLinearPhaseBank, SharedLinearPhaseIter, SharedLinearPhaseTerm,
+    SharedTable, TERM_SIZE, TermBank, TermView, U32Array, U32Iter, Verify,
 };
 pub use error::DataError;
 
