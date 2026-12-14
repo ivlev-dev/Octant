@@ -3,7 +3,7 @@
 //! This facade ties together three crates:
 //!
 //! * [`octant_core`] — [`JulianDate`], [`Tdb`], [`Cartesian`], [`Spherical`],
-//!   [`State`], [`Frame`] and [`TimeError`].
+//!   [`State`], [`Frame`], [`AU_KM`] and [`TimeError`].
 //! * [`octant_data`] — the `.octant` [`Container`], [`DataStore`], `DataRoot`
 //!   and `MmapStore`, plus [`DataError`] and `LoadError`.
 //! * [`octant_vsop87`] — the VSOP87 evaluator, re-exported as [`vsop87`];
@@ -66,14 +66,16 @@
 //! # {
 //! use octant::JulianDate;
 //! use octant::planetary::{Body, Theory};
-//! use octant::system::{Parallelism, System, SystemState, Target};
+//! use octant::system::{Parallelism, System, Target};
 //!
 //! let system = System::new();
 //! let targets = [Target::planet(Theory::Vsop2013, Body::Mars), Target::moon()];
 //! let dates = [JulianDate::J2000];
-//! let mut out = vec![SystemState::default(); targets.len() * dates.len()];
 //! // Register the datasets first, then evaluate the mixed target list.
-//! system.states_batch(&targets, &dates, &mut out, Parallelism::Auto)?;
+//! let batch = system.states_batch_vec(&targets, &dates, Parallelism::Auto)?;
+//! let mars = batch.get(0, 0).expect("in range");
+//! let mars_au = mars.to_cartesian_au().expect("au conversion");
+//! # let _ = mars_au;
 //! # }
 //! # Ok(())
 //! # }
@@ -96,8 +98,8 @@
 #![deny(missing_docs)]
 
 pub use octant_core::{
-    Cartesian, DAYS_PER_JULIAN_MILLENNIUM, Frame, JD_J2000, JulianDate, Scale, Spherical, State,
-    Tdb, TimeError,
+    AU_KM, Cartesian, DAYS_PER_JULIAN_MILLENNIUM, Frame, JD_J2000, JulianDate, Scale, Spherical,
+    State, Tdb, TimeError,
 };
 #[cfg(all(feature = "std", feature = "copy-fallback"))]
 pub use octant_data::CopyStore;

@@ -14,15 +14,15 @@ Enabled by the `system` feature (default). It requires `std`.
 use octant::JulianDate;
 use octant::elp2000::File as MoonFile;
 use octant::planetary::{Body, File as PlanetFile, Theory};
-use octant::system::{Parallelism, System, SystemState, Target};
+use octant::system::{Parallelism, System, Target};
 
 let vsop = PlanetFile::open_from_env(Theory::Vsop2013)?.dataset()?;
 let top = PlanetFile::open_from_env(Theory::Top2013)?.dataset()?;
 let moon = MoonFile::open_from_env()?.dataset()?;
 
 let system = System::new()
-    .with_planetary(Theory::Vsop2013, &vsop)
-    .with_planetary(Theory::Top2013, &top)
+    .with_planetary(&vsop)
+    .with_planetary(&top)
     .with_moon(&moon);
 
 let targets = [
@@ -34,13 +34,13 @@ let targets = [
 ];
 
 let dates = [JulianDate::J2000];
-let mut out = vec![SystemState::default(); targets.len() * dates.len()];
-system.states_batch(&targets, &dates, &mut out, Parallelism::Auto)?;
+let batch = system.states_batch_vec(&targets, &dates, Parallelism::Auto)?;
+let mars_au = batch.get(0, 1).and_then(|state| state.to_cartesian_au());
 ```
 
-Registration is keyed by the dataset's own theory: the `theory` argument of
-`with_planetary` must match `Planetary::theory()` (checked with `debug_assert`),
-so a typo cannot route a target to the wrong container.
+Registration is keyed by the dataset's own theory: `with_planetary` files the
+dataset under `Planetary::theory()`, so there is no separate theory argument
+that could disagree with the data (and no checked hint to get wrong).
 
 ## API
 
@@ -48,11 +48,15 @@ so a typo cannot route a target to the wrong container.
 |---|---|
 | `Target::planet(theory, body)` | one planetary body of a theory |
 | `Target::moon()` | the Moon from the registered ELP2000-82B dataset |
+| `Target::{theory, body, is_moon}` | inspect a target |
 | `System::new` | empty registry; implements `Default` |
-| `System::with_planetary(theory, &Planetary)` | register one container per theory |
+| `System::with_planetary(&Planetary)` | register one container per theory, keyed by `dataset.theory()` |
 | `System::with_moon(&Elp82b)` | register the lunar dataset |
 | `SystemState::Planet(State<Cartesian>)` | heliocentric ecliptic-J2000, au and au/day |
 | `SystemState::Moon(LunarState)` | geocentric ecliptic-J2000, arcseconds and km |
+| `SystemState::{units, is_planet, is_moon}` | which unit pair / variant a slot carries |
+| `SystemState::to_cartesian_au()` | `Option<State<Cartesian>>` in au and au/day |
+| `SystemBatch` | owning date-major view returned by `states_batch_vec` |
 | `states_batch(targets, dates, out, parallelism)` | caller-owned date-major matrix |
 | `states_batch_auto` | the same with `Parallelism::Auto` |
 | `states(targets, time, out, parallelism)` | one date, one slot per target |
@@ -60,7 +64,23 @@ so a typo cannot route a target to the wrong container.
 | `states_batch_vec`, `states_vec` | allocating convenience wrappers |
 
 `SystemState::default()` is a zero planetary state; it is the placeholder used
-to size output buffers. `as_planet` / `as_moon` inspect a slot.
+to size output buffers. `as_planet` / `as_moon` inspect a slot by reference.
+
+## Units
+
+A slot keeps the units of its source: planets are heliocentric in au and
+au/day, the Moon is geocentric in arcseconds, kilometres and per-day rates.
+`SystemState::units()` returns a `SystemUnits` enumerating the pair, and
+`SystemState::to_cartesian_au()` normalises both:
+
+* a planetary slot is returned unchanged;
+* a lunar slot is converted analytically from spherical `(λ, β, r)` to
+  Cartesian au, with the per-day angular rates transformed the same way as the
+  ELP2000 evaluator and every length divided by `octant::AU_KM`
+  (`149 597 870.7 km`, the exact IAU 2012 astronomical unit).
+
+The origin is part of the frame, not of the units: the converted Moon stays
+geocentric while planets stay heliocentric.
 
 ## Output layout
 
@@ -74,14 +94,37 @@ The block for date `i` starts at `i * targets.len()` and follows the target
 order exactly, so a repeated target occupies repeated slots. `out` must hold
 `targets.len() * dates.len()` slots.
 
+`states_batch_vec` wraps that matrix in a `SystemBatch` that stores the width
+and date count, so callers do not repeat the arithmetic:
+
+```rust
+let batch = system.states_batch_vec(&targets, &dates, Parallelism::Auto)?;
+let slot = batch.get(date, target);          // Option<&SystemState>
+let row = batch.date_states(date);           // Option<&[SystemState]>
+let flat = batch.as_slice();                 // &[SystemState]
+assert_eq!(batch.len(), batch.date_count() * batch.target_count());
+```
+
+`SystemBatch::new(states, targets, dates)` performs the checked wrap-around-safe
+shape validation. The view implements `Deref<Target = [SystemState]>`,
+`AsRef<[SystemState]>` and `IntoIterator`, so it can be passed wherever the flat
+slice was used before.
+
 ## Parallelism
 
 | mode | axis | work inside a task |
 |---|---|---|
+| `Sequential` | none; single-threaded, date order | `Planetary::states_for_bodies_at_with` per theory group with one reusable `Workspace`; `Elp82b::state` per lunar slot |
 | `Dates` | one ray task per date | targets grouped by theory **once per call**; each group calls `Planetary::states_for_bodies_at_with` with the worker's reusable `Workspace` (each body's shared argument table evaluated once) and the Moon calls `Elp82b::state` |
 | `Targets` | dates in order, one ray task per target | `Planetary::state` / `Elp82b::state` |
 | `Both` | one flat task per `(date, target)` pair | `Planetary::state` / `Elp82b::state` |
-| `Auto` | `dates == 1` → `Targets` when `targets > 1`, else sequential `Dates`; `dates > 1`, `targets > 1` and `dates * targets >= AUTO_BOTH_MIN_PAIRS` (4) → `Both`; otherwise `Dates` | — |
+| `Auto` | `dates <= 1 && targets <= 1` → `Sequential`; `dates == 1` → `Targets`; `dates > 1`, `targets > 1` and `dates * targets >= AUTO_BOTH_MIN_PAIRS` (4) → `Both`; otherwise `Dates` | — |
+
+`Sequential` never enters a rayon pool, even with the `parallel` feature and a
+large request, so it is the deterministic reference for reproducibility tests
+and for timing a single thread; `Auto` selects it for the `1 x 1` call.
+`Parallelism` is `#[non_exhaustive]`, so future modes can be added without a
+breaking change.
 
 `Parallelism::Dates` keeps one planetary workspace and one state buffer per
 rayon worker (or one for the whole sequential loop), so no date allocates after
@@ -116,15 +159,17 @@ validated before the first write, so these errors leave `out` untouched:
 | variant | when |
 |---|---|
 | `LengthMismatch { expected, found }` | `out.len() != targets.len() * dates.len()` |
-| `UnsupportedBody { body_id }` | the theory does not carry the body (structurally, or in the registered container) |
-| `MissingTheory { theory }` | a target names a theory with no registered dataset |
+| `UnsupportedBody { target }` | the theory does not carry the body (structurally, or in the registered container) |
+| `MissingTheory { target }` | a target names a theory with no registered dataset |
 | `MissingMoon` | a `Target::Moon` without `with_moon` |
-| `OutOfRange { body_id, start_jd, end_jd, jd }` | a date outside the container's validity window; the Moon reports body id `12` |
+| `OutOfRange { target, start_jd, end_jd, jd }` | a date outside the container's validity window |
 
-The windows come from the registered containers (section metadata), not from the
-documented theory spans. A planetary view registered through
-`Planetary::with_extrapolation()` skips the range check exactly as its own
-`state` does.
+The request-dependent variants carry the offending `Target`, whose `Display`
+is `vsop2013 Mars` or `Moon`, so an error names the exact slot that failed
+without the caller mapping a body id back to a theory. The windows come from the
+registered containers (section metadata), not from the documented theory spans.
+A planetary view registered through `Planetary::with_extrapolation()` skips the
+range check exactly as its own `state` does.
 
 Evaluation errors that cannot be predicted from metadata wrap the original
 errors in `SystemError::Planet` / `SystemError::Moon` (for example a degenerate
@@ -144,11 +189,16 @@ the facade's minimal configuration checks.
 
 ## Testing
 
-The unit tests need no data. The integration tests read
+The unit tests need no data (they cover `Parallelism::Auto` resolution,
+`Target`/`SystemState` accessors, the au conversion arithmetic and the
+`SystemBatch` view). The integration tests read
 `data/elp82b/octant/elp82b.octant` from the checkout and the fetch-only
 VSOP2013/TOP2013 containers from `OCTANT_PLANETARY_DIR`
 (default `/tmp/opencode/planetary-out`); when either side is missing they print
-a skip line and pass.
+a skip line and pass. With the data present they check every parallelism mode
+against the individual `state` calls, `SystemBatch::get` against a flat
+`states_batch` matrix, and `SystemState::to_cartesian_au` for the Moon against
+`Elp82b::state_cartesian` divided by `AU_KM`.
 
 ```bash
 cargo test -p octant --test system --all-features -- --nocapture

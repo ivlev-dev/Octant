@@ -351,8 +351,8 @@ fn main() {
     };
 
     let system = System::new()
-        .with_planetary(Theory::Vsop2013, &vsop)
-        .with_planetary(Theory::Top2013, &top)
+        .with_planetary(&vsop)
+        .with_planetary(&top)
         .with_moon(&moon);
     let rounds_many = rounds_many();
     print_header(&vsop, &top, &moon);

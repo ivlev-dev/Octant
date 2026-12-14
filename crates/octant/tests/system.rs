@@ -14,10 +14,12 @@
 
 use std::path::PathBuf;
 
-use octant::elp2000::{self, Elp82b};
+use octant::elp2000::Elp82b;
 use octant::planetary::{Body, Planetary, Theory};
-use octant::system::{Parallelism, System, SystemError, SystemState, Target};
-use octant::{Cartesian, JulianDate, State, Tdb};
+use octant::system::{
+    Parallelism, System, SystemBatch, SystemError, SystemState, SystemUnits, Target,
+};
+use octant::{AU_KM, Cartesian, JulianDate, State, Tdb};
 
 fn jd(value: f64) -> JulianDate<Tdb> {
     JulianDate::from_jd(value).expect("finite date")
@@ -130,7 +132,7 @@ fn missing_theory_is_reported_before_writing() {
     let times = [JulianDate::<Tdb>::J2000];
     let mut out = [sentinel()];
     match system.states_batch(&targets, &times, &mut out, Parallelism::Auto) {
-        Err(SystemError::MissingTheory { theory }) => assert_eq!(theory, Theory::Vsop2013),
+        Err(SystemError::MissingTheory { target }) => assert_eq!(target, targets[0]),
         other => panic!("expected MissingTheory, got {other:?}"),
     }
     assert_eq!(out[0], sentinel());
@@ -158,9 +160,7 @@ fn unsupported_body_is_structural() {
     let times = [JulianDate::<Tdb>::J2000];
     let mut out = [sentinel()];
     match system.states_batch(&targets, &times, &mut out, Parallelism::Auto) {
-        Err(SystemError::UnsupportedBody { body_id }) => {
-            assert_eq!(body_id, Body::Emb.id());
-        }
+        Err(SystemError::UnsupportedBody { target }) => assert_eq!(target, targets[0]),
         other => panic!("expected UnsupportedBody, got {other:?}"),
     }
     assert_eq!(out[0], sentinel());
@@ -178,8 +178,9 @@ fn out_of_range_leaves_output_untouched() {
     let times = [jd(start - 1.0)];
     let mut out = [sentinel()];
     match system.states_batch(&targets, &times, &mut out, Parallelism::Dates) {
-        Err(SystemError::OutOfRange { body_id, .. }) => {
-            assert_eq!(body_id, elp2000::BODY_ID);
+        Err(SystemError::OutOfRange { target, .. }) => {
+            assert_eq!(target, Target::moon());
+            assert_eq!(target.body(), None);
         }
         other => panic!("expected OutOfRange, got {other:?}"),
     }
@@ -193,7 +194,7 @@ fn planetary_out_of_range_leaves_output_untouched() {
         return;
     };
     let (start, _) = vsop.validity(Body::Mars).expect("Mars is in VSOP2013");
-    let system = System::new().with_planetary(Theory::Vsop2013, &vsop);
+    let system = System::new().with_planetary(&vsop);
     let targets = [
         Target::planet(Theory::Vsop2013, Body::Mars),
         Target::planet(Theory::Vsop2013, Body::Emb),
@@ -203,7 +204,9 @@ fn planetary_out_of_range_leaves_output_untouched() {
     let times = [JulianDate::<Tdb>::J2000, jd(start - 1.0)];
     let mut out = vec![sentinel(); targets.len() * times.len()];
     match system.states_batch(&targets, &times, &mut out, Parallelism::Dates) {
-        Err(SystemError::OutOfRange { body_id, .. }) => assert_eq!(body_id, Body::Mars.id()),
+        Err(SystemError::OutOfRange { target, .. }) => {
+            assert_eq!(target, targets[0]);
+        }
         other => panic!("expected OutOfRange, got {other:?}"),
     }
     assert!(out.iter().all(|slot| *slot == sentinel()));
@@ -220,8 +223,8 @@ fn every_mode_matches_the_individual_states() {
         return;
     };
     let system = System::new()
-        .with_planetary(Theory::Vsop2013, &vsop)
-        .with_planetary(Theory::Top2013, &top)
+        .with_planetary(&vsop)
+        .with_planetary(&top)
         .with_moon(&moon);
 
     let targets = targets();
@@ -262,8 +265,8 @@ fn parallel_dates_match_a_sequential_per_date_loop() {
         return;
     };
     let system = System::new()
-        .with_planetary(Theory::Vsop2013, &vsop)
-        .with_planetary(Theory::Top2013, &top)
+        .with_planetary(&vsop)
+        .with_planetary(&top)
         .with_moon(&moon);
 
     let targets = targets();
@@ -298,8 +301,8 @@ fn one_date_and_one_target_work() {
         return;
     };
     let system = System::new()
-        .with_planetary(Theory::Vsop2013, &vsop)
-        .with_planetary(Theory::Top2013, &top)
+        .with_planetary(&vsop)
+        .with_planetary(&top)
         .with_moon(&moon);
 
     let targets = targets();
@@ -333,8 +336,8 @@ fn vec_helpers_keep_the_date_major_layout() {
         return;
     };
     let system = System::new()
-        .with_planetary(Theory::Vsop2013, &vsop)
-        .with_planetary(Theory::Top2013, &top)
+        .with_planetary(&vsop)
+        .with_planetary(&top)
         .with_moon(&moon);
 
     let targets = targets();
@@ -344,17 +347,24 @@ fn vec_helpers_keep_the_date_major_layout() {
     let matrix = system
         .states_batch_vec(&targets, &dates, Parallelism::Both)
         .expect("matrix");
-    assert_eq!(matrix, expected);
+    assert_eq!(matrix.as_slice(), expected.as_slice());
+    assert_eq!(matrix.date_count(), dates.len());
+    assert_eq!(matrix.target_count(), targets.len());
 
     let one_date = system
         .states_vec(&targets, dates[0], Parallelism::Targets)
         .expect("one date");
     assert_eq!(one_date, expected[..targets.len()]);
 
-    // Date-major indexing, spelled out: `out[date * targets + target]`.
+    // The view indexes without manual arithmetic and matches the flat matrix.
+    let mut flat = vec![SystemState::default(); targets.len() * dates.len()];
+    system
+        .states_batch(&targets, &dates, &mut flat, Parallelism::Both)
+        .expect("flat");
     for (date, &time) in dates.iter().enumerate() {
         for (target, target_kind) in targets.iter().enumerate() {
-            let slot = &matrix[date * targets.len() + target];
+            let view = matrix.get(date, target).expect("in range");
+            assert_eq!(view, &flat[date * targets.len() + target]);
             let scalar = match *target_kind {
                 Target::Planet { theory, body } => {
                     let dataset = if theory == Theory::Vsop2013 {
@@ -366,7 +376,132 @@ fn vec_helpers_keep_the_date_major_layout() {
                 }
                 Target::Moon => SystemState::Moon(moon.state(time).expect("moon")),
             };
-            assert_eq!(slot, &scalar, "date {date} target {target}");
+            assert_eq!(view, &scalar, "date {date} target {target}");
         }
+        assert_eq!(
+            matrix.date_states(date),
+            Some(&flat[date * targets.len()..(date + 1) * targets.len()])
+        );
     }
+    assert_eq!(matrix.get(dates.len(), 0), None);
+    assert_eq!(matrix.get(0, targets.len()), None);
+    assert_eq!(matrix.date_states(dates.len()), None);
+
+    // The checked constructor accepts exactly the flat shape and rejects a
+    // mismatched one.
+    assert_eq!(
+        SystemBatch::new(flat.clone(), targets.len(), dates.len())
+            .expect("valid shape")
+            .as_slice(),
+        flat.as_slice()
+    );
+    assert!(SystemBatch::new(flat, targets.len() + 1, dates.len()).is_none());
+}
+
+#[test]
+fn moon_converts_to_the_cartesian_au_state() {
+    let (Some(vsop), Some(top), Some(moon)) = (
+        load_planetary(Theory::Vsop2013),
+        load_planetary(Theory::Top2013),
+        load_moon(),
+    ) else {
+        eprintln!("skipping: planetary containers or elp82b.octant not present");
+        return;
+    };
+    let system = System::new()
+        .with_planetary(&vsop)
+        .with_planetary(&top)
+        .with_moon(&moon);
+
+    for &time in &dates() {
+        let targets = [Target::moon()];
+        let batch = system
+            .states_batch_vec(&targets, &[time], Parallelism::Sequential)
+            .expect("moon");
+        let slot = batch.get(0, 0).expect("in range");
+        assert!(slot.is_moon());
+        assert_eq!(slot.units(), SystemUnits::ArcsecondsKilometres);
+
+        let cartesian = slot.to_cartesian_au().expect("the Moon converts");
+        let reference = moon.state_cartesian(time).expect("reference moon");
+        let expected = State::new(
+            Cartesian::new(
+                reference.x_km / AU_KM,
+                reference.y_km / AU_KM,
+                reference.z_km / AU_KM,
+            ),
+            Cartesian::new(
+                reference.vx_km_per_day / AU_KM,
+                reference.vy_km_per_day / AU_KM,
+                reference.vz_km_per_day / AU_KM,
+            ),
+        );
+        for (actual, expected) in [
+            (cartesian.position.x, expected.position.x),
+            (cartesian.position.y, expected.position.y),
+            (cartesian.position.z, expected.position.z),
+            (cartesian.velocity.x, expected.velocity.x),
+            (cartesian.velocity.y, expected.velocity.y),
+            (cartesian.velocity.z, expected.velocity.z),
+        ] {
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "moon conversion at {}: {actual} != {expected}",
+                time.to_jd()
+            );
+        }
+        assert!(
+            cartesian
+                .position
+                .to_array()
+                .iter()
+                .all(|value| value.is_finite())
+        );
+    }
+
+    // A planetary slot is already Cartesian au and is returned unchanged.
+    let targets = [Target::planet(Theory::Vsop2013, Body::Mars)];
+    let time = dates()[0];
+    let batch = system
+        .states_batch_vec(&targets, &[time], Parallelism::Sequential)
+        .expect("mars");
+    let slot = batch.get(0, 0).expect("in range");
+    assert_eq!(slot.units(), SystemUnits::AstronomicalUnits);
+    assert_eq!(
+        slot.to_cartesian_au(),
+        Some(vsop.state(Body::Mars, time).expect("mars"))
+    );
+}
+
+#[test]
+fn sequential_mode_matches_auto() {
+    let (Some(vsop), Some(top), Some(moon)) = (
+        load_planetary(Theory::Vsop2013),
+        load_planetary(Theory::Top2013),
+        load_moon(),
+    ) else {
+        eprintln!("skipping: planetary containers or elp82b.octant not present");
+        return;
+    };
+    let system = System::new()
+        .with_planetary(&vsop)
+        .with_planetary(&top)
+        .with_moon(&moon);
+
+    let targets = targets();
+    let dates = dates();
+    let sequential = system
+        .states_batch_vec(&targets, &dates, Parallelism::Sequential)
+        .expect("sequential");
+    let auto = system
+        .states_batch_vec(&targets, &dates, Parallelism::Auto)
+        .expect("auto");
+    assert_eq!(sequential.as_slice(), auto.as_slice());
+
+    // `Sequential` is explicitly single-threaded and deterministic: the same
+    // call twice returns bit-identical states.
+    let again = system
+        .states_batch_vec(&targets, &dates, Parallelism::Sequential)
+        .expect("sequential again");
+    assert_eq!(sequential.as_slice(), again.as_slice());
 }

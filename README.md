@@ -189,12 +189,12 @@ date-major matrix.
 ```rust
 use octant::JulianDate;
 use octant::planetary::{Body, Theory};
-use octant::system::{Parallelism, System, SystemState, Target};
+use octant::system::{Parallelism, System, Target};
 
 // Datasets opened as in the examples above: VSOP2013, TOP2013 and ELP2000-82B.
 let system = System::new()
-    .with_planetary(Theory::Vsop2013, &vsop2013)
-    .with_planetary(Theory::Top2013, &top2013)
+    .with_planetary(&vsop2013)
+    .with_planetary(&top2013)
     .with_moon(&moon);
 
 let targets = [
@@ -203,15 +203,24 @@ let targets = [
     Target::moon(),
 ];
 let dates = [JulianDate::J2000];
-let mut out = vec![SystemState::default(); targets.len() * dates.len()];
-system.states_batch(&targets, &dates, &mut out, Parallelism::Auto)?;
-// out[date * targets.len() + target]
+let batch = system.states_batch_vec(&targets, &dates, Parallelism::Auto)?;
+// batch.get(date, target), or the flat batch.as_slice()[date * targets.len() + target]
+let mars_au = batch.get(0, 0).and_then(|state| state.to_cartesian_au());
 ```
 
-`Parallelism::{Auto, Dates, Targets, Both}` spreads the work over rayon when the
-`parallel` feature is on and there are at least two dates, targets or pairs;
-`Dates` groups targets by theory so one shared workspace serves each container.
-See [`docs/system.md`](docs/system.md) for the layout, error and atomicity rules.
+`System::with_planetary` files a dataset under its own `Planetary::theory()`, so the
+container cannot disagree with the target routing. `SystemBatch` owns the
+date-major matrix and indexes it with `get(date, target)`; `SystemState::units()`
+reports whether a slot is in au or in arcseconds/kilometres, and
+`SystemState::to_cartesian_au()` normalises both (the Moon through the exact
+`octant::AU_KM`).
+
+`Parallelism::{Auto, Sequential, Dates, Targets, Both}` spreads the work over
+rayon when the `parallel` feature is on and there are at least two dates, targets
+or pairs; `Sequential` is the deterministic single-thread reference (and what
+`Auto` picks for a `1 x 1` call), and `Dates` groups targets by theory so one
+shared workspace serves each container. See [`docs/system.md`](docs/system.md) for
+the layout, unit, error and atomicity rules.
 
 ## Performance
 

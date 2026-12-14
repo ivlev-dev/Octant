@@ -10,17 +10,32 @@
 //! out[date * targets.len() + target]
 //! ```
 //!
+//! [`System::states_batch_vec`] returns the same matrix as a [`SystemBatch`],
+//! an owning view with [`SystemBatch::get`] instead of manual indexing.
+//!
+//! # Units
+//!
+//! [`SystemState`] keeps the units of its source: a planet is heliocentric
+//! ecliptic-J2000 in au and au/day, the Moon is geocentric ecliptic-J2000 in
+//! arcseconds, kilometres and per-day rates. [`SystemState::units`] reports
+//! which pair a slot carries, and [`SystemState::to_cartesian_au`] converts
+//! both into a [`State<Cartesian>`] in au and au/day using the exact
+//! [`AU_KM`] constant. The origin (heliocentric versus
+//! geocentric) is part of the frame, not of the units, so the conversion does
+//! not shift the Moon to the Sun.
+//!
 //! # What is parallel
 //!
 //! [`Parallelism`] selects the axis: dates ([`Parallelism::Dates`]), targets
 //! within a date ([`Parallelism::Targets`]), both at once
-//! ([`Parallelism::Both`]) or a heuristic ([`Parallelism::Auto`]). Work is
-//! spread over a rayon pool only with the `parallel` feature and at least
+//! ([`Parallelism::Both`]), a deterministic single-threaded call
+//! ([`Parallelism::Sequential`]) or a heuristic ([`Parallelism::Auto`]). Work
+//! is spread over a rayon pool only with the `parallel` feature and at least
 //! [`PARALLEL_MIN_TASKS`] items on the chosen axis; otherwise the same code
-//! runs sequentially. The three modes never nest: [`Parallelism::Dates`] calls
-//! the sequential `Planetary::states_for_bodies_at_with` and `Elp82b::state`,
-//! and the per-target modes call `Planetary::state` and `Elp82b::state`. A
-//! single call therefore never joins a rayon pool from inside another.
+//! runs sequentially. The modes never nest: [`Parallelism::Dates`] calls the
+//! sequential `Planetary::states_for_bodies_at_with` and `Elp82b::state`, and
+//! the per-target modes call `Planetary::state` and `Elp82b::state`. A single
+//! call therefore never joins a rayon pool from inside another.
 //!
 //! [`Parallelism::Dates`] groups the targets of a date by theory, so the
 //! planetary bodies of one container are evaluated together: one workspace is
@@ -36,8 +51,9 @@
 //! Lengths, body support, the presence of every needed dataset and every
 //! date's validity window are checked **before** the first write, so those
 //! errors leave `out` untouched. The error type is [`SystemError`]; the two
-//! theory-specific variants wrap the original evaluator errors, and
-//! [`SystemError::OutOfRange`] is reported up front for the composite call.
+//! theory-specific variants wrap the original evaluator errors,
+//! [`SystemError::OutOfRange`] is reported up front for the composite call, and
+//! the request-dependent variants carry the offending [`Target`].
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -46,7 +62,7 @@
 //! use octant::JulianDate;
 //! use octant::elp2000::File as MoonFile;
 //! use octant::planetary::{Body, File as PlanetFile, Theory};
-//! use octant::system::{Parallelism, System, SystemState, Target};
+//! use octant::system::{Parallelism, System, Target};
 //!
 //! let vsop_file = PlanetFile::open_from_env(Theory::Vsop2013)?;
 //! let top_file = PlanetFile::open_from_env(Theory::Top2013)?;
@@ -56,8 +72,8 @@
 //! let moon = moon_file.dataset()?;
 //!
 //! let system = System::new()
-//!     .with_planetary(Theory::Vsop2013, &vsop)
-//!     .with_planetary(Theory::Top2013, &top)
+//!     .with_planetary(&vsop)
+//!     .with_planetary(&top)
 //!     .with_moon(&moon);
 //!
 //! let targets = [
@@ -66,8 +82,10 @@
 //!     Target::moon(),
 //! ];
 //! let dates = [JulianDate::J2000];
-//! let mut out = vec![SystemState::default(); targets.len() * dates.len()];
-//! system.states_batch(&targets, &dates, &mut out, Parallelism::Auto)?;
+//! let batch = system.states_batch_vec(&targets, &dates, Parallelism::Auto)?;
+//! let mars = batch.get(0, 0).expect("in range");
+//! let mars_au = mars.to_cartesian_au().expect("au conversion");
+//! # let _ = mars_au;
 //! # }
 //! # Ok(())
 //! # }
@@ -78,7 +96,10 @@ use std::fmt;
 
 use crate::elp2000::{self, Elp82b, LunarState};
 use crate::planetary::{Body, EvalError as PlanetEvalError, Planetary, Theory, Workspace};
-use crate::{Cartesian, JulianDate, State, Tdb};
+use crate::{AU_KM, Cartesian, JulianDate, State, Tdb};
+
+/// Arcseconds in one radian: `648 000 / π`.
+const ARCSEC_TO_RAD: f64 = core::f64::consts::PI / 648_000.0;
 
 /// Number of items on a chosen axis before the composite uses a rayon pool.
 ///
@@ -127,6 +148,67 @@ impl Target {
     pub const fn moon() -> Self {
         Self::Moon
     }
+
+    /// The theory of a planetary target, or `None` for [`Target::Moon`].
+    #[must_use]
+    pub const fn theory(self) -> Option<Theory> {
+        match self {
+            Self::Planet { theory, .. } => Some(theory),
+            Self::Moon => None,
+        }
+    }
+
+    /// The body of a planetary target, or `None` for [`Target::Moon`].
+    #[must_use]
+    pub const fn body(self) -> Option<Body> {
+        match self {
+            Self::Planet { body, .. } => Some(body),
+            Self::Moon => None,
+        }
+    }
+
+    /// Whether this target is the Moon.
+    #[must_use]
+    pub const fn is_moon(self) -> bool {
+        matches!(self, Self::Moon)
+    }
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Planet { theory, body } => {
+                write!(f, "{} {}", theory.name(), body.name())
+            }
+            Self::Moon => f.write_str("Moon"),
+        }
+    }
+}
+
+/// The unit pair carried by a [`SystemState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SystemUnits {
+    /// au and au/day, heliocentric ecliptic J2000.
+    AstronomicalUnits,
+    /// Arcseconds and kilometres, geocentric ecliptic J2000.
+    ArcsecondsKilometres,
+}
+
+impl SystemUnits {
+    /// A short description of the pair, for logs and diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AstronomicalUnits => "au, au/day",
+            Self::ArcsecondsKilometres => "arcsec, km",
+        }
+    }
+}
+
+impl fmt::Display for SystemUnits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// One evaluated slot of a mixed system.
@@ -156,12 +238,216 @@ impl SystemState {
             Self::Planet(_) => None,
         }
     }
+
+    /// Whether this slot holds the Moon.
+    #[must_use]
+    pub const fn is_moon(&self) -> bool {
+        matches!(self, Self::Moon(_))
+    }
+
+    /// Whether this slot holds a planet.
+    #[must_use]
+    pub const fn is_planet(&self) -> bool {
+        matches!(self, Self::Planet(_))
+    }
+
+    /// The unit pair of this slot.
+    ///
+    /// A planetary slot is in au and au/day; a lunar slot is in arcseconds,
+    /// kilometres and per-day rates. [`SystemState::to_cartesian_au`] normalises
+    /// both.
+    #[must_use]
+    pub const fn units(&self) -> SystemUnits {
+        match self {
+            Self::Planet(_) => SystemUnits::AstronomicalUnits,
+            Self::Moon(_) => SystemUnits::ArcsecondsKilometres,
+        }
+    }
+
+    /// The slot as a Cartesian state in au and au/day.
+    ///
+    /// A planetary slot is returned unchanged (it is already heliocentric
+    /// ecliptic J2000 in au). A lunar slot is converted from its spherical
+    /// geocentric form `(arcsec, km)` to `(au, au/day)` analytically, with the
+    /// exact [`AU_KM`] constant; the origin stays geocentric.
+    ///
+    /// Returns `None` only for a slot that has no au representation; every
+    /// state produced by this module converts, so current callers always get
+    /// `Some`.
+    #[must_use]
+    pub fn to_cartesian_au(&self) -> Option<State<Cartesian>> {
+        match self {
+            Self::Planet(state) => Some(*state),
+            Self::Moon(state) => Some(lunar_to_cartesian_au(state)),
+        }
+    }
+}
+
+/// Converts a geocentric spherical lunar state to geocentric Cartesian au.
+///
+/// The angular rates are transformed with the same formulas as the ELP2000
+/// evaluator, then every length is divided by the exact [`AU_KM`].
+fn lunar_to_cartesian_au(state: &LunarState) -> State<Cartesian> {
+    let (sin_l, cos_l) = (state.longitude_arcsec * ARCSEC_TO_RAD).sin_cos();
+    let (sin_b, cos_b) = (state.latitude_arcsec * ARCSEC_TO_RAD).sin_cos();
+    let longitude_rate = state.longitude_rate_arcsec_per_day * ARCSEC_TO_RAD;
+    let latitude_rate = state.latitude_rate_arcsec_per_day * ARCSEC_TO_RAD;
+    let radius = state.distance_km / AU_KM;
+    let radius_rate = state.distance_rate_km_per_day / AU_KM;
+
+    State::new(
+        Cartesian::new(
+            radius * cos_b * cos_l,
+            radius * cos_b * sin_l,
+            radius * sin_b,
+        ),
+        Cartesian::new(
+            radius_rate * cos_b * cos_l
+                - radius * sin_b * latitude_rate * cos_l
+                - radius * cos_b * sin_l * longitude_rate,
+            radius_rate * cos_b * sin_l - radius * sin_b * latitude_rate * sin_l
+                + radius * cos_b * cos_l * longitude_rate,
+            radius_rate * sin_b + radius * cos_b * latitude_rate,
+        ),
+    )
 }
 
 impl Default for SystemState {
     /// A placeholder planetary state at the origin with zero velocity.
     fn default() -> Self {
         Self::Planet(ZERO_PLANET)
+    }
+}
+
+/// An owned date-major matrix of [`SystemState`] values.
+///
+/// [`System::states_batch_vec`] returns this type. It stores the flat states
+/// together with the target width, so rows and columns are addressed by
+/// [`SystemBatch::get`] or [`SystemBatch::date_states`] instead of
+/// `date * targets.len() + target` arithmetic. The flat matrix stays available
+/// through [`SystemBatch::as_slice`] (and `Deref`), and `len()` is its total
+/// number of states.
+///
+/// ```text
+/// get(date, target) == as_slice()[date * target_count() + target]
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct SystemBatch {
+    states: Vec<SystemState>,
+    width: usize,
+    dates: usize,
+}
+
+impl SystemBatch {
+    /// Wraps an existing flat date-major matrix.
+    ///
+    /// Returns `None` unless `states.len() == targets * dates`. The check uses
+    /// checked multiplication, so an impossible shape cannot wrap around.
+    #[must_use]
+    pub fn new(states: Vec<SystemState>, targets: usize, dates: usize) -> Option<Self> {
+        (targets.checked_mul(dates) == Some(states.len())).then_some(Self {
+            states,
+            width: targets,
+            dates,
+        })
+    }
+
+    /// Number of dates (rows).
+    #[must_use]
+    pub const fn date_count(&self) -> usize {
+        self.dates
+    }
+
+    /// Number of targets per date (row width).
+    #[must_use]
+    pub const fn target_count(&self) -> usize {
+        self.width
+    }
+
+    /// Number of states, `date_count() * target_count()`.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.states.len()
+    }
+
+    /// Whether the matrix holds no states.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
+    /// The state at `date` and `target`, or `None` when either is out of range.
+    #[must_use]
+    pub fn get(&self, date: usize, target: usize) -> Option<&SystemState> {
+        if date >= self.dates || target >= self.width {
+            return None;
+        }
+        self.states.get(date * self.width + target)
+    }
+
+    /// The `date`-th row, one state per target, or `None` when out of range.
+    ///
+    /// A batch with no targets still reports one empty row per date.
+    #[must_use]
+    pub fn date_states(&self, date: usize) -> Option<&[SystemState]> {
+        if date >= self.dates {
+            return None;
+        }
+        if self.width == 0 {
+            return Some(&[]);
+        }
+        let start = date * self.width;
+        self.states.get(start..start + self.width)
+    }
+
+    /// The flat date-major matrix.
+    #[must_use]
+    pub fn as_slice(&self) -> &[SystemState] {
+        &self.states
+    }
+
+    /// Consumes the view and returns the flat date-major matrix.
+    #[must_use]
+    pub fn into_states(self) -> Vec<SystemState> {
+        self.states
+    }
+}
+
+impl AsRef<[SystemState]> for SystemBatch {
+    fn as_ref(&self) -> &[SystemState] {
+        &self.states
+    }
+}
+
+impl core::ops::Deref for SystemBatch {
+    type Target = [SystemState];
+
+    fn deref(&self) -> &[SystemState] {
+        &self.states
+    }
+}
+
+impl From<SystemBatch> for Vec<SystemState> {
+    fn from(batch: SystemBatch) -> Self {
+        batch.states
+    }
+}
+
+impl<'a> IntoIterator for &'a SystemBatch {
+    type Item = &'a SystemState;
+    type IntoIter = core::slice::Iter<'a, SystemState>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.states.iter()
+    }
+}
+
+impl IntoIterator for SystemBatch {
+    type Item = SystemState;
+    type IntoIter = std::vec::IntoIter<SystemState>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.states.into_iter()
     }
 }
 
@@ -181,15 +467,15 @@ pub enum SystemError {
     },
     /// No planetary dataset was registered for a theory a target names.
     MissingTheory {
-        /// Theory that has no dataset.
-        theory: Theory,
+        /// The target whose theory has no dataset.
+        target: Target,
     },
     /// A [`Target::Moon`] was requested but no lunar dataset was registered.
     MissingMoon,
     /// The theory in the registered container does not carry the body.
     UnsupportedBody {
-        /// Global body identifier.
-        body_id: u16,
+        /// The rejected target.
+        target: Target,
     },
     /// A date lies outside the validity window of a target.
     ///
@@ -197,8 +483,8 @@ pub enum SystemError {
     /// documented span. A planetary dataset registered through
     /// [`Planetary::with_extrapolation`] skips this check.
     OutOfRange {
-        /// Global body identifier (the Moon is `12`).
-        body_id: u16,
+        /// The target whose window rejected the date.
+        target: Target,
         /// First valid Julian date (TDB).
         start_jd: f64,
         /// Last valid Julian date (TDB).
@@ -219,23 +505,21 @@ impl fmt::Display for SystemError {
                 f,
                 "output length {found} does not match the {expected} required system states"
             ),
-            Self::MissingTheory { theory } => write!(
-                f,
-                "no planetary dataset is registered for theory {}",
-                theory.name()
-            ),
+            Self::MissingTheory { target } => {
+                write!(f, "no planetary dataset is registered for {target}")
+            }
             Self::MissingMoon => f.write_str("no lunar (ELP2000-82B) dataset is registered"),
-            Self::UnsupportedBody { body_id } => {
-                write!(f, "body {body_id} is not part of the requested theory")
+            Self::UnsupportedBody { target } => {
+                write!(f, "{target} is not part of the requested theory")
             }
             Self::OutOfRange {
-                body_id,
+                target,
                 start_jd,
                 end_jd,
                 jd,
             } => write!(
                 f,
-                "body {body_id} is valid in JD {start_jd}..={end_jd}, requested {jd}; \
+                "{target} is valid in JD {start_jd}..={end_jd}, requested {jd}; \
                  use extrapolate() on the dataset to evaluate outside"
             ),
             Self::Planet(error) => write!(f, "planetary evaluation failed: {error}"),
@@ -267,15 +551,26 @@ impl From<elp2000::EvalError> for SystemError {
 }
 
 /// Which axis a composite call parallelises.
+///
+/// The enum is non-exhaustive: future releases may add axes (for example one
+/// task per theory, or a bounded worker count) without breaking callers.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Parallelism {
     /// One date with more than one target uses [`Parallelism::Targets`]; several
     /// dates with more than one target use [`Parallelism::Both`] once the
     /// request has at least [`AUTO_BOTH_MIN_PAIRS`] `(date, target)` pairs;
-    /// everything else uses [`Parallelism::Dates`], which also covers the
-    /// sequential `1 x 1` call.
+    /// a single target at a single date uses [`Parallelism::Sequential`];
+    /// everything else uses [`Parallelism::Dates`].
     #[default]
     Auto,
+    /// Single-threaded, date-major evaluation in request order.
+    ///
+    /// This is the deterministic reference mode: it never enters a rayon pool,
+    /// even with the `parallel` feature and a request large enough for
+    /// [`Parallelism::Dates`], so results and timing are reproducible on any
+    /// machine. [`Parallelism::Auto`] selects it for the `1 x 1` request.
+    Sequential,
     /// Parallel dates. Within a date the targets are grouped by theory and
     /// evaluated sequentially with one shared workspace per group.
     Dates,
@@ -288,9 +583,9 @@ pub enum Parallelism {
 impl Parallelism {
     /// Resolves [`Parallelism::Auto`] against the request shape.
     ///
-    /// One date with several targets spreads the targets; one date and one
-    /// target is the sequential shape; several dates with more than one target
-    /// use the flat [`Mode::Both`] loop once it has at least
+    /// A single target at a single date is the sequential shape; one date with
+    /// several targets spreads the targets; several dates with more than one
+    /// target use the flat [`Mode::Both`] loop once it has at least
     /// [`AUTO_BOTH_MIN_PAIRS`] pairs, because the benchmark shows it balances
     /// the pool better than the date axis alone. Everything else uses
     /// [`Mode::Dates`], whose per-worker planetary workspace pays off on long
@@ -298,18 +593,17 @@ impl Parallelism {
     const fn resolve(self, targets: usize, dates: usize) -> Mode {
         match self {
             Self::Auto => {
-                if dates == 1 {
-                    if targets > 1 {
-                        Mode::Targets
-                    } else {
-                        Mode::Dates
-                    }
+                if dates <= 1 && targets <= 1 {
+                    Mode::Sequential
+                } else if dates == 1 {
+                    Mode::Targets
                 } else if targets > 1 && dates.saturating_mul(targets) >= AUTO_BOTH_MIN_PAIRS {
                     Mode::Both
                 } else {
                     Mode::Dates
                 }
             }
+            Self::Sequential => Mode::Sequential,
             Self::Dates => Mode::Dates,
             Self::Targets => Mode::Targets,
             Self::Both => Mode::Both,
@@ -320,6 +614,7 @@ impl Parallelism {
 /// The resolved evaluation mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
+    Sequential,
     Dates,
     Targets,
     Both,
@@ -328,8 +623,8 @@ enum Mode {
 /// A registry of the datasets a mixed system needs.
 ///
 /// Build it with [`System::new`] and the `with_*` methods. Registration is
-/// keyed by the dataset's own theory, so the `theory` argument of
-/// [`System::with_planetary`] is only a checked hint.
+/// keyed by the dataset's own [`Planetary::theory`], so there is no separate
+/// theory argument that could disagree with the data.
 pub struct System<'a> {
     planetary: [Option<&'a Planetary<'a>>; 4],
     moon: Option<&'a Elp82b<'a>>,
@@ -351,22 +646,13 @@ impl<'a> System<'a> {
         }
     }
 
-    /// Registers a planetary dataset.
+    /// Registers a planetary dataset under its own [`Planetary::theory`].
     ///
-    /// The dataset is filed under [`Planetary::theory`]. In debug builds this
-    /// argument must agree with it, so a typo cannot silently route a target to
-    /// a different theory.
-    ///
-    /// # Panics
-    ///
-    /// Debug builds only: panics when `theory` differs from `dataset.theory()`.
+    /// The theory is read from the dataset, so it cannot disagree with the
+    /// container: registering the same theory twice replaces the earlier
+    /// dataset.
     #[must_use]
-    pub fn with_planetary(mut self, theory: Theory, dataset: &'a Planetary<'a>) -> Self {
-        debug_assert_eq!(
-            dataset.theory(),
-            theory,
-            "the dataset theory must match the registry key"
-        );
+    pub fn with_planetary(mut self, dataset: &'a Planetary<'a>) -> Self {
         self.planetary[theory_slot(dataset.theory())] = Some(dataset);
         self
     }
@@ -404,11 +690,16 @@ impl<'a> System<'a> {
         if out.is_empty() {
             return Ok(());
         }
-        match parallelism.resolve(targets.len(), times.len()) {
-            Mode::Dates => {
+        let mode = parallelism.resolve(targets.len(), times.len());
+        match mode {
+            Mode::Sequential | Mode::Dates => {
                 // Grouping allocates once per call, never per date.
                 let plan = self.plan(targets)?;
-                self.eval_dates(&plan, times, out)
+                if mode == Mode::Sequential {
+                    self.eval_dates_serial(&plan, times, out)
+                } else {
+                    self.eval_dates(&plan, times, out)
+                }
             }
             Mode::Targets => self.eval_targets(targets, times, out),
             Mode::Both => self.eval_both(targets, times, out),
@@ -462,6 +753,10 @@ impl<'a> System<'a> {
 
     /// Allocates the date-major matrix and evaluates it.
     ///
+    /// The returned [`SystemBatch`] owns the flat `Vec<SystemState>` and the
+    /// target width, so [`SystemBatch::get`] replaces manual
+    /// `date * targets.len() + target` indexing.
+    ///
     /// # Errors
     ///
     /// See [`System::states_batch`].
@@ -470,10 +765,14 @@ impl<'a> System<'a> {
         targets: &[Target],
         times: &[JulianDate<Tdb>],
         parallelism: Parallelism,
-    ) -> Result<Vec<SystemState>, SystemError> {
-        let mut out = vec![SystemState::default(); targets.len().saturating_mul(times.len())];
-        self.states_batch(targets, times, &mut out, parallelism)?;
-        Ok(out)
+    ) -> Result<SystemBatch, SystemError> {
+        let mut states = vec![SystemState::default(); targets.len().saturating_mul(times.len())];
+        self.states_batch(targets, times, &mut states, parallelism)?;
+        Ok(SystemBatch {
+            states,
+            width: targets.len(),
+            dates: times.len(),
+        })
     }
 
     /// Allocates one slot per target and evaluates a single date.
@@ -492,9 +791,14 @@ impl<'a> System<'a> {
         Ok(out)
     }
 
-    /// The registered planetary dataset of `theory`.
-    fn dataset(&self, theory: Theory) -> Result<&'a Planetary<'a>, SystemError> {
-        self.planetary[theory_slot(theory)].ok_or(SystemError::MissingTheory { theory })
+    /// The registered planetary dataset of a planetary target.
+    fn dataset(&self, target: Target) -> Result<&'a Planetary<'a>, SystemError> {
+        match target {
+            Target::Planet { theory, .. } => {
+                self.planetary[theory_slot(theory)].ok_or(SystemError::MissingTheory { target })
+            }
+            Target::Moon => Err(SystemError::MissingMoon),
+        }
     }
 
     /// Checks everything that can be checked before the first write.
@@ -519,7 +823,7 @@ impl<'a> System<'a> {
             match target {
                 Target::Planet { theory, body } => {
                     if !theory.bodies().contains(body) {
-                        return Err(SystemError::UnsupportedBody { body_id: body.id() });
+                        return Err(SystemError::UnsupportedBody { target: *target });
                     }
                 }
                 Target::Moon => {
@@ -531,10 +835,10 @@ impl<'a> System<'a> {
         }
 
         for target in targets {
-            if let Target::Planet { theory, body } = target {
-                let dataset = self.dataset(*theory)?;
+            if let Target::Planet { body, .. } = target {
+                let dataset = self.dataset(*target)?;
                 if !dataset.has(*body) {
-                    return Err(SystemError::UnsupportedBody { body_id: body.id() });
+                    return Err(SystemError::UnsupportedBody { target: *target });
                 }
             }
         }
@@ -542,8 +846,8 @@ impl<'a> System<'a> {
         // Every date of every target, before the first write.
         for target in targets {
             match target {
-                Target::Planet { theory, body } => {
-                    let dataset = self.dataset(*theory)?;
+                Target::Planet { body, .. } => {
+                    let dataset = self.dataset(*target)?;
                     if dataset.extrapolate() {
                         continue;
                     }
@@ -554,7 +858,7 @@ impl<'a> System<'a> {
                         let jd = time.to_jd();
                         if jd < start_jd || jd > end_jd {
                             return Err(SystemError::OutOfRange {
-                                body_id: body.id(),
+                                target: *target,
                                 start_jd,
                                 end_jd,
                                 jd,
@@ -569,7 +873,7 @@ impl<'a> System<'a> {
                         let jd = time.to_jd();
                         if jd < start_jd || jd > end_jd {
                             return Err(SystemError::OutOfRange {
-                                body_id: elp2000::BODY_ID,
+                                target: *target,
                                 start_jd,
                                 end_jd,
                                 jd,
@@ -590,7 +894,7 @@ impl<'a> System<'a> {
         for (slot, target) in targets.iter().enumerate() {
             match target {
                 Target::Planet { theory, body } => {
-                    let dataset = self.dataset(*theory)?;
+                    let dataset = self.dataset(*target)?;
                     let group = groups[theory_slot(*theory)].get_or_insert_with(|| Group {
                         dataset,
                         bodies: Vec::new(),
@@ -620,12 +924,11 @@ impl<'a> System<'a> {
         times: &[JulianDate<Tdb>],
         out: &mut [SystemState],
     ) -> Result<(), SystemError> {
-        let width = plan.width;
-
         #[cfg(feature = "parallel")]
         if times.len() >= PARALLEL_MIN_TASKS {
             use rayon::prelude::*;
 
+            let width = plan.width;
             out.par_chunks_mut(width)
                 .zip(times.par_iter())
                 .try_for_each_init(WorkerScratch::new, |scratch, (block, &time)| {
@@ -634,8 +937,21 @@ impl<'a> System<'a> {
             return Ok(());
         }
 
+        self.eval_dates_serial(plan, times, out)
+    }
+
+    /// [`System::eval_dates`] without a rayon pool.
+    ///
+    /// This is the body of [`Parallelism::Sequential`] and the fallback of the
+    /// parallel path, so both produce identical states in date order.
+    fn eval_dates_serial(
+        &self,
+        plan: &Plan<'a>,
+        times: &[JulianDate<Tdb>],
+        out: &mut [SystemState],
+    ) -> Result<(), SystemError> {
         let mut scratch = WorkerScratch::new();
-        for (block, &time) in out.chunks_mut(width).zip(times) {
+        for (block, &time) in out.chunks_mut(plan.width).zip(times) {
             self.eval_date(plan, time, block, &mut scratch)?;
         }
         Ok(())
@@ -737,8 +1053,8 @@ impl<'a> System<'a> {
         time: JulianDate<Tdb>,
     ) -> Result<SystemState, SystemError> {
         match target {
-            Target::Planet { theory, body } => self
-                .dataset(theory)?
+            Target::Planet { body, .. } => self
+                .dataset(target)?
                 .state(body, time)
                 .map(SystemState::Planet)
                 .map_err(SystemError::Planet),
@@ -811,8 +1127,8 @@ mod tests {
 
     #[test]
     fn auto_resolves_by_request_shape() {
-        // One date and one target is the sequential shape, spelled as `Dates`.
-        assert_eq!(Parallelism::Auto.resolve(1, 1), Mode::Dates);
+        // One date and one target is the deterministic sequential shape.
+        assert_eq!(Parallelism::Auto.resolve(1, 1), Mode::Sequential);
         // One date with several targets spreads the targets.
         assert_eq!(Parallelism::Auto.resolve(5, 1), Mode::Targets);
         // A single target never needs the flat pair loop.
@@ -821,12 +1137,147 @@ mod tests {
         assert_eq!(Parallelism::Auto.resolve(2, 2), Mode::Both);
         assert_eq!(Parallelism::Auto.resolve(5, 2), Mode::Both);
         assert_eq!(Parallelism::Auto.resolve(5, 1000), Mode::Both);
-        // An empty request is the sequential `Dates` shape too.
-        assert_eq!(Parallelism::Auto.resolve(0, 0), Mode::Dates);
+        // An empty request is sequential too.
+        assert_eq!(Parallelism::Auto.resolve(0, 0), Mode::Sequential);
         // Explicit modes ignore the request shape.
+        assert_eq!(Parallelism::Sequential.resolve(5, 1000), Mode::Sequential);
         assert_eq!(Parallelism::Dates.resolve(5, 1000), Mode::Dates);
         assert_eq!(Parallelism::Targets.resolve(5, 1000), Mode::Targets);
         assert_eq!(Parallelism::Both.resolve(1, 1), Mode::Both);
+    }
+
+    #[test]
+    fn target_accessors_and_display() {
+        let planet = Target::planet(Theory::Vsop2013, Body::Mars);
+        assert_eq!(planet.theory(), Some(Theory::Vsop2013));
+        assert_eq!(planet.body(), Some(Body::Mars));
+        assert!(!planet.is_moon());
+        assert_eq!(planet.to_string(), "vsop2013 Mars");
+
+        let moon = Target::moon();
+        assert_eq!(moon.theory(), None);
+        assert_eq!(moon.body(), None);
+        assert!(moon.is_moon());
+        assert_eq!(moon.to_string(), "Moon");
+    }
+
+    #[test]
+    fn state_units_follow_the_slot() {
+        let planet = SystemState::Planet(ZERO_PLANET);
+        assert!(planet.is_planet());
+        assert!(!planet.is_moon());
+        assert_eq!(planet.units(), SystemUnits::AstronomicalUnits);
+        assert_eq!(planet.units().as_str(), "au, au/day");
+        assert_eq!(planet.units().to_string(), "au, au/day");
+        assert_eq!(planet.to_cartesian_au(), Some(ZERO_PLANET));
+
+        let lunar = LunarState {
+            longitude_arcsec: 0.0,
+            latitude_arcsec: 0.0,
+            distance_km: AU_KM,
+            longitude_rate_arcsec_per_day: 0.0,
+            latitude_rate_arcsec_per_day: 0.0,
+            distance_rate_km_per_day: AU_KM,
+        };
+        let moon = SystemState::Moon(lunar);
+        assert!(moon.is_moon());
+        assert!(!moon.is_planet());
+        assert_eq!(moon.units(), SystemUnits::ArcsecondsKilometres);
+        let cartesian = moon.to_cartesian_au().expect("the Moon converts");
+        assert!((cartesian.position.x - 1.0).abs() < 1e-15);
+        assert!(cartesian.position.y.abs() < 1e-15);
+        assert!(cartesian.position.z.abs() < 1e-15);
+        assert!((cartesian.velocity.x - 1.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn lunar_arcseconds_convert_to_cartesian_au() {
+        // A quarter turn east, on the equator, one au away: +Y.
+        let lunar = LunarState {
+            longitude_arcsec: 324_000.0,
+            latitude_arcsec: 0.0,
+            distance_km: 2.0 * AU_KM,
+            longitude_rate_arcsec_per_day: 0.0,
+            latitude_rate_arcsec_per_day: 0.0,
+            distance_rate_km_per_day: 0.0,
+        };
+        let state = lunar_to_cartesian_au(&lunar);
+        assert!(state.position.x.abs() < 1e-15);
+        assert!((state.position.y - 2.0).abs() < 1e-15);
+        assert!(state.position.z.abs() < 1e-15);
+
+        // A 90 degree latitude is the pole, `r` along +Z.
+        let pole = LunarState {
+            longitude_arcsec: 0.0,
+            latitude_arcsec: 324_000.0,
+            distance_km: AU_KM,
+            longitude_rate_arcsec_per_day: 0.0,
+            latitude_rate_arcsec_per_day: 0.0,
+            distance_rate_km_per_day: 0.0,
+        };
+        let state = lunar_to_cartesian_au(&pole);
+        assert!(state.position.x.abs() < 1e-12);
+        assert!(state.position.y.abs() < 1e-12);
+        assert!((state.position.z - 1.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn batch_view_indexes_like_the_flat_matrix() {
+        let states = vec![
+            SystemState::Planet(State::new(
+                Cartesian::new(1.0, 0.0, 0.0),
+                Cartesian::new(0.0, 0.0, 0.0),
+            )),
+            SystemState::Planet(State::new(
+                Cartesian::new(2.0, 0.0, 0.0),
+                Cartesian::new(0.0, 0.0, 0.0),
+            )),
+            SystemState::Planet(State::new(
+                Cartesian::new(3.0, 0.0, 0.0),
+                Cartesian::new(0.0, 0.0, 0.0),
+            )),
+            SystemState::Planet(State::new(
+                Cartesian::new(4.0, 0.0, 0.0),
+                Cartesian::new(0.0, 0.0, 0.0),
+            )),
+            SystemState::Planet(State::new(
+                Cartesian::new(5.0, 0.0, 0.0),
+                Cartesian::new(0.0, 0.0, 0.0),
+            )),
+            SystemState::Planet(State::new(
+                Cartesian::new(6.0, 0.0, 0.0),
+                Cartesian::new(0.0, 0.0, 0.0),
+            )),
+        ];
+        let batch = SystemBatch::new(states.clone(), 2, 3).expect("2 x 3");
+        assert_eq!(batch.date_count(), 3);
+        assert_eq!(batch.target_count(), 2);
+        assert_eq!(batch.len(), 6);
+        assert!(!batch.is_empty());
+
+        for date in 0..batch.date_count() {
+            for target in 0..batch.target_count() {
+                assert_eq!(batch.get(date, target), Some(&states[date * 2 + target]));
+            }
+        }
+        assert_eq!(batch.get(3, 0), None);
+        assert_eq!(batch.get(0, 2), None);
+        assert_eq!(batch.date_states(1), Some(&states[2..4]));
+        assert_eq!(batch.date_states(3), None);
+        assert_eq!(batch.as_slice(), states.as_slice());
+        assert_eq!(&batch[..], states.as_slice());
+        assert_eq!(batch.into_states(), states);
+
+        assert!(SystemBatch::new(vec![SystemState::default(); 5], 2, 3).is_none());
+
+        // An empty target list still has one empty row per date.
+        let empty = SystemBatch::new(Vec::new(), 0, 4).expect("0 x 4");
+        assert_eq!(empty.date_count(), 4);
+        assert_eq!(empty.target_count(), 0);
+        assert!(empty.is_empty());
+        assert_eq!(empty.date_states(3), Some(&[] as &[SystemState]));
+        assert_eq!(empty.date_states(4), None);
+        assert_eq!(empty.get(0, 0), None);
     }
 
     #[test]

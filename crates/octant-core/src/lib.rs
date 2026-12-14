@@ -6,6 +6,7 @@
 //! * [`JulianDate`] with the [`Tdb`] time scale,
 //! * [`Cartesian`], [`Spherical`] and [`State`] coordinate containers,
 //! * [`Frame`] identifiers,
+//! * [`AU_KM`], the exact astronomical unit in kilometres,
 //! * [`TimeError`].
 //!
 //! # Time scales
@@ -45,3 +46,11 @@ pub use coords::{Cartesian, Spherical, State};
 pub use error::TimeError;
 pub use frame::Frame;
 pub use time::{DAYS_PER_JULIAN_MILLENNIUM, JD_J2000, JulianDate, Scale, Tdb};
+
+/// Kilometres in one astronomical unit.
+///
+/// The IAU 2012 resolution defines 1 au as exactly `149 597 870 700 m`, so the
+/// value is exact in decimal and needs no accuracy qualifier. It converts the
+/// kilometre-based lunar theory (ELP2000-82B) into the au-based frames of the
+/// planetary theories without a rounded constant in the caller.
+pub const AU_KM: f64 = 149_597_870.7;
