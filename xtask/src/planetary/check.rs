@@ -65,7 +65,11 @@ pub fn run(
     ));
     report.push_str(&format!(
         "  multipliers: {}\n",
-        if with_args { "with provenance" } else { "plain (none)" }
+        if with_args {
+            "with provenance"
+        } else {
+            "plain (none)"
+        }
     ));
 
     let mut worst_all = 0.0_f64;
@@ -422,8 +426,8 @@ fn detect_layout(
 ) -> Result<writer::Layout, String> {
     let mut detected: Option<writer::Layout> = None;
     for (bytes, theory) in containers.iter().zip(theories) {
-        let layout = writer::detect_layout(bytes)
-            .map_err(|error| format!("{}: {error}", theory.name))?;
+        let layout =
+            writer::detect_layout(bytes).map_err(|error| format!("{}: {error}", theory.name))?;
         match detected {
             None => detected = Some(layout),
             Some(previous) if previous != layout => {

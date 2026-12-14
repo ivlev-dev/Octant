@@ -41,8 +41,13 @@ pub fn metadata(
             "    {{\"file\": \"{name}\", \"bytes\": {bytes}, \"sha256\": \"{digest}\"}}"
         );
     }
+    let bank_version = if layout == crate::planetary::writer::Layout::Schema6 {
+        "\"bank_version\": 2,\n  "
+    } else {
+        ""
+    };
     format!(
-        "{{\n  \"format\": \"octant-v2/term_schema{}\",\n  \"generator\": \"xtask\",\n  \
+        "{{\n  \"format\": \"octant-v2/term_schema{}\",\n  {bank_version}\"generator\": \"xtask\",\n  \
          \"theory\": \"{}\",\n  \"theory_id\": {},\n  \"arg_set\": {},\n  \"param_set\": {},\n  \
          \"arg_count\": {},\n  \"sections\": {},\n  \"terms\": {},\n  \"max_alpha\": {},\n  \
          \"validity_policy\": \"declared\",\n  \"license\": \"IMCCE data; see NOTICE\",\n  \
@@ -69,20 +74,24 @@ pub fn render(outputs: &[TheoryOutput], inputs: &RawInputs) -> String {
     out.push_str("format_version = 2\n");
     out.push_str("generator = \"xtask\"\n");
     out.push_str("container = \"v2\"\n");
-    let layout = outputs.first().map_or(
-        crate::planetary::writer::Layout::Schema5,
-        |output| output.layout,
-    );
+    let layout = outputs
+        .first()
+        .map_or(crate::planetary::writer::Layout::Schema5, |output| {
+            output.layout
+        });
     let _ = writeln!(out, "term_schema = {}", layout.schema());
     let _ = writeln!(
         out,
         "term_layout = \"{}\"",
-        if layout == crate::planetary::writer::Layout::Schema6 {
-            "shared-linear-phase-soa"
-        } else {
-            "linear-phase-soa"
+        match layout {
+            crate::planetary::writer::Layout::Schema6 => "schema6-rev2-shared-linear-phase-soa",
+            crate::planetary::writer::Layout::Schema6Rev1 => "shared-linear-phase-soa",
+            crate::planetary::writer::Layout::Schema5 => "linear-phase-soa",
         }
     );
+    if layout == crate::planetary::writer::Layout::Schema6 {
+        out.push_str("bank_version = 2\n");
+    }
     out.push_str("coordinate_system = \"elements\"\n");
     out.push_str("coordinates = [\"a\", \"l\", \"k\", \"h\", \"q\", \"p\"]\n");
     out.push_str("units = [\"au\", \"rad\", \"1\", \"1\", \"1\", \"1\"]\n");

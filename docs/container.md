@@ -481,9 +481,9 @@ The invariants of each mode:
   `cal_count > 0`, `HAS_PERIOD` ⇔ `has_period`; `kind` 2 or 3.
 
 A reader exposes the same evaluation API for both revisions; revision 1 is a
-linear shared bank with no `time_unit` (the converter's choice, typically
-millennia, is fixed at write time and will be recorded when the planetary
-containers are rewritten in revision 2).
+linear shared bank with no `time_unit`. The converter writes revision 2 for the
+planetary containers (`time_unit = 1`, `bank_mode = 1`); revision-1 containers
+remain readable so that they can be rebuilt byte-for-byte.
 
 ### 8.3 One table per body, owned by its first bank
 

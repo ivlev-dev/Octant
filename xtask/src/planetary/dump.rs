@@ -38,6 +38,21 @@ pub fn run(path: &Path, terms: Option<usize>) -> Result<String, String> {
         layout.schema(),
         layout.name()
     ));
+    if layout.is_schema6() {
+        let bank = view.sections.first().map(|section| &section.bank);
+        out.push_str(&format!(
+            "bank_header    {} bytes, flags {:#x}, table {} entries\n",
+            layout.bank_header_len(),
+            bank.map_or(0, |bank| bank.flags),
+            bank.map_or(0, |bank| bank.arg_table_count),
+        ));
+        if let Some(section) = view.sections.first() {
+            out.push_str(&format!(
+                "time_unit      {}  bank_mode {}\n",
+                section.time_unit, section.bank_mode
+            ));
+        }
+    }
     out.push_str(&format!(
         "multipliers    {}\n",
         if with_args {

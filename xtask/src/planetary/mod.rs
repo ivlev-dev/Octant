@@ -1,16 +1,17 @@
-//! VSOP/TOP planetary converters (`term_schema = 5`).
+//! VSOP/TOP planetary converters (`term_schema = 5` or `6`).
 //!
 //! Commands:
 //!
 //! ```text
-//! cargo xtask planetary convert --raw <dir> --out <dir> [--theory vsop2013]
-//! cargo xtask planetary check   --raw <dir> --out <dir> [--theory vsop2013]
+//! cargo xtask planetary convert --raw <dir> --out <dir> [--theory vsop2013] [--schema6]
+//! cargo xtask planetary check   --raw <dir> --out <dir> [--theory vsop2013] [--quick]
 //! cargo xtask planetary dump    <file.octant> [--terms <section>]
 //! ```
 //!
 //! Four analytical theories are supported: VSOP2013, VSOP2010, TOP2013 and
 //! TOP2010. Each container stores elliptic elements (`a`, `l`, `k`, `h`, `q`,
-//! `p`) as linear-phase SoA banks; `ELLXYZ` is evaluated by the library.
+//! `p`) as linear-phase banks; `--schema6` writes the unified revision-2
+//! `OCTBANK3` bank (`bank_version = 2`); `ELLXYZ` is evaluated by the library.
 //!
 //! **Licensing.** The raw files come from IMCCE and their use is restricted.
 //! They are deliberately not vendored: provide `--raw` with a scratch directory
@@ -58,9 +59,11 @@ options:
   --theory <name|all>     vsop2013, vsop2010, top2013, top2010 (default: all)
   --with-args             store the 17 multipliers as a provenance plane
                           (convert only; check and dump detect it automatically)
-  --schema6               write the shared-argument layout (term_schema 6):
-                          one phi0/phi1 table per body plus S, C and u32
-                          argument indices (20 B/term instead of 32 B/term)
+  --schema6               write the unified schema-6 revision 2 layout: a
+                          192-byte OCTBANK3 bank (`bank_version = 2`,
+                          LINEAR|SHARED_TABLE) with one phi0/phi1 table per
+                          body plus S, C and u32 argument indices
+                          (20 B/term instead of 32 B/term)
   --quick                 check only: skip the numerical .ctl/long-range/LBR
                           comparisons (raw hashes, rebuild, layout, manifest)
   --terms <index>         dump all terms of one section (dump only)
