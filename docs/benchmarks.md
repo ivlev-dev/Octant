@@ -325,7 +325,78 @@ pinned to CPU 0, parallel `System` cases unpinned), same machine and date:
 | 1000 dates, `Auto` | 1.332 s | 1.127 s | 1.18× |
 
 The A/B and single-sweep tables are separate runs on the same noisy machine, so
-their absolute values differ slightly; both show the same ordering.
+their absolute values differ slightly; both show the same ordering. The P4
+subsection below supersedes the long-series `Auto` rows above.
+
+### Composite system multi-date batch (P4, 2026-12)
+
+`System` switches at `BATCH_MIN_DATES = 4` dates (with at least one planetary
+target) from per-date scalar calls to the four-date blocked planetary batch
+path. `Sequential` walks blocks of at most four dates in request order through
+`Planetary::state_batch`/`Elp82b::state_batch` without entering rayon. The
+other modes evaluate planetary targets in bounded 256-date staging chunks
+through `Planetary::state_batch_parallel_with`, using the calling worker's
+`WorkerScratch` workspace; inside each four-date block the shared-table path
+fans sections over the pool around one `trig4` table (tuned 512-argument table
+fill), then lunar slots are filled through `Elp82b::state_batch` chunks at
+`>= 128` dates or a parallel loop over four-date blocks below that. The inner
+phases run sequentially inside one rayon worker context (`rayon::join` with an
+empty sibling), staying on the same global pool; no second pool is entered.
+Memory is bounded per worker: staging is at most 256 states per target, so a
+1000-date request does not stage the whole matrix.
+
+Measured on 2026-12-15 on the same AMD Ryzen 5 3500U (Zen+, 4C/8T), release,
+thin LTO, schema-6 revision-2 planetary containers in
+`/tmp/opencode/planetary-schema6rv2` and the checkout ELP2000-82B container,
+with the external harness `/tmp/opencode/t-p4-bench` and baseline snapshot
+`/tmp/opencode/t-p4-before` (`git archive HEAD 9142448`). Five targets:
+VSOP2013 EMB and Mars, TOP2013 Uranus and Neptune, ELP2000-82B Moon. Each
+binary was run in three alternating process rounds per mode; each invocation
+reports the median of its warmed calls (9 calls for 1–32 dates, 7/5 for 64,
+3/2 for 1000), and the table is the median across the three process rounds.
+`Sequential` was pinned with `taskset -c 0`; `Auto` was unpinned. Output hashes
+were identical between baseline and current for every row (bit-identical
+results). The shared machine's load varies; the 1–3-date paths are unchanged by
+design, so their ratios are noise, while 4 dates onward use the batch path.
+
+| Dates | `Auto` before | `Auto` after | Speed-up | `Sequential` before | `Sequential` after | Speed-up |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2.248 ms | 2.063 ms | 1.09× (noise) | 2.194 ms | 2.170 ms | 1.01× (noise) |
+| 2 | 3.776 ms | 3.146 ms | 1.20× (noise) | 4.368 ms | 3.733 ms | 1.17× (noise) |
+| 3 | 5.586 ms | 5.487 ms | 1.02× (noise) | 5.668 ms | 5.613 ms | 1.01× (noise) |
+| 4 | 5.032 ms | 2.828 ms | 1.78× | 9.408 ms | 4.009 ms | 2.35× |
+| 8 | 8.869 ms | 4.661 ms | 1.90× | 15.079 ms | 7.907 ms | 1.91× |
+| 16 | 17.934 ms | 8.911 ms | 2.01× | 29.841 ms | 15.843 ms | 1.88× |
+| 32 | 33.860 ms | 17.229 ms | 1.97× | 72.370 ms | 31.998 ms | 2.26× |
+| 64 | 70.900 ms | 33.485 ms | 2.12× | 148.164 ms | 64.267 ms | 2.31× |
+| 1000 | 1 147.485 ms | 527.199 ms | 2.18× | 1 964.321 ms | 1 052.143 ms | 1.87× |
+
+`states_batch_vec` (1000 dates, `Auto`, allocates a fresh output `Vec`) measured
+(median of three rounds): 1 083.854 ms before, 521.522 ms after (2.08×), same
+output hash. A temporary threshold-2 build confirmed that 2–3 dates do not
+benefit from the batch path: on `Auto` it regressed from 3.0→4.1 ms (2 dates)
+and 4.3→5.6 ms (3 dates) because a partial block still takes the single-date
+planetary path while adding dispatch/staging; 4 dates is the first full
+four-lane block and the chosen threshold.
+
+Allocations measured with a counting `GlobalAlloc` after four warm-up calls on
+one packed path (allocs / bytes per call); `states_batch` receives a
+caller-owned output:
+
+| Case | Baseline | Current |
+|---|---:|---:|
+| 64 dates `Auto` | 0 / 0 | 0 / 0 |
+| 64 dates `Sequential` | 6 / 336 | 0 / 0 |
+| 64 dates `states_batch_vec` `Auto` | 1 / 17 920 | 1 / 17 920 |
+| 1000 dates `Auto` | 0 / 0 | 0 / 0 |
+| 1000 dates `Sequential` | 6 / 336 | 0 / 0 |
+| 1000 dates `states_batch_vec` `Auto` | 1 / 280 000 | 1 / 280 000 |
+
+The single `states_batch_vec` allocation is its returned `Vec<SystemState>`
+(5 targets × 56 bytes per state); both batch paths and `states_batch_vec` add
+no per-call workspace allocations after warm-up (the earlier 2/32 small ~1.5 KB
+Rayon-injector allocations from calling every four-date par loop from the main
+thread are gone after running the inner phases in one worker context).
 
 ## Performance gate
 

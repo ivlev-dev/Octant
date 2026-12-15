@@ -119,7 +119,12 @@
 //! allocating per date. [`Planetary::states_for_bodies_batch`] fills the
 //! date-major matrix of that set (the order of the `bodies` slice is the order
 //! inside a date block). [`Planetary::states_batch`] is that matrix over every
-//! body in the container. With the `parallel` feature and at least
+//! body in the container. [`Planetary::state_batch_parallel`] is the same
+//! single-body batch with the [`PARALLEL_MIN_DATES`] cutoff bypassed, so a
+//! caller that wants the shared section pool on a shorter series can request
+//! it explicitly; [`Planetary::state_batch_parallel_with`] is the same call
+//! with a caller-owned [`Workspace`] instead of the thread-local one. With the
+//! `parallel` feature and at least
 //! [`PARALLEL_MIN_DATES`] (128) dates, `state_batch`, `states_batch` and
 //! `states_for_bodies_batch` use a rayon pool; `states_for_bodies_at`/`_with`
 //! are always sequential. For [`Strategy::Shared`] the pool works on the

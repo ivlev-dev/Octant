@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 
 use octant::elp2000::Elp82b;
-use octant::planetary::{Body, Planetary, Theory};
+use octant::planetary::{Body, Planetary, Strategy, Theory, Workspace};
 use octant::system::{
     Parallelism, System, SystemBatch, SystemError, SystemState, SystemUnits, Target,
 };
@@ -523,4 +523,159 @@ fn sequential_mode_matches_auto() {
         .states_batch_vec(&targets, &dates, Parallelism::Sequential)
         .expect("sequential again");
     assert_eq!(sequential.as_slice(), again.as_slice());
+}
+
+#[test]
+fn planetary_parallel_batch_with_matches_scalar_states() {
+    let Some(vsop) = load_planetary(Theory::Vsop2013) else {
+        skip_or_fail("vsop2013.octant not present");
+        return;
+    };
+    let dates: Vec<JulianDate<Tdb>> = (0..9)
+        .map(|index| jd(2_451_545.0 + index as f64 * 23.0))
+        .collect();
+    let expected: Vec<_> = dates
+        .iter()
+        .map(|&time| vsop.state(Body::Mars, time).expect("scalar state"))
+        .collect();
+    let zero = octant::State::new(Cartesian::new(0.0, 0.0, 0.0), Cartesian::new(0.0, 0.0, 0.0));
+
+    let mut parallel = vec![zero; dates.len()];
+    vsop.state_batch_parallel(Body::Mars, &dates, &mut parallel)
+        .expect("parallel batch");
+    assert_eq!(parallel, expected);
+
+    let mut workspace = Workspace::new();
+    let mut with_workspace = vec![zero; dates.len()];
+    vsop.state_batch_parallel_with(Body::Mars, &dates, &mut with_workspace, &mut workspace)
+        .expect("parallel batch with workspace");
+    assert_eq!(with_workspace, expected);
+
+    let mut dense = vsop.clone();
+    dense.set_strategy(Strategy::Dense);
+    let mut dense_out = vec![zero; dates.len()];
+    dense
+        .state_batch_parallel_with(Body::Mars, &dates, &mut dense_out, &mut workspace)
+        .expect("dense parallel batch");
+    assert_eq!(dense_out, expected);
+}
+
+#[test]
+fn batch_long_series_matches_individual_states() {
+    let (Some(vsop), Some(top), Some(moon)) = (
+        load_planetary(Theory::Vsop2013),
+        load_planetary(Theory::Top2013),
+        load_moon(),
+    ) else {
+        skip_or_fail("planetary containers or elp82b.octant not present");
+        return;
+    };
+    let system = System::new()
+        .with_planetary(&vsop)
+        .with_planetary(&top)
+        .with_moon(&moon);
+    let targets = targets();
+
+    // 4 dates is one complete four-date block; 5 and 9 add partial tails and
+    // test the long-series dispatch across the threshold.
+    for count in [4usize, 5, 9] {
+        let dates: Vec<JulianDate<Tdb>> = (0..count)
+            .map(|index| jd(2_451_545.0 + index as f64 * 17.0))
+            .collect();
+        let expected = reference(&targets, &dates, &vsop, &top, &moon);
+        for mode in [
+            Parallelism::Auto,
+            Parallelism::Sequential,
+            Parallelism::Dates,
+            Parallelism::Targets,
+            Parallelism::Both,
+        ] {
+            let mut out = vec![sentinel(); targets.len() * dates.len()];
+            system
+                .states_batch(&targets, &dates, &mut out, mode)
+                .unwrap_or_else(|error| panic!("{count} dates {mode:?} failed: {error}"));
+            assert_eq!(out, expected, "{count} dates mode {mode:?}");
+        }
+    }
+}
+
+#[test]
+fn batch_long_series_handles_repeated_and_interleaved_targets() {
+    let (Some(vsop), Some(top), Some(moon)) = (
+        load_planetary(Theory::Vsop2013),
+        load_planetary(Theory::Top2013),
+        load_moon(),
+    ) else {
+        skip_or_fail("planetary containers or elp82b.octant not present");
+        return;
+    };
+    let system = System::new()
+        .with_planetary(&vsop)
+        .with_planetary(&top)
+        .with_moon(&moon);
+    let targets = [
+        Target::planet(Theory::Vsop2013, Body::Mars),
+        Target::moon(),
+        Target::planet(Theory::Top2013, Body::Neptune),
+        Target::planet(Theory::Vsop2013, Body::Mars),
+        Target::planet(Theory::Top2013, Body::Uranus),
+        Target::moon(),
+    ];
+    let dates: Vec<JulianDate<Tdb>> = (0..7)
+        .map(|index| jd(2_451_545.0 + index as f64 * 11.0))
+        .collect();
+    let expected = reference(&targets, &dates, &vsop, &top, &moon);
+    for mode in [
+        Parallelism::Auto,
+        Parallelism::Sequential,
+        Parallelism::Dates,
+        Parallelism::Targets,
+        Parallelism::Both,
+    ] {
+        let mut out = vec![sentinel(); targets.len() * dates.len()];
+        system
+            .states_batch(&targets, &dates, &mut out, mode)
+            .unwrap_or_else(|error| panic!("mode {mode:?} failed: {error}"));
+        assert_eq!(out, expected, "mode {mode:?}");
+    }
+}
+
+#[test]
+fn batch_long_series_validation_errors_leave_output_untouched() {
+    let Some(vsop) = load_planetary(Theory::Vsop2013) else {
+        skip_or_fail("vsop2013.octant not present");
+        return;
+    };
+    let Some(moon) = load_moon() else {
+        skip_or_fail("elp82b.octant not present");
+        return;
+    };
+    let system = System::new().with_planetary(&vsop).with_moon(&moon);
+    let targets = [
+        Target::planet(Theory::Vsop2013, Body::Mars),
+        Target::planet(Theory::Vsop2013, Body::Emb),
+        Target::moon(),
+    ];
+    let (start, _) = vsop.validity(Body::Mars).expect("Mars is in VSOP2013");
+    let mut dates: Vec<JulianDate<Tdb>> = (0..4)
+        .map(|index| jd(2_451_545.0 + index as f64 * 7.0))
+        .collect();
+    dates.push(jd(start - 1.0));
+    for mode in [
+        Parallelism::Auto,
+        Parallelism::Sequential,
+        Parallelism::Dates,
+        Parallelism::Targets,
+        Parallelism::Both,
+    ] {
+        let mut out = vec![sentinel(); targets.len() * dates.len()];
+        match system.states_batch(&targets, &dates, &mut out, mode) {
+            Err(SystemError::OutOfRange { target, .. }) => assert_eq!(target, targets[0]),
+            other => panic!("mode {mode:?}: expected OutOfRange, got {other:?}"),
+        }
+        assert!(
+            out.iter().all(|slot| *slot == sentinel()),
+            "mode {mode:?} wrote output before validation failed"
+        );
+    }
 }

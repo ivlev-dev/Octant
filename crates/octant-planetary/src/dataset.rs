@@ -68,6 +68,14 @@ fn ensure_parallel_pool() {
 /// `|t| <= 6.0`; the bound is used to prove that the polynomial reduction never
 /// sees an argument beyond its documented range.
 const MAX_ABS_T: f64 = 6.0;
+/// Arguments per task in the default parallel four-date table fill.
+#[cfg(feature = "parallel")]
+const DEFAULT_FILL_CHUNK: usize = 4096;
+/// Finer argument chunk used when a caller forces the parallel shared batch on
+/// a shorter series ([`Planetary::state_batch_parallel`]); balances small
+/// bodies across the pool and shortens each task.
+#[cfg(feature = "parallel")]
+const FORCED_FILL_CHUNK: usize = 512;
 /// Tolerance when comparing the stored window with the documented interval,
 /// allowing for published theory window rounding/mismatch.
 const WINDOW_TOLERANCE_DAYS: f64 = 400.0;
@@ -837,6 +845,77 @@ impl<'a> Planetary<'a> {
         times: &[JulianDate<Tdb>],
         out: &mut [State<Cartesian>],
     ) -> Result<(), EvalError> {
+        self.state_batch_impl(body, times, out, false)
+    }
+
+    /// States of one body at many dates with the parallel shared dispatch
+    /// enabled for any series length.
+    ///
+    /// This is [`Planetary::state_batch`] with the [`PARALLEL_MIN_DATES`]
+    /// cutoff bypassed: with the `parallel` feature and [`Strategy::Shared`],
+    /// the sections of every one-to-four-date block are fanned out over the
+    /// global rayon pool around one shared four-date table (the same scheme
+    /// `state_batch` uses from [`PARALLEL_MIN_DATES`] dates), even when the
+    /// slice is shorter than that threshold. [`Strategy::Dense`] spreads its
+    /// date blocks over the pool instead. Length, body support and every
+    /// date's range are validated before the first write exactly like
+    /// [`Planetary::state_batch`], the result is bit-identical to it, and
+    /// without the `parallel` feature this is the same sequential call as
+    /// [`Planetary::state_batch`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Planetary::state_batch`].
+    pub fn state_batch_parallel(
+        &self,
+        body: Body,
+        times: &[JulianDate<Tdb>],
+        out: &mut [State<Cartesian>],
+    ) -> Result<(), EvalError> {
+        self.state_batch_impl(body, times, out, true)
+    }
+
+    /// [`Planetary::state_batch_parallel`] with a caller-owned [`Workspace`].
+    ///
+    /// The caller workspace replaces the internal thread-local buffer, so a
+    /// loop that keeps one workspace per thread allocates nothing after warm-up
+    /// on `std` and `no_std` alike. Validation, errors, parallelism and results
+    /// are identical to [`Planetary::state_batch_parallel`]; with
+    /// [`Strategy::Dense`] and the `parallel` feature the date-block workers
+    /// still use their own thread-local workspaces because one workspace
+    /// serialises access.
+    ///
+    /// # Errors
+    ///
+    /// See [`Planetary::state_batch`].
+    pub fn state_batch_parallel_with(
+        &self,
+        body: Body,
+        times: &[JulianDate<Tdb>],
+        out: &mut [State<Cartesian>],
+        workspace: &mut Workspace,
+    ) -> Result<(), EvalError> {
+        self.state_batch_dispatch(body, times, out, true, Some(workspace))
+    }
+
+    fn state_batch_impl(
+        &self,
+        body: Body,
+        times: &[JulianDate<Tdb>],
+        out: &mut [State<Cartesian>],
+        force_parallel: bool,
+    ) -> Result<(), EvalError> {
+        self.state_batch_dispatch(body, times, out, force_parallel, None)
+    }
+
+    fn state_batch_dispatch(
+        &self,
+        body: Body,
+        times: &[JulianDate<Tdb>],
+        out: &mut [State<Cartesian>],
+        force_parallel: bool,
+        caller: Option<&mut Workspace>,
+    ) -> Result<(), EvalError> {
         if times.len() != out.len() {
             return Err(EvalError::LengthMismatch {
                 expected: times.len(),
@@ -850,17 +929,27 @@ impl<'a> Planetary<'a> {
             self.check_range(body, data, time.to_jd())?;
         }
 
+        #[cfg(not(feature = "parallel"))]
+        let _ = force_parallel;
+
         #[cfg(feature = "parallel")]
-        if times.len() >= PARALLEL_MIN_DATES {
+        if force_parallel || times.len() >= PARALLEL_MIN_DATES {
             use rayon::prelude::*;
             ensure_parallel_pool();
             if matches!(self.strategy, Strategy::Shared) {
-                self.with_scratch(|workspace| {
-                    for (slots, times_chunk) in out.chunks_mut(4).zip(times.chunks(4)) {
-                        self.eval_state_chunk_parallel(data, times_chunk, slots, workspace)?;
+                let fill_chunk = if force_parallel {
+                    FORCED_FILL_CHUNK
+                } else {
+                    DEFAULT_FILL_CHUNK
+                };
+                match caller {
+                    Some(workspace) => {
+                        self.eval_shared_chunks_parallel(data, times, out, workspace, fill_chunk)?
                     }
-                    Ok::<(), EvalError>(())
-                })?;
+                    None => self.with_scratch(|workspace| {
+                        self.eval_shared_chunks_parallel(data, times, out, workspace, fill_chunk)
+                    })?,
+                }
             } else {
                 out.par_chunks_mut(4)
                     .zip(times.par_chunks(4))
@@ -873,12 +962,43 @@ impl<'a> Planetary<'a> {
             return Ok(());
         }
 
-        self.with_scratch(|workspace| {
-            for (slots, times_chunk) in out.chunks_mut(4).zip(times.chunks(4)) {
-                self.eval_state_chunk(data, times_chunk, slots, workspace)?;
+        match caller {
+            Some(workspace) => self.eval_plain_chunks(data, times, out, workspace),
+            None => {
+                self.with_scratch(|workspace| self.eval_plain_chunks(data, times, out, workspace))
             }
-            Ok(())
-        })
+        }
+    }
+
+    /// Evaluates the four-date blocks of a shared batch through the section
+    /// pool using `workspace` for the shared `trig4` table.
+    #[cfg(feature = "parallel")]
+    fn eval_shared_chunks_parallel(
+        &self,
+        data: &BodyData<'a>,
+        times: &[JulianDate<Tdb>],
+        out: &mut [State<Cartesian>],
+        workspace: &mut Workspace,
+        fill_chunk: usize,
+    ) -> Result<(), EvalError> {
+        for (slots, times_chunk) in out.chunks_mut(4).zip(times.chunks(4)) {
+            self.eval_state_chunk_parallel(data, times_chunk, slots, workspace, fill_chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Evaluates the four-date blocks of a sequential batch.
+    fn eval_plain_chunks(
+        &self,
+        data: &BodyData<'a>,
+        times: &[JulianDate<Tdb>],
+        out: &mut [State<Cartesian>],
+        workspace: &mut Workspace,
+    ) -> Result<(), EvalError> {
+        for (slots, times_chunk) in out.chunks_mut(4).zip(times.chunks(4)) {
+            self.eval_state_chunk(data, times_chunk, slots, workspace)?;
+        }
+        Ok(())
     }
 
     /// Evaluates one chunk of at most four dates for a single body.
@@ -918,13 +1038,14 @@ impl<'a> Planetary<'a> {
         times: &[JulianDate<Tdb>],
         slots: &mut [State<Cartesian>],
         workspace: &mut Workspace,
+        fill_chunk: usize,
     ) -> Result<(), EvalError> {
         if slots.len() == 4 {
             let mut t = [0.0_f64; 4];
             for (date, &time) in times.iter().enumerate() {
                 t[date] = self.time_variable(time);
             }
-            let elements = self.elements_4dates_parallel(data, t, workspace);
+            let elements = self.elements_4dates_parallel_chunked(data, t, workspace, fill_chunk);
             for (date, (slot, &time)) in slots.iter_mut().zip(times).enumerate() {
                 *slot = eval::ellxyz(&elements[date], data.rgm).ok_or(EvalError::Degenerate {
                     body_id: data.body.id(),
@@ -1323,6 +1444,19 @@ impl<'a> Planetary<'a> {
         times: [f64; 4],
         workspace: &mut Workspace,
     ) -> [Elements; 4] {
+        self.elements_4dates_parallel_chunked(data, times, workspace, DEFAULT_FILL_CHUNK)
+    }
+
+    /// Four-date elements for the parallel shared path with an explicit
+    /// argument chunk size for the parallel table fill.
+    #[cfg(feature = "parallel")]
+    fn elements_4dates_parallel_chunked(
+        &self,
+        data: &BodyData<'a>,
+        times: [f64; 4],
+        workspace: &mut Workspace,
+        fill_chunk: usize,
+    ) -> [Elements; 4] {
         let count = data.arguments.len();
         workspace.ensure_4dates(count);
         let sections = data.sections.len();
@@ -1334,6 +1468,7 @@ impl<'a> Planetary<'a> {
             times,
             count,
             workspace,
+            fill_chunk,
         );
         data.section_sums_4dates_parallel(
             &workspace.trig4,
@@ -1494,24 +1629,23 @@ fn fill_trig_4dates_parallel(
     times: [f64; 4],
     count: usize,
     workspace: &mut Workspace,
+    chunk: usize,
 ) {
     use rayon::prelude::*;
     if count == 0 {
         return;
     }
-    /// Arguments per worker chunk; keeps the parallel fill coarse enough that
-    /// the fork/join overhead stays below the phase and kernel work.
-    const CHUNK: usize = 4096;
+    let chunk = chunk.max(1);
     let phase0 = phase0.as_bytes();
     let phase1 = phase1.as_bytes();
     let phases = &mut workspace.phases4[..count * 4];
     let trigs = &mut workspace.trig4[..count];
     trigs
-        .par_chunks_mut(CHUNK)
-        .zip(phases.par_chunks_mut(CHUNK * 4))
+        .par_chunks_mut(chunk)
+        .zip(phases.par_chunks_mut(chunk * 4))
         .enumerate()
         .for_each(|(chunk_index, (trig_chunk, phase_chunk))| {
-            let start = chunk_index * CHUNK;
+            let start = chunk_index * chunk;
             for argument in 0..trig_chunk.len() {
                 let offset = (start + argument) * 8;
                 let (p0, p1) = match (

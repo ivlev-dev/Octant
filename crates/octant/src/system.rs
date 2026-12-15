@@ -43,17 +43,38 @@
 //! runs sequentially. When the library initializes the global rayon pool it
 //! sizes it to physical CPU cores unless `RAYON_NUM_THREADS` or the legacy
 //! `RAYON_RS_NUM_CPUS` is set (in which case rayon's own configuration is left
-//! untouched); an already-initialized application pool is kept. The modes never nest: [`Parallelism::Dates`] calls the
-//! sequential `Planetary::states_for_bodies_at_with` and `Elp82b::state`, and
-//! the per-target modes call `Planetary::state` and `Elp82b::state`. A single
-//! call therefore never joins a rayon pool from inside another.
+//! untouched); an already-initialized application pool is kept. No call enters
+//! a second rayon pool: all nested work-sharing stays on the process's one
+//! global pool.
 //!
+//! # Long series: four-date batch path
+//!
+//! At [`BATCH_MIN_DATES`] or more dates every mode switches from per-date
+//! scalar calls to the blocked planetary batch path. [`Parallelism::Sequential`]
+//! evaluates each date block (up to four dates) target by target through
+//! `Planetary::state_batch` and `Elp82b::state_batch` in date order, reusing
+//! their thread-local workspaces and allocating no per-date memory. The
+//! non-sequential modes evaluate planetary targets through
+//! `Planetary::state_batch_parallel_with` in bounded staging chunks (at most
+//! 256 dates), reusing the calling worker's workspace: each four-date block
+//! fans its sections over the rayon pool around one shared four-date argument
+//! table, so the large `trig4` table is not duplicated per worker. Lunar slots
+//! are then filled either in parallel over the four-date blocks (shorter
+//! series) or through `Elp82b::state_batch` in bounded chunks where ELP's own
+//! date pool engages. The planetary target loop and the lunar pass are
+//! sequential phases run inside one rayon worker context, so repeated section
+//! loops stay on the same global pool instead of injecting an external job per
+//! block. Results stay bit-identical to the per-date scalar calls, and memory
+//! is bounded by one staging chunk plus the reusable thread-local workspaces
+//! instead of growing with the full series length.
+//!
+//! Below [`BATCH_MIN_DATES`] (and for Moon-only non-sequential requests, which
+//! keep their date-axis parallelism),
 //! [`Parallelism::Dates`] groups the targets of a date by theory, so the
 //! planetary bodies of one container are evaluated together: one workspace is
 //! shared across the group and each body's shared argument table is evaluated
-//! once, which is the efficient path for long time series. The grouping is
-//! prepared once per call and one reusable workspace plus state buffer lives
-//! per rayon worker, so a date never allocates.
+//! once. The grouping is prepared once per call and one reusable workspace plus
+//! state buffer lives per rayon worker, so a date never allocates.
 //! [`Parallelism::Targets`] and [`Parallelism::Both`] trade that sharing for
 //! more parallelism.
 //!
@@ -128,10 +149,47 @@ pub const PARALLEL_MIN_TASKS: usize = 2;
 /// the simpler date loop is kept.
 pub const AUTO_BOTH_MIN_PAIRS: usize = 4;
 
+/// Shortest date series for which [`System`] uses the four-date blocked
+/// planetary batch path instead of per-date scalar evaluation.
+///
+/// Four dates fill one complete block of the planetary multi-date kernel
+/// (`octant-planetary` evaluates four dates as four lanes and reads each term
+/// plane once per block). Measurements on the interleaved baseline/current
+/// benchmark place the crossover at four dates: two and three dates have no
+/// full block and stay on the scalar path (their per-date evaluation is not
+/// faster in the batch entry points because the planetary API falls back to
+/// single-date calls for a partial block), as does a single date so
+/// `Sequential` and `Auto` keep their old latency.
+pub const BATCH_MIN_DATES: usize = 4;
+
+/// Number of dates per blocked batch; matches the four-lane planetary kernel.
+const BATCH_BLOCK_DATES: usize = 4;
+
+/// Dates per staged chunk on the parallel long-series path.
+///
+/// The parallel path evaluates each target over a bounded chunk of dates
+/// through the batch API and scatters it into the date-major result, so the
+/// staging buffer stays at most this many states per worker regardless of the
+/// requested series length (a 1000-date request does not stage the whole
+/// matrix). The chunk is a multiple of four dates; the batch loop inside the
+/// planetary/ELP API still walks it in four-date blocks.
+#[cfg(feature = "parallel")]
+const BATCH_CHUNK_DATES: usize = 256;
+
 /// A zero planetary state, used for [`SystemState::default`] and to size
 /// reusable scratch buffers.
 const ZERO_PLANET: State<Cartesian> =
     State::new(Cartesian::new(0.0, 0.0, 0.0), Cartesian::new(0.0, 0.0, 0.0));
+
+/// A zero lunar state, used to size stack staging for the Moon batch path.
+const ZERO_LUNAR: LunarState = LunarState {
+    longitude_arcsec: 0.0,
+    latitude_arcsec: 0.0,
+    distance_km: 0.0,
+    longitude_rate_arcsec_per_day: 0.0,
+    latitude_rate_arcsec_per_day: 0.0,
+    distance_rate_km_per_day: 0.0,
+};
 
 /// One entry of a mixed system request.
 ///
@@ -631,16 +689,24 @@ pub enum Parallelism {
     /// Single-threaded, date-major evaluation in request order.
     ///
     /// This is the deterministic reference mode: it never enters a rayon pool,
-    /// even with the `parallel` feature and a request large enough for
-    /// [`Parallelism::Dates`], so results and timing are reproducible on any
-    /// machine. [`Parallelism::Auto`] selects it for the `1 x 1` request.
+    /// even with the `parallel` feature and a request large enough for a
+    /// parallel mode, so results and timing are reproducible on any machine.
+    /// From [`BATCH_MIN_DATES`] dates it walks four-date blocks through the
+    /// serial planetary/lunar batch APIs. [`Parallelism::Auto`] selects it for
+    /// the `1 x 1` request.
     Sequential,
-    /// Parallel dates. Within a date the targets are grouped by theory and
-    /// evaluated sequentially with one shared workspace per group.
+    /// Parallel dates below [`BATCH_MIN_DATES`]. Within a date the targets are
+    /// grouped by theory and evaluated sequentially with one shared workspace
+    /// per group. Longer series with a planetary target use the blocked batch
+    /// path instead (see [`System`]).
     Dates,
-    /// Parallel targets within each date, dates processed in order.
+    /// Parallel targets within each date below [`BATCH_MIN_DATES`], dates
+    /// processed in order. Longer series with a planetary target use the
+    /// blocked batch path instead.
     Targets,
-    /// One flat parallel loop over every `(date, target)` pair.
+    /// One flat parallel loop over every `(date, target)` pair below
+    /// [`BATCH_MIN_DATES`]. Longer series with a planetary target use the
+    /// blocked batch path instead.
     Both,
 }
 
@@ -734,6 +800,11 @@ impl<'a> System<'a> {
     /// `i` starts at `i * targets.len()`, and `out[i * targets.len() + j]`
     /// receives `targets[j]`.
     ///
+    /// From [`BATCH_MIN_DATES`] dates (with at least one planetary target)
+    /// the call switches to the four-date blocked batch path described in the
+    /// module documentation, regardless of which [`Parallelism`] axis was
+    /// selected; [`Parallelism::Sequential`] still never enters a rayon pool.
+    ///
     /// # Errors
     ///
     /// [`SystemError::LengthMismatch`] for a wrong output length,
@@ -755,6 +826,17 @@ impl<'a> System<'a> {
             return Ok(());
         }
         let mode = parallelism.resolve(targets.len(), times.len());
+        if times.len() >= BATCH_MIN_DATES {
+            if mode == Mode::Sequential {
+                return self.eval_batch_serial(targets, times, out);
+            }
+            if targets
+                .iter()
+                .any(|target| matches!(target, Target::Planet { .. }))
+            {
+                return self.eval_batch_parallel(targets, times, out);
+            }
+        }
         match mode {
             Mode::Sequential | Mode::Dates => {
                 // Grouping allocates once per call, never per date.
@@ -987,6 +1069,180 @@ impl<'a> System<'a> {
         })
     }
 
+    /// Long-series path without a rayon pool: four-date blocks in date order.
+    ///
+    /// Each block evaluates every target through the planetary or lunar batch
+    /// API over the block's dates. The planetary batch reuses its thread-local
+    /// workspace, and the four-date kernel reads each term plane once for the
+    /// four lanes, exactly as the single-target batch entry points do. Memory is
+    /// bounded by one block and the reusable TLS workspace, never by the whole
+    /// date series.
+    fn eval_batch_serial(
+        &self,
+        targets: &[Target],
+        times: &[JulianDate<Tdb>],
+        out: &mut [SystemState],
+    ) -> Result<(), SystemError> {
+        let width = targets.len();
+        let stride = width.saturating_mul(BATCH_BLOCK_DATES);
+        for (block, times_chunk) in out.chunks_mut(stride).zip(times.chunks(BATCH_BLOCK_DATES)) {
+            for (slot, &target) in targets.iter().enumerate() {
+                self.eval_batch_slot_into(target, times_chunk, block, width, slot)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Parallel long-series path: staged target chunks with shared section
+    /// parallelism.
+    ///
+    /// Planetary targets are evaluated over bounded [`BATCH_CHUNK_DATES`]
+    /// chunks through [`Planetary::state_batch_parallel_with`], using the
+    /// calling thread's [`WorkerScratch`] workspace and chunk staging; the
+    /// planetary API fans each four-date block's sections over the pool around
+    /// one shared four-date argument table (so the large `trig4` table is
+    /// never duplicated per worker). The result is scattered into the
+    /// date-major matrix. Lunar slots are then filled either through
+    /// [`Elp82b::state_batch`] over bounded chunks (long series, where ELP's
+    /// own date pool engages) or by one parallel loop over the four-date
+    /// blocks for shorter series. The whole inner sequence runs inside one
+    /// rayon worker context (`rayon::join`), so the repeated section par loops
+    /// stay on the same global pool and do not bounce through the global
+    /// injector; the phases are still sequential. Without the `parallel`
+    /// feature this is the serial path.
+    fn eval_batch_parallel(
+        &self,
+        targets: &[Target],
+        times: &[JulianDate<Tdb>],
+        out: &mut [SystemState],
+    ) -> Result<(), SystemError> {
+        #[cfg(feature = "parallel")]
+        if times.len() >= PARALLEL_MIN_TASKS {
+            ensure_parallel_pool();
+            return WorkerScratch::with(|scratch| {
+                let (result, ()) = rayon::join(
+                    || self.eval_batch_parallel_inner(targets, times, out, scratch),
+                    || (),
+                );
+                result
+            });
+        }
+
+        self.eval_batch_serial(targets, times, out)
+    }
+
+    /// Body of [`System::eval_batch_parallel`], running inside one rayon
+    /// worker context with the caller's [`WorkerScratch`] borrowed.
+    #[cfg(feature = "parallel")]
+    fn eval_batch_parallel_inner(
+        &self,
+        targets: &[Target],
+        times: &[JulianDate<Tdb>],
+        out: &mut [SystemState],
+        scratch: &mut WorkerScratch,
+    ) -> Result<(), SystemError> {
+        use rayon::prelude::*;
+
+        let width = targets.len();
+        let stride = width.saturating_mul(BATCH_BLOCK_DATES);
+        let planet_chunk = times.len().min(BATCH_CHUNK_DATES);
+        for (slot, &target) in targets.iter().enumerate() {
+            let Target::Planet { body, .. } = target else {
+                continue;
+            };
+            let dataset = self.dataset(target)?;
+            scratch.prepare_planet_batch(planet_chunk);
+            let mut start = 0_usize;
+            for times_chunk in times.chunks(BATCH_CHUNK_DATES) {
+                let count = times_chunk.len();
+                let states = &mut scratch.planet_batch[..count];
+                dataset
+                    .state_batch_parallel_with(body, times_chunk, states, &mut scratch.workspace)
+                    .map_err(SystemError::Planet)?;
+                for (offset, state) in states.iter().enumerate() {
+                    out[(start + offset) * width + slot] = SystemState::Planet(*state);
+                }
+                start += count;
+            }
+        }
+        if targets.iter().any(|target| target.is_moon()) {
+            if times.len() >= crate::elp2000::PARALLEL_MIN_DATES {
+                let moon = self.moon.ok_or(SystemError::MissingMoon)?;
+                let moon_chunk = times.len().min(BATCH_CHUNK_DATES);
+                for (slot, &target) in targets.iter().enumerate() {
+                    if !target.is_moon() {
+                        continue;
+                    }
+                    scratch.prepare_moon_batch(moon_chunk);
+                    let mut start = 0_usize;
+                    for times_chunk in times.chunks(BATCH_CHUNK_DATES) {
+                        let count = times_chunk.len();
+                        let states = &mut scratch.moon_batch[..count];
+                        moon.state_batch(times_chunk, states)
+                            .map_err(SystemError::Moon)?;
+                        for (offset, state) in states.iter().enumerate() {
+                            out[(start + offset) * width + slot] = SystemState::Moon(*state);
+                        }
+                        start += count;
+                    }
+                }
+            } else {
+                out.par_chunks_mut(stride)
+                    .zip(times.par_chunks(BATCH_BLOCK_DATES))
+                    .try_for_each(|(block, times_chunk)| {
+                        for (slot, &target) in targets.iter().enumerate() {
+                            if target.is_moon() {
+                                self.eval_batch_slot_into(target, times_chunk, block, width, slot)?;
+                            }
+                        }
+                        Ok::<(), SystemError>(())
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates one target over one date block into a strided output block.
+    ///
+    /// `out` holds `times.len()` date rows of `width` slots; this writes
+    /// `out[date * width + slot]`. A planet is evaluated through
+    /// [`Planetary::state_batch`], the Moon through
+    /// [`Elp82b::state_batch`], so both keep their exact per-date values and
+    /// units.
+    fn eval_batch_slot_into(
+        &self,
+        target: Target,
+        times: &[JulianDate<Tdb>],
+        out: &mut [SystemState],
+        width: usize,
+        slot: usize,
+    ) -> Result<(), SystemError> {
+        let count = times.len();
+        debug_assert!(count <= BATCH_BLOCK_DATES);
+        match target {
+            Target::Planet { body, .. } => {
+                let dataset = self.dataset(target)?;
+                let mut states = [ZERO_PLANET; BATCH_BLOCK_DATES];
+                dataset
+                    .state_batch(body, times, &mut states[..count])
+                    .map_err(SystemError::Planet)?;
+                for (date, state) in states[..count].iter().enumerate() {
+                    out[date * width + slot] = SystemState::Planet(*state);
+                }
+            }
+            Target::Moon => {
+                let moon = self.moon.ok_or(SystemError::MissingMoon)?;
+                let mut states = [ZERO_LUNAR; BATCH_BLOCK_DATES];
+                moon.state_batch(times, &mut states[..count])
+                    .map_err(SystemError::Moon)?;
+                for (date, state) in states[..count].iter().enumerate() {
+                    out[date * width + slot] = SystemState::Moon(*state);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Parallel dates, sequential target groups inside each date.
     ///
     /// One [`WorkerScratch`] lives per rayon worker (or one for the whole
@@ -1213,6 +1469,12 @@ fn body_argument_count(dataset: &Planetary<'_>, body: Body) -> usize {
 struct WorkerScratch {
     workspace: Workspace,
     states: Vec<State<Cartesian>>,
+    /// Bounded planetary staging for one target chunk on the parallel path.
+    #[cfg(feature = "parallel")]
+    planet_batch: Vec<State<Cartesian>>,
+    /// Bounded lunar staging for one target chunk on the parallel path.
+    #[cfg(feature = "parallel")]
+    moon_batch: Vec<LunarState>,
 }
 
 std::thread_local! {
@@ -1226,6 +1488,26 @@ impl WorkerScratch {
         Self {
             workspace: Workspace::new(),
             states: Vec::new(),
+            #[cfg(feature = "parallel")]
+            planet_batch: Vec::new(),
+            #[cfg(feature = "parallel")]
+            moon_batch: Vec::new(),
+        }
+    }
+
+    /// Sizes the bounded planetary staging buffer.
+    #[cfg(feature = "parallel")]
+    fn prepare_planet_batch(&mut self, dates: usize) {
+        if self.planet_batch.len() < dates {
+            self.planet_batch.resize(dates, ZERO_PLANET);
+        }
+    }
+
+    /// Sizes the bounded lunar staging buffer.
+    #[cfg(feature = "parallel")]
+    fn prepare_moon_batch(&mut self, dates: usize) {
+        if self.moon_batch.len() < dates {
+            self.moon_batch.resize(dates, ZERO_LUNAR);
         }
     }
 

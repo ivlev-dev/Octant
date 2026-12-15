@@ -456,6 +456,7 @@ fn sample(system: &System<'_>, targets: &[Target]) -> Result<(), SystemError> {
 | VSOP87 | `states_for_bodies_into(bodies, time, out)` | длина, все тела | `parallel`: rayon по телам (без порога) |
 | ELP2000 | `state_batch(times, out)` | длина, все даты | `parallel` + `times.len() >= PARALLEL_MIN_DATES` (128) |
 | Planetary | `state_batch(body, times, out)` | длина, поддержка тела, все даты | `parallel` + `>= 128` дат |
+| Planetary | `state_batch_parallel(body, times, out)` / `state_batch_parallel_with(body, times, out, workspace)` | длина, поддержка тела, все даты | `parallel`: всегда (порог `PARALLEL_MIN_DATES` обойдён; Shared — секции 4-датного блока вокруг общей `trig4`, Dense — блоки дат); `_with` берёт workspace вызывающего потока вместо TLS |
 | Planetary | `states_for_bodies_at(bodies, time, out[, workspace])` | длина, тела (до range), дата | всегда sequential |
 | Planetary | `states_for_bodies_batch(bodies, times, out)` | длина матрицы, тела, все даты×тела | `parallel` + `>= 128` дат |
 | Planetary | `states_batch(times, out)` | матрица по `bodies().len()`, все даты×тела | `parallel` + `>= 128` дат |
@@ -480,7 +481,16 @@ fn sample(system: &System<'_>, targets: &[Target]) -> Result<(), SystemError> {
   таблице аргументов; хвост <4 и `Strategy::Dense` идут одиночным путём).
   При `parallel` и `>= 128` датах `Shared` раскладывает по пулу суммы секций
   каждого 4-датного блока вокруг одной таблицы `trig4` в workspace
-  вызывающего потока, а `Dense` — сами 4-датные блоки. Результаты
+  вызывающего потока, а `Dense` — сами 4-датные блоки.
+  `state_batch_parallel` — аддитивный вариант с тем же контрактом валидации и
+  бит-идентичным результатом, но с обойдённым порогом 128: при `parallel` и
+  `Strategy::Shared` он включает ту же секционную параллельность (внутри
+  нового пути — с более мелким chunk'ом заливки `trig4`, 512 аргументов против
+  4096 у прежнего пути), а без `parallel` совпадает с `state_batch`.
+  `state_batch_parallel_with` дополнительно принимает `&mut Workspace`
+  вызывающего потока вместо TLS (в `System` это workspace из `WorkerScratch`);
+  при `Strategy::Dense` параллельные воркеры всё равно используют свои TLS-
+  workspace, потому что один `Workspace` сериализует доступ. Результаты
   бит-идентичны одиночным вызовам; подробности — в
   [`planetary.md`](planetary.md).
 - **System**: `states_batch` и `states` возвращают `SystemError`; ошибки
@@ -494,10 +504,25 @@ fn sample(system: &System<'_>, targets: &[Target]) -> Result<(), SystemError> {
 - Для циклов по датам в планетарных теориях используйте один `Workspace` на
   поток (`state_with`, `elements_with`, `states_for_bodies_at_with`) — это
   устраняет аллокации и на `std`, и на `no_std`.
-- В `System` `Parallelism::Dates` готовит группировку целей по теориям один
-  раз за вызов и переиспользует `WorkerScratch` (workspace + буфер состояний)
-  на каждого работника; `Sequential` использует тот же планировщик без rayon,
+- В `System` короткие серии (< `BATCH_MIN_DATES = 4` дат) идут прежними
+  путями: `Parallelism::Dates` готовит группировку целей по теориям один раз
+  за вызов и переиспользует `WorkerScratch` (workspace + буфер состояний) на
+  каждого работника; `Sequential` использует тот же планировщик без rayon,
   поэтому детерминирован и годится как эталон.
+- Длинные серии (`>= BATCH_MIN_DATES` дат, есть планетарная цель) переключаются
+  на 4-датный batch-путь `octant-planetary`: `Sequential` идёт блоками по
+  четыре даты в порядке запроса через `Planetary::state_batch` и
+  `Elp82b::state_batch` (без rayon, те же TLS-workspace'ы); остальные режимы
+  обрабатывают планетарные цели ограниченными чанками (до 256 дат) через
+  `Planetary::state_batch_parallel_with` (workspace берётся из
+  `WorkerScratch`), затем Луну через `Elp82b::state_batch` (для рядов `>= 128`
+  дат, иначе параллельным циклом по 4-датным блокам). Фазы последовательны,
+  выполняются внутри одного rayon-воркер-контекста (`rayon::join` с пустой
+  второй ветвью) на том же глобальном пуле; рабочая память ограничена чанком
+  256 состояний на поток на цель, а не длиной ряда.
+  Порог 4 выбран по замерам: 1 дата остаётся на прежнем пути, 2–3 даты не
+  дают полного 4-датного блока и на `Auto` регрессируют, 4 даты — первый
+  выигрышный случай.
 
 ## 8. Многопоточность
 
@@ -517,10 +542,15 @@ fn sample(system: &System<'_>, targets: &[Target]) -> Result<(), SystemError> {
   после первого вызова нет, в том числе внутри rayon-воркеров. На `no_std`
   thread-local отсутствует: `state()`/`elements()` создают временный
   `Workspace` на вызов; используйте `state_with`/`elements_with`.
-- `octant::system`: `WorkerScratch` (`Workspace` + `Vec<State<Cartesian>>`) —
-  тоже `thread_local!`; в `Dates`/`Sequential` он переиспользуется по датам, в
-  `Targets`/`Both` вызываются `Planetary::state` (с его TLS) и `Elp82b::state`
-  (без scratch).
+- `octant::system`: `WorkerScratch` (`Workspace` + `Vec<State<Cartesian>>` +
+  ограниченные staging-векторы `planet_batch`/`moon_batch` для
+  параллельного длинного пути) — тоже `thread_local!`; в `Dates`/`Sequential`
+  он переиспользуется по датам, в `Targets`/`Both` вызываются
+  `Planetary::state` (с его TLS) и `Elp82b::state` (без scratch). Длинный
+  последовательный путь использует `state_batch`/`Elp82b::state_batch` с их
+  TLS-`Workspace`, а длинный параллельный путь передаёт `WorkerScratch`
+  `Workspace` в `Planetary::state_batch_parallel_with` и держит там же staging
+  чанков.
 - `octant-vsop87` и `octant-elp2000` не имеют изменяемых scratch-буферов
   (у VSOP87 при невыровненных/чужих-endian данных декодирование идёт в
   стековые массивы; у ELP калиброванные амплитуды материализуются при
@@ -529,8 +559,9 @@ fn sample(system: &System<'_>, targets: &[Target]) -> Result<(), SystemError> {
 ### Rayon-пул и переменные окружения
 
 - `ensure_parallel_pool()` есть только в `octant-planetary` (пути
-  `state_batch`, `states_batch`, `states_for_bodies_batch`) и в
-  `octant::system` (`Dates`/`Targets`/`Both`). Он выполняется один раз через
+  `state_batch`, `state_batch_parallel`/`_with`, `states_batch`,
+  `states_for_bodies_batch`) и в `octant::system` (`Dates`/`Targets`/`Both`,
+  длинный параллельный batch-путь). Он выполняется один раз через
   `Once`: вызывает `octant_data::parallel::rayon_thread_limit()`.
   - Если установлен `RAYON_NUM_THREADS` или legacy `RAYON_RS_NUM_CPUS`,
     `rayon_thread_limit()` возвращает `None`; библиотека не вызывает
@@ -553,10 +584,12 @@ fn sample(system: &System<'_>, targets: &[Target]) -> Result<(), SystemError> {
 ### `Parallelism` в `octant::system`
 
 Порог включения rayon — `PARALLEL_MIN_TASKS = 2` элемента на выбранной оси
-(при выключенной фиче `parallel` всё выполняется последовательно). Режимы
-никогда не вложены: `Dates` вызывает последовательный
-`Planetary::states_for_bodies_at_with`/`Elp82b::state`, а `Targets`/`Both` —
-`Planetary::state`/`Elp82b::state`.
+(при выключенной фиче `parallel` всё выполняется последовательно). Вызов
+никогда не входит во второй rayon-пул: `Dates` вызывает последовательный
+`Planetary::states_for_bodies_at_with`/`Elp82b::state`, `Targets`/`Both` —
+`Planetary::state`/`Elp82b::state`, а длинный batch-путь выполняет свои
+последовательные фазы внутри одного воркер-контекста того же глобального
+пула.
 
 | Режим | Ось параллелизма | Что внутри задачи |
 |---|---|---|
@@ -565,6 +598,21 @@ fn sample(system: &System<'_>, targets: &[Target]) -> Result<(), SystemError> {
 | `Targets` | даты по порядку, задача на цель | `Planetary::state` / `Elp82b::state` |
 | `Both` | одна плоская задача на пару `(date, target)` | то же |
 | `Auto` | выбирает `Mode` по форме запроса | см. ниже |
+
+Таблица выше описывает короткие серии. На длинных сериях
+(`dates >= BATCH_MIN_DATES = 4` и есть планетарная цель) все не-`Sequential`
+режимы используют общий длинный batch-путь: планетарные цели — чанками до 256
+дат через `Planetary::state_batch_parallel_with` (секции 4-датного блока
+параллелятся вокруг общей `trig4` в workspace вызывающего потока), затем Луна
+— через `Elp82b::state_batch` при `>= 128` датах либо параллельным циклом по
+4-датным блокам; `Sequential` идёт тем же 4-датным путём последовательно, без
+rayon. Чанки и staging ограничены 256 состояниями на поток, поэтому 1000-датный
+вызов не аллоцирует матрицу целиком; после прогрева повторный вызов не делает
+аллокаций (кроме самой выходной `Vec` у `states_batch_vec`). `Parallelism::Auto` по-прежнему
+разрешается функцией `Parallelism::resolve`, но результат `resolve` на длинной
+серии только выбирает `Sequential` или параллельный batch-путь. Moon-only
+запрос в не-`Sequential` режиме остаётся на коротком пути, чтобы сохранить
+параллельность по датам.
 
 `Parallelism::Auto` ровно по коду `Parallelism::resolve(targets, dates)`:
 
@@ -597,13 +645,17 @@ fn sample(system: &System<'_>, targets: &[Target]) -> Result<(), SystemError> {
   на уникальный `(φ0, φ1)` (переиспользование 7.96× на VSOP2013 и 12.36× на
   TOP2010); `Strategy::Dense` — эталонный путь по 4 терма, медленнее, но
   бит-идентичен.
-- Планетарные batch-пути (`state_batch`, `states_batch`,
-  `states_for_bodies_batch`) при `Shared` объединяют по 4 даты в один проход
-  (`FourDateTrig`, `KernelSet::sin_cos_4dates`, `KernelSet::sum_terms_4dates`
-  из `octant-series`): плоскости `S`/`C`/`index` читаются один раз на группу,
-  хвост <4 дат и `Dense` используют одиночный путь; точность и побитовая
-  эквивалентность одиночным вызовам сохранены. Замеры P1 (до/после) — в
-  [`benchmarks.md`](benchmarks.md).
+- Планетарные batch-пути (`state_batch`, `state_batch_parallel`,
+  `states_batch`, `states_for_bodies_batch`) при `Shared` объединяют по 4 даты
+  в один проход (`FourDateTrig`, `KernelSet::sin_cos_4dates`,
+  `KernelSet::sum_terms_4dates` из `octant-series`): плоскости `S`/`C`/`index`
+  читаются один раз на группу, хвост <4 дат и `Dense` используют одиночный
+  путь; точность и побитовая эквивалентность одиночным вызовам сохранены.
+  `System` подключает этот путь с `BATCH_MIN_DATES = 4` дат; P4 (System,
+  interleaved A/B) даёт 2.12× на 64 датах и 2.18× на 1000 датах в `Auto`
+  (1.90× и 1.87× в `Sequential`) при бит-идентичном выходе и нулевых
+  аллокациях workspace после прогрева; замеры P1 (до/после) и P4 (System) —
+  в [`benchmarks.md`](benchmarks.md).
 - Внутренний `KernelKind::sin_cos` определён как lane 0 `sin_cos4`, поэтому
   `Shared`/`Dense` и одиночный/четырёхlane пути согласованы.
 
@@ -615,8 +667,9 @@ fn sample(system: &System<'_>, targets: &[Target]) -> Result<(), SystemError> {
 фиксируйте рядом с числом: машину, toolchain, governor, `kernel_name()`,
 SHA-256 архива/контейнеров и версию данных. Ориентиры текущего README:
 VSOP87A Earth `state` ≈ 15 µs, ELP2000 `state` ≈ 143 µs (AVX2, 37 872 терма,
-≈ 3.8 нс/терм), планетарный Mercury `state_with` ≈ 726 µs, `System` 1000 дат
-`Auto` ≈ 1.13 s; полные таблицы — в [`benchmarks.md`](benchmarks.md).
+≈ 3.8 нс/терм), планетарный Mercury `state_with` ≈ 726 µs; `System` 1000 дат
+`Auto` после P4 ≈ 0.53 s против ≈ 1.15 s на `HEAD 9142448` (2.18×);
+полные таблицы — в [`benchmarks.md`](benchmarks.md).
 P1 (multi-date blocking) и P2 (load-time `Verify::HeaderOnly`/векторизованная
 валидация `octant-data`) замерены отдельно на той же машине: Mercury
 `state_batch[4]` 3.12 → 1.49 ms, все тела `states_batch[64]` 411.7 → 210.9 ms;

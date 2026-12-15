@@ -112,6 +112,21 @@ slice was used before.
 
 ## Parallelism
 
+`Parallelism` selects the axis for a request. Two regimes share the same
+public modes:
+
+- **Short series** (fewer than `system::BATCH_MIN_DATES` = 4 dates, or a
+  Moon-only non-sequential request) use the per-date scalar paths described in
+  the first table below.
+- **Long series** (4 or more dates with at least one planetary target) switch
+  all modes to the four-date blocked batch path. The threshold is the shortest
+  full block of `octant-planetary`'s four-lane kernel: one to three dates have
+  no complete block, and the interleaved A/B benchmark shows 2–3 dates regress
+  on `Auto` (no batch gain, extra dispatch) while 4 dates onward improve. The
+  threshold is exported as `octant::system::BATCH_MIN_DATES`.
+
+### Short-series modes
+
 | mode | axis | work inside a task |
 |---|---|---|
 | `Sequential` | none; single-threaded, date order | `Planetary::states_for_bodies_at_with` per theory group with one reusable `Workspace`; `Elp82b::state` per lunar slot |
@@ -120,31 +135,53 @@ slice was used before.
 | `Both` | one flat task per `(date, target)` pair | `Planetary::state` / `Elp82b::state` |
 | `Auto` | `dates <= 1 && targets <= 1` → `Sequential`; `dates == 1` → `Targets`; `dates > 1`, `targets > 1` and `dates * targets >= AUTO_BOTH_MIN_PAIRS` (4) → `Both`; otherwise `Dates` | — |
 
+### Long-series batch path
+
+| mode | dispatch |
+|---|---|
+| `Sequential` | date blocks of up to four dates in request order; each target goes through `Planetary::state_batch` or `Elp82b::state_batch` over the block; no rayon is entered, and the theory-crate thread-local workspaces are reused. Deterministic and allocation-free after warm-up. |
+| `Auto`, `Dates`, `Targets`, `Both` | planetary targets are evaluated in bounded chunks (at most 256 dates) through `Planetary::state_batch_parallel_with` using the calling worker's `WorkerScratch` workspace, then lunar slots through `Elp82b::state_batch` over chunks for series of at least 128 dates (or one parallel loop over four-date blocks for shorter series). Inside each four-date block the shared-table planetary path fans its sections over the rayon pool around one shared `trig4` table, so the large four-date table is not duplicated per worker. The planetary target loop and the lunar pass are sequential phases executed inside one rayon worker context, so the pool is never entered from inside an outer rayon task and repeated section calls do not allocate injector blocks. Without the `parallel` feature this is the serial batch path. |
+
+The step from per-date scalar calls to four-date batches is where the speed-up
+comes from: the shared term planes are read once for four lanes and each
+block's sections run around one argument table. For example, on 64 dates
+`Sequential` stops evaluating four independent single-date states per block;
+`Auto` keeps the pool busy without the per-worker `trig4` duplication that a
+naive block-parallel loop would pay. Memory stays bounded: one 256-date staging
+buffer per worker is reused across chunks, and a 1000-date request does not
+stage the whole matrix in a scratch allocation. Lunar targets keep their exact
+ELP2000 values and unit conversion; a Moon-only request in a non-sequential
+mode keeps the short-series date-axis path because there is no planetary batch
+work to exploit.
+
 `Sequential` never enters a rayon pool, even with the `parallel` feature and a
 large request, so it is the deterministic reference for reproducibility tests
 and for timing a single thread; `Auto` selects it for the `1 x 1` call.
+No call enters a second rayon pool: nested work-sharing stays on the process's
+one global pool.
 `Parallelism` is `#[non_exhaustive]`, so future modes can be added without a
 breaking change.
 
-`Parallelism::Dates` keeps one planetary workspace and one state buffer per
-rayon worker (or one for the whole sequential loop), so no date allocates after
-the first one and the theory grouping itself is prepared once per call.
-`Targets` and `Both` rely on the thread-local workspace of `Planetary::state`,
-which is also allocation-free after the first call on a worker.
+In the short-series `Dates` path one planetary workspace and one state buffer
+live per rayon worker (or one for the whole sequential loop), so no date
+allocates after the first one and the theory grouping itself is prepared once
+per call. `Targets` and `Both` rely on the thread-local workspace of
+`Planetary::state`, which is also allocation-free after the first call on a
+worker.
 
-The flat `Both` loop wins once there are several `(date, target)` pairs: with
-two dates and five targets it uses one task per target instead of filling only
-two workers, and the composite benchmark measures it about 20–36 % faster than
-`Dates`. For a single target the date axis is used, since `Both` would be the
-same loop without the grouping. `Dates` remains the mode to reach for when the
-planetary grouping is the point (many dates, several bodies of one container)
-and it is within a few percent of `Both` on the 1000-date series.
+The flat `Both` loop wins once there are several `(date, target)` pairs below
+the batch threshold: with two dates and five targets it uses one task per
+target instead of filling only two workers, and the earlier composite benchmark
+measured it about 20–36 % faster than `Dates`. For a single target the date axis
+is used, since `Both` would be the same loop without the grouping.
 
 Rayon is used only with the facade's `parallel` feature (default) and at least
 `system::PARALLEL_MIN_TASKS` (2) items on the chosen axis; below that the same
-code runs sequentially. The modes never nest: the `Dates` evaluator calls the
-sequential `states_for_bodies_at_with` (never `states_for_bodies_batch`), so a
-composite call never enters a rayon pool from inside another.
+code runs sequentially. No call enters a second pool: below the threshold
+`Dates` calls the sequential `states_for_bodies_at_with` and `Targets`/`Both`
+call `Planetary::state`, while the long-series path runs its planetary
+section-parallel phases and its lunar pass as sequential phases inside one
+rayon worker context on the same global pool.
 
 ### Rayon pool and worker scratch
 
@@ -165,16 +202,17 @@ untouched. If the application already initialized the global pool, or runs
 inside its own pool, `ThreadPoolBuilder::build_global()` is a no-op and that
 existing pool is used.
 
-`WorkerScratch` — a planetary `Workspace` plus a per-group state buffer — is
-cached per thread through `thread_local!`; the parallel and sequential date
-loops both reuse it. `Planetary::state` and `states_batch` likewise keep their
-per-thread `Workspace` in TLS. After the first call on a worker, dates do not
-allocate.
+`WorkerScratch` — a planetary `Workspace`, a per-group state buffer and the
+bounded parallel-path staging vectors (`planet_batch`/`moon_batch`, at most 256
+states each) — is cached per thread through `thread_local!`; the short-series
+date loops and the long-series sequential path both reuse it. `Planetary::state`,
+`state_batch` and `state_batch_parallel` likewise keep their per-thread
+`Workspace` in TLS. After the first call on a worker, dates do not allocate.
 
 Measured against the previous build on AMD Ryzen 5 3500U (Zen+, 4C/8T),
 release profile, `scaling_governor = performance`, ~2.3–3.4 GHz, loadavg 3–5
 on 8 logical CPUs, 2026-12 (noisy machine — read the ratios, not the absolute
-values):
+values). The table is the earlier P1–P3 round that predates the long-series path:
 
 | Case | Before | After | Speed-up |
 |---|---:|---:|---:|
@@ -183,10 +221,36 @@ values):
 | 64 dates, `Auto` | 82.59 ms | 73.63 ms | 1.12× |
 | 1000 dates, `Auto` | 1.332 s | 1.127 s | 1.18× |
 
+The P4 long-series measurements (five targets, interleaved baseline/current
+rounds, raw data and method in
+[`benchmarks.md`](benchmarks.md#composite-system-multi-date-batch-p4-2026-12))
+show the crossover at `BATCH_MIN_DATES = 4`; 1–3 dates keep the old scalar path
+so their ratios are noise on the shared machine:
+
+| Dates | `Auto` before → after | Speed-up | `Sequential` before → after | Speed-up |
+|---:|---:|---:|---:|---:|
+| 1 | 2.248 → 2.063 ms | 1.09× (noise) | 2.194 → 2.170 ms | 1.01× (noise) |
+| 2 | 3.776 → 3.146 ms | 1.20× (noise) | 4.368 → 3.733 ms | 1.17× (noise) |
+| 3 | 5.586 → 5.487 ms | 1.02× (noise) | 5.668 → 5.613 ms | 1.01× (noise) |
+| 4 | 5.032 → 2.828 ms | 1.78× | 9.408 → 4.009 ms | 2.35× |
+| 8 | 8.869 → 4.661 ms | 1.90× | 15.079 → 7.907 ms | 1.91× |
+| 16 | 17.934 → 8.911 ms | 2.01× | 29.841 → 15.843 ms | 1.88× |
+| 32 | 33.860 → 17.229 ms | 1.97× | 72.370 → 31.998 ms | 2.26× |
+| 64 | 70.900 → 33.485 ms | 2.12× | 148.164 → 64.267 ms | 2.31× |
+| 1000 | 1 147.485 → 527.199 ms | 2.18× | 1 964.321 → 1 052.143 ms | 1.87× |
+
+`states_batch_vec` on 1000 dates improved from 1 083.85 ms to 521.52 ms
+(2.08×) with the same output hash; after warm-up `states_batch` allocates 0
+bytes for 64/1000 dates in both `Auto` and `Sequential`, and
+`states_batch_vec` allocates only its output `Vec` (280 000 bytes at 1000
+dates, 17 920 at 64).
+
 The scalar math is shared with the theory crates: all modes return bit-identical
 states for the same `(target, date)`, and the tests assert exact equality
 against the individual `state` calls and between the parallel and sequential
-paths.
+paths. The long-series batch path keeps that invariant: the planetary batch
+returns bit-identical states to per-date calls and the lunar batch is the same
+per-date evaluation loop.
 
 ## Errors and atomicity
 
@@ -219,7 +283,7 @@ with `source()` on the two wrapped variants.
 | feature | default | effect |
 |---|---|---|
 | `system` | yes | the module; enables `std`, `planetary` and `elp2000` |
-| `parallel` | yes | rayon for `Dates` / `Targets` / `Both` at or above the threshold |
+| `parallel` | yes | rayon for `Dates` / `Targets` / `Both` below the batch threshold and section/date parallelism in the long-series batch path |
 
 `--no-default-features --features std` builds without the module, which is what
 the facade's minimal configuration checks.
@@ -235,7 +299,10 @@ VSOP2013/TOP2013 containers from `OCTANT_PLANETARY_DIR`
 a skip line and pass. With the data present they check every parallelism mode
 against the individual `state` calls, `SystemBatch::get` against a flat
 `states_batch` matrix, and `SystemState::to_cartesian_au` for the Moon against
-`Elp82b::state_cartesian` divided by `AU_KM`.
+`Elp82b::state_cartesian` divided by `AU_KM`. Long-series tests cover 4, 5 and
+9 dates (one full block plus partial tails) across all modes, repeated and
+interleaved targets (including two Moon slots), and atomic `OutOfRange`
+validation on a series with a bad trailing date.
 
 ```bash
 cargo test -p octant --test system --all-features -- --nocapture
