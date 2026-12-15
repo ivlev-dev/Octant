@@ -15,10 +15,12 @@ that produced them.
 
 | Version | Supported | Notes |
 |---|---|---|
-| `0.2.x` | Yes | v2 containers, ELP2000-82B, data archive v2 |
+| Unreleased | Yes | v3 containers (`format_version = 3`, `term_schema = 6` revision 3, `bank_version = 3`), ELP2000-82B, data archive v3 |
+| `0.2.x` | Critical fixes only | v2 containers, ELP2000-82B, data archive v2 |
 | `0.1.x` | Critical fixes only | v1 containers, VSOP87, data archive v1 |
 | `< 0.1` | No | development snapshots |
-| Data archive v2 | Yes | current release artifact |
+| Data archive v3 | Yes | current release artifact |
+| Data archive v2 | Legacy | superseded by v3; hashes remain verifiable |
 | Data archive v1 | Legacy | superseded by v2; hashes remain verifiable |
 
 Third-party dependencies are supported at the versions pinned in `Cargo.lock`.
@@ -38,7 +40,9 @@ exploit steps into a public issue.
 
 A useful report contains:
 
-- affected version or commit and the container/archive format version;
+- affected version or commit and the container/archive format version (the
+  current format is `format_version = 3`, `term_schema = 6` revision 3,
+  archive v3);
 - the target platform (Linux/macOS/Windows, 32/64-bit) and enabled features
   (`mmap`, `copy-fallback`, `parallel`, `simd`, `force-scalar`, `libm`);
 - whether the input is a container, a data directory, an environment variable
@@ -69,9 +73,16 @@ Please do not:
   explicit path accepted outside `OCTANT_DATA_DIR`, or an explicit path accepted
   without `OCTANT_DATA_DIR`.
 - `unsafe` misuse in the three inventoried files (`octant-data/src/mmap.rs`,
-  `octant-data/src/container.rs` `F64Array`/`I16Array`/`U32Array::as_slice`,
+  `octant-data/src/container.rs` `F64Array`/`I16Array`/`U16Array::as_slice`,
   and `octant-series/src/sincos/x86.rs`), including missing target-feature
-  checks.
+  checks. The inventory stays exactly three files / five
+  `#[allow(unsafe_code)]` attributes (1 in `mmap.rs`, 3 in `container.rs`, 1 in
+  `x86.rs`); revision 3 replaced `U32Array` with `U16Array` without adding an
+  allow or weakening any check.
+- Zero-plane, interleaved `[S_i, C_i]` and `u16` shared-index validation in the
+  schema-6 revision-3 parser, including acceptance of structurally valid
+  fully-zero sections and rejection of `args_count > 65 536`
+  (`BadSharedArgumentCount`) or out-of-range indices.
 - Checksum bypass: a container accepted with a wrong `payload_sha256`, or a
   release archive accepted with modified contents.
 - Packaging defects that put data files into a `.crate`, or fetch-only IMCCE
@@ -116,7 +127,8 @@ Please do not:
   who ask to be credited and will publish a GitHub Security Advisory. A CVE is
   requested for memory-safety and path-confinement issues.
 - **Regression:** every confirmed report gets a test or a fuzz seed before the
-  fix is merged. `fuzz/README.md` explains how to add a reproducer.
+  fix is merged. The coverage-guided targets are `container`, `container_v3`
+  and `theories`; `fuzz/README.md` explains how to add a reproducer.
 
 These are goals, not contractual guarantees. This project has no bug bounty
 program.
@@ -131,14 +143,16 @@ third party owns the affected system, get their permission first.
 ## Verifying a release
 
 ```bash
-./scripts/verify-data.sh dist/octant-data-v2.tar.zst
+./scripts/verify-data.sh dist/octant-data-v3.tar.zst
 ```
 
 The verifier checks the member allowlist, deterministic metadata, the internal
-`SHA256SUMS`, every container header and every payload digest. Compare the
-reported archive SHA-256 with a value obtained independently (a second mirror,
-a rebuild, or a downstream lockfile); the archive ships a checksum, not a
-signature.
+`SHA256SUMS`, every container header (v3 format, schema-6 revision 3, known
+flags, zero/interleaved planes, `u16` indices) and every payload digest.
+Compare the reported archive SHA-256 with a value obtained independently (a
+second mirror, a rebuild, or a downstream lockfile); the archive ships a
+checksum, not a signature. The current archive is 2 973 500 bytes with SHA-256
+`5f5218991eb01e257bbf9d77efca1d92d7a3c879c403db9aad895e15948a8f98`.
 
 ## Security-relevant changes
 

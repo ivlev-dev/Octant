@@ -90,8 +90,9 @@ macro_rules! define_vsop87_variant {
             /// documentation): coordinates are AU and radians, velocities
             /// AU/day and radians/day, time is [`JulianDate<Tdb>`]. Construction
             /// validates the container against this variant (theory id, frame,
-            /// coordinate system, units, schema-6 revision-2 linear per-term
-            /// banks, body set) and selects the `sin`/`cos` kernel once. A
+            /// coordinate system, units, schema-6 revision-3 linear per-term
+            /// banks (including `ZERO_S`/`ZERO_C` logical zero planes), body
+            /// set) and selects the `sin`/`cos` kernel once. A
             /// dataset is immutable and `Copy`, can be shared across threads,
             /// and evaluation allocates nothing and uses no mutable scratch.
             ///
@@ -1013,6 +1014,68 @@ macro_rules! define_vsop87_variant {
                         assert_eq!(found.position.to_array(), expected.position.to_array());
                         assert_eq!(found.velocity.to_array(), expected.velocity.to_array());
                     }
+                }
+
+                #[test]
+                fn zero_plane_sections_keep_values_and_shape() {
+                    let mut sections = fixture::basic_sections(BODY_IDS, VALIDITY);
+                    // A ZERO_C section must contribute nothing, even with large
+                    // amplitudes in its logical cosine column.
+                    sections.push(
+                        SectionSpec::new(
+                            BODY_IDS[0],
+                            1,
+                            1,
+                            VALIDITY,
+                            vec![(0.0, 0.0, 99.0), (0.5, 1.0, -42.0)],
+                        )
+                        .with_zero_cosine(),
+                    );
+                    let bytes = fixture::build(
+                        THEORY_ID,
+                        FRAME.id(),
+                        COORDINATES.id(),
+                        sections,
+                    );
+                    let dataset = Dataset::from_bytes(&bytes).expect("valid fixture");
+                    let container = dataset.container();
+                    let first = container.section(0).expect("section");
+                    let first_bank = first.schema6_bank().expect("bank");
+                    assert_eq!(first_bank.revision(), octant_data::SCHEMA6_BANK_VERSION);
+                    let zero_c = container
+                        .sections()
+                        .find(|section| section.coordinate == 1 && section.alpha == 1)
+                        .expect("zero-cosine section");
+                    let bank = zero_c.schema6_bank().expect("bank");
+                    let octant_data::Schema6View::Linear(view) = bank.view() else {
+                        panic!("linear bank expected");
+                    };
+                    assert!(!view.has_sine_plane());
+                    assert!(!view.has_cosine_plane());
+                    assert!(view.sine_plane().is_zero());
+                    assert!(view.cosine_plane().is_zero());
+
+                    for body in Body::ALL {
+                        let position = dataset
+                            .position(body, JulianDate::J2000)
+                            .expect("position");
+                        assert_eq!(position.to_array(), [1.0, 2.0, 3.0]);
+                        let state = dataset.state(body, JulianDate::J2000).expect("state");
+                        assert_eq!(state.position.to_array(), [1.0, 2.0, 3.0]);
+                        assert_eq!(state.velocity.to_array(), [0.0, 0.0, 0.0]);
+                    }
+                }
+
+                #[test]
+                fn rejects_format_version_two() {
+                    let mut bytes = basic_bytes();
+                    bytes[8..10].copy_from_slice(&2_u16.to_le_bytes());
+                    let digest = octant_data::sha256(&bytes[octant_data::HEADER_LEN..]);
+                    bytes[56..88].copy_from_slice(&digest);
+                    assert!(matches!(
+                        Dataset::from_bytes(&bytes),
+                        Err(DataError::UnsupportedVersion { found: 2, .. })
+                    ));
                 }
 
                 #[test]

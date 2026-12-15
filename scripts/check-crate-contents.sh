@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fail if a published crate would contain data files.
 #
-# The data layer ships as a separate `octant-data-v2.tar.zst` release asset; raw
+# The data layer ships as a separate `octant-data-v3.tar.zst` release asset; raw
 # series files and generated `.octant` containers must never end up in a .crate.
 set -euo pipefail
 

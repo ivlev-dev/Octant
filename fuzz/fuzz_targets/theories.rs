@@ -8,7 +8,8 @@
 //! panic while decoding sections, tables or kernel bounds.
 //!
 //! The generated corpus contains the committed VSOP87A/ELP82B containers and a
-//! synthetic schema-6 revision-2 shared-table planetary container (see
+//! synthetic schema-6 revision-3 shared-table planetary container with
+//! interleaved S/C pairs, `u16` indices and zero planes (see
 //! `scripts/make-corpus.py`). LibFuzzer mutates those seeds, so every accepted
 //! mutation is walked here without evaluating a date.
 

@@ -222,7 +222,7 @@
 //! allowlist is three files with five `#[allow(unsafe_code)]` attributes:
 //! `octant-data/src/mmap.rs` (1, read-only mmap),
 //! `octant-data/src/container.rs` (3, checked zero-copy
-//! `F64Array`/`I16Array`/`U32Array::as_slice` helpers) and
+//! `F64Array`/`I16Array`/`U16Array::as_slice` helpers) and
 //! `octant-series/src/sincos/x86.rs` (1, AVX2/SSE4.1 intrinsics reachable only
 //! through `is_x86_feature_detected!`). Every other crate is
 //! `#![forbid(unsafe_code)]`.

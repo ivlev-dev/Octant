@@ -1,4 +1,4 @@
-//! Writer and reader for `.octant` v2 containers with planetary term banks.
+//! Writer and reader for `.octant` v3 containers with planetary term banks.
 //!
 //! The container machinery (header, section table, schema-6 banks, checksums)
 //! lives in [`crate::container6`]; this module maps the planetary theory data
@@ -13,21 +13,29 @@ pub use crate::container6::{
     TIME_UNIT_MILLENNIUM,
 };
 
+/// Stable-sort terms of every planetary shared-linear section by argument
+/// table index (ascending). Section order and the shared `(phi0, phi1)` table
+/// are deliberately left unchanged. Set to `false` to disable the rev3
+/// canonical ordering if an accuracy gate ever fails.
+const SORT_TERMS_BY_INDEX: bool = true;
+
 /// Per-body argument tables of a schema-6 container.
 struct BodyTables {
     /// `(body_id, argument table)` in first-appearance order.
     bodies: Vec<(u16, Vec<(f64, f64)>)>,
     /// Per-term argument index, one vector per planned section.
-    indices: Vec<Vec<u32>>,
+    indices: Vec<Vec<u16>>,
 }
 
 /// Deduplicates the `(phi0, phi1)` pairs of every body, in first-occurrence
 /// order over the planned section sequence.
-fn build_body_tables(planned: &[(u16, &crate::planetary::parse::Series)]) -> BodyTables {
+fn build_body_tables(
+    planned: &[(u16, &crate::planetary::parse::Series)],
+) -> Result<BodyTables, String> {
     use std::collections::HashMap;
 
     let mut bodies: Vec<(u16, Vec<(f64, f64)>)> = Vec::new();
-    let mut indices: Vec<Vec<u32>> = Vec::with_capacity(planned.len());
+    let mut raw_indices: Vec<Vec<u32>> = Vec::with_capacity(planned.len());
     let mut slots: HashMap<(u64, u64), u32> = HashMap::new();
     for (body_id, series) in planned {
         if bodies.last().map(|entry| entry.0) != Some(*body_id) {
@@ -38,19 +46,44 @@ fn build_body_tables(planned: &[(u16, &crate::planetary::parse::Series)]) -> Bod
         let mut index = Vec::with_capacity(series.terms.len());
         for term in &series.terms {
             let key = (term.phi0.to_bits(), term.phi1.to_bits());
-            let slot = *slots.entry(key).or_insert_with(|| {
-                let slot = u32::try_from(table.len()).expect("argument table exceeds u32");
-                table.push((term.phi0, term.phi1));
-                slot
-            });
+            let slot = match slots.get(&key) {
+                Some(&slot) => slot,
+                None => {
+                    let slot = u32::try_from(table.len())
+                        .map_err(|_| format!("body {body_id}: argument table exceeds u32"))?;
+                    table.push((term.phi0, term.phi1));
+                    slots.insert(key, slot);
+                    slot
+                }
+            };
             index.push(slot);
+        }
+        raw_indices.push(index);
+    }
+    for (body_id, table) in &bodies {
+        if table.len() > 65_536 {
+            return Err(format!(
+                "body {body_id}: argument table has {} entries, exceeds the u16 limit 65_536 (rev3)",
+                table.len()
+            ));
+        }
+    }
+    let mut indices = Vec::with_capacity(raw_indices.len());
+    for raw in raw_indices {
+        let mut index = Vec::with_capacity(raw.len());
+        for slot in raw {
+            index.push(
+                u16::try_from(slot).map_err(|_| {
+                    "argument index exceeds the u16 limit 65_536 (rev3)".to_string()
+                })?,
+            );
         }
         indices.push(index);
     }
-    BodyTables { bodies, indices }
+    Ok(BodyTables { bodies, indices })
 }
 
-/// Builds the container for one theory with the canonical revision-2 layout.
+/// Builds the container for one theory with the canonical revision-3 layout.
 pub fn build(
     theory: &Theory,
     bodies: &[BodyData],
@@ -85,7 +118,7 @@ pub fn build(
             ));
         }
     }
-    let tables = build_body_tables(&planned);
+    let tables = build_body_tables(&planned)?;
 
     // Bodies are validated in one pass so that every section of a body shares
     // the same validity window.
@@ -98,7 +131,8 @@ pub fn build(
 
     let mut specs = Vec::with_capacity(planned.len());
     let mut terms: Vec<Vec<LinearTerm>> = Vec::with_capacity(planned.len());
-    for (body_id, series) in &planned {
+    let mut section_indices: Vec<Vec<u16>> = Vec::with_capacity(planned.len());
+    for (index, (body_id, series)) in planned.iter().enumerate() {
         let (start, end) = windows
             .iter()
             .find(|(id, _)| id == body_id)
@@ -129,18 +163,27 @@ pub fn build(
             cal_param_ids: [0; 8],
             has_period: false,
         });
-        terms.push(
-            series
-                .terms
-                .iter()
-                .map(|term| LinearTerm {
-                    s: term.s,
-                    c: term.c,
-                    phi0: term.phi0,
-                    phi1: term.phi1,
-                })
-                .collect(),
-        );
+        let mut pairs: Vec<(u16, LinearTerm)> = tables.indices[index]
+            .iter()
+            .copied()
+            .zip(series.terms.iter().map(|term| LinearTerm {
+                s: term.s,
+                c: term.c,
+                phi0: term.phi0,
+                phi1: term.phi1,
+            }))
+            .collect();
+        if SORT_TERMS_BY_INDEX {
+            pairs.sort_by_key(|(slot, _)| *slot);
+        }
+        let mut section_terms = Vec::with_capacity(pairs.len());
+        let mut indices = Vec::with_capacity(pairs.len());
+        for (slot, term) in pairs {
+            indices.push(slot);
+            section_terms.push(term);
+        }
+        terms.push(section_terms);
+        section_indices.push(indices);
     }
 
     let inputs: Vec<SectionInput<'_>> = planned
@@ -161,7 +204,7 @@ pub fn build(
                 spec: &specs[index],
                 bank: BankData::LinearShared {
                     terms: &terms[index],
-                    index: &tables.indices[index],
+                    index: &section_indices[index],
                     table,
                 },
             }
@@ -182,7 +225,7 @@ pub fn bank_len6(count: usize, arguments: Option<usize>) -> usize {
 
 /// Parses and structurally validates a container.
 ///
-/// The checks mirror `octant-data`'s v2 reader so that a container accepted
+/// The checks mirror `octant-data`'s rev3 reader so that a container accepted
 /// here is accepted by the library, plus the planetary constants.
 pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
     let view = container6::parse(bytes)?;
@@ -226,7 +269,7 @@ pub fn read_planes(bytes: &[u8], section: &SectionView) -> [Vec<f64>; 4] {
 /// Resolves the term layout of an on-disk container.
 ///
 /// Every section must agree; a container that mixes layouts is rejected
-/// instead of guessing which one it is. Only the schema-6 revision-2 layouts
+/// instead of guessing which one it is. Only the schema-6 revision-3 layouts
 /// are accepted.
 pub fn detect_layout(bytes: &[u8]) -> Result<BankLayout, String> {
     container6::detect_layout(bytes)
@@ -235,7 +278,10 @@ pub fn detect_layout(bytes: &[u8]) -> Result<BankLayout, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::container6::{BANK_FLAG_LINEAR, BANK_FLAG_SHARED_TABLE, SCHEMA6_BANK_VERSION};
+    use crate::container6::{
+        BANK_FLAG_INTERLEAVED_SC, BANK_FLAG_LINEAR, BANK_FLAG_SHARED_TABLE, BANK_FLAG_ZERO_C,
+        BANK_FLAG_ZERO_S, SCHEMA6_BANK_VERSION,
+    };
     use crate::container6::{SCHEMA6_BANK_HEADER_LEN, read_u16, read_u64};
     use crate::planetary::parse::{Series, Term};
     use crate::sha256;
@@ -251,6 +297,11 @@ mod tests {
 
     fn body(planet: u16, series: Vec<Series>) -> BodyData {
         BodyData { planet, series }
+    }
+
+    fn reseal(bytes: &mut [u8]) {
+        let digest = sha256::hash(&bytes[HEADER_LEN..]);
+        bytes[56..88].copy_from_slice(&digest);
     }
 
     fn series(coord: u8, alpha: u8, count: usize) -> Series {
@@ -369,10 +420,11 @@ mod tests {
 
     #[test]
     fn schema6_bank_lengths_are_stable() {
-        // Revision 2: 192-byte header, everything else identical.
+        // Revision 3: 192-byte header, interleaved S/C (2*count f64) and u16
+        // indices (count*2 bytes), every plane aligned to 64 bytes.
         assert_eq!(bank_len6(0, None), 192);
-        assert_eq!(bank_len6(1, None), 384);
-        assert_eq!(bank_len6(1, Some(1)), 448);
+        assert_eq!(bank_len6(1, None), 320);
+        assert_eq!(bank_len6(1, Some(1)), 384);
         for count in [0, 1, 7, 8, 9, 1000] {
             assert_eq!(bank_len6(count, None) % 64, 0);
             assert_eq!(bank_len6(count, Some(3)) % 64, 0);
@@ -380,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn schema6_revision_2_section_and_bank_header() {
+    fn schema6_revision_3_section_and_bank_header() {
         let theory = &crate::planetary::theory::VSOP2013;
         let bodies = vec![body(1, vec![shaped_series(1, 0)])];
         let built = build(theory, &bodies, "{}").expect("build");
@@ -388,23 +440,30 @@ mod tests {
         let section = &view.sections[0];
         assert_eq!(section.time_unit, TIME_UNIT_MILLENNIUM);
         assert_eq!(section.bank_mode, BANK_MODE_LINEAR_SHARED);
+        assert_eq!(read_u16(&built.bytes, 8), Some(3));
         let bank = &built.bytes[section.term_offset as usize..][..section.term_len as usize];
         assert_eq!(&bank[0..8], b"OCTBANK3");
         assert_eq!(
             read_u64(bank, 8),
-            Some(BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE)
+            Some(BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE | BANK_FLAG_INTERLEAVED_SC)
         );
         assert_eq!(read_u64(bank, 16), Some(section.term_count));
         assert_eq!(read_u64(bank, 136), Some(section.term_len));
         assert_eq!(read_u16(bank, 144), Some(SCHEMA6_BANK_VERSION));
+        assert_eq!(read_u16(bank, 144), Some(3));
         for offset in [64_usize, 72, 80, 88, 96, 104, 112, 120, 128] {
             assert_eq!(read_u64(bank, offset), Some(0), "offset {offset}");
         }
+        assert!(bank[146..192].iter().all(|&byte| byte == 0));
         // The table starts immediately after the 192-byte header.
         assert_eq!(
             section.bank.args_offset,
             section.term_offset + SCHEMA6_BANK_HEADER_LEN as u64
         );
+        assert_eq!(section.bank.c, 0);
+        assert_ne!(section.bank.s, 0);
+        assert_eq!(section.bank.s % 64, 0);
+        assert_eq!(section.bank.idx % 64, 0);
         assert_eq!(
             detect_layout(&built.bytes).expect("layout"),
             BankLayout::LinearShared
@@ -461,8 +520,10 @@ mod tests {
         let view = parse(&built.bytes).expect("parse");
         let section = &view.sections[0];
         let at = section.term_offset as usize + section.bank.idx as usize;
-        built.bytes[at..at + 4].copy_from_slice(&7_u32.to_le_bytes());
-        assert!(parse(&built.bytes).is_err());
+        built.bytes[at..at + 2].copy_from_slice(&7_u16.to_le_bytes());
+        reseal(&mut built.bytes);
+        let error = parse(&built.bytes).expect_err("out-of-range index");
+        assert!(error.contains("argument index"), "{error}");
     }
 
     #[test]
@@ -474,5 +535,133 @@ mod tests {
         built.bytes[last] ^= 0xff;
         let error = parse(&built.bytes).expect_err("corrupted payload");
         assert!(error.contains("payload SHA-256"), "{error}");
+    }
+    #[test]
+    fn stable_sorts_terms_by_index_and_keeps_the_table_order() {
+        let theory = &crate::planetary::theory::VSOP2013;
+        let terms = vec![
+            Term {
+                phi0: 10.0,
+                phi1: 1.0,
+                s: 1.0,
+                c: 10.0,
+            },
+            Term {
+                phi0: 20.0,
+                phi1: 2.0,
+                s: 2.0,
+                c: 20.0,
+            },
+            Term {
+                phi0: 10.0,
+                phi1: 1.0,
+                s: 3.0,
+                c: 30.0,
+            },
+            Term {
+                phi0: 30.0,
+                phi1: 3.0,
+                s: 4.0,
+                c: 40.0,
+            },
+            Term {
+                phi0: 20.0,
+                phi1: 2.0,
+                s: 5.0,
+                c: 50.0,
+            },
+        ];
+        let bodies = vec![body(
+            1,
+            vec![Series {
+                coord: 1,
+                alpha: 0,
+                terms,
+            }],
+        )];
+        let built = build(theory, &bodies, "{}").expect("build");
+        let view = parse(&built.bytes).expect("parse");
+        let section = &view.sections[0];
+        let (table0, table1, indices) = crate::container6::read_shared(&built.bytes, section);
+        assert_eq!(table0, vec![10.0, 20.0, 30.0]);
+        assert_eq!(table1, vec![1.0, 2.0, 3.0]);
+        assert_eq!(indices, vec![0, 0, 1, 1, 2]);
+        let [phi0, phi1, s, c] = read_planes(&built.bytes, section);
+        assert_eq!(phi0, vec![10.0, 10.0, 20.0, 20.0, 30.0]);
+        assert_eq!(phi1, vec![1.0, 1.0, 2.0, 2.0, 3.0]);
+        // Equal indices keep their relative order: s 1 before 3, 2 before 5.
+        assert_eq!(s, vec![1.0, 3.0, 2.0, 5.0, 4.0]);
+        assert_eq!(c, vec![10.0, 30.0, 20.0, 50.0, 40.0]);
+        assert_ne!(section.bank.flags & BANK_FLAG_INTERLEAVED_SC, 0);
+    }
+
+    #[test]
+    fn planetary_zero_s_and_zero_c_sections_use_flags() {
+        let theory = &crate::planetary::theory::VSOP2013;
+        let zero_s = Series {
+            coord: 1,
+            alpha: 0,
+            terms: vec![Term {
+                phi0: 1.0,
+                phi1: 2.0,
+                s: 0.0,
+                c: 4.0,
+            }],
+        };
+        let zero_c = Series {
+            coord: 2,
+            alpha: 0,
+            terms: vec![Term {
+                phi0: 3.0,
+                phi1: 4.0,
+                s: 5.0,
+                c: -0.0,
+            }],
+        };
+        let built = build(theory, &[body(1, vec![zero_s, zero_c])], "{}").expect("build");
+        let view = parse(&built.bytes).expect("parse");
+        let first = &view.sections[0];
+        assert_eq!(
+            first.bank.flags,
+            BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE | BANK_FLAG_ZERO_S
+        );
+        assert_eq!(first.bank.s, 0);
+        assert_ne!(first.bank.c, 0);
+        let second = &view.sections[1];
+        assert_eq!(
+            second.bank.flags,
+            BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE | BANK_FLAG_ZERO_C
+        );
+        assert_eq!(second.bank.c, 0);
+        assert_ne!(second.bank.s, 0);
+        let [_, _, s, c] = read_planes(&built.bytes, second);
+        assert_eq!(s, vec![5.0]);
+        assert_eq!(c, vec![0.0]);
+    }
+
+    #[test]
+    fn argument_table_over_u16_limit_is_reported() {
+        let theory = &crate::planetary::theory::VSOP2013;
+        let terms: Vec<Term> = (0..=65_536)
+            .map(|index| Term {
+                phi0: index as f64,
+                phi1: 0.0,
+                s: index as f64 + 1.0,
+                c: 1.0,
+            })
+            .collect();
+        let bodies = vec![body(
+            1,
+            vec![Series {
+                coord: 1,
+                alpha: 0,
+                terms,
+            }],
+        )];
+        let error = build(theory, &bodies, "{}").expect_err("argument table overflow");
+        assert_eq!(
+            error,
+            "body 1: argument table has 65537 entries, exceeds the u16 limit 65_536 (rev3)"
+        );
     }
 }

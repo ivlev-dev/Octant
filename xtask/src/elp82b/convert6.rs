@@ -1,4 +1,4 @@
-//! `elp82b convert`: converter to schema-6 revision 2 (alias `convert6`).
+//! `elp82b convert`: converter to schema-6 revision 3 (alias `convert6`).
 //!
 //! Layout (see `docs/container.md` §6.2 and §10):
 //!
@@ -9,7 +9,7 @@
 //! - ELP4–ELP36 (perturbations) → linear per-term banks (`bank_mode = 2`,
 //!   flags `LINEAR | PER_TERM_PHI`): `S = A`, `C = 0`,
 //!   `phi0 = B + Σ m_j·c_j0`, `phi1 = Σ m_j·c_j1`, both in Julian centuries.
-//!   The linear revision-2 bank cannot carry coefficients, calibration or a
+//!   The linear schema-6 bank cannot carry coefficients, calibration or a
 //!   period; the published audit-only period is not stored. `check6`
 //!   cross-checks `phi1` against it.
 //!
@@ -202,7 +202,7 @@ fn plan_series(series: &SeriesData) -> Result<Plan, String> {
         cal_kind: if main { CAL_KIND_ELP82B_MAIN } else { 0 },
         cal_count: file.cal_count,
         cal_param_ids: [0; 8],
-        // The linear revision-2 bank cannot carry the audit-only period.
+        // The linear schema-6 bank cannot carry the audit-only period.
         has_period: false,
     };
     spec.arg_ids[..file.arg_ids.len()].copy_from_slice(file.arg_ids);
@@ -350,7 +350,7 @@ pub fn run(config: &crate::elp82b::Config) -> Result<String, String> {
 
     let main_terms = output.dataset.group_terms(Group::Main);
     let mut report = String::new();
-    report.push_str("converted ELP2000-82B to schema-6 revision 2:\n");
+    report.push_str("converted ELP2000-82B to schema-6 revision 3:\n");
     report.push_str(&format!(
         "  layout: main multi-arg (bank_mode {BANK_MODE_MULTI_ARG}), \
          perturbations linear per-term (bank_mode {BANK_MODE_LINEAR_PER_TERM}), \
@@ -389,6 +389,7 @@ mod tests {
     #[test]
     fn builds_all_sections_and_terms_deterministically() {
         let output = build_outputs(&raw_dir()).expect("build");
+        assert_eq!(output.view.header.format_version, 3);
         assert_eq!(output.view.sections.len(), spec::TOTAL_SECTIONS);
         let terms: u64 = output
             .view
@@ -428,6 +429,19 @@ mod tests {
         assert_eq!(section.coef_count, 6);
         assert_eq!(section.cal_count, 5);
         assert_eq!(section.cal_param_ids, [0, 1, 2, 3, 4, 0, 0, 0]);
+        assert_eq!(
+            section.bank.flags,
+            container6::BANK_FLAG_MULTI_ARG
+                | container6::BANK_FLAG_HAS_COEFS
+                | container6::BANK_FLAG_HAS_CAL
+                | container6::BANK_FLAG_ZERO_B
+                | container6::BANK_FLAG_ZERO_CAL_B
+        );
+        assert_eq!(section.bank.b, 0);
+        assert_eq!(section.bank.cal_b, 0);
+        assert_ne!(section.bank.a, 0);
+        assert_ne!(section.bank.m, 0);
+        assert_ne!(section.bank.cal_partials, 0);
 
         let planes = container6::read_multi_arg(&output.built.bytes, section);
         assert_eq!(planes.amplitudes[0].to_bits(), (-411.602_87_f64).to_bits());
@@ -462,6 +476,15 @@ mod tests {
         assert_eq!(section.coef_count, 0);
         assert_eq!(section.cal_count, 0);
         assert_eq!(section.has_period, 0);
+        assert_eq!(
+            section.bank.flags,
+            container6::BANK_FLAG_LINEAR
+                | container6::BANK_FLAG_PER_TERM_PHI
+                | container6::BANK_FLAG_ZERO_C
+        );
+        assert_eq!(section.bank.c, 0);
+        assert_ne!(section.bank.s, 0);
+        assert_eq!(section.bank.s % 64, 0);
 
         let [phi0, phi1, s, c] = container6::read_planes(&output.built.bytes, section);
         assert_eq!(s[0].to_bits(), 0.000_03_f64.to_bits());

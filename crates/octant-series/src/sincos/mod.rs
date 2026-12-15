@@ -6,10 +6,12 @@
 //! and the multi-argument bank module [`bank`]. The coefficient tables and
 //! SIMD implementations are private implementation details.
 //!
-//! [`KernelSet`] also carries two batch primitives used by multi-date term
+//! [`KernelSet`] also carries the batch primitives used by multi-date term
 //! blocking: [`KernelSet::sin_cos_4dates`] evaluates four dates per argument
-//! into an interleaved date-lane table, and [`KernelSet::sum_terms_4dates`]
-//! accumulates one term pass over that table into four independent date sums.
+//! into an interleaved date-lane table, and [`KernelSet::sum_terms_4dates`],
+//! [`KernelSet::sum_terms_4dates_u16`] and
+//! [`KernelSet::sum_terms_4dates_pairs`] accumulate one term pass over that
+//! table into four independent date sums.
 //!
 //! See the [crate documentation](crate) for the accuracy contract, units,
 //! feature matrix and the `unsafe` boundary.
@@ -237,7 +239,8 @@ type FourDateBatchFn = fn(&[f64], &mut [FourDateTrig]);
 /// cos(d3)]` and is `#[repr(C, align(64))]`, so a term lookup touches one
 /// 64-byte cache line and the AVX2 term loop can use two aligned 256-bit loads.
 /// [`KernelSet::sin_cos_4dates`] fills tables of these rows and
-/// [`KernelSet::sum_terms_4dates`] consumes them.
+/// [`KernelSet::sum_terms_4dates`], [`KernelSet::sum_terms_4dates_u16`] and
+/// [`KernelSet::sum_terms_4dates_pairs`] consume them.
 ///
 /// # Example
 ///
@@ -610,6 +613,126 @@ impl KernelSet {
         }
         let _ = self;
         portable::sum_terms_4dates(sine, cosine, index, trig)
+    }
+
+    /// Sums a shared linear term bank for four dates using `u16` argument
+    /// indices.
+    ///
+    /// This is the `u16` index form of [`KernelSet::sum_terms_4dates`]: the
+    /// bank is `Σ_i S_i·sin_i(d) + C_i·cos_i(d)` for each date `d`, `trig` is
+    /// the date-lane table produced by [`KernelSet::sin_cos_4dates`], and
+    /// `index[i]` selects the argument of term `i`. The accumulation order is
+    /// the same four-lane term grouping (`i % 4` accumulator, folded as
+    /// `(lane0 + lane1) + (lane2 + lane3)` per date) and the result is
+    /// bit-identical to [`KernelSet::sum_terms_4dates`] for the same data
+    /// whenever the indices fit in `u16`.
+    ///
+    /// Zero sine/cosine planes are not special-cased here: the caller passes
+    /// matching-length slices (the empty bank has length zero on all three
+    /// planes and sums to zero).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `sine`, `cosine` and `index` have different lengths, or if an
+    /// index in `index` does not address `trig`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_series::{KernelSet, Strategy};
+    ///
+    /// let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    /// let phases = [0.0, 0.25, 0.5, 0.75];
+    /// let mut trig = [octant_series::FourDateTrig::zero(); 1];
+    /// kernel.sin_cos_4dates(&phases, &mut trig);
+    /// let sums = kernel.sum_terms_4dates_u16(&[2.0], &[1.0], &[0_u16], &trig);
+    /// for (d, &x) in phases.iter().enumerate() {
+    ///     let expected = 2.0 * x.sin() + x.cos();
+    ///     assert!((sums[d] - expected).abs() < 1e-15);
+    /// }
+    /// ```
+    #[inline]
+    #[must_use]
+    pub fn sum_terms_4dates_u16(
+        self,
+        sine: &[f64],
+        cosine: &[f64],
+        index: &[u16],
+        trig: &[FourDateTrig],
+    ) -> [f64; 4] {
+        assert_eq!(
+            sine.len(),
+            cosine.len(),
+            "sine and cosine planes must have the same length"
+        );
+        assert_eq!(
+            sine.len(),
+            index.len(),
+            "index plane must have the same length as the amplitudes"
+        );
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        {
+            if let Some(result) =
+                x86::sum_terms_4dates_u16(self.strategy, sine, cosine, index, trig)
+            {
+                return result;
+            }
+        }
+        let _ = self;
+        portable::sum_terms_4dates_u16(sine, cosine, index, trig)
+    }
+
+    /// Sums a shared linear term bank for four dates from interleaved `[S, C]`
+    /// pairs using `u16` argument indices.
+    ///
+    /// `pairs` holds `[S_0, C_0, S_1, C_1, ...]`: `pairs.len()` must be twice
+    /// the term count, and term `i` uses `pairs[2*i]` as the sine amplitude
+    /// and `pairs[2*i + 1]` as the cosine amplitude. The semantics and
+    /// accumulation order match [`KernelSet::sum_terms_4dates_u16`] exactly,
+    /// so the result is bit-identical to it for the corresponding separate
+    /// `sine`/`cosine` planes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pairs.len() != index.len() * 2`, or if an index in `index`
+    /// does not address `trig`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_series::{KernelSet, Strategy};
+    ///
+    /// let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    /// let phases = [0.0, 0.25, 0.5, 0.75];
+    /// let mut trig = [octant_series::FourDateTrig::zero(); 1];
+    /// kernel.sin_cos_4dates(&phases, &mut trig);
+    /// let sums = kernel.sum_terms_4dates_pairs(&[2.0, 1.0], &[0_u16], &trig);
+    /// for (d, &x) in phases.iter().enumerate() {
+    ///     let expected = 2.0 * x.sin() + x.cos();
+    ///     assert!((sums[d] - expected).abs() < 1e-15);
+    /// }
+    /// ```
+    #[inline]
+    #[must_use]
+    pub fn sum_terms_4dates_pairs(
+        self,
+        pairs: &[f64],
+        index: &[u16],
+        trig: &[FourDateTrig],
+    ) -> [f64; 4] {
+        assert_eq!(
+            pairs.len(),
+            index.len() * 2,
+            "pairs must hold one (sin, cos) pair per term"
+        );
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        {
+            if let Some(result) = x86::sum_terms_4dates_pairs(self.strategy, pairs, index, trig) {
+                return result;
+            }
+        }
+        let _ = self;
+        portable::sum_terms_4dates_pairs(pairs, index, trig)
     }
 }
 

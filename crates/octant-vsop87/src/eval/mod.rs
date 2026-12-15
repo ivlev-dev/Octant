@@ -1,9 +1,11 @@
 //! Series evaluation: the `T^alpha` bookkeeping around the shared kernels.
 //!
-//! A section stores a schema-6 revision-2 linear per-term bank. Term `i`
+//! A section stores a schema-6 revision-3 linear per-term bank. Term `i`
 //! contributes `S_i*sin(F_i) + C_i*cos(F_i)` with `F_i = phi0_i + phi1_i*T`;
-//! VSOP87 stores `S = 0`, `C = A`, `phi0 = B` and `phi1 = C`, so the whole
-//! section is `sum(A * cos(B + C*T))`. The analytical derivative with respect
+//! VSOP87 stores `S = 0` (normally as a `ZERO_S` plane without bytes),
+//! `C = A`, `phi0 = B` and `phi1 = C`, so the whole section is
+//! `sum(A * cos(B + C*T))`. A `ZERO_C` bank stores no cosine plane and
+//! evaluates to `0.0` without calling the kernel. The analytical derivative with respect
 //! to `T` is
 //!
 //! ```text
@@ -66,6 +68,10 @@ pub(crate) enum Planes<'a> {
         phase1: F64Array<'a>,
         cosine: F64Array<'a>,
     },
+    /// A `ZERO_C` section: the amplitude is a logical all-zero plane, so every
+    /// evaluation returns `(0.0, 0.0)` without touching the phase planes or
+    /// calling the kernel.
+    Zero,
 }
 
 impl<'a> Planes<'a> {
@@ -78,6 +84,9 @@ impl<'a> Planes<'a> {
 
     /// Resolves a validated linear view into cached planes.
     pub(crate) fn from_view(view: &LinearView<'a>) -> Self {
+        if !view.has_cosine_plane() {
+            return Self::Zero;
+        }
         let phase0 = view.phase0_plane();
         let phase1 = view.phase1_plane();
         let cosine = view.cosine_plane();
@@ -99,7 +108,8 @@ impl<'a> Planes<'a> {
     }
 }
 
-/// Upper bound on `|phi0 + phi1*T|` over every term of `container`.
+/// Upper bound on `|phi0 + phi1*T|` over every contributing term of
+/// `container` (a `ZERO_C` section has no amplitude and is skipped).
 ///
 /// The bound is `max|phi0| + max|phi1| * max|T|`: conservative, but it costs
 /// one pass over the phase planes, the same order as the structural validation
@@ -114,6 +124,9 @@ pub(crate) fn max_argument(container: &octant_data::Container<'_>) -> f64 {
             .max(millennia(section.validity_start))
             .max(millennia(section.validity_end));
         if let Some(view) = linear_view(&section) {
+            if !view.has_cosine_plane() {
+                continue;
+            }
             for value in view.phase0_plane().iter() {
                 max_phase0 = max_phase0.max(value.abs());
             }
@@ -184,6 +197,7 @@ pub(crate) fn linear_sums_planes(kernel: KernelSet, planes: &Planes<'_>, t: f64)
             }
             (value, rate)
         }
+        Planes::Zero => (0.0, 0.0),
     }
 }
 
@@ -237,6 +251,7 @@ pub(crate) fn linear_sums4_planes(
             }
             sums
         }
+        Planes::Zero => [(0.0, 0.0); 4],
     }
 }
 

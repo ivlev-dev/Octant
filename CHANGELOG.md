@@ -7,7 +7,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+### Schema-6 revision 3 (breaking)
+
+#### Changed
+
+- `octant-data` now accepts exactly one wire format: `format_version = 3`,
+  `term_schema = 6` with the revision-3 192-byte `OCTBANK3` bank
+  (`bank_version = 3`). Revision-1/2 containers are rejected at the header
+  with `DataError::UnsupportedVersion`; a bank with `bank_version != 3` is
+  rejected with `DataError::UnsupportedBankVersion`. Header (128 B), section
+  record (112 B) and bank header (192 B) sizes and offsets are unchanged.
+- Bank flags extend to bits 0..12 (`BANK_FLAGS_KNOWN = 0x1FFF`):
+  `LINEAR`, `MULTI_ARG`, `SHARED_TABLE`, `PER_TERM_PHI`, `HAS_COEFS`, `HAS_CAL`,
+  `HAS_PERIOD`, `ZERO_S`, `ZERO_C`, `ZERO_A`, `ZERO_B`, `ZERO_CAL_B`,
+  `INTERLEAVED_SC`. An all-zero plane sets its `ZERO_*` bit, stores offset `0`
+  and no bytes, and is not scanned or included in overlap ranges; the writer
+  (`xtask`) enforces canonical all-zero ⇒ flag, while the parser validates
+  flag/offset consistency. Fully zero sections are structurally valid.
+- Shared linear banks may interleave `S` and `C` as `[S_i, C_i]` pairs at
+  `s_off` (`2·count` `f64`, 16 B/term, `c_off = 0`) via `INTERLEAVED_SC`
+  (only with both planes present); otherwise separate planes or `ZERO_*` are
+  used.
+- Shared argument indices are now `u16` (`idx_off = u16 × count`, 2 B/term
+  little-endian). `args_count` is limited to `1..=65 536`
+  (`MAX_SHARED_ARGUMENTS`); the parser returns
+  `DataError::BadSharedArgumentCount { found }` above that limit and the
+  converter refuses to write a table with more than 65 536 entries. Every
+  index must be `< args_count`.
+- **Breaking API:** `U32Array`/`U32Iter` were removed and replaced by
+  `U16Array`/`U16Iter`. `LinearView::index_plane()` returns
+  `Option<U16Array>`, `LinearView::argument_index()` returns `Option<u32>`,
+  and `LinearView` adds `pair_plane()`, `is_interleaved_sc()`,
+  `has_sine_plane()` and `has_cosine_plane()`. `F64Array` now supports zero
+  and strided layouts (`is_zero()`, logical `len`/`get`/`iter`, `as_slice()`
+  is `None`, `as_bytes()` is empty for zero and returns the backing pair
+  plane for strided). `MultiArgView` supports zero `A`/`B` and, with
+  `HAS_CAL | ZERO_CAL_B`, `calibration_bias_plane()` returns `Some` logical
+  zero (`cal.b = 0.0`) while partial derivatives still apply.
+- Planetary shared-linear terms are stably sorted by argument index; the
+  shared argument table order and section order are unchanged.
+- The committed containers were regenerated: VSOP87 (five files, 5 296 256 B
+  total, all sections `LINEAR | PER_TERM_PHI | ZERO_S`) and `elp82b.octant`
+  (1 134 976 B; main problem `MULTI_ARG | HAS_COEFS | HAS_CAL | ZERO_B |
+  ZERO_CAL_B`, perturbations `LINEAR | PER_TERM_PHI | ZERO_C`). Committed
+  containers total 6 431 232 B.
+- The data release is now the deterministic schema-6 rev3 archive
+  `dist/octant-data-v3.tar.zst` (13 files, 2 973 500 B, payload 6 684 654 B,
+  SHA-256
+  `5f5218991eb01e257bbf9d77efca1d92d7a3c879c403db9aad895e15948a8f98`).
+  `scripts/package-data.sh` and `scripts/verify-data.sh` validate format
+  version 3, `bank_version = 3`, flags, zero/interleaved planes, `u16`
+  indices and the new container sizes.
+- Fetch-only planetary containers are converted to rev3: VSOP2013
+  52 402 008 B, VSOP2010 50 767 768 B, TOP2013 6 746 248 B, TOP2010
+  5 455 432 B (115 371 456 B total, 5 745 234 terms); 27 sections use
+  `ZERO_S`, the remaining 1 910 use `INTERLEAVED_SC`.
+- `fuzz/`: the `container_v2` target was renamed to `container_v3`; the
+  corpus generator writes 4 845 seeds (including the synthetic planetary
+  shared/interleaved/zero-plane seed). The CI artifact is `octant-data-v3`.
+- The `unsafe` inventory is unchanged: three files / five
+  `#[allow(unsafe_code)]` attributes (`octant-data/src/mmap.rs` 1,
+  `octant-data/src/container.rs` 3 for `F64Array`/`I16Array`/`U16Array::as_slice`,
+  `octant-series/src/sincos/x86.rs` 1); no checks were relaxed.
+
+#### Accuracy and performance
+
+- Revision-3 accuracy: VSOP87 `vsop87.chk` passes all 420 A–E records within
+  tolerances; planetary `.ctl` reference worst **5.106×10⁻¹¹** (tolerance
+  `5.198×10⁻¹¹`) over 308 records and long-range Chebyshev worst
+  **4.814×10⁻⁹ au** (tolerance `10⁻⁸ au`); ELP2000-82B Table H max `|delta|`
+  **5.241×10⁻⁶ km** (bound `10⁻⁵ km`).
+- Revision 3 vs revision 2 (R5, Ryzen 5 3500U, release, `taskset`, medians):
+  VSOP2013 single-date **−10.5 %**, batch4 **−12.9 %**, batch64 **−11.9 %**;
+  TOP2013 within noise (±1–2 %); term sorting alone ~12–15 % on VSOP2013;
+  interleaved pair plane +1.7–3.3 % on batches; load time unchanged within
+  noise.
+
+> The entries below document earlier unreleased work that predates schema-6
+> revision 3. Where they mention revision 2, the v2 archive, `U32Array` or the
+> `container_v2` fuzz target, the revision-3 section above supersedes them.
+
+### Added (pre-rev3 baseline)
 
 - `octant-series`: shared `sin`/`cos` kernels with own Remez coefficients, a
   two/three-constant `pi/2` reduction, SSE4.1 and AVX2 dispatch, a branch-free

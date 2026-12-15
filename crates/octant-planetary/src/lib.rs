@@ -88,12 +88,14 @@
 //!
 //! # Strategies and kernels
 //!
-//! A schema-6 revision-2 bank stores each term as
+//! A schema-6 revision-3 bank stores each term as
 //! `S·sin(φ0 + φ1·t) + C·cos(φ0 + φ1·t)`. The same `(φ0, φ1)` appears in up to
 //! six coordinates and several time powers: measured reuse is 7.96x for
 //! VSOP2013 and 12.36x for TOP2010. The bank keeps that deduplicated table and
-//! the per-term `u32` index in the file, so the loader reads both zero-copy;
-//! `time_unit = 1` fixes `t` as Julian millennia.
+//! the per-term `u16` index in the file, so the loader reads both zero-copy;
+//! amplitudes may live in one interleaved `[S, C]` pair plane or in separate
+//! `S`/`C` planes, and an all-zero `S` or `C` plane is a logical zero with no
+//! stored bytes. `time_unit = 1` fixes `t` as Julian millennia.
 //! [`Strategy::Shared`] (default) evaluates `sin`/`cos` once per distinct
 //! argument and gathers it for every term; [`Strategy::Dense`] evaluates four
 //! consecutive terms per call and is the reference path in tests. Both return
@@ -227,7 +229,7 @@
 //! workspace allowlist is three files with five `#[allow(unsafe_code)]`
 //! attributes: `octant-data/src/mmap.rs` (1, read-only memory map),
 //! `octant-data/src/container.rs` (3, checked zero-copy `F64Array`/`I16Array`/
-//! `U32Array::as_slice` helpers with endianness, length and alignment checks)
+//! `U16Array::as_slice` helpers with endianness, length and alignment checks)
 //! and `octant-series/src/sincos/x86.rs` (1, AVX2/SSE4.1 intrinsics reachable
 //! only after `is_x86_feature_detected!`). Every other crate (including this
 //! one) is `#![forbid(unsafe_code)]`.

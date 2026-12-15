@@ -1,4 +1,4 @@
-//! VSOP87 schema-6 revision-2 converter (`cargo xtask vsop87`).
+//! VSOP87 schema-6 revision-3 converter (`cargo xtask vsop87`).
 //!
 //! Commands:
 //!
@@ -8,7 +8,7 @@
 //! ```
 //!
 //! These commands emit the five shipped containers in the unified schema-6
-//! revision-2 linear per-term layout: `S = 0`, `C = A`, `phi0 = B`,
+//! revision-3 linear per-term layout: `S = 0` (ZERO_S), `C = A`, `phi0 = B`,
 //! `phi1 = C`, `time_unit = millennium`, `bank_mode = 2` and no shared
 //! argument table. The default output directory is `data/vsop87/octant`.
 
@@ -43,7 +43,7 @@ const USAGE: &str = "\
 usage: cargo xtask vsop87 <command> [options]
 
 commands:
-  convert6                build five schema-6 rev2 containers + manifest + SHA256SUMS
+  convert6                build five schema-6 rev3 containers + manifest + SHA256SUMS
   check6                  verify raw hashes, rebuild, compare byte-for-byte and check terms
 
 options:

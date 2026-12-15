@@ -1,4 +1,4 @@
-//! `elp82b check`: verify the schema-6 revision-2 container.
+//! `elp82b check`: verify the schema-6 revision-3 container.
 //!
 //! The check performs, in order:
 //!
@@ -16,8 +16,9 @@ use std::path::Path;
 
 use crate::container6::{
     self, BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS, BANK_FLAG_LINEAR, BANK_FLAG_MULTI_ARG,
-    BANK_FLAG_PER_TERM_PHI, BANK_MODE_LINEAR_PER_TERM, BANK_MODE_MULTI_ARG, BankLayout,
-    SectionView, TERM_SCHEMA, TIME_UNIT_CENTURY,
+    BANK_FLAG_PER_TERM_PHI, BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B, BANK_FLAG_ZERO_C,
+    BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S, BANK_MODE_LINEAR_PER_TERM, BANK_MODE_MULTI_ARG,
+    BankLayout, SectionView, TERM_SCHEMA, TIME_UNIT_CENTURY,
 };
 use crate::elp82b::args;
 use crate::elp82b::convert6::{self, CONTAINER_FILE, MANIFEST_FILE, Output};
@@ -58,6 +59,8 @@ pub fn run(config: &crate::elp82b::Config) -> Result<String, String> {
             path.display()
         )
     })?;
+    container6::parse(&committed)
+        .map_err(|error| format!("{}: invalid container: {error}", path.display()))?;
     compare_bytes(&path, &output.built.bytes, &committed)?;
 
     let manifest_path = config.out_dir.join(MANIFEST_FILE);
@@ -279,24 +282,43 @@ fn check_section_shape(section: &SectionView, series: &SeriesData) -> Result<(),
                 "{name}: multi-argument extension does not match the raw spec"
             ));
         }
-        let expected = BANK_FLAG_MULTI_ARG | BANK_FLAG_HAS_COEFS | BANK_FLAG_HAS_CAL;
+        let zero_a = series.terms.iter().all(|term| term.amplitude == 0.0);
+        let zero_b = series.terms.iter().all(|term| term.phase == 0.0);
+        let zero_cal_b = series.terms.iter().all(|term| term.cal_b == 0.0);
+        let mut expected = BANK_FLAG_MULTI_ARG | BANK_FLAG_HAS_COEFS | BANK_FLAG_HAS_CAL;
+        if zero_a {
+            expected |= BANK_FLAG_ZERO_A;
+        }
+        if zero_b {
+            expected |= BANK_FLAG_ZERO_B;
+        }
+        if zero_cal_b {
+            expected |= BANK_FLAG_ZERO_CAL_B;
+        }
         if section.bank.flags != expected {
             return Err(format!(
                 "{name}: bank flags are {:#x}, expected {expected:#x}",
                 section.bank.flags
             ));
         }
-        for offset in [
-            section.bank.a,
-            section.bank.b,
-            section.bank.m,
-            section.bank.coefs,
-            section.bank.cal_b,
-            section.bank.cal_partials,
-        ] {
-            if offset < container6::SCHEMA6_BANK_HEADER_LEN as u64 || offset % 64 != 0 {
+        let planes = [
+            ("A", section.bank.a, !zero_a),
+            ("B", section.bank.b, !zero_b),
+            ("m", section.bank.m, true),
+            ("coefs", section.bank.coefs, true),
+            ("cal.b", section.bank.cal_b, !zero_cal_b),
+            ("cal.partials", section.bank.cal_partials, true),
+        ];
+        for (label, offset, present) in planes {
+            if present {
+                if offset < container6::SCHEMA6_BANK_HEADER_LEN as u64 || offset % 64 != 0 {
+                    return Err(format!(
+                        "{name}: multi-argument {label} plane offset {offset} is invalid"
+                    ));
+                }
+            } else if offset != 0 {
                 return Err(format!(
-                    "{name}: multi-argument plane offset {offset} is invalid"
+                    "{name}: zero-flagged {label} plane has offset {offset}"
                 ));
             }
         }
@@ -321,12 +343,44 @@ fn check_section_shape(section: &SectionView, series: &SeriesData) -> Result<(),
                 "{name}: linear extension does not match the raw spec"
             ));
         }
-        let expected = BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI;
+        let zero_s = series.terms.iter().all(|term| term.amplitude == 0.0);
+        let mut expected = BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI | BANK_FLAG_ZERO_C;
+        if zero_s {
+            expected |= BANK_FLAG_ZERO_S;
+        }
         if section.bank.flags != expected {
             return Err(format!(
                 "{name}: bank flags are {:#x}, expected {expected:#x}",
                 section.bank.flags
             ));
+        }
+        if section.bank.c != 0 {
+            return Err(format!(
+                "{name}: zero-flagged C plane has offset {}",
+                section.bank.c
+            ));
+        }
+        if zero_s {
+            if section.bank.s != 0 {
+                return Err(format!(
+                    "{name}: zero-flagged S plane has offset {}",
+                    section.bank.s
+                ));
+            }
+        } else if section.bank.s < container6::SCHEMA6_BANK_HEADER_LEN as u64
+            || section.bank.s % 64 != 0
+        {
+            return Err(format!(
+                "{name}: S plane offset {} is invalid",
+                section.bank.s
+            ));
+        }
+        for (label, offset) in [("phi0", section.bank.phi0), ("phi1", section.bank.phi1)] {
+            if offset < container6::SCHEMA6_BANK_HEADER_LEN as u64 || offset % 64 != 0 {
+                return Err(format!(
+                    "{name}: per-term {label} plane offset {offset} is invalid"
+                ));
+            }
         }
         if section.bank.idx != 0
             || section.bank.args_offset != 0

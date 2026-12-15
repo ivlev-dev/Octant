@@ -1,14 +1,17 @@
-//! A tiny in-memory `.octant` v2 + `term_schema = 6` builder for the tests.
+//! A tiny in-memory `.octant` v3 + `term_schema = 6` builder for the tests.
 //!
-//! The builder writes the canonical revision-2 bank: a 192-byte `OCTBANK3`
-//! header (`bank_version = 2`), one body-level `(phi0, phi1)` table, and one
-//! `u32` argument index per term. That is exactly the layout
-//! `cargo xtask planetary convert` produces by default.
+//! The builder writes the canonical revision-3 bank: a 192-byte `OCTBANK3`
+//! header (`bank_version = 3`), one body-level `(phi0, phi1)` table, `u16`
+//! argument indices, an interleaved `[S_i, C_i]` pair plane when both
+//! amplitudes are present, and logical zero flags when one plane is all zero.
+//! That is exactly the layout `cargo xtask planetary convert` produces by
+//! default. [`Layout::SoA`] and [`Layout::ExplicitZeros`] force separate `S`/`C`
+//! planes to test the other accepted revision-3 layouts.
 //!
 //! The IMCCE containers are licence-restricted and live outside the repository,
 //! so the structural, batch and boundary tests build their own containers with
 //! a handful of terms. The reference-value tests read the real ones when
-//! `OCTANT_PLANETARY_DIR` (or `/tmp/opencode/planetary-schema6rv2`) is present.
+//! `OCTANT_PLANETARY_DIR` is present.
 
 #![allow(dead_code)]
 
@@ -16,20 +19,52 @@ use octant_core::Frame;
 use octant_data::ids::{
     CoordinateSystem, SeriesKind, TermSchema, TimeScale, Units, arg_set, param_set,
 };
-use octant_data::sha256;
+use octant_data::{
+    BANK_FLAG_INTERLEAVED_SC, BANK_FLAG_LINEAR, BANK_FLAG_SHARED_TABLE, BANK_FLAG_ZERO_C,
+    BANK_FLAG_ZERO_S, FORMAT_VERSION_V3, SCHEMA6_BANK_VERSION, sha256,
+};
 
-/// Schema-6 revision-2 bank header length.
+/// Schema-6 revision-3 bank header length.
 const BANK6_HEADER: usize = 192;
-/// Schema-6 revision-2 `bank_version`.
-const BANK6_VERSION: u16 = 2;
 /// Bank flag: linear `S`/`C` terms.
-const BANK_FLAG_LINEAR: u64 = 1 << 0;
-/// Bank flag: body-level shared `(phi0, phi1)` table.
-const BANK_FLAG_SHARED_TABLE: u64 = 1 << 2;
+const BANK_FLAG_LINEAR_SHARED: u64 = BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE;
 /// Section `time_unit`: Julian millennium.
 const TIME_UNIT_MILLENNIUM: u8 = 1;
 /// Section `bank_mode`: linear shared.
 const BANK_MODE_LINEAR_SHARED: u8 = 1;
+
+/// Which revision-3 amplitude layout the builder writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// Canonical xtask layout: interleaved pair plane when both `S` and `C`
+    /// are nonzero, logical zero flags otherwise.
+    Canonical,
+    /// Separate `S`/`C` planes with logical zero flags for all-zero planes.
+    SoA,
+    /// Separate `S`/`C` planes with explicit stored zeros and no zero flags.
+    ExplicitZeros,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConcreteLayout {
+    Interleaved,
+    SoA { zero_s: bool, zero_c: bool },
+}
+
+impl ConcreteLayout {
+    fn of(terms: &[Term], layout: Layout) -> Self {
+        let zero_s = terms.iter().all(|term| term.s == 0.0);
+        let zero_c = terms.iter().all(|term| term.c == 0.0);
+        match layout {
+            Layout::Canonical if !zero_s && !zero_c => Self::Interleaved,
+            Layout::Canonical | Layout::SoA => Self::SoA { zero_s, zero_c },
+            Layout::ExplicitZeros => Self::SoA {
+                zero_s: false,
+                zero_c: false,
+            },
+        }
+    }
+}
 
 /// One term of a synthetic bank.
 #[derive(Clone, Copy, Debug)]
@@ -61,13 +96,13 @@ pub struct Section {
     pub terms: Vec<Term>,
 }
 
-/// Builds a schema-6 revision-2 container from sections.
+/// Builds a canonical schema-6 revision-3 container from sections.
 #[must_use]
 pub fn build(theory_id: u16, arg_set_id: u8, param_set_id: u8, sections: &[Section]) -> Vec<u8> {
     build_with(theory_id, arg_set_id, param_set_id, sections, |_| {})
 }
 
-/// Builds a container, letting the caller patch each section record.
+/// Builds a canonical container, letting the caller patch each section record.
 ///
 /// The hook runs after the standard fields are written, so a test can corrupt
 /// one field to exercise a validation error.
@@ -79,12 +114,32 @@ pub fn build_with(
     sections: &[Section],
     patch: impl Fn(&mut [u8]),
 ) -> Vec<u8> {
+    build_with_layout(
+        theory_id,
+        arg_set_id,
+        param_set_id,
+        sections,
+        Layout::Canonical,
+        patch,
+    )
+}
+
+/// Builds a container with an explicit revision-3 amplitude layout.
+#[must_use]
+pub fn build_with_layout(
+    theory_id: u16,
+    arg_set_id: u8,
+    param_set_id: u8,
+    sections: &[Section],
+    layout: Layout,
+    patch: impl Fn(&mut [u8]),
+) -> Vec<u8> {
     const HEADER: usize = 128;
     const SECTION: usize = 112;
 
     // Per-body table plus the per-term index of every section.
     let mut tables: Vec<(u16, Vec<(f64, f64)>)> = Vec::new();
-    let mut indices: Vec<Vec<u32>> = Vec::with_capacity(sections.len());
+    let mut indices: Vec<Vec<u16>> = Vec::with_capacity(sections.len());
     for section in sections {
         if tables.last().map(|entry| entry.0) != Some(section.body_id) {
             tables.push((section.body_id, Vec::new()));
@@ -95,21 +150,25 @@ pub fn build_with(
             let slot = match table.iter().position(|&(p0, p1)| {
                 p0.to_bits() == term.phase0.to_bits() && p1.to_bits() == term.phase1.to_bits()
             }) {
-                Some(slot) => slot as u32,
+                Some(slot) => slot,
                 None => {
                     table.push((term.phase0, term.phase1));
-                    (table.len() - 1) as u32
+                    table.len() - 1
                 }
             };
-            index.push(slot);
+            index.push(u16::try_from(slot).expect("argument table fits u16"));
         }
         indices.push(index);
     }
 
+    let layouts: Vec<ConcreteLayout> = sections
+        .iter()
+        .map(|section| ConcreteLayout::of(&section.terms, layout))
+        .collect();
     let mut offsets: Vec<(usize, usize, u64, usize)> = Vec::with_capacity(sections.len());
     let mut body_args: Vec<(u16, u64, usize)> = Vec::new();
     let mut cursor = align(HEADER + SECTION * sections.len(), 64);
-    for section in sections {
+    for (index, section) in sections.iter().enumerate() {
         let owner = body_args.last().map(|entry| entry.0) != Some(section.body_id);
         let arguments = tables
             .iter()
@@ -122,7 +181,11 @@ pub fn build_with(
         } else {
             body_args.last().expect("a body owner exists").1
         };
-        let length = bank_len6(section.terms.len(), owner.then_some(arguments));
+        let length = bank_len_layout(
+            section.terms.len(),
+            owner.then_some(arguments),
+            layouts[index],
+        );
         offsets.push((cursor, length, args_offset, arguments));
         cursor += length;
     }
@@ -130,7 +193,7 @@ pub fn build_with(
     let mut bytes = vec![0_u8; total];
 
     bytes[0..8].copy_from_slice(b"OCTANT\0\0");
-    write_u16(&mut bytes, 8, 2);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
     write_u16(&mut bytes, 10, HEADER as u16);
     write_u32(&mut bytes, 12, 0x0102_0304);
     write_u16(&mut bytes, 20, theory_id);
@@ -190,6 +253,7 @@ pub fn build_with(
             &indices[index],
             args_offset,
             arguments,
+            layouts[index],
         );
     }
 
@@ -198,17 +262,36 @@ pub fn build_with(
     bytes
 }
 
-/// Bank length for a schema-6 revision-2 bank.
+/// Bank length for a canonical revision-3 shared bank with both planes present
+/// (interleaved pair layout), including alignment and padding.
 #[must_use]
 pub fn bank_len6(count: usize, arguments: Option<usize>) -> usize {
+    bank_len_layout(count, arguments, ConcreteLayout::Interleaved)
+}
+
+fn bank_len_layout(count: usize, arguments: Option<usize>, layout: ConcreteLayout) -> usize {
     let mut length = BANK6_HEADER;
     if let Some(arguments) = arguments {
         length += arguments * 16;
     }
-    for size in [8_usize, 8, 4] {
-        length = align(length, 64);
-        length += count * size;
+    match layout {
+        ConcreteLayout::Interleaved => {
+            length = align(length, 64);
+            length += count * 16;
+        }
+        ConcreteLayout::SoA { zero_s, zero_c } => {
+            if !zero_s {
+                length = align(length, 64);
+                length += count * 8;
+            }
+            if !zero_c {
+                length = align(length, 64);
+                length += count * 8;
+            }
+        }
     }
+    length = align(length, 64);
+    length += count * 2;
     align(length, 64)
 }
 
@@ -216,9 +299,10 @@ fn write_bank6(
     buffer: &mut [u8],
     terms: &[Term],
     table: Option<&[(f64, f64)]>,
-    index: &[u32],
+    index: &[u16],
     args_offset: u64,
     arguments: usize,
+    layout: ConcreteLayout,
 ) {
     let count = terms.len();
     let mut cursor = BANK6_HEADER;
@@ -232,27 +316,57 @@ fn write_bank6(
     let mut plane = |size: usize| {
         cursor = align(cursor, 64);
         let start = cursor;
-        cursor += count * size;
+        cursor += size;
         start
     };
-    let sine = plane(8);
-    let cosine = plane(8);
-    let idx = plane(4);
+    let (flags, sine_offset, cosine_offset) = match layout {
+        ConcreteLayout::Interleaved => {
+            let pair = plane(count * 16);
+            for (slot, term) in terms.iter().enumerate() {
+                write_f64(buffer, pair + slot * 16, term.s);
+                write_f64(buffer, pair + slot * 16 + 8, term.c);
+            }
+            (BANK_FLAG_LINEAR_SHARED | BANK_FLAG_INTERLEAVED_SC, pair, 0)
+        }
+        ConcreteLayout::SoA { zero_s, zero_c } => {
+            let mut flags = BANK_FLAG_LINEAR_SHARED;
+            let sine = if zero_s {
+                flags |= BANK_FLAG_ZERO_S;
+                0
+            } else {
+                let start = plane(count * 8);
+                for (slot, term) in terms.iter().enumerate() {
+                    write_f64(buffer, start + slot * 8, term.s);
+                }
+                start
+            };
+            let cosine = if zero_c {
+                flags |= BANK_FLAG_ZERO_C;
+                0
+            } else {
+                let start = plane(count * 8);
+                for (slot, term) in terms.iter().enumerate() {
+                    write_f64(buffer, start + slot * 8, term.c);
+                }
+                start
+            };
+            (flags, sine, cosine)
+        }
+    };
+    let idx = plane(count * 2);
 
     buffer[0..8].copy_from_slice(b"OCTBANK3");
-    write_u64(buffer, 8, BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE);
+    write_u64(buffer, 8, flags);
     write_u64(buffer, 16, count as u64);
     write_u64(buffer, 24, args_offset);
     write_u64(buffer, 32, arguments as u64);
-    write_u64(buffer, 40, sine as u64);
-    write_u64(buffer, 48, cosine as u64);
+    write_u64(buffer, 40, sine_offset as u64);
+    write_u64(buffer, 48, cosine_offset as u64);
     write_u64(buffer, 56, idx as u64);
     write_u64(buffer, 136, buffer.len() as u64);
-    write_u16(buffer, 144, BANK6_VERSION);
-    for (slot, term) in terms.iter().enumerate() {
-        write_f64(buffer, sine + slot * 8, term.s);
-        write_f64(buffer, cosine + slot * 8, term.c);
-        buffer[idx + slot * 4..idx + slot * 4 + 4].copy_from_slice(&index[slot].to_le_bytes());
+    write_u16(buffer, 144, SCHEMA6_BANK_VERSION);
+    for (slot, &slot_index) in index.iter().enumerate() {
+        write_u16(buffer, idx + slot * 2, slot_index);
     }
 }
 
@@ -342,6 +456,28 @@ pub fn single_body(terms: Vec<Term>) -> Vec<u8> {
             validity_end: end,
             terms,
         }],
+    )
+}
+
+/// Builds a single-section VSOP2013 container with a chosen layout.
+#[must_use]
+pub fn single_body_layout(terms: Vec<Term>, layout: Layout) -> Vec<u8> {
+    let (theory, arg_set_id, param_set_id) = vsop2013();
+    let (start, end) = window();
+    build_with_layout(
+        theory,
+        arg_set_id,
+        param_set_id,
+        &[Section {
+            body_id: 1,
+            coordinate: 2,
+            alpha: 0,
+            validity_start: start,
+            validity_end: end,
+            terms,
+        }],
+        layout,
+        |_| {},
     )
 }
 

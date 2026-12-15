@@ -8,7 +8,7 @@ v0.3 adds VSOP2013/VSOP2010 and TOP2013/TOP2010 (fetch-only). The shared
 `sin`/`cos` kernels live in `octant-series`.
 
 The library does not ship numerical data inside Rust crates. Data is installed
-separately (the `octant-data-v2.tar.zst` release archive, or the vendored tree
+separately (the `octant-data-v3.tar.zst` release archive, or the vendored tree
 during development) and is memory-mapped read-only, checksum-verified and
 path-restricted.
 
@@ -21,15 +21,18 @@ The data pipeline is reproducible and the integration suite covers the official
 `vsop87.chk` oracle.
 
 v0.2 adds `octant-elp2000`: the ELP2000-82B lunar theory from the official 36
-files (37 872 terms) in the same container format, with calibration against
-DE200/LE200, the notice's Table H oracle, the shared AVX2+FMA kernels, a
-portable `no_std` + `libm` path and an optional rayon batch.
+files (37 872 terms) in the same schema-6 revision-3 container format, with
+calibration against DE200/LE200 (the main-problem bias plane is a logical zero,
+partials remain stored and applied), the notice's Table H oracle, the shared
+AVX2+FMA kernels, a portable `no_std` + `libm` path and an optional rayon
+batch.
 
 v0.3 adds `octant-planetary`: the VSOP2013/VSOP2010 and TOP2013/TOP2010
-analytical theories of Mercury..Pluto in the schema-6 revision-2 linear per-term
-container, with shared-argument evaluation (7.96x reuse on VSOP2013), shared AVX2+FMA
-`sin`/`cos` kernels, `no_std` + `libm` support and an optional rayon batch. The
-data are **fetch-only** (IMCCE conditions of use); see
+analytical theories of Mercury..Pluto in the schema-6 revision-3 linear
+container, with shared-argument evaluation (7.96x reuse on VSOP2013),
+interleaved `S`/`C` pair planes or logical zero planes, `u16` shared-table
+indices, shared AVX2+FMA `sin`/`cos` kernels, `no_std` + `libm` support and an
+optional rayon batch. The data are **fetch-only** (IMCCE conditions of use); see
 [`docs/planetary.md`](docs/planetary.md) for units, accuracy and provenance, and
 [`docs/architecture.md`](docs/architecture.md) for the design and
 [`docs/container.md`](docs/container.md) for the binary format.
@@ -66,8 +69,8 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 In a checkout the generated containers are already present:
 
 ```bash
-cargo xtask check            # VSOP87 schema-6 rev2 containers
-cargo xtask elp82b check     # ELP2000-82B schema-6 rev2 container
+cargo xtask check            # VSOP87 schema-6 rev3 containers
+cargo xtask elp82b check     # ELP2000-82B schema-6 rev3 container
 
 # VSOP87 in this checkout
 export OCTANT_DATA_DIR="$PWD/data/vsop87/octant"
@@ -79,9 +82,10 @@ export OCTANT_ELP82B_FILE="$PWD/data/elp82b/octant/elp82b.octant"
 ```
 
 The VSOP87 files are `data/vsop87/octant/vsop87a.octant` … `vsop87e.octant`
-(format version 2, schema-6 revision-2 linear per-term banks; 6 987 840 B);
-the Moon is `data/elp82b/octant/elp82b.octant` (format version 2, schema-6
-revision 2: 3 multi-argument + 33 linear sections, 37 872 terms, 1 460 224 B).
+(format version 3, schema-6 revision-3 linear per-term banks with `ZERO_S`;
+5 296 256 B total); the Moon is `data/elp82b/octant/elp82b.octant` (format
+version 3, schema-6 revision 3: 3 multi-argument + 33 linear sections,
+37 872 terms, 1 134 976 B).
 
 The planetary data are **not vendored** (IMCCE conditions of use). Fetch and
 convert them into a scratch directory:
@@ -107,19 +111,21 @@ To install the release archive:
 
 ```bash
 mkdir -p "$HOME/.local/share/octant"
-tar --zstd -xf octant-data-v2.tar.zst -C "$HOME/.local/share/octant"
+tar --zstd -xf octant-data-v3.tar.zst -C "$HOME/.local/share/octant"
 (cd "$HOME/.local/share/octant" && sha256sum -c SHA256SUMS)
 export OCTANT_DATA_DIR="$HOME/.local/share/octant"
 ```
 
-The current archive is 2 978 728 bytes with SHA-256
-`f0985d5481857892a1da3fe7d5e89d554779e211cf2877ed42cdfb65804682d0`; the `v2`
-suffix is the container `format_version`.
+The current archive is 2 973 500 bytes with SHA-256
+`5f5218991eb01e257bbf9d77efca1d92d7a3c879c403db9aad895e15948a8f98`; the `v3`
+suffix is the container `format_version`. Its 13 files total 6 684 654 payload
+bytes.
 
 The archive contains 13 files: six containers (`vsop87a.octant` …
-`vsop87e.octant`, `elp82b.octant`), the two theory manifests
-(`manifest-vsop87.toml`, `manifest-elp82b.toml`), the merged `manifest.toml`
-index, `NOTICE`, both `PROVENANCE` files and `SHA256SUMS`. It never contains
+`vsop87e.octant`, `elp82b.octant`; all `format_version = 3`, `term_schema = 6`,
+`bank_version = 3`), the two theory manifests (`manifest-vsop87.toml`,
+`manifest-elp82b.toml`), the merged `manifest.toml` index, `NOTICE`, both
+`PROVENANCE` files and `SHA256SUMS`. It never contains
 VSOP2013/VSOP2010/TOP2013/TOP2010 data.
 
 `OCTANT_DATA_DIR` must contain `vsop87a.octant` … `vsop87e.octant`; add
@@ -136,11 +142,11 @@ network access.
 Regenerate and verify the data (requires the vendored raw files):
 
 ```bash
-cargo xtask convert          # writes schema-6 rev2 data/vsop87/octant/
+cargo xtask convert          # writes schema-6 rev3 data/vsop87/octant/
 cargo xtask elp82b convert   # writes data/elp82b/octant/
 cargo xtask check            # VSOP87 hashes + byte-for-byte reproducibility
 cargo xtask elp82b check     # ELP2000-82B hashes + reproducibility
-./scripts/package-data.sh    # builds and verifies dist/octant-data-v2.tar.zst
+./scripts/package-data.sh    # builds and verifies dist/octant-data-v3.tar.zst
 ./scripts/verify-data.sh     # independent archive audit
 ```
 
@@ -264,7 +270,7 @@ without AVX2, for `force-scalar` builds, and for arguments beyond the polynomial
 reduction limit (which take the reference path: platform `sin`/`cos`, `libm`
 when enabled, or the portable fallback without `std`/`libm`).
 
-Current schema-6 revision-2 measurements on AMD Ryzen 5 3500U (Zen+), release
+Schema-6 revision-2 baseline measurements on AMD Ryzen 5 3500U (Zen+), release
 profile, `scaling_governor = performance`, ~2.3–3.4 GHz, loadavg 3–5 on 8
 logical CPUs, 2026-12. The machine is noisy, so read the ratios:
 
@@ -279,9 +285,18 @@ logical CPUs, 2026-12. The machine is noisy, so read the ratios:
 | System 64 dates, `Auto` | 82.59 ms | 73.63 ms | 1.12× |
 | System 1000 dates, `Auto` | 1.332 s | 1.127 s | 1.18× |
 
+Schema-6 revision-3 (interleaved/zero planes, `u16` indices, sorted planetary
+terms) vs revision 2, measured on the same machine in release mode pinned with
+`taskset`, medians (R5): VSOP2013 single-date **−10.5 %**, batch of 4
+**−12.9 %**, batch of 64 **−11.9 %**; TOP2013 stays within noise (±1–2 %).
+Term sorting alone accounts for about 12–15 % on VSOP2013, and the interleaved
+pair plane adds 1.7–3.3 % on batches; load time is unchanged within noise.
+
 Accuracy on the current build: the official `vsop87.chk` oracle passes all 420
-A–E records, and the planetary `.ctl` reference grid has a worst difference of
-5.03×10⁻¹¹ against a tolerance of 5.20×10⁻¹¹.
+A–E records, the planetary `.ctl` reference grid has a worst difference of
+5.106×10⁻¹¹ against a tolerance of 5.198×10⁻¹¹ (long-range Chebyshev vectors
+4.814×10⁻⁹ au against 10⁻⁸ au), and ELP2000-82B matches notice Table H within
+5.241×10⁻⁶ km (tolerance 10⁻⁵ km).
 
 The earlier v0.1 baseline below was measured on the same laptop with
 `scaling_governor = conservative` (max 2.1 GHz, 1.1–1.5 GHz during runs), so
@@ -307,7 +322,7 @@ VSOP87, ELP2000 and the planetary theories.
 The workspace keeps `unsafe` to three documented files (five
 `#[allow(unsafe_code)]` attributes): `octant-data/src/mmap.rs` (the read-only
 memory map, one allow), `octant-data/src/container.rs` (the checked zero-copy
-`F64Array`/`I16Array`/`U32Array::as_slice` helpers, three allows) and
+`F64Array`/`I16Array`/`U16Array::as_slice` helpers, three allows) and
 `octant-series/src/sincos/x86.rs` (the AVX2 primary kernel and its SSE4.1
 fallback, one allow). `octant-data` and `octant-series` use
 `#![deny(unsafe_code)]` with only those exceptions; every other crate is

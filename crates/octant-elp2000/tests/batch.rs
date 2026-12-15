@@ -3,10 +3,11 @@
 use octant_core::{JulianDate, Tdb};
 use octant_elp2000::{Elp82b, EvalError, LunarState, PARALLEL_MIN_DATES};
 
-const DATA: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../data/elp82b/octant/elp82b.octant"
-);
+mod support;
+
+fn data_path() -> std::path::PathBuf {
+    support::data_path()
+}
 
 fn require_data() -> bool {
     std::env::var("OCTANT_REQUIRE_DATA").is_ok_and(|value| !value.is_empty() && value != "0")
@@ -22,10 +23,10 @@ fn skip_or_fail(message: impl AsRef<str>) {
 }
 
 fn dataset() -> Option<Elp82b<'static>> {
-    let bytes = match std::fs::read(DATA) {
+    let bytes = match std::fs::read(data_path()) {
         Ok(bytes) => bytes,
         Err(_) => {
-            skip_or_fail(format!("{DATA} is not present"));
+            skip_or_fail(format!("{} is not present", data_path().display()));
             return None;
         }
     };

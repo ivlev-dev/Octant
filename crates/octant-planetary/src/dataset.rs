@@ -1,16 +1,18 @@
 //! The validated planetary dataset and its evaluation API.
 //!
-//! A container is a v2 file with one `term_schema = 6` revision-2 section per
+//! A container is a v3 file with one `term_schema = 6` revision-3 section per
 //! `(body, coordinate, alpha)`: `theory_id` 6..9, `frame = 1` (heliocentric
 //! ecliptic J2000), `coordinate_system = 3` (elliptic elements),
 //! `units = 2` (au, rad, dimensionless), `time_scale = 1` (TDB),
 //! `time_unit = 1` (Julian millennium), `bank_mode = 1` (linear terms with a
 //! shared argument table), `arg_set`/`param_set` matching the theory and
 //! `series_id = 0`. Every section of a body must reference the same body-level
-//! `(φ0, φ1)` table.
+//! `(φ0, φ1)` table. Revision-3 banks may store interleaved `[S, C]` pair
+//! planes, logical zero `S`/`C` planes or separate planes, always with `u16`
+//! term indices.
 //!
 //! Construction decodes the sections, reads the body argument table and the
-//! per-term `u32` indices zero-copy and takes the validity window **from the
+//! per-term `u16` indices zero-copy and takes the validity window **from the
 //! sections**; [`crate::Theory`] keeps the documented calendar-year window and
 //! is used as a cross-check.
 
@@ -21,7 +23,8 @@ use octant_data::ids::{
     BankMode, CoordinateSystem, TermSchema, TimeScale, TimeUnit, Units, arg_set, param_set,
 };
 use octant_data::{
-    Container, DataError, DataStore, F64Array, SCHEMA6_BANK_VERSION, Schema6View, Verify,
+    Container, DataError, DataStore, F64Array, FORMAT_VERSION_V3, MAX_SHARED_ARGUMENTS,
+    SCHEMA6_BANK_VERSION, Schema6View, Verify,
 };
 use octant_series::{FourDateTrig, KernelSet};
 
@@ -237,7 +240,7 @@ std::thread_local! {
 ///
 /// Construction parses and checks the container (including the checksum for
 /// [`Planetary::from_bytes`]), validates every section against the theory
-/// schema-6 revision-2 layout, checks that each body's stored validity window
+/// schema-6 revision-3 layout, checks that each body's stored validity window
 /// agrees with [`Theory::validity_jd`] within 400 days, and selects the
 /// `sin`/`cos` kernel once. The dataset is immutable after construction, so a
 /// shared reference can be evaluated from multiple threads; per-call scratch
@@ -297,7 +300,7 @@ impl<'a> Planetary<'a> {
     ///   ([`DataError::UnsupportedTheory`]);
     /// * a section whose frame, coordinate system, units, time scale, time
     ///   unit, term schema, bank mode, argument set or parameter set does not
-    ///   match the theory schema-6 revision-2 linear-shared layout;
+    ///   match the theory schema-6 revision-3 linear-shared layout;
     /// * a missing or unknown body ([`DataError::UnsupportedBody`]), a body
     ///   absent from a TOP container, or inconsistent/duplicated sections;
     /// * a stored validity window that is outside the 400-day tolerance of the
@@ -348,6 +351,13 @@ impl<'a> Planetary<'a> {
     }
 
     fn build(container: Container<'a>) -> Result<Self, DataError> {
+        let format_version = container.header().format_version;
+        if format_version != FORMAT_VERSION_V3 {
+            return Err(DataError::UnsupportedVersion {
+                found: format_version,
+                supported: FORMAT_VERSION_V3,
+            });
+        }
         let theory =
             Theory::from_id(container.header().theory_id).ok_or(DataError::UnsupportedTheory {
                 found: container.header().theory_id,
@@ -420,16 +430,20 @@ impl<'a> Planetary<'a> {
             }
             let phase0 = view.phase0_plane();
             let phase1 = view.phase1_plane();
-            let count = view.argument_count();
-            if count == 0 || phase1.len() != count {
+            let arguments = view.argument_count();
+            if arguments == 0
+                || arguments > MAX_SHARED_ARGUMENTS
+                || phase0.len() != arguments
+                || phase1.len() != arguments
+            {
                 return Err(DataError::InvalidSection);
             }
             if shared_table {
-                if count != data.arguments.len() {
+                if arguments != data.arguments.len() {
                     return Err(DataError::InvalidSection);
                 }
             } else {
-                for index in 0..count {
+                for index in 0..arguments {
                     let p0 = phase0.get(index).unwrap_or(0.0);
                     let p1 = phase1.get(index).unwrap_or(0.0);
                     max_argument = max_argument.max(p0.abs() + p1.abs() * MAX_ABS_T);
@@ -438,13 +452,21 @@ impl<'a> Planetary<'a> {
                 shared_table = true;
             }
             let index = view.index_plane().ok_or(DataError::InvalidSection)?;
+            let pair = if view.is_interleaved_sc() {
+                Some(view.pair_plane().ok_or(DataError::InvalidSection)?)
+            } else {
+                None
+            };
+            let terms = view.len();
             data.sections.push(SectionData::new(
                 section.coordinate,
                 section.alpha,
+                terms,
                 index,
                 view.sine_plane(),
                 view.cosine_plane(),
-            ));
+                pair,
+            )?);
         }
         let time_unit = time_unit.ok_or(DataError::InvalidSection)?;
 
@@ -1664,7 +1686,7 @@ fn fill_trig_4dates_parallel(
         });
 }
 
-/// Rejects sections that do not belong to a planetary schema-6 revision-2
+/// Rejects sections that do not belong to a planetary schema-6 revision-3
 /// container.
 fn validate_section(section: &octant_data::Section<'_>, theory: Theory) -> Result<(), DataError> {
     if section.frame != octant_data::ids::frame_id(octant_core::Frame::HeliocentricEclipticJ2000) {

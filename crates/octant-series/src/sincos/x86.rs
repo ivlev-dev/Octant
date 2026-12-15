@@ -775,6 +775,642 @@ unsafe fn sum_terms_4dates_sse41(
     }
 }
 
+/// Sums a shared linear term bank for four dates in one AVX2 term pass,
+/// using `u16` argument indices.
+#[target_feature(enable = "avx2")]
+unsafe fn sum_terms_4dates_avx2_u16(
+    sine: &[f64],
+    cosine: &[f64],
+    index: &[u16],
+    trig: &[FourDateTrig],
+) -> [f64; 4] {
+    // SAFETY: `avx2` is guaranteed by this function's contract; the safe
+    // wrapper checked the three plane lengths, every loop condition keeps the
+    // loads inside the slices, and indexing `trig` bounds-checks each
+    // argument index.
+    unsafe {
+        let count = sine.len();
+        let sp = sine.as_ptr();
+        let cp = cosine.as_ptr();
+        let ip = index.as_ptr();
+        let zero = _mm256_setzero_pd();
+        let mut acc0 = zero;
+        let mut acc1 = zero;
+        let mut acc2 = zero;
+        let mut acc3 = zero;
+        const PREFETCH_TERMS: usize = 48;
+        let prefetch_end = PREFETCH_TERMS.min(count);
+        for ahead in 0..prefetch_end {
+            let row = &trig[*ip.add(ahead) as usize];
+            _mm_prefetch(row.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+        }
+        let mut term = 0;
+        while term + 8 <= count {
+            let ahead = term + PREFETCH_TERMS;
+            if ahead + 7 < count {
+                let row0 = &trig[*ip.add(ahead) as usize];
+                let row1 = &trig[*ip.add(ahead + 1) as usize];
+                let row2 = &trig[*ip.add(ahead + 2) as usize];
+                let row3 = &trig[*ip.add(ahead + 3) as usize];
+                let row4 = &trig[*ip.add(ahead + 4) as usize];
+                let row5 = &trig[*ip.add(ahead + 5) as usize];
+                let row6 = &trig[*ip.add(ahead + 6) as usize];
+                let row7 = &trig[*ip.add(ahead + 7) as usize];
+                _mm_prefetch(row0.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row1.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row2.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row3.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row4.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row5.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row6.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row7.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+            }
+            acc0 = accumulate4_avx2(
+                acc0,
+                *sp.add(term),
+                *cp.add(term),
+                &trig[*ip.add(term) as usize],
+            );
+            acc1 = accumulate4_avx2(
+                acc1,
+                *sp.add(term + 1),
+                *cp.add(term + 1),
+                &trig[*ip.add(term + 1) as usize],
+            );
+            acc2 = accumulate4_avx2(
+                acc2,
+                *sp.add(term + 2),
+                *cp.add(term + 2),
+                &trig[*ip.add(term + 2) as usize],
+            );
+            acc3 = accumulate4_avx2(
+                acc3,
+                *sp.add(term + 3),
+                *cp.add(term + 3),
+                &trig[*ip.add(term + 3) as usize],
+            );
+            acc0 = accumulate4_avx2(
+                acc0,
+                *sp.add(term + 4),
+                *cp.add(term + 4),
+                &trig[*ip.add(term + 4) as usize],
+            );
+            acc1 = accumulate4_avx2(
+                acc1,
+                *sp.add(term + 5),
+                *cp.add(term + 5),
+                &trig[*ip.add(term + 5) as usize],
+            );
+            acc2 = accumulate4_avx2(
+                acc2,
+                *sp.add(term + 6),
+                *cp.add(term + 6),
+                &trig[*ip.add(term + 6) as usize],
+            );
+            acc3 = accumulate4_avx2(
+                acc3,
+                *sp.add(term + 7),
+                *cp.add(term + 7),
+                &trig[*ip.add(term + 7) as usize],
+            );
+            term += 8;
+        }
+        while term + 4 <= count {
+            acc0 = accumulate4_avx2(
+                acc0,
+                *sp.add(term),
+                *cp.add(term),
+                &trig[*ip.add(term) as usize],
+            );
+            acc1 = accumulate4_avx2(
+                acc1,
+                *sp.add(term + 1),
+                *cp.add(term + 1),
+                &trig[*ip.add(term + 1) as usize],
+            );
+            acc2 = accumulate4_avx2(
+                acc2,
+                *sp.add(term + 2),
+                *cp.add(term + 2),
+                &trig[*ip.add(term + 2) as usize],
+            );
+            acc3 = accumulate4_avx2(
+                acc3,
+                *sp.add(term + 3),
+                *cp.add(term + 3),
+                &trig[*ip.add(term + 3) as usize],
+            );
+            term += 4;
+        }
+        let remaining = count - term;
+        if remaining > 0 {
+            acc0 = accumulate4_avx2(
+                acc0,
+                *sp.add(term),
+                *cp.add(term),
+                &trig[*ip.add(term) as usize],
+            );
+        }
+        if remaining > 1 {
+            acc1 = accumulate4_avx2(
+                acc1,
+                *sp.add(term + 1),
+                *cp.add(term + 1),
+                &trig[*ip.add(term + 1) as usize],
+            );
+        }
+        if remaining > 2 {
+            acc2 = accumulate4_avx2(
+                acc2,
+                *sp.add(term + 2),
+                *cp.add(term + 2),
+                &trig[*ip.add(term + 2) as usize],
+            );
+        }
+        let total = _mm256_add_pd(_mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3));
+        let mut out = [0.0_f64; 4];
+        _mm256_storeu_pd(out.as_mut_ptr(), total);
+        out
+    }
+}
+
+/// Sums a shared linear term bank for four dates in one AVX2 term pass from
+/// interleaved `[S, C]` pairs.
+#[target_feature(enable = "avx2")]
+unsafe fn sum_terms_4dates_avx2_pairs(
+    pairs: &[f64],
+    index: &[u16],
+    trig: &[FourDateTrig],
+) -> [f64; 4] {
+    // SAFETY: `avx2` is guaranteed by this function's contract; the safe
+    // wrapper checked the pair and index lengths, every loop condition keeps
+    // the loads inside the slices, and indexing `trig` bounds-checks each
+    // argument index.
+    unsafe {
+        let count = index.len();
+        let pp = pairs.as_ptr();
+        let ip = index.as_ptr();
+        let zero = _mm256_setzero_pd();
+        let mut acc0 = zero;
+        let mut acc1 = zero;
+        let mut acc2 = zero;
+        let mut acc3 = zero;
+        const PREFETCH_TERMS: usize = 48;
+        let prefetch_end = PREFETCH_TERMS.min(count);
+        for ahead in 0..prefetch_end {
+            let row = &trig[*ip.add(ahead) as usize];
+            _mm_prefetch(row.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+        }
+        let mut term = 0;
+        while term + 8 <= count {
+            let ahead = term + PREFETCH_TERMS;
+            if ahead + 7 < count {
+                let row0 = &trig[*ip.add(ahead) as usize];
+                let row1 = &trig[*ip.add(ahead + 1) as usize];
+                let row2 = &trig[*ip.add(ahead + 2) as usize];
+                let row3 = &trig[*ip.add(ahead + 3) as usize];
+                let row4 = &trig[*ip.add(ahead + 4) as usize];
+                let row5 = &trig[*ip.add(ahead + 5) as usize];
+                let row6 = &trig[*ip.add(ahead + 6) as usize];
+                let row7 = &trig[*ip.add(ahead + 7) as usize];
+                _mm_prefetch(row0.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row1.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row2.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row3.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row4.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row5.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row6.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row7.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+            }
+            acc0 = accumulate4_avx2(
+                acc0,
+                *pp.add(term * 2),
+                *pp.add(term * 2 + 1),
+                &trig[*ip.add(term) as usize],
+            );
+            acc1 = accumulate4_avx2(
+                acc1,
+                *pp.add((term + 1) * 2),
+                *pp.add((term + 1) * 2 + 1),
+                &trig[*ip.add(term + 1) as usize],
+            );
+            acc2 = accumulate4_avx2(
+                acc2,
+                *pp.add((term + 2) * 2),
+                *pp.add((term + 2) * 2 + 1),
+                &trig[*ip.add(term + 2) as usize],
+            );
+            acc3 = accumulate4_avx2(
+                acc3,
+                *pp.add((term + 3) * 2),
+                *pp.add((term + 3) * 2 + 1),
+                &trig[*ip.add(term + 3) as usize],
+            );
+            acc0 = accumulate4_avx2(
+                acc0,
+                *pp.add((term + 4) * 2),
+                *pp.add((term + 4) * 2 + 1),
+                &trig[*ip.add(term + 4) as usize],
+            );
+            acc1 = accumulate4_avx2(
+                acc1,
+                *pp.add((term + 5) * 2),
+                *pp.add((term + 5) * 2 + 1),
+                &trig[*ip.add(term + 5) as usize],
+            );
+            acc2 = accumulate4_avx2(
+                acc2,
+                *pp.add((term + 6) * 2),
+                *pp.add((term + 6) * 2 + 1),
+                &trig[*ip.add(term + 6) as usize],
+            );
+            acc3 = accumulate4_avx2(
+                acc3,
+                *pp.add((term + 7) * 2),
+                *pp.add((term + 7) * 2 + 1),
+                &trig[*ip.add(term + 7) as usize],
+            );
+            term += 8;
+        }
+        while term + 4 <= count {
+            acc0 = accumulate4_avx2(
+                acc0,
+                *pp.add(term * 2),
+                *pp.add(term * 2 + 1),
+                &trig[*ip.add(term) as usize],
+            );
+            acc1 = accumulate4_avx2(
+                acc1,
+                *pp.add((term + 1) * 2),
+                *pp.add((term + 1) * 2 + 1),
+                &trig[*ip.add(term + 1) as usize],
+            );
+            acc2 = accumulate4_avx2(
+                acc2,
+                *pp.add((term + 2) * 2),
+                *pp.add((term + 2) * 2 + 1),
+                &trig[*ip.add(term + 2) as usize],
+            );
+            acc3 = accumulate4_avx2(
+                acc3,
+                *pp.add((term + 3) * 2),
+                *pp.add((term + 3) * 2 + 1),
+                &trig[*ip.add(term + 3) as usize],
+            );
+            term += 4;
+        }
+        let remaining = count - term;
+        if remaining > 0 {
+            acc0 = accumulate4_avx2(
+                acc0,
+                *pp.add(term * 2),
+                *pp.add(term * 2 + 1),
+                &trig[*ip.add(term) as usize],
+            );
+        }
+        if remaining > 1 {
+            acc1 = accumulate4_avx2(
+                acc1,
+                *pp.add((term + 1) * 2),
+                *pp.add((term + 1) * 2 + 1),
+                &trig[*ip.add(term + 1) as usize],
+            );
+        }
+        if remaining > 2 {
+            acc2 = accumulate4_avx2(
+                acc2,
+                *pp.add((term + 2) * 2),
+                *pp.add((term + 2) * 2 + 1),
+                &trig[*ip.add(term + 2) as usize],
+            );
+        }
+        let total = _mm256_add_pd(_mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3));
+        let mut out = [0.0_f64; 4];
+        _mm256_storeu_pd(out.as_mut_ptr(), total);
+        out
+    }
+}
+
+/// Sums a shared linear term bank for four dates in one SSE4.1 term pass,
+/// using `u16` argument indices.
+#[target_feature(enable = "sse4.1")]
+unsafe fn sum_terms_4dates_sse41_u16(
+    sine: &[f64],
+    cosine: &[f64],
+    index: &[u16],
+    trig: &[FourDateTrig],
+) -> [f64; 4] {
+    // SAFETY: `sse4.1` is guaranteed by this function's contract; the safe
+    // wrapper checked the three plane lengths, every loop condition keeps the
+    // loads inside the slices, and indexing `trig` bounds-checks each
+    // argument index.
+    unsafe {
+        let count = sine.len();
+        let sp = sine.as_ptr();
+        let cp = cosine.as_ptr();
+        let ip = index.as_ptr();
+        let zero = _mm_setzero_pd();
+        let mut acc0 = (zero, zero);
+        let mut acc1 = (zero, zero);
+        let mut acc2 = (zero, zero);
+        let mut acc3 = (zero, zero);
+        const PREFETCH_TERMS: usize = 48;
+        let prefetch_end = PREFETCH_TERMS.min(count);
+        for ahead in 0..prefetch_end {
+            let row = &trig[*ip.add(ahead) as usize];
+            _mm_prefetch(row.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+        }
+        let mut term = 0;
+        while term + 8 <= count {
+            let ahead = term + PREFETCH_TERMS;
+            if ahead + 7 < count {
+                let row0 = &trig[*ip.add(ahead) as usize];
+                let row1 = &trig[*ip.add(ahead + 1) as usize];
+                let row2 = &trig[*ip.add(ahead + 2) as usize];
+                let row3 = &trig[*ip.add(ahead + 3) as usize];
+                let row4 = &trig[*ip.add(ahead + 4) as usize];
+                let row5 = &trig[*ip.add(ahead + 5) as usize];
+                let row6 = &trig[*ip.add(ahead + 6) as usize];
+                let row7 = &trig[*ip.add(ahead + 7) as usize];
+                _mm_prefetch(row0.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row1.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row2.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row3.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row4.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row5.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row6.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row7.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+            }
+            acc0 = accumulate4_sse41(
+                acc0,
+                *sp.add(term),
+                *cp.add(term),
+                &trig[*ip.add(term) as usize],
+            );
+            acc1 = accumulate4_sse41(
+                acc1,
+                *sp.add(term + 1),
+                *cp.add(term + 1),
+                &trig[*ip.add(term + 1) as usize],
+            );
+            acc2 = accumulate4_sse41(
+                acc2,
+                *sp.add(term + 2),
+                *cp.add(term + 2),
+                &trig[*ip.add(term + 2) as usize],
+            );
+            acc3 = accumulate4_sse41(
+                acc3,
+                *sp.add(term + 3),
+                *cp.add(term + 3),
+                &trig[*ip.add(term + 3) as usize],
+            );
+            acc0 = accumulate4_sse41(
+                acc0,
+                *sp.add(term + 4),
+                *cp.add(term + 4),
+                &trig[*ip.add(term + 4) as usize],
+            );
+            acc1 = accumulate4_sse41(
+                acc1,
+                *sp.add(term + 5),
+                *cp.add(term + 5),
+                &trig[*ip.add(term + 5) as usize],
+            );
+            acc2 = accumulate4_sse41(
+                acc2,
+                *sp.add(term + 6),
+                *cp.add(term + 6),
+                &trig[*ip.add(term + 6) as usize],
+            );
+            acc3 = accumulate4_sse41(
+                acc3,
+                *sp.add(term + 7),
+                *cp.add(term + 7),
+                &trig[*ip.add(term + 7) as usize],
+            );
+            term += 8;
+        }
+        while term + 4 <= count {
+            acc0 = accumulate4_sse41(
+                acc0,
+                *sp.add(term),
+                *cp.add(term),
+                &trig[*ip.add(term) as usize],
+            );
+            acc1 = accumulate4_sse41(
+                acc1,
+                *sp.add(term + 1),
+                *cp.add(term + 1),
+                &trig[*ip.add(term + 1) as usize],
+            );
+            acc2 = accumulate4_sse41(
+                acc2,
+                *sp.add(term + 2),
+                *cp.add(term + 2),
+                &trig[*ip.add(term + 2) as usize],
+            );
+            acc3 = accumulate4_sse41(
+                acc3,
+                *sp.add(term + 3),
+                *cp.add(term + 3),
+                &trig[*ip.add(term + 3) as usize],
+            );
+            term += 4;
+        }
+        let remaining = count - term;
+        if remaining > 0 {
+            acc0 = accumulate4_sse41(
+                acc0,
+                *sp.add(term),
+                *cp.add(term),
+                &trig[*ip.add(term) as usize],
+            );
+        }
+        if remaining > 1 {
+            acc1 = accumulate4_sse41(
+                acc1,
+                *sp.add(term + 1),
+                *cp.add(term + 1),
+                &trig[*ip.add(term + 1) as usize],
+            );
+        }
+        if remaining > 2 {
+            acc2 = accumulate4_sse41(
+                acc2,
+                *sp.add(term + 2),
+                *cp.add(term + 2),
+                &trig[*ip.add(term + 2) as usize],
+            );
+        }
+        let lo = _mm_add_pd(_mm_add_pd(acc0.0, acc1.0), _mm_add_pd(acc2.0, acc3.0));
+        let hi = _mm_add_pd(_mm_add_pd(acc0.1, acc1.1), _mm_add_pd(acc2.1, acc3.1));
+        let mut out = [0.0_f64; 4];
+        _mm_storeu_pd(out.as_mut_ptr(), lo);
+        _mm_storeu_pd(out.as_mut_ptr().add(2), hi);
+        out
+    }
+}
+
+/// Sums a shared linear term bank for four dates in one SSE4.1 term pass from
+/// interleaved `[S, C]` pairs.
+#[target_feature(enable = "sse4.1")]
+unsafe fn sum_terms_4dates_sse41_pairs(
+    pairs: &[f64],
+    index: &[u16],
+    trig: &[FourDateTrig],
+) -> [f64; 4] {
+    // SAFETY: `sse4.1` is guaranteed by this function's contract; the safe
+    // wrapper checked the pair and index lengths, every loop condition keeps
+    // the loads inside the slices, and indexing `trig` bounds-checks each
+    // argument index.
+    unsafe {
+        let count = index.len();
+        let pp = pairs.as_ptr();
+        let ip = index.as_ptr();
+        let zero = _mm_setzero_pd();
+        let mut acc0 = (zero, zero);
+        let mut acc1 = (zero, zero);
+        let mut acc2 = (zero, zero);
+        let mut acc3 = (zero, zero);
+        const PREFETCH_TERMS: usize = 48;
+        let prefetch_end = PREFETCH_TERMS.min(count);
+        for ahead in 0..prefetch_end {
+            let row = &trig[*ip.add(ahead) as usize];
+            _mm_prefetch(row.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+        }
+        let mut term = 0;
+        while term + 8 <= count {
+            let ahead = term + PREFETCH_TERMS;
+            if ahead + 7 < count {
+                let row0 = &trig[*ip.add(ahead) as usize];
+                let row1 = &trig[*ip.add(ahead + 1) as usize];
+                let row2 = &trig[*ip.add(ahead + 2) as usize];
+                let row3 = &trig[*ip.add(ahead + 3) as usize];
+                let row4 = &trig[*ip.add(ahead + 4) as usize];
+                let row5 = &trig[*ip.add(ahead + 5) as usize];
+                let row6 = &trig[*ip.add(ahead + 6) as usize];
+                let row7 = &trig[*ip.add(ahead + 7) as usize];
+                _mm_prefetch(row0.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row1.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row2.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row3.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row4.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row5.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row6.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(row7.values.as_ptr().cast::<i8>(), _MM_HINT_T0);
+            }
+            acc0 = accumulate4_sse41(
+                acc0,
+                *pp.add(term * 2),
+                *pp.add(term * 2 + 1),
+                &trig[*ip.add(term) as usize],
+            );
+            acc1 = accumulate4_sse41(
+                acc1,
+                *pp.add((term + 1) * 2),
+                *pp.add((term + 1) * 2 + 1),
+                &trig[*ip.add(term + 1) as usize],
+            );
+            acc2 = accumulate4_sse41(
+                acc2,
+                *pp.add((term + 2) * 2),
+                *pp.add((term + 2) * 2 + 1),
+                &trig[*ip.add(term + 2) as usize],
+            );
+            acc3 = accumulate4_sse41(
+                acc3,
+                *pp.add((term + 3) * 2),
+                *pp.add((term + 3) * 2 + 1),
+                &trig[*ip.add(term + 3) as usize],
+            );
+            acc0 = accumulate4_sse41(
+                acc0,
+                *pp.add((term + 4) * 2),
+                *pp.add((term + 4) * 2 + 1),
+                &trig[*ip.add(term + 4) as usize],
+            );
+            acc1 = accumulate4_sse41(
+                acc1,
+                *pp.add((term + 5) * 2),
+                *pp.add((term + 5) * 2 + 1),
+                &trig[*ip.add(term + 5) as usize],
+            );
+            acc2 = accumulate4_sse41(
+                acc2,
+                *pp.add((term + 6) * 2),
+                *pp.add((term + 6) * 2 + 1),
+                &trig[*ip.add(term + 6) as usize],
+            );
+            acc3 = accumulate4_sse41(
+                acc3,
+                *pp.add((term + 7) * 2),
+                *pp.add((term + 7) * 2 + 1),
+                &trig[*ip.add(term + 7) as usize],
+            );
+            term += 8;
+        }
+        while term + 4 <= count {
+            acc0 = accumulate4_sse41(
+                acc0,
+                *pp.add(term * 2),
+                *pp.add(term * 2 + 1),
+                &trig[*ip.add(term) as usize],
+            );
+            acc1 = accumulate4_sse41(
+                acc1,
+                *pp.add((term + 1) * 2),
+                *pp.add((term + 1) * 2 + 1),
+                &trig[*ip.add(term + 1) as usize],
+            );
+            acc2 = accumulate4_sse41(
+                acc2,
+                *pp.add((term + 2) * 2),
+                *pp.add((term + 2) * 2 + 1),
+                &trig[*ip.add(term + 2) as usize],
+            );
+            acc3 = accumulate4_sse41(
+                acc3,
+                *pp.add((term + 3) * 2),
+                *pp.add((term + 3) * 2 + 1),
+                &trig[*ip.add(term + 3) as usize],
+            );
+            term += 4;
+        }
+        let remaining = count - term;
+        if remaining > 0 {
+            acc0 = accumulate4_sse41(
+                acc0,
+                *pp.add(term * 2),
+                *pp.add(term * 2 + 1),
+                &trig[*ip.add(term) as usize],
+            );
+        }
+        if remaining > 1 {
+            acc1 = accumulate4_sse41(
+                acc1,
+                *pp.add((term + 1) * 2),
+                *pp.add((term + 1) * 2 + 1),
+                &trig[*ip.add(term + 1) as usize],
+            );
+        }
+        if remaining > 2 {
+            acc2 = accumulate4_sse41(
+                acc2,
+                *pp.add((term + 2) * 2),
+                *pp.add((term + 2) * 2 + 1),
+                &trig[*ip.add(term + 2) as usize],
+            );
+        }
+        let lo = _mm_add_pd(_mm_add_pd(acc0.0, acc1.0), _mm_add_pd(acc2.0, acc3.0));
+        let hi = _mm_add_pd(_mm_add_pd(acc0.1, acc1.1), _mm_add_pd(acc2.1, acc3.1));
+        let mut out = [0.0_f64; 4];
+        _mm_storeu_pd(out.as_mut_ptr(), lo);
+        _mm_storeu_pd(out.as_mut_ptr().add(2), hi);
+        out
+    }
+}
+
 /// Runs the four-date term sum with `strategy`, or returns `None` when the
 /// strategy is not a SIMD kernel this CPU can run.
 pub(super) fn sum_terms_4dates(
@@ -794,6 +1430,53 @@ pub(super) fn sum_terms_4dates(
             // SAFETY: `sse4.1` is available, confirmed above, and the safe
             // wrapper checked the plane lengths.
             Some(unsafe { sum_terms_4dates_sse41(sine, cosine, index, trig) })
+        }
+        _ => None,
+    }
+}
+
+/// Runs the four-date term sum with `u16` indices and `strategy`, or returns
+/// `None` when the strategy is not a SIMD kernel this CPU can run.
+pub(super) fn sum_terms_4dates_u16(
+    strategy: Strategy,
+    sine: &[f64],
+    cosine: &[f64],
+    index: &[u16],
+    trig: &[FourDateTrig],
+) -> Option<[f64; 4]> {
+    match strategy {
+        Strategy::Avx2 if avx2_available() => {
+            // SAFETY: `avx2` is available, confirmed above, and the safe wrapper
+            // in `KernelSet::sum_terms_4dates_u16` checked the plane lengths.
+            Some(unsafe { sum_terms_4dates_avx2_u16(sine, cosine, index, trig) })
+        }
+        Strategy::Sse41 if sse41_available() => {
+            // SAFETY: `sse4.1` is available, confirmed above, and the safe
+            // wrapper checked the plane lengths.
+            Some(unsafe { sum_terms_4dates_sse41_u16(sine, cosine, index, trig) })
+        }
+        _ => None,
+    }
+}
+
+/// Runs the four-date term sum over interleaved `[S, C]` pairs with `strategy`,
+/// or returns `None` when the strategy is not a SIMD kernel this CPU can run.
+pub(super) fn sum_terms_4dates_pairs(
+    strategy: Strategy,
+    pairs: &[f64],
+    index: &[u16],
+    trig: &[FourDateTrig],
+) -> Option<[f64; 4]> {
+    match strategy {
+        Strategy::Avx2 if avx2_available() => {
+            // SAFETY: `avx2` is available, confirmed above, and the safe wrapper
+            // in `KernelSet::sum_terms_4dates_pairs` checked the plane lengths.
+            Some(unsafe { sum_terms_4dates_avx2_pairs(pairs, index, trig) })
+        }
+        Strategy::Sse41 if sse41_available() => {
+            // SAFETY: `sse4.1` is available, confirmed above, and the safe
+            // wrapper checked the plane lengths.
+            Some(unsafe { sum_terms_4dates_sse41_pairs(pairs, index, trig) })
         }
         _ => None,
     }
@@ -1030,16 +1713,34 @@ unsafe fn multi_arg_avx2<const COSINE: bool>(
     // every 4-lane load inside `count`, and all accesses are unaligned.
     unsafe {
         let count = bank.count;
+        let has_phases = !bank.phases.is_empty();
         let phases = bank.phases.as_ptr().cast::<f64>();
         let multipliers = bank.multipliers.as_ptr().cast::<i16>();
-        let mut value = _mm256_setzero_pd();
-        let mut rate = _mm256_setzero_pd();
+        let zero = _mm256_setzero_pd();
+        let mut value = zero;
+        let mut rate = zero;
         let mut index = 0;
         while index + 16 <= count {
-            let mut phase0 = _mm256_loadu_pd(phases.add(index));
-            let mut phase1 = _mm256_loadu_pd(phases.add(index + 4));
-            let mut phase2 = _mm256_loadu_pd(phases.add(index + 8));
-            let mut phase3 = _mm256_loadu_pd(phases.add(index + 12));
+            let mut phase0 = if has_phases {
+                _mm256_loadu_pd(phases.add(index))
+            } else {
+                zero
+            };
+            let mut phase1 = if has_phases {
+                _mm256_loadu_pd(phases.add(index + 4))
+            } else {
+                zero
+            };
+            let mut phase2 = if has_phases {
+                _mm256_loadu_pd(phases.add(index + 8))
+            } else {
+                zero
+            };
+            let mut phase3 = if has_phases {
+                _mm256_loadu_pd(phases.add(index + 12))
+            } else {
+                zero
+            };
             let mut rate0 = _mm256_setzero_pd();
             let mut rate1 = _mm256_setzero_pd();
             let mut rate2 = _mm256_setzero_pd();
@@ -1099,7 +1800,11 @@ unsafe fn multi_arg_avx2<const COSINE: bool>(
             index += 16;
         }
         while index + 4 <= count {
-            let mut phase = _mm256_loadu_pd(phases.add(index));
+            let mut phase = if has_phases {
+                _mm256_loadu_pd(phases.add(index))
+            } else {
+                zero
+            };
             let mut phase_rate = _mm256_setzero_pd();
             for argument in 0..bank.arg_count {
                 let row = multipliers.add(argument * count + index);
@@ -1122,7 +1827,99 @@ unsafe fn multi_arg_avx2<const COSINE: bool>(
         let mut total = hsum4(value);
         let mut total_rate = hsum4(rate);
         while index < count {
-            let mut phase = crate::sincos::bank::phase_at(bank.phases, index);
+            let mut phase = if has_phases {
+                crate::sincos::bank::phase_at(bank.phases, index)
+            } else {
+                0.0
+            };
+            let mut phase_rate = 0.0;
+            for argument in 0..bank.arg_count {
+                let multiplier = f64::from(crate::sincos::bank::multiplier_at(
+                    bank.multipliers,
+                    argument * count + index,
+                ));
+                phase += multiplier * values[argument];
+                phase_rate += multiplier * value_rates[argument];
+            }
+            let gain = amplitudes[index];
+            let (sin, cos) = crate::sincos::portable::sin_cos(phase);
+            if COSINE {
+                total += gain * cos;
+                total_rate -= gain * phase_rate * sin;
+            } else {
+                total += gain * sin;
+                total_rate += gain * phase_rate * cos;
+            }
+            index += 1;
+        }
+        (total, total_rate)
+    }
+}
+
+/// Converts two little-endian `i16` multipliers at `row` to two `f64`.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+unsafe fn multipliers2(row: *const i16) -> __m128d {
+    // SAFETY: the caller guarantees `row` points at two readable `i16`.
+    unsafe {
+        let packed = _mm_cvtsi32_si128(core::ptr::read_unaligned(row.cast::<i32>()));
+        _mm_cvtepi32_pd(_mm_cvtepi16_epi32(packed))
+    }
+}
+
+/// `sum A*trig(phase0 + sum m*v)` and its rate, two terms at a time.
+#[target_feature(enable = "sse4.1,fma")]
+unsafe fn multi_arg_sse41<const COSINE: bool>(
+    bank: &crate::sincos::bank::MultiArgBank<'_>,
+    values: &[f64],
+    value_rates: &[f64],
+    amplitudes: &[f64],
+) -> (f64, f64) {
+    // SAFETY: `sse4.1` + `fma` are guaranteed by this function's contract. The
+    // columns were checked by `MultiArgBank::is_consistent`, the loop keeps
+    // every 2-lane load inside `count`, and all accesses are unaligned.
+    unsafe {
+        let count = bank.count;
+        let has_phases = !bank.phases.is_empty();
+        let phases = bank.phases.as_ptr().cast::<f64>();
+        let multipliers = bank.multipliers.as_ptr().cast::<i16>();
+        let zero = _mm_setzero_pd();
+        let mut value = zero;
+        let mut rate = zero;
+        let mut index = 0;
+        while index + 2 <= count {
+            let mut phase = if has_phases {
+                _mm_loadu_pd(phases.add(index))
+            } else {
+                zero
+            };
+            let mut phase_rate = zero;
+            for argument in 0..bank.arg_count {
+                let row = multipliers.add(argument * count + index);
+                let m = multipliers2(row);
+                phase = _mm_fmadd_pd(m, _mm_set1_pd(values[argument]), phase);
+                phase_rate = _mm_fmadd_pd(m, _mm_set1_pd(value_rates[argument]), phase_rate);
+            }
+            let (sin, cos) = sse::sincos2_inner(phase);
+            let gain = _mm_loadu_pd(amplitudes.as_ptr().add(index));
+            let carrier = _mm_mul_pd(gain, phase_rate);
+            if COSINE {
+                value = _mm_fmadd_pd(gain, cos, value);
+                rate = _mm_fnmadd_pd(carrier, sin, rate);
+            } else {
+                value = _mm_fmadd_pd(gain, sin, value);
+                rate = _mm_fmadd_pd(carrier, cos, rate);
+            }
+            index += 2;
+        }
+        let mut total = hsum2(value);
+        let mut total_rate = hsum2(rate);
+        while index < count {
+            let mut phase = if has_phases {
+                crate::sincos::bank::phase_at(bank.phases, index)
+            } else {
+                0.0
+            };
             let mut phase_rate = 0.0;
             for argument in 0..bank.arg_count {
                 let multiplier = f64::from(crate::sincos::bank::multiplier_at(
@@ -1165,6 +1962,17 @@ pub(super) fn multi_arg(
                     multi_arg_avx2::<true>(bank, values, value_rates, amplitudes)
                 } else {
                     multi_arg_avx2::<false>(bank, values, value_rates, amplitudes)
+                }
+            })
+        }
+        Strategy::Sse41 if sse41_available() => {
+            // SAFETY: `multi_arg_sse41` requires `sse4.1` + `fma`, confirmed
+            // above; the column layout was validated by the safe wrapper.
+            Some(unsafe {
+                if bank.cosine {
+                    multi_arg_sse41::<true>(bank, values, value_rates, amplitudes)
+                } else {
+                    multi_arg_sse41::<false>(bank, values, value_rates, amplitudes)
                 }
             })
         }

@@ -17,9 +17,11 @@
 //! * [`KernelSet`] is a resolved strategy plus function pointers for one, two,
 //!   four and batched arguments, four-date per-argument batches, and a
 //!   linear-phase bank entry point. [`FourDateTrig`] is the cache-line-aligned
-//!   four-date table row consumed by [`KernelSet::sum_terms_4dates`], which
-//!   sweeps a linear term bank once for four dates. A kernel set is cheap to
-//!   copy and should be resolved once per dataset or theory, not per call.
+//!   four-date table row consumed by [`KernelSet::sum_terms_4dates`],
+//!   [`KernelSet::sum_terms_4dates_u16`] and
+//!   [`KernelSet::sum_terms_4dates_pairs`], which sweep a linear term bank
+//!   once for four dates. A kernel set is cheap to copy and should be resolved
+//!   once per dataset or theory, not per call.
 //! * The free functions [`sin_cos`], [`sin_cos2`] and [`sin_cos4`] always use
 //!   the portable scalar polynomial; they do not consult the CPU or any feature.
 //! * [`reference_sin_cos`] uses the platform (`std`), `libm` or the portable
@@ -27,6 +29,7 @@
 //! * [`MultiArgBank`] carries the raw little-endian phase and multiplier
 //!   columns of a multi-argument term bank; [`KernelSet::multi_arg_phase`]
 //!   evaluates it and its derivative with respect to the theory time variable.
+//!   An empty phase plane represents all-zero phase offsets (`ZERO_B`).
 //!
 //! # Kernels
 //!

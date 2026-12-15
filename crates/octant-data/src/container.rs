@@ -4,15 +4,14 @@
 //! multi-byte fields are little-endian and decoded with `from_le_bytes` on
 //! unaligned slices, so ordinary scalar parsing requires no pointer casts. The
 //! only pointer reinterpretation is in the three checked zero-copy helpers
-//! [`F64Array::as_slice`], [`I16Array::as_slice`] and [`U32Array::as_slice`],
+//! [`F64Array::as_slice`], [`I16Array::as_slice`] and [`U16Array::as_slice`],
 //! each of which requires native little-endian, a whole number of elements and
 //! the target alignment and otherwise returns `None`.
 //!
-//! Only the unified format is supported: `format_version = 2`, 112-byte section
+//! Only the unified format is supported: `format_version = 3`, 112-byte section
 //! records, `term_schema = 6` and the 192-byte [`Schema6Bank`] header with
-//! `bank_version = 2`. Legacy container versions, term schemas and the
-//! 128-byte schema-6 revision-1 bank are rejected. The full byte layout is
-//! documented in
+//! `bank_version = 3`. Legacy container versions, term schemas and older bank
+//! revisions are rejected. The full byte layout is documented in
 //! [docs/container.md](../../../docs/container.md).
 //!
 //! # Data model
@@ -45,11 +44,11 @@ use crate::ids::{BankMode, CoordinateSystem, SeriesKind, TermSchema, TimeScale, 
 /// Container magic bytes.
 pub const MAGIC: [u8; 8] = *b"OCTANT\0\0";
 
-/// Multi-argument container format version (112-byte section records).
-pub const FORMAT_VERSION_V2: u16 = 2;
+/// Container format version with schema-6 revision 3 (112-byte section records).
+pub const FORMAT_VERSION_V3: u16 = 3;
 
 /// Newest format version understood by this crate.
-pub const LATEST_FORMAT_VERSION: u16 = FORMAT_VERSION_V2;
+pub const LATEST_FORMAT_VERSION: u16 = FORMAT_VERSION_V3;
 
 /// Size of the fixed header in bytes.
 pub const HEADER_LEN: usize = 128;
@@ -64,7 +63,7 @@ const SECTION_EXTENSION_OFFSET: usize = 64;
 pub const SCHEMA6_BANK_HEADER_LEN: usize = 192;
 
 /// Bank revision stored at offset 144 of a schema-6 bank.
-pub const SCHEMA6_BANK_VERSION: u16 = 2;
+pub const SCHEMA6_BANK_VERSION: u16 = 3;
 
 /// Magic bytes at the start of a schema-6 bank.
 pub const SHARED_BANK_MAGIC: [u8; 8] = *b"OCTBANK3";
@@ -90,20 +89,52 @@ pub const BANK_FLAG_HAS_CAL: u64 = 1 << 5;
 /// Bank flag: the `period_off` plane is present.
 pub const BANK_FLAG_HAS_PERIOD: u64 = 1 << 6;
 
-/// All bank flag bits defined by schema-6 revision 2.
+/// Bank flag: the sine amplitude plane `S` is logically zero and has no bytes.
+pub const BANK_FLAG_ZERO_S: u64 = 1 << 7;
+
+/// Bank flag: the cosine amplitude plane `C` is logically zero and has no bytes.
+pub const BANK_FLAG_ZERO_C: u64 = 1 << 8;
+
+/// Bank flag: the multi-argument amplitude plane `A` is logically zero and has
+/// no bytes.
+pub const BANK_FLAG_ZERO_A: u64 = 1 << 9;
+
+/// Bank flag: the multi-argument phase plane `B` is logically zero and has no
+/// bytes.
+pub const BANK_FLAG_ZERO_B: u64 = 1 << 10;
+
+/// Bank flag: the constant calibration bias plane is logically zero and has no
+/// bytes; requires [`BANK_FLAG_HAS_CAL`].
+pub const BANK_FLAG_ZERO_CAL_B: u64 = 1 << 11;
+
+/// Bank flag: `S` and `C` share one contiguous `[S_i, C_i]` pair plane; only
+/// valid for linear-shared banks with both planes present.
+pub const BANK_FLAG_INTERLEAVED_SC: u64 = 1 << 12;
+
+/// All bank flag bits defined by schema-6 revision 3.
 pub const BANK_FLAGS_KNOWN: u64 = BANK_FLAG_LINEAR
     | BANK_FLAG_MULTI_ARG
     | BANK_FLAG_SHARED_TABLE
     | BANK_FLAG_PER_TERM_PHI
     | BANK_FLAG_HAS_COEFS
     | BANK_FLAG_HAS_CAL
-    | BANK_FLAG_HAS_PERIOD;
+    | BANK_FLAG_HAS_PERIOD
+    | BANK_FLAG_ZERO_S
+    | BANK_FLAG_ZERO_C
+    | BANK_FLAG_ZERO_A
+    | BANK_FLAG_ZERO_B
+    | BANK_FLAG_ZERO_CAL_B
+    | BANK_FLAG_INTERLEAVED_SC;
 
 /// Size in bytes of one `(phi0, phi1)` pair of a schema-6 argument table.
 pub const SHARED_ARGUMENT_LEN: usize = 16;
 
-/// Maximum number of fundamental arguments in a v2 section (`arg_count`).
+/// Maximum number of fundamental arguments in a v3 section (`arg_count`).
 pub const MAX_ARGUMENTS: usize = 17;
+
+/// Maximum number of entries in a shared `(phi0, phi1)` argument table
+/// (`args_count`, valid range `1..=65_536`).
+pub const MAX_SHARED_ARGUMENTS: usize = 65_536;
 
 /// Maximum number of stored source coefficients (`coef_count`).
 pub const MAX_COEFFICIENTS: usize = 6;
@@ -257,7 +288,7 @@ impl Calibration {
 /// A section describes one series of one body and one coordinate component.
 /// All identifier fields are raw container values (see [`crate::ids`]); the
 /// typed accessors [`Section::time_unit`] and [`Section::bank_mode`] decode the
-/// fields that live in the v2 extension. `validity_start`/`validity_end` are
+/// fields that live in the section extension. `validity_start`/`validity_end` are
 /// Julian dates in `time_scale`; `term_offset`/`term_len` are absolute file
 /// offsets/bytes; `coordinate` is 1-based and validated against the coordinate
 /// system's dimension count.
@@ -296,7 +327,7 @@ pub struct Section<'a> {
     pub term_len: u64,
     /// Number of term records.
     pub term_count: u64,
-    /// Series index inside one body (v2; `0` for v1 and single-series data).
+    /// Series index inside one body (`0` for single-series data).
     pub series_id: u16,
     /// Catalog of fundamental arguments (`0` = custom, `1..=6` = ELP82B,
     /// ELP/MPP02, VSOP2013/2010 and TOP2013/2010).
@@ -333,7 +364,7 @@ pub struct Section<'a> {
     bank_mode: u8,
 }
 
-/// Decoded v2 section extension (offsets 64..112).
+/// Decoded section extension (offsets 64..112).
 #[derive(Clone, Copy)]
 struct SectionExtension {
     series_id: u16,
@@ -396,7 +427,7 @@ impl<'a> Section<'a> {
         let extension = SectionExtension::decode(raw)?;
         let term_schema = read_u16(base, 8)?;
         let shared_args = if term_schema == TermSchema::Schema6.id() {
-            schema6_shared_table(bytes, terms)?
+            schema6_shared_table(bytes, terms)
         } else {
             &[]
         };
@@ -501,7 +532,7 @@ impl<'a> Section<'a> {
     /// # Errors
     ///
     /// Returns [`DataError::UnsupportedTermSchema`] for other schemas,
-    /// [`DataError::UnsupportedBankVersion`] for a revision other than `2`,
+    /// [`DataError::UnsupportedBankVersion`] for a revision other than `3`,
     /// [`DataError::BadBankFlags`]/[`DataError::BadBankMode`] for inconsistent
     /// flags/mode, [`DataError::BadArgumentCount`] for a bad multi-argument
     /// count and [`DataError::CorruptSection`] (or another specific variant)
@@ -1011,9 +1042,15 @@ fn schema6_table_ref(section: &Section<'_>) -> Result<Option<(u64, usize)>, Data
         return Ok(None);
     }
     let offset = read_u64(header, 24).ok_or(DataError::CorruptSection)?;
-    let count = usize::try_from(read_u64(header, 32).ok_or(DataError::CorruptSection)?)
-        .map_err(|_| DataError::CorruptSection)?;
-    if offset == 0 || count == 0 {
+    let count_raw = read_u64(header, 32).ok_or(DataError::CorruptSection)?;
+    if count_raw == 0 {
+        return Err(DataError::CorruptSection);
+    }
+    if count_raw > MAX_SHARED_ARGUMENTS as u64 {
+        return Err(DataError::BadSharedArgumentCount { found: count_raw });
+    }
+    let count = usize::try_from(count_raw).map_err(|_| DataError::CorruptSection)?;
+    if offset == 0 {
         return Err(DataError::CorruptSection);
     }
     Ok(Some((offset, count)))
@@ -1031,7 +1068,7 @@ fn schema6_table_end(offset: u64, count: usize) -> Result<u64, DataError> {
         .ok_or(DataError::CorruptSection)
 }
 
-/// Validates the v2 section extension at offsets 64..112.
+/// Validates the section extension at offsets 64..112.
 fn validate_v2_extension(section: &Section<'_>) -> Result<(), DataError> {
     if section.arg_count as usize > MAX_ARGUMENTS {
         return Err(DataError::BadArgumentCount {
@@ -1126,12 +1163,24 @@ fn validate_v2_extension(section: &Section<'_>) -> Result<(), DataError> {
 /// Read-only view of a little-endian `f64` column.
 ///
 /// The wrapper does not copy or validate the bytes. `len`, `is_empty` and
-/// `iter` operate on complete 8-byte elements; a trailing partial element is
-/// ignored by `len`/`iter` and rejected by `as_slice` and `get`. Values are
-/// decoded with `from_le_bytes` by `get`/`iter`; `as_slice` is the audited
-/// zero-copy fast path that succeeds only when the native target is
+/// `iter` operate on logical elements; a trailing partial element is ignored by
+/// `len`/`iter` and rejected by `as_slice` and `get`. Values are decoded with
+/// `from_le_bytes` by `get`/`iter`; `as_slice` is the audited zero-copy fast
+/// path that succeeds only for a contiguous column when the native target is
 /// little-endian, the length is a whole number of `f64`s and the buffer is
 /// `f64`-aligned.
+///
+/// Besides ordinary contiguous columns the type supports two derived layouts
+/// created by the parser:
+///
+/// * a **zero** column ([`F64Array::is_zero`]) has a logical length but no
+///   backing bytes: `as_bytes()` is empty, `as_slice()` is `None`, `get`
+///   returns `Some(0.0)` for in-range indices and `iter` yields that many
+///   zeros;
+/// * a **strided** column addresses every other `f64` of an interleaved pair
+///   plane (stride 16 bytes, used for `[S_i, C_i]`). `as_slice()` is `None`
+///   and `as_bytes()` returns the complete backing pair-plane slice (both
+///   components), not a single contiguous column.
 ///
 /// # Example
 ///
@@ -1147,6 +1196,22 @@ fn validate_v2_extension(section: &Section<'_>) -> Result<(), DataError> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct F64Array<'a> {
     bytes: &'a [u8],
+    len: usize,
+    layout: F64Layout,
+}
+
+/// Backing layout of an [`F64Array`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum F64Layout {
+    /// Consecutive little-endian `f64` values.
+    Contiguous,
+    /// Logically zero with no backing bytes.
+    Zero,
+    /// Every other `f64` of an interleaved pair plane, starting at `offset`.
+    Strided {
+        /// Byte offset of the first element inside `bytes` (0 or 8).
+        offset: usize,
+    },
 }
 
 impl<'a> F64Array<'a> {
@@ -1156,27 +1221,67 @@ impl<'a> F64Array<'a> {
     /// how trailing bytes are treated.
     #[must_use]
     pub const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes }
+        Self {
+            bytes,
+            len: bytes.len() / 8,
+            layout: F64Layout::Contiguous,
+        }
     }
 
-    /// Returns the number of complete `f64` elements in the array.
+    /// Returns a logical column of `len` zeros without backing bytes.
+    #[must_use]
+    pub(crate) const fn zero(len: usize) -> Self {
+        Self {
+            bytes: &[],
+            len,
+            layout: F64Layout::Zero,
+        }
+    }
+
+    /// Returns one component of an interleaved `[S_i, C_i]` pair plane.
     ///
-    /// A trailing partial element is ignored (`bytes.len() / 8`).
+    /// `bytes` is the complete `2 * len` contiguous pair plane; `offset` is
+    /// the byte offset of the first element of this component (`0` for `S`,
+    /// `8` for `C`) and the stride is 16 bytes.
+    #[must_use]
+    pub(crate) const fn strided(bytes: &'a [u8], offset: usize, len: usize) -> Self {
+        debug_assert!(offset == 0 || offset == 8);
+        debug_assert!(bytes.len() >= len.saturating_mul(16));
+        Self {
+            bytes,
+            len,
+            layout: F64Layout::Strided { offset },
+        }
+    }
+
+    /// Returns whether the column is a logical all-zero plane with no bytes.
+    #[must_use]
+    pub const fn is_zero(&self) -> bool {
+        matches!(self.layout, F64Layout::Zero)
+    }
+
+    /// Returns the number of logical `f64` elements in the array.
+    ///
+    /// For a contiguous column a trailing partial element is ignored
+    /// (`bytes.len() / 8`). Zero and strided columns report their logical
+    /// length.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.bytes.len() / 8
+        self.len
     }
 
-    /// Returns whether the array contains no complete `f64` element.
+    /// Returns whether the array contains no logical `f64` element.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.bytes.len() < 8
+        self.len == 0
     }
 
     /// Returns the raw underlying bytes.
     ///
-    /// The slice has the full original length, including any trailing partial
-    /// element.
+    /// For a contiguous column the slice has the full original length,
+    /// including any trailing partial element. A zero column returns an empty
+    /// slice. A strided column returns the complete backing interleaved
+    /// pair-plane slice (both components), not a single contiguous column.
     #[must_use]
     pub const fn as_bytes(&self) -> &'a [u8] {
         self.bytes
@@ -1184,13 +1289,14 @@ impl<'a> F64Array<'a> {
 
     /// Returns the column as native `f64` values when that is zero-copy safe.
     ///
-    /// A `Some` slice requires little-endian native encoding, a length that is
-    /// a whole number of `f64`s and `f64` alignment. Otherwise the caller must
-    /// decode with [`F64Array::get`] or [`F64Array::iter`].
+    /// A `Some` slice requires a contiguous column, little-endian native
+    /// encoding, a length that is a whole number of `f64`s and `f64`
+    /// alignment. Zero and strided columns always return `None`; the caller
+    /// must decode with [`F64Array::get`] or [`F64Array::iter`].
     ///
     /// This is one of the three audited zero-copy `unsafe` helpers in the
     /// workspace (the others are [`I16Array::as_slice`] and
-    /// [`U32Array::as_slice`]); it has a `SAFETY` comment and never exposes an
+    /// [`U16Array::as_slice`]); it has a `SAFETY` comment and never exposes an
     /// unsafe contract to the caller.
     ///
     /// # Example
@@ -1204,16 +1310,17 @@ impl<'a> F64Array<'a> {
     #[allow(unsafe_code)]
     #[must_use]
     pub fn as_slice(&self) -> Option<&'a [f64]> {
-        if cfg!(not(target_endian = "little"))
+        if !matches!(self.layout, F64Layout::Contiguous)
+            || cfg!(not(target_endian = "little"))
             || self.bytes.len() % core::mem::size_of::<f64>() != 0
             || self.bytes.as_ptr() as usize % core::mem::align_of::<f64>() != 0
         {
             return None;
         }
-        // SAFETY: the length is a multiple of `size_of::<f64>()`, the pointer
-        // is aligned for `f64`, the container is little-endian like the target,
-        // and every bit pattern is a valid `f64`. The slice borrows the same
-        // buffer with the same lifetime.
+        // SAFETY: the layout is contiguous, the length is a multiple of
+        // `size_of::<f64>()`, the pointer is aligned for `f64`, the container
+        // is little-endian like the target, and every bit pattern is a valid
+        // `f64`. The slice borrows the same buffer with the same lifetime.
         Some(unsafe {
             core::slice::from_raw_parts(
                 self.bytes.as_ptr().cast::<f64>(),
@@ -1222,22 +1329,39 @@ impl<'a> F64Array<'a> {
         })
     }
 
-    /// Returns the element at `index`, or `None` when out of bounds.
+    /// Returns the logical element at `index`, or `None` when out of bounds.
     ///
     /// Decodes little-endian bytes and works regardless of slice alignment.
+    /// Zero columns return `Some(0.0)` for every in-range index without
+    /// reading any bytes; strided columns decode every other `f64` of the
+    /// backing pair plane.
     #[must_use]
     pub fn get(&self, index: usize) -> Option<f64> {
-        read_f64(self.bytes, index.checked_mul(8)?)
+        if index >= self.len {
+            return None;
+        }
+        match self.layout {
+            F64Layout::Contiguous => read_f64(self.bytes, index.checked_mul(8)?),
+            F64Layout::Zero => Some(0.0),
+            F64Layout::Strided { offset } => {
+                let base = offset.checked_add(index.checked_mul(16)?)?;
+                read_f64(self.bytes, base)
+            }
+        }
     }
 
-    /// Iterates over the elements in storage order.
+    /// Iterates over the logical elements in storage order.
     ///
     /// Yields exactly [`F64Array::len`] values, decoding each with
-    /// `from_le_bytes`. Trailing partial bytes are not yielded.
+    /// `from_le_bytes`. Trailing partial bytes are not yielded. Zero columns
+    /// yield zeros without touching any bytes; strided columns yield their
+    /// component of each interleaved pair.
     #[must_use]
     pub const fn iter(&self) -> F64Iter<'a> {
         F64Iter {
             bytes: self.bytes,
+            len: self.len,
+            layout: self.layout,
             index: 0,
         }
     }
@@ -1252,13 +1376,15 @@ impl<'a> IntoIterator for F64Array<'a> {
     }
 }
 
-/// Iterator over a [`F64Array`].
+/// Iterator over an [`F64Array`].
 ///
-/// Yields little-endian decoded `f64` values, implements
-/// [`ExactSizeIterator`] and is `Clone`/`Copy`.
+/// Yields little-endian decoded `f64` values (or logical zeros for a zero
+/// column), implements [`ExactSizeIterator`] and is `Clone`/`Copy`.
 #[derive(Clone, Copy, Debug)]
 pub struct F64Iter<'a> {
     bytes: &'a [u8],
+    len: usize,
+    layout: F64Layout,
     index: usize,
 }
 
@@ -1266,13 +1392,23 @@ impl Iterator for F64Iter<'_> {
     type Item = f64;
 
     fn next(&mut self) -> Option<f64> {
-        let value = read_f64(self.bytes, self.index.checked_mul(8)?)?;
+        if self.index >= self.len {
+            return None;
+        }
+        let value = match self.layout {
+            F64Layout::Contiguous => read_f64(self.bytes, self.index.checked_mul(8)?)?,
+            F64Layout::Zero => 0.0,
+            F64Layout::Strided { offset } => {
+                let base = offset.checked_add(self.index.checked_mul(16)?)?;
+                read_f64(self.bytes, base)?
+            }
+        };
         self.index += 1;
         Some(value)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = (self.bytes.len() / 8).saturating_sub(self.index);
+        let remaining = self.len.saturating_sub(self.index);
         (remaining, Some(remaining))
     }
 }
@@ -1344,7 +1480,7 @@ impl<'a> I16Array<'a> {
     ///
     /// This is one of the three audited zero-copy `unsafe` helpers in the
     /// workspace (the others are [`F64Array::as_slice`] and
-    /// [`U32Array::as_slice`]); it has a `SAFETY` comment and never exposes an
+    /// [`U16Array::as_slice`]); it has a `SAFETY` comment and never exposes an
     /// unsafe contract to the caller.
     ///
     /// # Example
@@ -1443,31 +1579,31 @@ impl Iterator for I16Iter<'_> {
 
 impl ExactSizeIterator for I16Iter<'_> {}
 
-/// Read-only view of a little-endian `u32` column.
+/// Read-only view of a little-endian `u16` column.
 ///
 /// Like [`F64Array`], the wrapper does not validate or copy the bytes: `len`,
-/// `is_empty` and `iter` address complete 4-byte elements, trailing partial
-/// bytes are ignored, and [`U32Array::as_slice`] requires native little-endian,
-/// a whole number of elements and `u32` alignment.
+/// `is_empty` and `iter` address complete 2-byte elements, trailing partial
+/// bytes are ignored, and [`U16Array::as_slice`] requires native little-endian,
+/// a whole number of elements and `u16` alignment.
 ///
 /// # Example
 ///
 /// ```
-/// use octant_data::U32Array;
+/// use octant_data::U16Array;
 ///
-/// let bytes = [7_u32.to_le_bytes(), 0x1234_u32.to_le_bytes()].concat();
-/// let array = U32Array::new(&bytes);
+/// let bytes = [7_u16.to_le_bytes(), 0x1234_u16.to_le_bytes()].concat();
+/// let array = U16Array::new(&bytes);
 /// assert_eq!(array.len(), 2);
 /// assert_eq!(array.get(1), Some(0x1234));
 /// assert_eq!(array.iter().collect::<Vec<_>>(), vec![7, 0x1234]);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct U32Array<'a> {
+pub struct U16Array<'a> {
     bytes: &'a [u8],
 }
 
-impl<'a> U32Array<'a> {
-    /// Wraps a byte slice holding consecutive little-endian `u32` values.
+impl<'a> U16Array<'a> {
+    /// Wraps a byte slice holding consecutive little-endian `u16` values.
     ///
     /// The slice length is not validated here; see the type documentation for
     /// how trailing bytes are treated.
@@ -1476,18 +1612,18 @@ impl<'a> U32Array<'a> {
         Self { bytes }
     }
 
-    /// Returns the number of complete `u32` elements in the array.
+    /// Returns the number of complete `u16` elements in the array.
     ///
-    /// A trailing partial element is ignored (`bytes.len() / 4`).
+    /// A trailing partial element is ignored (`bytes.len() / 2`).
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.bytes.len() / 4
+        self.bytes.len() / 2
     }
 
-    /// Returns whether the array contains no complete `u32` element.
+    /// Returns whether the array contains no complete `u16` element.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.bytes.len() < 4
+        self.bytes.len() < 2
     }
 
     /// Returns the raw underlying bytes.
@@ -1499,11 +1635,11 @@ impl<'a> U32Array<'a> {
         self.bytes
     }
 
-    /// Returns the column as native `u32` values when that is zero-copy safe.
+    /// Returns the column as native `u16` values when that is zero-copy safe.
     ///
     /// A `Some` slice requires little-endian native encoding, a length that is
-    /// a whole number of `u32`s and `u32` alignment. Otherwise the caller must
-    /// decode with [`U32Array::get`] or [`U32Array::iter`].
+    /// a whole number of `u16`s and `u16` alignment. Otherwise the caller must
+    /// decode with [`U16Array::get`] or [`U16Array::iter`].
     ///
     /// This is one of the three audited zero-copy `unsafe` helpers in the
     /// workspace (the others are [`F64Array::as_slice`] and
@@ -1513,27 +1649,27 @@ impl<'a> U32Array<'a> {
     /// # Example
     ///
     /// ```
-    /// use octant_data::U32Array;
+    /// use octant_data::U16Array;
     ///
-    /// assert!(U32Array::new(&[0_u8; 7]).as_slice().is_none());
+    /// assert!(U16Array::new(&[0_u8; 3]).as_slice().is_none());
     /// ```
     #[allow(unsafe_code)]
     #[must_use]
-    pub fn as_slice(&self) -> Option<&'a [u32]> {
+    pub fn as_slice(&self) -> Option<&'a [u16]> {
         if cfg!(not(target_endian = "little"))
-            || self.bytes.len() % core::mem::size_of::<u32>() != 0
-            || self.bytes.as_ptr() as usize % core::mem::align_of::<u32>() != 0
+            || self.bytes.len() % core::mem::size_of::<u16>() != 0
+            || self.bytes.as_ptr() as usize % core::mem::align_of::<u16>() != 0
         {
             return None;
         }
-        // SAFETY: the length is a multiple of `size_of::<u32>()`, the pointer
-        // is aligned for `u32`, the container is little-endian like the target,
-        // and every bit pattern is a valid `u32`. The slice borrows the same
+        // SAFETY: the length is a multiple of `size_of::<u16>()`, the pointer
+        // is aligned for `u16`, the container is little-endian like the target,
+        // and every bit pattern is a valid `u16`. The slice borrows the same
         // buffer with the same lifetime.
         Some(unsafe {
             core::slice::from_raw_parts(
-                self.bytes.as_ptr().cast::<u32>(),
-                self.bytes.len() / core::mem::size_of::<u32>(),
+                self.bytes.as_ptr().cast::<u16>(),
+                self.bytes.len() / core::mem::size_of::<u16>(),
             )
         })
     }
@@ -1542,60 +1678,59 @@ impl<'a> U32Array<'a> {
     ///
     /// Decodes little-endian bytes and works regardless of slice alignment.
     #[must_use]
-    pub fn get(&self, index: usize) -> Option<u32> {
-        let offset = index.checked_mul(4)?;
-        read_u32(self.bytes, offset)
+    pub fn get(&self, index: usize) -> Option<u16> {
+        read_u16(self.bytes, index.checked_mul(2)?)
     }
 
     /// Iterates over the elements in storage order.
     ///
-    /// Yields exactly [`U32Array::len`] values, decoding each with
+    /// Yields exactly [`U16Array::len`] values, decoding each with
     /// `from_le_bytes`. Trailing partial bytes are not yielded.
     #[must_use]
-    pub const fn iter(&self) -> U32Iter<'a> {
-        U32Iter {
+    pub const fn iter(&self) -> U16Iter<'a> {
+        U16Iter {
             bytes: self.bytes,
             index: 0,
         }
     }
 }
 
-impl<'a> IntoIterator for U32Array<'a> {
-    type Item = u32;
-    type IntoIter = U32Iter<'a>;
+impl<'a> IntoIterator for U16Array<'a> {
+    type Item = u16;
+    type IntoIter = U16Iter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
 
-/// Iterator over a [`U32Array`].
+/// Iterator over a [`U16Array`].
 ///
-/// Yields little-endian decoded `u32` values, implements
+/// Yields little-endian decoded `u16` values, implements
 /// [`ExactSizeIterator`] and is `Clone`/`Copy`.
 #[derive(Clone, Copy, Debug)]
-pub struct U32Iter<'a> {
+pub struct U16Iter<'a> {
     bytes: &'a [u8],
     index: usize,
 }
 
-impl Iterator for U32Iter<'_> {
-    type Item = u32;
+impl Iterator for U16Iter<'_> {
+    type Item = u16;
 
-    fn next(&mut self) -> Option<u32> {
-        let offset = self.index.checked_mul(4)?;
-        let value = read_u32(self.bytes, offset)?;
+    fn next(&mut self) -> Option<u16> {
+        let offset = self.index.checked_mul(2)?;
+        let value = read_u16(self.bytes, offset)?;
         self.index += 1;
         Some(value)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = (self.bytes.len() / 4).saturating_sub(self.index);
+        let remaining = (self.bytes.len() / 2).saturating_sub(self.index);
         (remaining, Some(remaining))
     }
 }
 
-impl ExactSizeIterator for U32Iter<'_> {}
+impl ExactSizeIterator for U16Iter<'_> {}
 
 /// Returns whether every complete little-endian `f64` in `plane` is finite.
 ///
@@ -1606,6 +1741,9 @@ impl ExactSizeIterator for U32Iter<'_> {}
 /// `plane.iter().all(f64::is_finite)`: `NaN` and both infinities are rejected
 /// and trailing partial bytes are ignored.
 fn f64_plane_all_finite(plane: F64Array<'_>) -> bool {
+    if plane.is_zero() {
+        return true;
+    }
     if let Some(values) = plane.as_slice() {
         all_finite_slice(values)
     } else {
@@ -1633,21 +1771,18 @@ fn all_finite_slice(values: &[f64]) -> bool {
     chunks.remainder().iter().all(|value| value.is_finite())
 }
 
-/// Returns whether every `u32` index in `indices` is below `argument_count`.
+/// Returns whether every `u16` index in `indices` is below `argument_count`.
 ///
-/// This is exactly the condition
-/// `usize::try_from(value).is_ok_and(|value| value < argument_count)` for every
-/// element: on a 16-bit `usize` values above `usize::MAX` are also rejected
-/// because `argument_count` cannot exceed `usize::MAX`. Native little-endian
-/// aligned planes use the zero-copy `as_slice` fast path; other inputs decode
-/// through the scalar iterator.
-fn all_indices_below(indices: U32Array<'_>, argument_count: usize) -> bool {
-    let Ok(limit) = u32::try_from(argument_count) else {
-        // `argument_count > u32::MAX`: every `u32` index and every successful
-        // `usize::try_from(u32)` is strictly below the limit.
+/// This is exactly the condition `usize::from(value) < argument_count` for
+/// every element. Native little-endian aligned planes use the zero-copy
+/// `as_slice` fast path; other inputs decode through the scalar iterator.
+fn all_indices_below(indices: U16Array<'_>, argument_count: usize) -> bool {
+    if argument_count > usize::from(u16::MAX) {
+        // Every `u16` (up to and including `u16::MAX`) is below any larger
+        // limit; `MAX_SHARED_ARGUMENTS` is `u16::MAX + 1`.
         return true;
-    };
-    let below = |value: u32| value < limit;
+    }
+    let below = |value: u16| usize::from(value) < argument_count;
     if let Some(values) = indices.as_slice() {
         let mut chunks = values.chunks_exact(8);
         for chunk in chunks.by_ref() {
@@ -1704,7 +1839,42 @@ fn plane_at<'a>(
     Ok(slice)
 }
 
-/// Zero-copy schema-6 bank (`term_schema = 6`, `bank_version = 2`).
+/// Resolves an optional zeroable `f64` plane.
+///
+/// A set `zero_flag` requires a zero offset and yields a logical zero array of
+/// `count` elements without recording any byte range. A clear flag requires a
+/// non-zero offset, aligned and inside the bank, and validates the plane
+/// through [`plane_at`].
+fn optional_f64_plane<'a>(
+    bytes: &'a [u8],
+    ranges: &mut BankRanges,
+    header: &[u8],
+    offset_field: usize,
+    zero_flag: bool,
+    count: usize,
+) -> Result<F64Array<'a>, DataError> {
+    let offset = read_u64(header, offset_field).ok_or(DataError::CorruptSection)?;
+    if zero_flag {
+        if offset != 0 {
+            return Err(DataError::CorruptSection);
+        }
+        Ok(F64Array::zero(count))
+    } else {
+        if offset == 0 {
+            return Err(DataError::CorruptSection);
+        }
+        Ok(F64Array::new(plane_at(
+            bytes,
+            ranges,
+            offset,
+            count,
+            8,
+            SCHEMA6_BANK_HEADER_LEN,
+        )?))
+    }
+}
+
+/// Zero-copy schema-6 bank (`term_schema = 6`, `bank_version = 3`).
 ///
 /// The 192-byte `OCTBANK3` header stores either a linear layout with a shared
 /// body-level argument table or per-term phases, or a multi-argument bank with
@@ -1853,7 +2023,7 @@ impl<'a> Schema6Bank<'a> {
         Ok(Self { bank_len, kind })
     }
 
-    /// Returns the bank revision (`2`).
+    /// Returns the bank revision (`3`).
     ///
     /// The value is [`SCHEMA6_BANK_VERSION`]; parsing rejects any other
     /// revision with [`DataError::UnsupportedBankVersion`].
@@ -1953,10 +2123,14 @@ pub struct SharedTable<'a> {
 
 /// Zero-copy linear schema-6 view (shared or per-term phases).
 ///
-/// Planes are addressed in place. With a shared table the term only stores a
-/// `u32` index into the body-level table; with per-term phases the `phi0` and
-/// `phi1` planes have one entry per term. The two layouts are mutually
-/// exclusive, which the bank flags enforce.
+/// Planes are addressed in place. With a shared table the term stores a `u16`
+/// index into the body-level table; with per-term phases the `phi0` and `phi1`
+/// planes have one entry per term. The two layouts are mutually exclusive,
+/// which the bank flags enforce. Either amplitude plane may be a logical zero
+/// plane (`ZERO_S`/`ZERO_C`) without stored bytes. In a shared bank with
+/// `INTERLEAVED_SC` the `S` and `C` arrays are strided views into one
+/// contiguous `[S_i, C_i]` pair plane, also exposed by
+/// [`LinearView::pair_plane`].
 ///
 /// Term `i` contributes `(S_i*sin(F_i) + C_i*cos(F_i)) * T^alpha` with
 /// `F_i = phi0 + phi1*T` in radians; `S` and `C` are in the section's `units`
@@ -1968,7 +2142,8 @@ pub struct LinearView<'a> {
     bank_len: usize,
     sine: F64Array<'a>,
     cosine: F64Array<'a>,
-    indices: Option<U32Array<'a>>,
+    pair: Option<F64Array<'a>>,
+    indices: Option<U16Array<'a>>,
     table: Option<SharedTable<'a>>,
     phase0: Option<F64Array<'a>>,
     phase1: Option<F64Array<'a>>,
@@ -1984,9 +2159,22 @@ impl<'a> LinearView<'a> {
     ) -> Result<Self, DataError> {
         let shared = flags & BANK_FLAG_SHARED_TABLE != 0;
         let per_term = flags & BANK_FLAG_PER_TERM_PHI != 0;
+        let zero_s = flags & BANK_FLAG_ZERO_S != 0;
+        let zero_c = flags & BANK_FLAG_ZERO_C != 0;
+        let interleaved = flags & BANK_FLAG_INTERLEAVED_SC != 0;
         if shared == per_term
-            || flags & (BANK_FLAG_HAS_COEFS | BANK_FLAG_HAS_CAL | BANK_FLAG_HAS_PERIOD) != 0
+            || flags
+                & (BANK_FLAG_HAS_COEFS
+                    | BANK_FLAG_HAS_CAL
+                    | BANK_FLAG_HAS_PERIOD
+                    | BANK_FLAG_ZERO_A
+                    | BANK_FLAG_ZERO_B
+                    | BANK_FLAG_ZERO_CAL_B)
+                != 0
         {
+            return Err(DataError::BadBankFlags { found: flags });
+        }
+        if interleaved && (!shared || zero_s || zero_c) {
             return Err(DataError::BadBankFlags { found: flags });
         }
         if section.coef_count != 0 || section.cal.count != 0 || section.has_period {
@@ -1998,31 +2186,42 @@ impl<'a> LinearView<'a> {
             }
         }
         let bytes = section.terms;
-        let sine = F64Array::new(plane_at(
-            bytes,
-            ranges,
-            read_u64(header, 40).ok_or(DataError::CorruptSection)?,
-            count,
-            8,
-            SCHEMA6_BANK_HEADER_LEN,
-        )?);
-        let cosine = F64Array::new(plane_at(
-            bytes,
-            ranges,
-            read_u64(header, 48).ok_or(DataError::CorruptSection)?,
-            count,
-            8,
-            SCHEMA6_BANK_HEADER_LEN,
-        )?);
+        let (sine, cosine, pair) = if interleaved {
+            let s_offset = read_u64(header, 40).ok_or(DataError::CorruptSection)?;
+            let c_offset = read_u64(header, 48).ok_or(DataError::CorruptSection)?;
+            if s_offset == 0 || c_offset != 0 {
+                return Err(DataError::CorruptSection);
+            }
+            // The pair plane is `2 * count` contiguous `f64` values:
+            // `16 * count` bytes holding `[S_0, C_0, S_1, C_1, ...]`.
+            let slice = plane_at(bytes, ranges, s_offset, count, 16, SCHEMA6_BANK_HEADER_LEN)?;
+            (
+                F64Array::strided(slice, 0, count),
+                F64Array::strided(slice, 8, count),
+                Some(F64Array::new(slice)),
+            )
+        } else {
+            let sine = optional_f64_plane(bytes, ranges, header, 40, zero_s, count)?;
+            let cosine = optional_f64_plane(bytes, ranges, header, 48, zero_c, count)?;
+            (sine, cosine, None)
+        };
 
         let (indices, table, phase0, phase1) = if shared {
             let args_offset = read_u64(header, 24).ok_or(DataError::CorruptSection)?;
-            let argument_count =
-                usize::try_from(read_u64(header, 32).ok_or(DataError::CorruptSection)?)
-                    .map_err(|_| DataError::CorruptSection)?;
-            if args_offset == 0 || argument_count == 0 {
+            if args_offset == 0 {
                 return Err(DataError::CorruptSection);
             }
+            let argument_count_raw = read_u64(header, 32).ok_or(DataError::CorruptSection)?;
+            if argument_count_raw == 0 {
+                return Err(DataError::CorruptSection);
+            }
+            if argument_count_raw > MAX_SHARED_ARGUMENTS as u64 {
+                return Err(DataError::BadSharedArgumentCount {
+                    found: argument_count_raw,
+                });
+            }
+            let argument_count =
+                usize::try_from(argument_count_raw).map_err(|_| DataError::CorruptSection)?;
             let table_len = argument_count
                 .checked_mul(SHARED_ARGUMENT_LEN)
                 .ok_or(DataError::CorruptSection)?;
@@ -2032,7 +2231,7 @@ impl<'a> LinearView<'a> {
             // The owning bank carries the body-level table. Later sections of
             // the same body repeat its absolute offset, so only the bank that
             // actually contains it records the range; the table must not
-            // overlap the header or any `S`/`C`/`idx` plane.
+            // overlap the header or any `S`/`C`/pair/`idx` plane.
             if args_offset >= section.term_offset {
                 let start = usize::try_from(
                     args_offset
@@ -2048,12 +2247,12 @@ impl<'a> LinearView<'a> {
                 }
                 ranges.push((start, end))?;
             }
-            let indices = U32Array::new(plane_at(
+            let indices = U16Array::new(plane_at(
                 bytes,
                 ranges,
                 read_u64(header, 56).ok_or(DataError::CorruptSection)?,
                 count,
-                4,
+                2,
                 SCHEMA6_BANK_HEADER_LEN,
             )?);
             if !all_indices_below(indices, argument_count) {
@@ -2101,6 +2300,7 @@ impl<'a> LinearView<'a> {
             bank_len: section.terms.len(),
             sine,
             cosine,
+            pair,
             indices,
             table,
             phase0,
@@ -2139,6 +2339,37 @@ impl<'a> LinearView<'a> {
     #[must_use]
     pub const fn has_per_term_phases(&self) -> bool {
         self.phase0.is_some() && self.phase1.is_some()
+    }
+
+    /// Returns whether the sine amplitude plane is present (not a logical zero
+    /// plane).
+    #[must_use]
+    pub const fn has_sine_plane(&self) -> bool {
+        !self.sine.is_zero()
+    }
+
+    /// Returns whether the cosine amplitude plane is present (not a logical
+    /// zero plane).
+    #[must_use]
+    pub const fn has_cosine_plane(&self) -> bool {
+        !self.cosine.is_zero()
+    }
+
+    /// Returns whether `S` and `C` are strided views of an interleaved
+    /// `[S_i, C_i]` pair plane.
+    #[must_use]
+    pub const fn is_interleaved_sc(&self) -> bool {
+        self.pair.is_some()
+    }
+
+    /// Returns the contiguous interleaved `[S_i, C_i]` pair plane of a
+    /// shared bank with `INTERLEAVED_SC`.
+    ///
+    /// The logical length is `2 * len()` and `as_slice()` works for aligned
+    /// little-endian banks. Returns `None` for every other layout.
+    #[must_use]
+    pub const fn pair_plane(&self) -> Option<F64Array<'a>> {
+        self.pair
     }
 
     /// Returns the number of entries in the shared argument table.
@@ -2182,7 +2413,9 @@ impl<'a> LinearView<'a> {
     /// Returns the sine amplitude plane `S`.
     ///
     /// Amplitudes are in the section's `units`; the parser guarantees every
-    /// value is finite.
+    /// present value is finite. A `ZERO_S` bank returns a logical zero array
+    /// of `len()` elements with no backing bytes; an interleaved bank returns
+    /// a strided view into the pair plane.
     #[must_use]
     pub const fn sine_plane(&self) -> F64Array<'a> {
         self.sine
@@ -2191,18 +2424,20 @@ impl<'a> LinearView<'a> {
     /// Returns the cosine amplitude plane `C`.
     ///
     /// Amplitudes are in the section's `units`; the parser guarantees every
-    /// value is finite.
+    /// present value is finite. A `ZERO_C` bank returns a logical zero array
+    /// of `len()` elements with no backing bytes; an interleaved bank returns
+    /// a strided view into the pair plane.
     #[must_use]
     pub const fn cosine_plane(&self) -> F64Array<'a> {
         self.cosine
     }
 
-    /// Returns the `u32` argument-index plane of a shared bank.
+    /// Returns the `u16` argument-index plane of a shared bank.
     ///
     /// Returns `None` for a per-term bank. Each index is validated to be less
     /// than [`LinearView::argument_count`].
     #[must_use]
-    pub const fn index_plane(&self) -> Option<U32Array<'a>> {
+    pub const fn index_plane(&self) -> Option<U16Array<'a>> {
         self.indices
     }
 
@@ -2222,7 +2457,7 @@ impl<'a> LinearView<'a> {
     /// shared banks guarantee the index resolves in the shared table.
     #[must_use]
     pub fn argument_index(&self, index: usize) -> Option<u32> {
-        self.indices?.get(index)
+        self.indices?.get(index).map(u32::from)
     }
 
     /// Returns the phase at `T = 0` of term `index` in radians.
@@ -2233,9 +2468,7 @@ impl<'a> LinearView<'a> {
     #[must_use]
     pub fn phase0(&self, index: usize) -> Option<f64> {
         match &self.table {
-            Some(table) => table
-                .phase0
-                .get(usize::try_from(self.indices?.get(index)?).ok()?),
+            Some(table) => table.phase0.get(usize::from(self.indices?.get(index)?)),
             None => self.phase0?.get(index),
         }
     }
@@ -2246,9 +2479,7 @@ impl<'a> LinearView<'a> {
     #[must_use]
     pub fn phase1(&self, index: usize) -> Option<f64> {
         match &self.table {
-            Some(table) => table
-                .phase1
-                .get(usize::try_from(self.indices?.get(index)?).ok()?),
+            Some(table) => table.phase1.get(usize::from(self.indices?.get(index)?)),
             None => self.phase1?.get(index),
         }
     }
@@ -2362,6 +2593,10 @@ impl ExactSizeIterator for LinearIter<'_> {}
 /// and the calibration deltas are owned by the theory crate; amplitudes and
 /// coefficients use the section's `units`.
 ///
+/// `A`, `B` and (when `HAS_CAL` is set) the calibration bias may be logical
+/// zero planes (`ZERO_A`/`ZERO_B`/`ZERO_CAL_B`) with no backing bytes; their
+/// accessors still report the full logical term count and yield zero values.
+///
 /// The view allocates nothing and is cheap to copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MultiArgView<'a> {
@@ -2387,6 +2622,23 @@ impl<'a> MultiArgView<'a> {
         header: &[u8],
         ranges: &mut BankRanges,
     ) -> Result<Self, DataError> {
+        if flags
+            & (BANK_FLAG_SHARED_TABLE
+                | BANK_FLAG_PER_TERM_PHI
+                | BANK_FLAG_INTERLEAVED_SC
+                | BANK_FLAG_ZERO_S
+                | BANK_FLAG_ZERO_C)
+            != 0
+        {
+            return Err(DataError::BadBankFlags { found: flags });
+        }
+        let zero_a = flags & BANK_FLAG_ZERO_A != 0;
+        let zero_b = flags & BANK_FLAG_ZERO_B != 0;
+        let has_cal_flag = flags & BANK_FLAG_HAS_CAL != 0;
+        let zero_cal_b = flags & BANK_FLAG_ZERO_CAL_B != 0;
+        if zero_cal_b && !has_cal_flag {
+            return Err(DataError::BadBankFlags { found: flags });
+        }
         for offset in [24_usize, 32, 56, 64, 72] {
             if read_u64(header, offset) != Some(0) {
                 return Err(DataError::CorruptSection);
@@ -2399,22 +2651,8 @@ impl<'a> MultiArgView<'a> {
             });
         }
         let bytes = section.terms;
-        let amplitude = F64Array::new(plane_at(
-            bytes,
-            ranges,
-            read_u64(header, 80).ok_or(DataError::CorruptSection)?,
-            count,
-            8,
-            SCHEMA6_BANK_HEADER_LEN,
-        )?);
-        let phase = F64Array::new(plane_at(
-            bytes,
-            ranges,
-            read_u64(header, 88).ok_or(DataError::CorruptSection)?,
-            count,
-            8,
-            SCHEMA6_BANK_HEADER_LEN,
-        )?);
+        let amplitude = optional_f64_plane(bytes, ranges, header, 80, zero_a, count)?;
+        let phase = optional_f64_plane(bytes, ranges, header, 88, zero_b, count)?;
         let multipliers = I16Array::new(plane_at(
             bytes,
             ranges,
@@ -2449,19 +2687,12 @@ impl<'a> MultiArgView<'a> {
             None
         };
 
-        let has_cal = flags & BANK_FLAG_HAS_CAL != 0;
+        let has_cal = has_cal_flag;
         if has_cal != (section.cal.count != 0) || has_cal != (section.cal.kind != 0) {
             return Err(DataError::CorruptSection);
         }
         let (calibration_bias, calibration_partials) = if has_cal {
-            let bias = F64Array::new(plane_at(
-                bytes,
-                ranges,
-                read_u64(header, 112).ok_or(DataError::CorruptSection)?,
-                count,
-                8,
-                SCHEMA6_BANK_HEADER_LEN,
-            )?);
+            let bias = optional_f64_plane(bytes, ranges, header, 112, zero_cal_b, count)?;
             let partial_len = usize::from(section.cal.count)
                 .checked_mul(count)
                 .ok_or(DataError::CorruptSection)?;
@@ -2561,12 +2792,18 @@ impl<'a> MultiArgView<'a> {
     }
 
     /// Returns the raw amplitude plane `A` in the section's `units`.
+    ///
+    /// A `ZERO_A` bank returns a logical zero array of `len()` elements with
+    /// no backing bytes.
     #[must_use]
     pub const fn amplitude_plane(&self) -> F64Array<'a> {
         self.amplitude
     }
 
     /// Returns the raw phase plane `B` in radians.
+    ///
+    /// A `ZERO_B` bank returns a logical zero array of `len()` elements with
+    /// no backing bytes.
     #[must_use]
     pub const fn phase_plane(&self) -> F64Array<'a> {
         self.phase
@@ -2588,6 +2825,9 @@ impl<'a> MultiArgView<'a> {
 
     /// Returns the constant calibration bias plane `cal.b`, or `None` when the
     /// bank is uncalibrated.
+    ///
+    /// A calibrated bank with `ZERO_CAL_B` returns `Some` logical zero array of
+    /// `len()` elements with no backing bytes.
     #[must_use]
     pub const fn calibration_bias_plane(&self) -> Option<F64Array<'a>> {
         self.calibration_bias
@@ -2778,18 +3018,32 @@ impl ExactSizeIterator for MultiArgIter<'_> {}
 
 /// Resolves the argument table of a schema-6 section.
 ///
-/// Returns `Some(&[])` for a per-term or multi-argument bank and `None` when
-/// the declared table lies outside the mapped bytes.
-fn schema6_shared_table<'a>(bytes: &'a [u8], terms: &[u8]) -> Option<&'a [u8]> {
-    let header = terms.get(..SCHEMA6_BANK_HEADER_LEN)?;
-    let flags = read_u64(header, 8)?;
+/// Returns `&[]` for a per-term or multi-argument bank and when the declared
+/// table lies outside the mapped bytes; bank validation reports the corrupt
+/// declaration with a typed error.
+fn schema6_shared_table<'a>(bytes: &'a [u8], terms: &[u8]) -> &'a [u8] {
+    let Some(header) = terms.get(..SCHEMA6_BANK_HEADER_LEN) else {
+        return &[];
+    };
+    let Some(flags) = read_u64(header, 8) else {
+        return &[];
+    };
     if flags & BANK_FLAG_SHARED_TABLE == 0 {
-        return Some(&[]);
+        return &[];
     }
-    let offset = usize::try_from(read_u64(header, 24)?).ok()?;
-    let count = usize::try_from(read_u64(header, 32)?).ok()?;
-    let len = count.checked_mul(SHARED_ARGUMENT_LEN)?;
-    bytes.get(offset..offset.checked_add(len)?)
+    let Some(offset) = read_u64(header, 24).and_then(|offset| usize::try_from(offset).ok()) else {
+        return &[];
+    };
+    let Some(count) = read_u64(header, 32).and_then(|count| usize::try_from(count).ok()) else {
+        return &[];
+    };
+    let Some(len) = count.checked_mul(SHARED_ARGUMENT_LEN) else {
+        return &[];
+    };
+    let Some(end) = offset.checked_add(len) else {
+        return &[];
+    };
+    bytes.get(offset..end).unwrap_or(&[])
 }
 
 /// Collects the byte ranges of a bank so that overlaps can be rejected.
@@ -2845,7 +3099,7 @@ impl Header {
         }
 
         let format_version = read_u16(bytes, 8).ok_or(DataError::InvalidHeader)?;
-        if format_version != FORMAT_VERSION_V2 {
+        if format_version != FORMAT_VERSION_V3 {
             return Err(DataError::UnsupportedVersion {
                 found: format_version,
                 supported: LATEST_FORMAT_VERSION,
@@ -3083,7 +3337,7 @@ mod tests {
 
         let mut bytes = vec![0_u8; total_len];
         bytes[..8].copy_from_slice(&MAGIC);
-        write_u16(&mut bytes, 8, FORMAT_VERSION_V2);
+        write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
         write_u16(&mut bytes, 10, HEADER_LEN as u16);
         write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
         write_u32(&mut bytes, 16, u32::from(!metadata.is_empty()));
@@ -3146,7 +3400,7 @@ mod tests {
     fn parses_minimal_container() {
         let bytes = build(1, &[one_section()]);
         let container = Container::parse(&bytes, Verify::Payload).expect("valid container");
-        assert_eq!(container.header().format_version, FORMAT_VERSION_V2);
+        assert_eq!(container.header().format_version, FORMAT_VERSION_V3);
         assert_eq!(container.header().theory_id, 1);
         assert_eq!(container.section_count(), 1);
 
@@ -3647,20 +3901,20 @@ mod tests {
     }
 
     #[test]
-    fn u32_array_as_slice_returns_typed_values() {
+    fn u16_array_as_slice_returns_typed_values() {
         #[repr(align(8))]
-        struct Aligned([u8; 16]);
+        struct Aligned([u8; 8]);
 
-        let values = [0_u32, 1, 0x1234_5678, u32::MAX];
-        let mut bytes = [0_u8; 16];
-        for (slot, value) in bytes.chunks_exact_mut(4).zip(values) {
+        let values = [0_u16, 1, 0x1234, u16::MAX];
+        let mut bytes = [0_u8; 8];
+        for (slot, value) in bytes.chunks_exact_mut(2).zip(values) {
             slot.copy_from_slice(&value.to_le_bytes());
         }
         let buffer = Aligned(bytes);
-        let array = U32Array::new(&buffer.0);
+        let array = U16Array::new(&buffer.0);
 
         if cfg!(target_endian = "little") {
-            let slice: &[u32] = array.as_slice().expect("aligned little-endian buffer");
+            let slice: &[u16] = array.as_slice().expect("aligned little-endian buffer");
             assert_eq!(slice.len(), values.len());
             assert_eq!(slice, &values);
             assert_eq!(
@@ -3672,9 +3926,54 @@ mod tests {
             assert_eq!(slice.to_vec(), array.iter().collect::<Vec<_>>());
         }
 
-        assert!(U32Array::new(&buffer.0[..15]).as_slice().is_none());
-        assert!(U32Array::new(&buffer.0[1..13]).as_slice().is_none());
-        assert!(U32Array::new(&buffer.0[2..14]).as_slice().is_none());
+        assert!(U16Array::new(&buffer.0[..7]).as_slice().is_none());
+        assert!(U16Array::new(&buffer.0[1..7]).as_slice().is_none());
+    }
+
+    #[test]
+    fn f64_array_zero_and_strided_views() {
+        let zero = F64Array::zero(3);
+        assert!(zero.is_zero());
+        assert_eq!(zero.len(), 3);
+        assert!(!zero.is_empty());
+        assert_eq!(zero.get(0), Some(0.0));
+        assert_eq!(zero.get(2), Some(0.0));
+        assert_eq!(zero.get(3), None);
+        assert_eq!(zero.iter().collect::<Vec<_>>(), vec![0.0, 0.0, 0.0]);
+        assert_eq!(zero.iter().len(), 3);
+        assert!(zero.as_slice().is_none());
+        assert!(zero.as_bytes().is_empty());
+        assert_eq!(zero.into_iter().count(), 3);
+        // A zero plane is accepted without ever walking its logical length.
+        assert!(f64_plane_all_finite(F64Array::zero(usize::MAX)));
+
+        let pairs = [1.5_f64, -2.5, 3.0, 4.5, -5.0, 6.25];
+        let mut bytes = Vec::new();
+        for value in pairs {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let pair_plane = F64Array::new(&bytes);
+        let sine = F64Array::strided(&bytes, 0, 3);
+        let cosine = F64Array::strided(&bytes, 8, 3);
+        assert_eq!(pair_plane.len(), 6);
+        assert_eq!(sine.len(), 3);
+        assert_eq!(cosine.len(), 3);
+        assert!(!sine.is_zero());
+        assert!(sine.as_slice().is_none());
+        assert!(cosine.as_slice().is_none());
+        assert_eq!(sine.as_bytes().len(), bytes.len());
+        assert_eq!(cosine.as_bytes().len(), bytes.len());
+        assert_eq!(sine.get(0), Some(1.5));
+        assert_eq!(sine.get(2), Some(-5.0));
+        assert_eq!(sine.get(3), None);
+        assert_eq!(cosine.get(0), Some(-2.5));
+        assert_eq!(cosine.get(2), Some(6.25));
+        assert_eq!(cosine.get(3), None);
+        assert_eq!(sine.iter().collect::<Vec<_>>(), vec![1.5, 3.0, -5.0]);
+        assert_eq!(cosine.iter().collect::<Vec<_>>(), vec![-2.5, 4.5, 6.25]);
+        assert!(f64_plane_all_finite(sine));
+        assert!(f64_plane_all_finite(cosine));
+        assert_eq!(sine.into_iter().count(), 3);
     }
 
     #[test]
@@ -3772,31 +4071,31 @@ mod tests {
     }
 
     #[test]
-    fn u32_index_validation_matches_scalar_iterator() {
-        let reference = |array: U32Array<'_>, count: usize| {
-            array
-                .iter()
-                .all(|value| usize::try_from(value).is_ok_and(|value| value < count))
+    fn u16_index_validation_matches_scalar_iterator() {
+        let reference = |array: U16Array<'_>, count: usize| {
+            array.iter().all(|value| usize::from(value) < count)
         };
 
-        #[repr(align(4))]
-        struct Aligned([u8; 12]);
-        let mut aligned_bytes = Aligned([0_u8; 12]);
-        for (slot, value) in aligned_bytes.0.chunks_exact_mut(4).zip([0_u32, 5, 9]) {
+        #[repr(align(2))]
+        struct Aligned([u8; 6]);
+        let mut aligned_bytes = Aligned([0_u8; 6]);
+        for (slot, value) in aligned_bytes.0.chunks_exact_mut(2).zip([0_u16, 5, 9]) {
             slot.copy_from_slice(&value.to_le_bytes());
         }
-        let aligned = U32Array::new(&aligned_bytes.0);
+        let aligned = U16Array::new(&aligned_bytes.0);
         assert_eq!(all_indices_below(aligned, 10), reference(aligned, 10));
         assert!(all_indices_below(aligned, 10));
         assert!(!all_indices_below(aligned, 9));
         assert!(!all_indices_below(aligned, 6));
         assert!(all_indices_below(aligned, usize::MAX));
+        assert!(all_indices_below(aligned, MAX_SHARED_ARGUMENTS));
 
         #[repr(align(8))]
-        struct Shifted([u8; 13]);
-        let mut shifted_bytes = Shifted([0_u8; 13]);
+        struct Shifted([u8; 7]);
+        let mut shifted_bytes = Shifted([0_u8; 7]);
         shifted_bytes.0[1..].copy_from_slice(&aligned_bytes.0);
-        let shifted = U32Array::new(&shifted_bytes.0[1..]);
+        let shifted = U16Array::new(&shifted_bytes.0[1..]);
+        assert!(shifted.as_slice().is_none());
         for count in [0, 1, 5, 6, 9, 10, usize::MAX] {
             assert_eq!(all_indices_below(shifted, count), reference(shifted, count));
             assert_eq!(
@@ -3805,17 +4104,22 @@ mod tests {
             );
         }
 
-        // Maximum `u32` values are out of range for every count that fits in
-        // `u32`, and in range when the count exceeds `u32::MAX` (64-bit).
-        let max_bytes = u32::MAX.to_le_bytes();
-        let max = U32Array::new(&max_bytes);
+        // `u16::MAX` is in range only for the maximum shared table size.
+        let max_bytes = u16::MAX.to_le_bytes();
+        let max = U16Array::new(&max_bytes);
         assert!(!all_indices_below(max, usize::from(u16::MAX)));
-        if usize::BITS > 32 {
-            assert!(all_indices_below(max, usize::MAX));
-            assert_eq!(
-                all_indices_below(max, usize::MAX),
-                reference(max, usize::MAX)
-            );
+        assert!(all_indices_below(max, MAX_SHARED_ARGUMENTS));
+    }
+
+    #[test]
+    fn rejects_old_format_versions() {
+        for version in [1_u16, 2, 4, 99] {
+            let mut bytes = build(1, &[one_section()]);
+            write_u16(&mut bytes, 8, version);
+            assert!(matches!(
+                Container::parse(&bytes, Verify::HeaderOnly),
+                Err(DataError::UnsupportedVersion { found, .. }) if found == version
+            ));
         }
     }
 

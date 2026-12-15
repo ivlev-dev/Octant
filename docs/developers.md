@@ -15,7 +15,7 @@
 Данные не входят в Rust-крейты. В checkout контейнеры уже лежат в `data/`:
 
 ```bash
-# VSOP87 и ELP2000-82B (schema-6 revision 2)
+# VSOP87 и ELP2000-82B (schema-6 revision 3)
 cargo xtask check
 cargo xtask elp82b check
 
@@ -30,12 +30,12 @@ cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant
 export OCTANT_DATA_DIR=/tmp/octant-planetary-out
 ```
 
-В релизном архиве `octant-data-v2.tar.zst` все шесть базовых контейнеров лежат
+В релизном архиве `octant-data-v3.tar.zst` все шесть базовых контейнеров лежат
 плоско, поэтому один `OCTANT_DATA_DIR` обслуживает и VSOP87, и Луну:
 
 ```bash
 mkdir -p "$HOME/.local/share/octant"
-tar --zstd -xf octant-data-v2.tar.zst -C "$HOME/.local/share/octant"
+tar --zstd -xf octant-data-v3.tar.zst -C "$HOME/.local/share/octant"
 (cd "$HOME/.local/share/octant" && sha256sum -c SHA256SUMS)
 export OCTANT_DATA_DIR="$HOME/.local/share/octant"
 ```
@@ -230,9 +230,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Для тестов/бенчмарков (не runtime API): `OCTANT_PLANETARY_DIR` (каталог с
 контейнерами; бенчмарки/тесты `octant-planetary` по умолчанию
-`/tmp/opencode/planetary-schema6rv2`, тесты/бенчмарк `octant::system` —
+`/tmp/octant-planetary-out`, тесты/бенчмарк `octant::system` —
 `/tmp/opencode/planetary-out`), `OCTANT_PLANETARY_DATA` (исходные `.ctl` для
-`reference`, по умолчанию `/tmp/opencode/planetary/full`),
+`reference`, по умолчанию `/tmp/octant-planetary-data`),
 `OCTANT_SYSTEM_BENCH_ROUNDS`, `OCTANT_CHK_FILE`, `OCTANT_RAW_DIR`.
 
 Правила разрешения путей:
@@ -667,11 +667,16 @@ rayon. Чанки и staging ограничены 256 состояниями н�
 фиксируйте рядом с числом: машину, toolchain, governor, `kernel_name()`,
 SHA-256 архива/контейнеров и версию данных. Ориентиры текущего README:
 VSOP87A Earth `state` ≈ 15 µs, ELP2000 `state` ≈ 143 µs (AVX2, 37 872 терма,
-≈ 3.8 нс/терм), планетарный Mercury `state_with` ≈ 726 µs; `System` 1000 дат
-`Auto` после P4 ≈ 0.53 s против ≈ 1.15 s на `HEAD 9142448` (2.18×);
-полные таблицы — в [`benchmarks.md`](benchmarks.md).
+≈ 3.8 нс/терм), планетарный Mercury `state_with` ≈ 726 µs (абсолютные
+значения — замеры на schema-6 rev2); `System` 1000 дат `Auto` после P4
+≈ 0.53 s против ≈ 1.15 s на `HEAD 9142448` (2.18×); полные таблицы — в
+[`benchmarks.md`](benchmarks.md).
+Rev3 vs rev2 (R5, Ryzen 5 3500U, release, `taskset`, медианы): VSOP2013
+single −10.5 %, batch4 −12.9 %, batch64 −11.9 %; TOP2013 в пределах шума
+(±1–2 %); эффект сортировки ~12–15 % на VSOP2013; interleaved +1.7–3.3 % на
+batch; load-time без изменений в пределах шума.
 P1 (multi-date blocking) и P2 (load-time `Verify::HeaderOnly`/векторизованная
-валидация `octant-data`) замерены отдельно на той же машине: Mercury
+валидация `octant-data`) замерены отдельно на той же машине (rev2): Mercury
 `state_batch[4]` 3.12 → 1.49 ms, все тела `states_batch[64]` 411.7 → 210.9 ms;
 `VSOP2013 Container::parse` `Payload` 85.5 → 53.0 ms, `HeaderOnly` 51.0 →
 18.1 ms; горячий `state()` не изменился.
@@ -697,9 +702,9 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
 - `bench-kernels` (включён по умолчанию в `octant-tests`) открывает
   `state_with_kernel` для сравнения ядер; это не стабильный API.
 - Бенчмарки/тесты планетарных данных читают `OCTANT_PLANETARY_DIR` (по
-  умолчанию `/tmp/opencode/planetary-schema6rv2` у `octant-planetary` и
+  умолчанию `/tmp/octant-planetary-out` у `octant-planetary` и
   `/tmp/opencode/planetary-out` у `system`), сырые `.ctl` для `reference` —
-  `OCTANT_PLANETARY_DATA` (по умолчанию `/tmp/opencode/planetary/full`).
+  `OCTANT_PLANETARY_DATA` (по умолчанию `/tmp/octant-planetary-data`).
   `cargo bench -p octant-tests --bench system` использует
   `DataRoot::with_max_file_size(..., 256 MiB)` и `File::open_path`, поэтому не
   зависит от дефолтного лимита 128 MiB; при отсутствии файлов бенчмарк
@@ -715,7 +720,7 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
   - `octant-data/src/mmap.rs` — 1 allow: создание read-only mmap
     (`MmapOptions::map`, без `map_mut`/записи);
   - `octant-data/src/container.rs` — 3 allow: проверенные zero-copy
-    хелперы `F64Array::as_slice`, `I16Array::as_slice`, `U32Array::as_slice`
+    хелперы `F64Array::as_slice`, `I16Array::as_slice`, `U16Array::as_slice`
     (проверяют little-endian, длину и выравнивание, возвращают
     `Option<&[T]>`, иначе вызывающий декодирует через `from_le_bytes`);
   - `octant-series/src/sincos/x86.rs` — 1 allow: AVX2/SSE4.1 интринсики,
@@ -760,21 +765,26 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
 | `cargo xtask check` | VSOP87: SHA-256 raw, разбор, пересборка в памяти, побайтовое сравнение с committed, manifest, валидация контейнеров, SHA256SUMS (алиас `vsop87 check6`) |
 | `cargo xtask elp82b convert` | ELP2000-82B raw → `data/elp82b/octant/elp82b.octant` + manifest + SHA256SUMS |
 | `cargo xtask elp82b check` | ELP2000-82B: хеши, детерминированная пересборка, структурный разбор, сверка терминов с raw-парсером, period/phi1 cross-check |
-| `cargo xtask planetary convert --raw <dir> --out <dir>` | VSOP2013/2010, TOP2013/2010 → schema-6 rev2 контейнеры; отказывается писать внутрь репозитория |
+| `cargo xtask planetary convert --raw <dir> --out <dir>` | VSOP2013/2010, TOP2013/2010 → schema-6 rev3 контейнеры; отказывается писать внутрь репозитория |
 | `cargo xtask planetary check --raw <dir> --out <dir>` | Проверка планетарного конвертера/формата |
 | `cargo xtask dump <file.octant> [--terms N]` | Просмотр header/секций/термов |
 | `cargo xtask elp82b dump <file>` | Просмотр ELP-контейнера |
 
 Данные и воспроизводимость:
 
-- Все контейнеры — `format_version = 2`, `term_schema = 6`, revision-2 банк
-  `OCTBANK3` (`bank_version = 2`); legacy `schema 5`/schema-6 rev1/v1 AoS
-  отклоняются при загрузке (`UnsupportedTermSchema`/`UnsupportedBankVersion`).
-- VSOP87: 5 файлов, 208 823 терма, 726 секций, 6 987 840 B (32 B/терм +
-  банки/выравнивание). ELP2000-82B: 36 секций, 37 872 терма, 1 460 224 B
-  (payload SHA-256 `372fecb6…eae5d`).
-- Планетарные контейнеры fetch-only и не вендорятся: VSOP2013 57.64 MB,
-  VSOP2010 55.84 MB, TOP2013 7.43 MB, TOP2010 6.02 MB (всего 126.93 MB);
+- Все контейнеры — `format_version = 3`, `term_schema = 6`, revision-3 банк
+  `OCTBANK3` (`bank_version = 3`); legacy `schema 5`/schema-6 rev1/rev2/v1 AoS
+  отклоняются при загрузке (`UnsupportedVersion` для `format_version` 1/2,
+  `UnsupportedTermSchema`/`UnsupportedBankVersion` для схемы/ревизии банка);
+  таблица аргументов >65 536 даёт `BadSharedArgumentCount`.
+- VSOP87: 5 файлов, 208 823 терма, 726 секций, 5 296 256 B (24 B/терм:
+  `C`/`phi0`/`phi1`, `S` — логический `ZERO_S`, плюс банки/выравнивание).
+  ELP2000-82B: 36 секций, 37 872 терма, 1 134 976 B (payload SHA-256
+  `a586d037…146d63`). Всего committed контейнеров 6 431 232 B.
+- Планетарные контейнеры fetch-only и не вендорятся: VSOP2013 52 402 008 B
+  (52.40 MB), VSOP2010 50 767 768 B (50.77 MB), TOP2013 6 746 248 B
+  (6.75 MB), TOP2010 5 455 432 B (5.46 MB), всего 115 371 456 B (115.37 MB);
+  27 секций с `ZERO_S`, остальные 1 910 — `INTERLEAVED_SC`;
   `scripts/fetch-planetary-data.sh` пинит SHA-256 всех upstream-файлов.
 - `convert` пишет атомарно (временный файл + rename); `check` сравнивает
   побайтово; `A` для VSOP87 считается как `sqrt(S²+K²)` для детерминизма.
@@ -782,10 +792,11 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
   воспроизводимы именно **данные**.
 - Упаковка: `./scripts/package-data.sh` (дважды собирает детерминированный
   ustar с mode 0644, uid/gid 0, mtime 0, `zstd -19 -T1`, сравнивает байты)
-  → `dist/octant-data-v2.tar.zst` + `dist/SHA256SUMS`; архив содержит 13
-  файлов (6 контейнеров, 3 манифеста, NOTICE, 2 PROVENANCE, SHA256SUMS) и
-  никогда не содержит VSOP/TOP-данные. `./scripts/verify-data.sh` проверяет
-  архив без распаковки.
+  → `dist/octant-data-v3.tar.zst` + `dist/SHA256SUMS`; архив (2 973 500 B,
+  SHA-256 `5f5218991eb01e257bbf9d77efca1d92d7a3c879c403db9aad895e15948a8f98`,
+  payload 6 684 654 B) содержит 13 файлов (6 контейнеров, 3 манифеста, NOTICE,
+  2 PROVENANCE, SHA256SUMS) и никогда не содержит VSOP/TOP-данные.
+  `./scripts/verify-data.sh` проверяет архив без распаковки.
 - Манифесты (`manifest*.toml`) — provenance/инспекция, в runtime не читаются.
 
 ## 12. Как добавить теорию или формат (кратко)
@@ -798,7 +809,8 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
    `octant-series`; `from_bytes`/`from_store`; `File` с `DataRoot`/env
    confinement; `EvalError` с `#[non_exhaustive]`; `alloc` при необходимости).
 2. Переиспользуйте `KernelSet`/`Strategy` из `octant-series` и schema-6 банк
-   (`LinearView`/`MultiArgView`), не дублируйте SIMD/`unsafe`;теория-специфичный
+   (`LinearView`/`MultiArgView`, zero-плоскости, `U16Array` индексы,
+   `INTERLEAVED_SC`), не дублируйте SIMD/`unsafe`; теория-специфичный
    код — только декодирование фаз/коэффициентов и сборка состояния.
 3. Добавьте конвертер в `xtask` по образцу
    `xtask/src/{vsop87,elp82b,planetary}`; зафиксируйте raw SHA-256,

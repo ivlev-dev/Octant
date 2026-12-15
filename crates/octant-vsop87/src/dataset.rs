@@ -4,16 +4,18 @@
 //! sums the six `T^alpha` series of every coordinate. Variant modules wrap it
 //! with typed `Body` enums and coordinate types.
 //!
-//! A VSOP87 section is a schema-6 revision-2 linear per-term bank: the
+//! A VSOP87 section is a schema-6 revision-3 linear per-term bank: the
 //! container stores one `(phi0, phi1)` pair and one cosine amplitude `C` per
-//! term, with the sine amplitude `S` explicitly zero. The converter maps the
+//! term. The sine amplitude plane `S` is logically zero and omitted through
+//! `BANK_FLAG_ZERO_S`; the cosine plane may likewise be omitted through
+//! `BANK_FLAG_ZERO_C` and then contributes nothing. The converter maps the
 //! raw `A`, `B`, `C` columns to `S = 0`, `C = A`, `phi0 = B`, `phi1 = C`, and
 //! the time unit is the Julian millennium.
 
 use octant_core::{JulianDate, Tdb};
 use octant_data::ids::{BankMode, SeriesKind, TermSchema, TimeUnit};
 use octant_data::{
-    Container, DataError, DataStore, FORMAT_VERSION_V2, SCHEMA6_BANK_VERSION, Schema6View, Verify,
+    Container, DataError, DataStore, FORMAT_VERSION_V3, SCHEMA6_BANK_VERSION, Schema6View, Verify,
 };
 use octant_series::KernelSet;
 
@@ -67,10 +69,10 @@ where
 
 fn validate(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataError> {
     let header = container.header();
-    if header.format_version != FORMAT_VERSION_V2 {
+    if header.format_version != FORMAT_VERSION_V3 {
         return Err(DataError::UnsupportedVersion {
             found: header.format_version,
-            supported: FORMAT_VERSION_V2,
+            supported: FORMAT_VERSION_V3,
         });
     }
     if header.theory_id != spec.theory_id {
@@ -159,8 +161,9 @@ fn validate(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataErro
             return Err(DataError::InvalidSection);
         }
         // The evaluator uses `KernelSet::linear_phase` with the cosine plane
-        // only; VSOP87 never emits a sine amplitude.
-        if view.sine_plane().iter().any(|value| value != 0.0) {
+        // only; VSOP87 never emits a sine amplitude. A `ZERO_S` bank has no
+        // sine bytes to scan; an explicit plane must still contain only zeros.
+        if view.has_sine_plane() && view.sine_plane().iter().any(|value| value != 0.0) {
             return Err(DataError::InvalidSection);
         }
     }
@@ -246,11 +249,15 @@ pub(crate) fn build_cache<'a, const N: usize>(
                 found: section.body_id,
             })?;
         let view = eval::linear_view(&section).ok_or(DataError::InvalidSection)?;
-        for value in view.phase0_plane().iter() {
-            max_phase0 = max_phase0.max(value.abs());
-        }
-        for value in view.phase1_plane().iter() {
-            max_phase1 = max_phase1.max(value.abs());
+        // A `ZERO_C` section has no amplitude and contributes nothing, so its
+        // (present) phase planes need not widen the kernel argument bound.
+        if view.has_cosine_plane() {
+            for value in view.phase0_plane().iter() {
+                max_phase0 = max_phase0.max(value.abs());
+            }
+            for value in view.phase1_plane().iter() {
+                max_phase1 = max_phase1.max(value.abs());
+            }
         }
         let slot = coordinate_slot(section.coordinate).ok_or(DataError::BadCoordinate {
             found: section.coordinate,
@@ -354,14 +361,16 @@ pub(crate) fn time_argument(time: JulianDate<Tdb>) -> f64 {
 
 /// Test fixture builder shared by the variant modules.
 ///
-/// The builder writes the same schema-6 revision-2 linear per-term layout as
-/// `xtask vsop87 convert6`: one bank per section with `S = 0`, `C = A`,
+/// The builder writes the same schema-6 revision-3 linear per-term layout as
+/// `xtask vsop87 convert6`: one bank per section with `S = 0` (normally a
+/// `ZERO_S` plane), `C = A` (or `ZERO_C` for a zero-cosine section),
 /// `phi0 = B`, `phi1 = C`, `time_unit = millennium` and `bank_mode = 2`.
 #[cfg(all(test, feature = "std"))]
 pub(crate) mod fixture {
     use octant_data::{
-        BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, ENDIANNESS_MARKER, FORMAT_VERSION_V2, HEADER_LEN,
-        MAGIC, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2, sha256,
+        BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_S,
+        ENDIANNESS_MARKER, FORMAT_VERSION_V3, HEADER_LEN, MAGIC, SCHEMA6_BANK_HEADER_LEN,
+        SCHEMA6_BANK_VERSION, SECTION_LEN_V2, sha256,
     };
 
     /// One synthetic section.
@@ -377,6 +386,11 @@ pub(crate) mod fixture {
         pub(crate) time_scale: u8,
         /// `(phi0, phi1, C)` per term; `S` is always zero.
         pub(crate) terms: Vec<(f64, f64, f64)>,
+        /// Omit the zero sine plane and set `BANK_FLAG_ZERO_S` (the rev3
+        /// shipped layout). Set to `false` to emit an explicit zero `S` plane.
+        pub(crate) zero_sine: bool,
+        /// Omit the cosine plane and set `BANK_FLAG_ZERO_C`.
+        pub(crate) zero_cosine: bool,
     }
 
     impl SectionSpec {
@@ -398,7 +412,15 @@ pub(crate) mod fixture {
                 units: 1,
                 time_scale: 1,
                 terms,
+                zero_sine: true,
+                zero_cosine: false,
             }
+        }
+
+        /// Marks the cosine amplitude plane as a logical zero plane (`ZERO_C`).
+        pub(crate) fn with_zero_cosine(mut self) -> Self {
+            self.zero_cosine = true;
+            self
         }
     }
 
@@ -451,14 +473,25 @@ pub(crate) mod fixture {
         offset as u64
     }
 
-    /// Serialises one revision-2 linear per-term bank.
-    fn bank(terms: &[(f64, f64, f64)]) -> Vec<u8> {
+    /// Serialises one revision-3 linear per-term bank.
+    fn bank(terms: &[(f64, f64, f64)], zero_sine: bool, zero_cosine: bool) -> Vec<u8> {
         let mut out = vec![0_u8; SCHEMA6_BANK_HEADER_LEN];
-        let sine = push_f64(&mut out, &vec![0.0; terms.len()]);
-        let cosine = push_f64(
-            &mut out,
-            &terms.iter().map(|term| term.2).collect::<Vec<_>>(),
-        );
+        let mut flags = BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI;
+        let sine = if zero_sine {
+            flags |= BANK_FLAG_ZERO_S;
+            0
+        } else {
+            push_f64(&mut out, &vec![0.0; terms.len()])
+        };
+        let cosine = if zero_cosine {
+            flags |= BANK_FLAG_ZERO_C;
+            0
+        } else {
+            push_f64(
+                &mut out,
+                &terms.iter().map(|term| term.2).collect::<Vec<_>>(),
+            )
+        };
         let phase0 = push_f64(
             &mut out,
             &terms.iter().map(|term| term.0).collect::<Vec<_>>(),
@@ -472,7 +505,7 @@ pub(crate) mod fixture {
         }
         let bank_len = out.len() as u64;
         out[..8].copy_from_slice(b"OCTBANK3");
-        write_u64(&mut out, 8, BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI);
+        write_u64(&mut out, 8, flags);
         write_u64(&mut out, 16, terms.len() as u64);
         write_u64(&mut out, 40, sine);
         write_u64(&mut out, 48, cosine);
@@ -503,7 +536,7 @@ pub(crate) mod fixture {
         for section in &sections {
             cursor = align64(cursor);
             offsets.push(cursor);
-            let payload = bank(&section.terms);
+            let payload = bank(&section.terms, section.zero_sine, section.zero_cosine);
             cursor += payload.len();
             banks.push(payload);
         }
@@ -511,7 +544,7 @@ pub(crate) mod fixture {
         let mut bytes = vec![0_u8; total_len];
 
         bytes[..8].copy_from_slice(&MAGIC);
-        write_u16(&mut bytes, 8, FORMAT_VERSION_V2);
+        write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
         write_u16(&mut bytes, 10, HEADER_LEN as u16);
         write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
         write_u16(&mut bytes, 20, theory_id);

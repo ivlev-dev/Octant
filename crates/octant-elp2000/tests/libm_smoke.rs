@@ -14,6 +14,8 @@
 use octant_core::{JulianDate, Tdb};
 use octant_elp2000::Elp82b;
 
+mod support;
+
 /// Table H, JD 2 469 000.5 (km, J2000 mean ecliptic/equinox).
 const JD: f64 = 2_469_000.5;
 const X: f64 = -361_602.985_36;
@@ -24,11 +26,9 @@ const TOLERANCE: f64 = 1.0e-5;
 
 #[test]
 fn libm_table_h_epoch_matches() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../data/elp82b/octant/elp82b.octant"
-    );
-    let bytes = std::fs::read(path).expect("read elp82b.octant");
+    let path = support::data_path();
+    let bytes =
+        std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     let dataset = Elp82b::from_bytes(&bytes).expect("parse elp82b.octant");
 
     let date = JulianDate::<Tdb>::from_jd(JD).expect("finite date");

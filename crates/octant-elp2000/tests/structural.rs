@@ -1,7 +1,7 @@
 //! Structural checks against the shipped `elp82b.octant`.
 //!
 //! These tests document the data contract the evaluator relies on: 36
-//! schema-6 revision-2 sections, 37 872 terms, one section per ELP file,
+//! schema-6 revision-3 sections, 37 872 terms, one section per ELP file,
 //! `arg_ids` in the canonical basis, the published validity window and the std
 //! file loader.
 
@@ -9,10 +9,11 @@ use octant_core::JulianDate;
 use octant_data::{DataError, DataStore};
 use octant_elp2000::{BODY_ID, Elp82b, FILE_NAME, FRAME, THEORY_ID};
 
-const DATA: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../data/elp82b/octant/elp82b.octant"
-);
+mod support;
+
+fn data_path() -> std::path::PathBuf {
+    support::data_path()
+}
 
 fn require_data() -> bool {
     std::env::var("OCTANT_REQUIRE_DATA").is_ok_and(|value| !value.is_empty() && value != "0")
@@ -28,10 +29,10 @@ fn skip_or_fail(message: impl AsRef<str>) {
 }
 
 fn load() -> Option<Vec<u8>> {
-    match std::fs::read(DATA) {
+    match std::fs::read(data_path()) {
         Ok(bytes) => Some(bytes),
         Err(_) => {
-            skip_or_fail(format!("{DATA} is not present"));
+            skip_or_fail(format!("{} is not present", data_path().display()));
             None
         }
     }
@@ -55,7 +56,7 @@ fn official_structure() {
 }
 
 #[test]
-fn every_section_is_schema6_revision2() {
+fn every_section_is_schema6_revision3() {
     let Some(bytes) = load() else {
         return;
     };
@@ -65,7 +66,7 @@ fn every_section_is_schema6_revision2() {
     for section in container.sections() {
         assert_eq!(section.term_schema, 6, "ELP{}", section.series_id);
         let bank = section.schema6_bank().expect("schema-6 bank");
-        assert_eq!(bank.revision(), 2, "ELP{}", section.series_id);
+        assert_eq!(bank.revision(), 3, "ELP{}", section.series_id);
         if section.series_id <= 3 {
             assert!(bank.is_multi_arg(), "ELP{}", section.series_id);
         } else {
@@ -230,14 +231,16 @@ fn file_loader_reads_the_bundled_name() {
     use octant_data::DataRoot;
     use octant_elp2000::File;
 
-    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/elp82b/octant");
-    if !std::path::Path::new(directory).join(FILE_NAME).exists() {
-        skip_or_fail(format!("{directory}/{FILE_NAME} is not present"));
+    let path = data_path();
+    if !path.exists() {
+        skip_or_fail(format!("{} is not present", path.display()));
         return;
     }
+    let expected_len = std::fs::read(&path).expect("read container").len();
+    let directory = path.parent().expect("container directory");
     let root = DataRoot::new(directory).expect("data root");
     let file = File::open(&root).expect("open elp82b.octant");
-    assert_eq!(file.bytes().len(), 1_460_224);
+    assert_eq!(file.bytes().len(), expected_len);
     let dataset = file.dataset().expect("dataset");
     assert_eq!(dataset.term_count(), 37_872);
     // The second call reuses the verified checksum.

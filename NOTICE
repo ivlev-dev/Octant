@@ -133,7 +133,7 @@ data (see `docs/container.md`) and are covered by the same attribution and
 public-domain risk statement above. They are not relicensed under
 MIT/Apache-2.0.
 
-The release archive `octant-data-v2.tar.zst` contains those six containers, both
+The release archive `octant-data-v3.tar.zst` contains those six containers, both
 theory manifests, the merged `manifest.toml` index, both `PROVENANCE` files,
 `SHA256SUMS` and this NOTICE. It does **not** contain
 VSOP2013/VSOP2010/TOP2013/TOP2010 data, the fetch-only IMCCE series, any Fortran

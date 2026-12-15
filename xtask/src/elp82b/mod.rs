@@ -1,4 +1,4 @@
-//! ELP2000-82B → v2 `.octant` converter.
+//! ELP2000-82B → v3 `.octant` converter.
 //!
 //! Commands:
 //!
@@ -8,7 +8,7 @@
 //! cargo xtask elp82b dump [file.octant] [--terms <section>]
 //! ```
 //!
-//! `convert`/`check` own the committed schema-6 revision-2 `elp82b.octant`
+//! `convert`/`check` own the committed schema-6 revision-3 `elp82b.octant`
 //! (multi-argument main problem + linear per-term perturbations).
 //! `convert6`/`check6` remain as aliases.
 
@@ -61,11 +61,11 @@ const USAGE: &str = "\
 usage: cargo xtask elp82b <command> [options]
 
 commands:
-  convert                 build elp82b.octant + manifest.toml + SHA256SUMS (schema 6 rev2)
-  check                   verify raw hashes and byte-for-byte reproducibility (schema 6 rev2)
+  convert                 build elp82b.octant + manifest.toml + SHA256SUMS (schema 6 rev3)
+  check                   verify raw hashes and byte-for-byte reproducibility (schema 6 rev3)
   convert6                alias of convert
   check6                  alias of check
-  dump [file.octant]      print the v2 header, sections and optional terms
+  dump [file.octant]      print the v3 header, sections and optional terms
 
 options:
   --root <dir>            repository root (default: .)

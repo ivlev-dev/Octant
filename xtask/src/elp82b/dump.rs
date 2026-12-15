@@ -1,4 +1,4 @@
-//! `dump`: print the v2 header, section table and (optionally) one term bank.
+//! `dump`: print the v3 header, section table and (optionally) one term bank.
 
 use std::fs;
 use std::path::Path;
@@ -127,8 +127,8 @@ fn kind_name(kind: u8) -> &'static str {
 
 fn layout_name(layout: BankLayout) -> &'static str {
     match layout {
-        BankLayout::LinearShared => "rev2-shared",
-        BankLayout::LinearPerTerm => "rev2-linear",
-        BankLayout::MultiArg => "rev2-multi",
+        BankLayout::LinearShared => "rev3-shared",
+        BankLayout::LinearPerTerm => "rev3-linear",
+        BankLayout::MultiArg => "rev3-multi",
     }
 }

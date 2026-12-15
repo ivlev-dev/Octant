@@ -81,31 +81,8 @@ pub fn run(path: &Path, terms_section: Option<usize>) -> Result<String, String> 
             }
             return Ok(out);
         }
-        let bank = section.bank;
-        let start = usize::try_from(section.term_offset)
-            .map_err(|_| "term offset does not fit in usize".to_string())?;
-        let end = start
-            .checked_add(usize::try_from(section.term_len).map_err(|_| "bank too long")?)
-            .ok_or_else(|| "bank range overflow".to_string())?;
-        let bank_bytes = bytes
-            .get(start..end)
-            .ok_or_else(|| format!("truncated bank for section {index}"))?;
-        let count = usize::try_from(section.term_count)
-            .map_err(|_| "term count does not fit in usize".to_string())?;
-        if bank.flags & container6::BANK_FLAG_LINEAR == 0 {
-            return Err(format!("section {index} is not a linear bank"));
-        }
-        let plane = |offset: u64| -> Result<&[u8], String> {
-            let at = usize::try_from(offset)
-                .map_err(|_| "plane offset does not fit in usize".to_string())?;
-            bank_bytes
-                .get(at..at + count * 8)
-                .ok_or_else(|| format!("truncated plane at bank offset {offset}"))
-        };
-        let sine = plane(bank.s)?;
-        let cosine = plane(bank.c)?;
-        let phase0 = plane(bank.phi0)?;
-        let phase1 = plane(bank.phi1)?;
+        let [phi0, phi1, s, c] = container6::read_planes(&bytes, section);
+        let count = s.len();
         out.push_str(&format!(
             "\nlinear terms of section {index} (body {}, coord {}, alpha {}):\n",
             section.body_id, section.coordinate, section.alpha
@@ -114,13 +91,9 @@ pub fn run(path: &Path, terms_section: Option<usize>) -> Result<String, String> 
             "  index                S                C             phi0             phi1\n",
         );
         for term in 0..count {
-            let at = term * 8;
             out.push_str(&format!(
                 "  {term:>5} {:>16.11e} {:>16.11e} {:>16.11e} {:>16.11e}\n",
-                decode_f64(sine, at)?,
-                decode_f64(cosine, at)?,
-                decode_f64(phase0, at)?,
-                decode_f64(phase1, at)?,
+                s[term], c[term], phi0[term], phi1[term],
             ));
         }
     }
@@ -128,11 +101,59 @@ pub fn run(path: &Path, terms_section: Option<usize>) -> Result<String, String> 
     Ok(out)
 }
 
-fn decode_f64(bytes: &[u8], offset: usize) -> Result<f64, String> {
-    let slice = bytes
-        .get(offset..offset + 8)
-        .ok_or_else(|| format!("truncated term at offset {offset}"))?;
-    let mut array = [0u8; 8];
-    array.copy_from_slice(slice);
-    Ok(f64::from_le_bytes(array))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::container6::{
+        BankData, LinearTerm, SectionInput, SectionSpec, TIME_UNIT_MILLENNIUM, build,
+    };
+
+    #[test]
+    fn dumps_rev3_linear_terms_with_zero_s() {
+        let terms = [LinearTerm {
+            s: 0.0,
+            c: 1.25,
+            phi0: 0.5,
+            phi1: 2.0,
+        }];
+        let spec = SectionSpec {
+            body_id: 1,
+            frame: 1,
+            coordinate_system: 1,
+            units: 1,
+            time_scale: 1,
+            kind: 2,
+            alpha: 0,
+            coordinate: 1,
+            validity_start: 2_400_000.0,
+            validity_end: 2_500_000.0,
+            series_id: 0,
+            time_unit: TIME_UNIT_MILLENNIUM,
+            bank_mode: container6::BANK_MODE_LINEAR_PER_TERM,
+            arg_count: 0,
+            coef_count: 0,
+            arg_set: 0,
+            param_set: 0,
+            arg_ids: [0; 17],
+            arg_max_power: 0,
+            cal_kind: 0,
+            cal_count: 0,
+            cal_param_ids: [0; 8],
+            has_period: false,
+        };
+        let input = SectionInput {
+            spec: &spec,
+            bank: BankData::LinearPerTerm { terms: &terms },
+        };
+        let built = build(1, "", &[input]).expect("build");
+        let path =
+            std::env::temp_dir().join(format!("octant-dump-rev3-{}.octant", std::process::id()));
+        std::fs::write(&path, &built.bytes).expect("write fixture");
+        let output = run(&path, Some(0)).expect("dump");
+        let _ = std::fs::remove_file(&path);
+        assert!(output.contains("format_version: 3\n"));
+        assert!(output.contains("linear terms of section 0"));
+        assert!(output.contains("0.00000000000e0"));
+        assert!(output.contains("1.25000000000e0"));
+    }
 }

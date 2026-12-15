@@ -62,7 +62,9 @@ use super::KernelSet;
 pub struct MultiArgBank<'a> {
     /// `count` little-endian `f64` phase offsets in radians.
     ///
-    /// Must have exactly `4 * count` bytes for a consistent bank.
+    /// Must have exactly `4 * count` bytes for a consistent bank, or be empty
+    /// to represent a missing (`ZERO_B`) phase plane whose phases are all
+    /// `0.0`.
     pub phases: &'a [u8],
     /// `arg_count` rows of `count` little-endian `i16` multipliers, row-major.
     ///
@@ -80,16 +82,18 @@ pub struct MultiArgBank<'a> {
 impl MultiArgBank<'_> {
     /// Checks that the columns describe exactly `count` terms.
     ///
-    /// Verifies overflow-safely that `phases.len() == count * 8` and
-    /// `multipliers.len() == count * arg_count * 2`.
+    /// Verifies overflow-safely that `multipliers.len() == count * arg_count
+    /// * 2` and that `phases` either has exactly `count * 8` bytes or is empty
+    /// (a missing `ZERO_B` plane, meaning every phase offset is `0.0`).
     #[must_use]
     pub fn is_consistent(&self) -> bool {
-        let phases_len = self.count.checked_mul(8);
+        let phases_ok =
+            self.phases.is_empty() || self.count.checked_mul(8) == Some(self.phases.len());
         let multipliers_len = self
             .count
             .checked_mul(self.arg_count)
             .and_then(|terms| terms.checked_mul(2));
-        phases_len == Some(self.phases.len()) && multipliers_len == Some(self.multipliers.len())
+        phases_ok && multipliers_len == Some(self.multipliers.len())
     }
 }
 
@@ -102,7 +106,10 @@ impl KernelSet {
     /// argument in multiplier-row order; `amplitudes` holds one effective
     /// amplitude per term in the section's units. `trig` is `cos` when
     /// [`MultiArgBank::cosine`] is true and `sin` otherwise. The bank columns
-    /// are read in place without allocating.
+    /// are read in place without allocating. An empty [`MultiArgBank::phases`]
+    /// slice represents a missing (`ZERO_B`) phase plane: every phase starts
+    /// at `0.0`, so `phase_i = Σ_j m_ji * value_j` without touching any phase
+    /// bytes.
     ///
     /// # Panics
     ///
@@ -191,8 +198,13 @@ pub(crate) fn portable(
 ) -> (f64, f64) {
     let mut sum = 0.0;
     let mut rate = 0.0;
+    let zero_phases = bank.phases.is_empty();
     for (index, &gain) in amplitudes.iter().enumerate() {
-        let mut phase = phase_at(bank.phases, index);
+        let mut phase = if zero_phases {
+            0.0
+        } else {
+            phase_at(bank.phases, index)
+        };
         let mut phase_rate = 0.0;
         for argument in 0..bank.arg_count {
             let multiplier = f64::from(multiplier_at(
@@ -230,6 +242,53 @@ mod tests {
             cosine: false,
         };
         assert!(bank.is_consistent());
+    }
+
+    #[test]
+    fn is_consistent_accepts_an_empty_zero_phase_plane() {
+        let multipliers = [0_u8; 8];
+        let bank = MultiArgBank {
+            phases: &[],
+            multipliers: &multipliers,
+            count: 2,
+            arg_count: 2,
+            cosine: false,
+        };
+        assert!(bank.is_consistent());
+
+        let empty = MultiArgBank {
+            phases: &[],
+            multipliers: &[],
+            count: 0,
+            arg_count: 2,
+            cosine: true,
+        };
+        assert!(empty.is_consistent());
+    }
+
+    #[test]
+    fn is_consistent_rejects_bad_phase_and_multiplier_lengths() {
+        let multipliers = [0_u8; 8];
+        // A non-empty phase plane must still be exactly `count * 8` bytes.
+        let short_phases = MultiArgBank {
+            phases: &[0_u8; 4],
+            multipliers: &multipliers,
+            count: 2,
+            arg_count: 2,
+            cosine: false,
+        };
+        assert!(!short_phases.is_consistent());
+
+        // An empty zero-phase plane still requires a consistent multiplier
+        // plane.
+        let bad_multipliers = MultiArgBank {
+            phases: &[],
+            multipliers: &[0_u8; 6],
+            count: 2,
+            arg_count: 2,
+            cosine: false,
+        };
+        assert!(!bad_multipliers.is_consistent());
     }
 
     #[test]

@@ -1,10 +1,13 @@
 # `.octant` container format
 
-Status: the shipped format is `format_version = 2` with `term_schema = 6` and
-the revision-2 192-byte `OCTBANK3` bank (`bank_version = 2`). It is the only
+Status: the shipped format is `format_version = 3` with `term_schema = 6` and
+the revision-3 192-byte `OCTBANK3` bank (`bank_version = 3`). It is the only
 layout the reader accepts; the converter (`cargo xtask`) writes nothing else.
 VSOP87 A–E and ELP2000-82B are committed in this format, and the fetch-only
 planetary theories (VSOP2013/VSOP2010/TOP2013/TOP2010) are converted to it.
+Older containers are rejected: `format_version` 1 or 2 raises
+`DataError::UnsupportedVersion`, and a bank whose revision is not 3 raises
+`DataError::UnsupportedBankVersion`; there is no fallback reader.
 
 The container is a self-describing, mmap-friendly, little-endian binary file.
 One file represents one theory variant (for example `vsop87a.octant` or
@@ -15,7 +18,7 @@ body and one coordinate component, identified by
 All multi-byte values are little-endian. All offsets are absolute byte offsets
 from the beginning of the file. Scalar decoders use `from_le_bytes` on byte
 slices, so the file can be read without alignment assumptions. The optional
-zero-copy `F64Array`/`I16Array`/`U32Array::as_slice` helpers in `octant-data`
+zero-copy `F64Array`/`I16Array`/`U16Array::as_slice` helpers in `octant-data`
 require native little-endian, whole elements and alignment; they return `None`
 otherwise, and callers fall back to the `from_le_bytes`/iterator path. Those
 three helpers are the only audited `unsafe` code in `container.rs`.
@@ -38,11 +41,11 @@ coordinate *kind* (XYZ or LBR) is stored per section as `coordinate_system`.
 | Offset | Size | Field | Value / meaning |
 |---:|---:|---|---|
 | 0 | 8 | `magic` | `OCTANT\0\0` |
-| 8 | 2 | `format_version` | `2` |
+| 8 | 2 | `format_version` | `3` |
 | 10 | 2 | `header_len` | `128` |
 | 12 | 4 | `endianness` | `0x01020304` |
 | 16 | 4 | `flags` | `0`; bit 0 signals a metadata blob |
-| 20 | 2 | `theory_id` | non-zero; see §9 |
+| 20 | 2 | `theory_id` | non-zero; see §7 |
 | 22 | 2 | reserved | zero |
 | 24 | 8 | `total_len` | file length, multiple of 8 |
 | 32 | 8 | `section_table_offset` | `128` |
@@ -70,7 +73,8 @@ Invariants:
   validated structurally. The SHA-256 of the complete file is recorded only in
   the external `SHA256SUMS`.
 
-Any other `format_version` is rejected with `DataError::UnsupportedVersion`.
+Any other `format_version` (notably 1 and 2) is rejected with
+`DataError::UnsupportedVersion`.
 
 ## 3. Section table (112 bytes per section)
 
@@ -149,6 +153,7 @@ which the terms store their multipliers:
 | 15 | Bamberga mean longitude |
 | 16 | Ceres mean longitude |
 | 17 | Pallas mean longitude |
+| 18 | Jupiter–Saturn beat frequency `μ` |
 
 Only the first `arg_count` identifiers are used; the rest must be zero.
 Identifiers must be known and unique among the used entries.
@@ -195,10 +200,12 @@ F_i = phi0_i + phi1_i*T          (per-term planes)
 value_i = S_i*sin(F_i) + C_i*cos(F_i)
 ```
 
-VSOP87 stores `S = 0`, `C = A`, `phi0 = B`, `phi1 = C`, `time_unit = 1`,
-`alpha = 0..=5`. Planetary series store the official `S`/`C` with
-`time_unit = 1`, `alpha = 0..=20`. ELP82B perturbations store `S = A`, `C = 0`,
-`time_unit = 2`, `alpha = 0..=2`.
+VSOP87 stores `S = 0` (as a logical zero `ZERO_S` plane), `C = A`,
+`phi0 = B`, `phi1 = C`, `time_unit = 1`, `alpha = 0..=5`. Planetary series
+store the official `S`/`C` with `time_unit = 1`, `alpha = 0..=20`; the
+reference converter interleaves `S`/`C` in one pair plane when both are
+present and uses `ZERO_S` for the all-zero sine sections. ELP82B perturbations
+store `S = A`, `C = 0` (as `ZERO_C`), `time_unit = 2`, `alpha = 0..=2`.
 
 Contribution of a **multi-argument** term `i`:
 
@@ -210,8 +217,11 @@ value_i = T^alpha * A_eff * sin_or_cos(F_i)
 
 `kind = 2` selects sine, `kind = 3` cosine. This is the ELP82B main problem:
 `time_unit = 2`, `arg_max_power = 4`, `arg_ids = [D, lp, l, F]`,
-`coef_count = 6`, `cal_kind = 1`, `cal_count = 5`, optional period.
-`arg_count` and `arg_max_power` are shared by every term of the section.
+`coef_count = 6`, `cal_kind = 1`, `cal_count = 5`, no period. The shipped
+ELP82B main problem uses `ZERO_B` and `ZERO_CAL_B`: the phase and bias planes
+are logically zero (no bytes, `cal.b = 0`), while the calibration partial
+derivatives remain present and are still applied. `arg_count` and
+`arg_max_power` are shared by every term of the section.
 
 ### 4.1 Bank header (192 bytes)
 
@@ -221,10 +231,10 @@ value_i = T^alpha * A_eff * sin_or_cos(F_i)
 | 8 | 8 | flags |
 | 16 | 8 | `count`, must equal `term_count` |
 | 24 | 8 | `args_off` (absolute; `0` = no shared table) |
-| 32 | 8 | `args_count` (`0` = no shared table) |
+| 32 | 8 | `args_count` (`0` = no shared table; otherwise `1..=65 536`) |
 | 40 | 8 | `s_off` |
 | 48 | 8 | `c_off` |
-| 56 | 8 | `idx_off` (`u32 × count`; `0` = no index) |
+| 56 | 8 | `idx_off` (`u16 × count`; `0` = no index) |
 | 64 | 8 | `phi0_off` (per-term; `0` = shared table) |
 | 72 | 8 | `phi1_off` (per-term) |
 | 80 | 8 | `a_off` (multi-argument `A`) |
@@ -235,10 +245,10 @@ value_i = T^alpha * A_eff * sin_or_cos(F_i)
 | 120 | 8 | `cal_partials_off` (`f64 × cal_count × count`) |
 | 128 | 8 | `period_off` |
 | 136 | 8 | `bank_len`, must equal `term_len` |
-| 144 | 2 | `bank_version = 2` |
+| 144 | 2 | `bank_version = 3` |
 | 146 | 46 | reserved (zero) |
 
-Flags:
+Flags (`BANK_FLAGS_KNOWN = 0x1FFF`; bits 13..63 must be zero):
 
 | bit | name | meaning |
 |---:|---|---|
@@ -249,26 +259,68 @@ Flags:
 | 4 | `HAS_COEFS` | `coef_off` is valid |
 | 5 | `HAS_CAL` | `cal_b_off` and `cal_partials_off` are valid |
 | 6 | `HAS_PERIOD` | `period_off` is valid |
-| 7.. | reserved | must be zero |
+| 7 | `ZERO_S` | linear sine amplitude `S` is logically zero; `s_off = 0` |
+| 8 | `ZERO_C` | linear cosine amplitude `C` is logically zero; `c_off = 0` |
+| 9 | `ZERO_A` | multi-argument amplitude `A` is logically zero; `a_off = 0` |
+| 10 | `ZERO_B` | multi-argument phase `B` is logically zero; `b_off = 0` |
+| 11 | `ZERO_CAL_B` | calibration bias `cal.b` is logically zero; `cal_b_off = 0`; requires `HAS_CAL` |
+| 12 | `INTERLEAVED_SC` | shared linear bank stores `[S_i, C_i]` pairs at `s_off`; `c_off = 0` |
+| 13..63 | reserved | must be zero |
 
 Exactly one of `LINEAR` and `MULTI_ARG` is set. `bank_mode` in the section must
 match: `1` with `LINEAR|SHARED_TABLE`, `2` with `LINEAR|PER_TERM_PHI`, `3`
 with `MULTI_ARG`.
 
-- **Linear:** exactly one of `SHARED_TABLE`/`PER_TERM_PHI`; `S` and `C` are
-  present; `a/b/m/coefs/cal/period` offsets are zero and the section's
-  `coef_count`, `cal_count` and `has_period` are zero; `kind = 2`.
-- **Multi-argument:** `A`, `B` and `m` are present, `arg_count >= 1`;
-  `s/c/idx/args/phi` offsets are zero; `HAS_COEFS` ⇔ `coef_count > 0`,
+- **Linear:** exactly one of `SHARED_TABLE`/`PER_TERM_PHI`; `kind = 2`;
+  `a/b/m/coefs/cal/period` offsets are zero and the section's `coef_count`,
+  `cal_count` and `has_period` are zero; the multi-argument zero flags
+  (`ZERO_A`/`ZERO_B`/`ZERO_CAL_B`) and `HAS_*` flags are clear. Each amplitude
+  plane is either present (`ZERO_*` clear, non-zero offset) or logically zero
+  (`ZERO_*` set, offset `0`). Both planes may be logically zero: a fully zero
+  section is structurally valid. If both `S` and `C` are present, they use two
+  separate planes, except that a shared linear bank may set `INTERLEAVED_SC`
+  instead (see below). `INTERLEAVED_SC` requires `SHARED_TABLE` and both
+  `ZERO_S`/`ZERO_C` clear.
+- **Multi-argument:** `m` is present, `arg_count >= 1`; `s/c/idx/args/phi`
+  offsets are zero; `HAS_COEFS` ⇔ `coef_count > 0`,
   `HAS_CAL` ⇔ `cal_count > 0`, `HAS_PERIOD` ⇔ `has_period`; `kind` is 2 or 3.
-  The writer leaves the shared-table/per-term flag bits clear.
+  The shared-table/per-term/interleaved and linear zero flags
+  (`SHARED_TABLE`, `PER_TERM_PHI`, `INTERLEAVED_SC`, `ZERO_S`, `ZERO_C`) are
+  clear. `A` and `B` are zeroable (`ZERO_A`/`ZERO_B`); with `HAS_CAL`,
+  `ZERO_CAL_B` makes the bias plane a logical zero of `count` elements while
+  `cal_partials_off` stays present.
+
+**Zero planes.** An all-zero plane is represented canonically by setting its
+`ZERO_*` flag and storing offset `0` with no bytes. The plane is not scanned and
+does not enter the bank's overlapping-ranges checks; accessors still report the
+logical term count and yield `0.0`. The writer (`xtask`) guarantees
+canonicality: an all-zero plane always gets its flag. The parser checks
+structural consistency: a set flag requires offset `0`, a clear flag requires a
+non-zero offset and a present in-bank plane. A zero plane carries no bytes, so
+it cannot contain non-finite values; present `f64` planes must be finite.
+Fully zero sections are structurally valid.
+
+**Interleaved `S`/`C`.** `INTERLEAVED_SC` is valid only for
+`LINEAR | SHARED_TABLE` with both `ZERO_S` and `ZERO_C` clear. `s_off` points
+to one contiguous pair plane of `2 * count` `f64` values laid out as
+`[S_0, C_0, S_1, C_1, ...]` (`16 * count` bytes, 16 B per term); `c_off` must
+be `0`. The views expose `S` and `C` as strided `F64Array`s over the pair
+plane, and `LinearView::pair_plane()` returns the contiguous pair plane.
+Otherwise `S` and `C` are separate SoA planes or logical zero planes (`ZERO_S`
+/ `ZERO_C`).
 
 ### 4.2 Shared argument table
 
 `args_off` is an absolute file offset, 8-aligned, inside the owning bank after
 the 192-byte header. It points at two contiguous `f64` planes of `args_count`
-entries: `phi0[0..n]` then `phi1[0..n]`, so exactly `16*n` bytes. Every index in
-`idx_off` must be `< args_count`.
+entries: `phi0[0..n]` then `phi1[0..n]`, so exactly `16*n` bytes.
+`args_count` must be in `1..=65 536` (`MAX_SHARED_ARGUMENTS`); `0` is rejected
+as `CorruptSection` and values above `65 536` as
+`DataError::BadSharedArgumentCount { found }`.
+
+The index plane at `idx_off` is `u16 × count` (little-endian, 2 bytes per
+term). Every index must be `< args_count`; the reference converter returns an
+error when a body's deduplicated table exceeds `65 536` entries.
 
 The table is **per body**, stored in the bank of the first linear-shared
 section of that body in table order. Every other linear-shared section of the
@@ -278,18 +330,19 @@ have no table and do not participate in the equality check.
 
 ### 4.3 Planes, alignment and checksum
 
-- every plane offset is relative to the bank start, 8-aligned and `>= 192`; the
-  reference converter aligns planes to 64 bytes, so absolute plane addresses are
-  also 64-aligned;
+- every plane offset is a byte offset from the bank start (the shared table
+  offset `args_off` is absolute, see §4.2), 8-aligned and `>= 192`; the
+  reference converter aligns planes and banks to 64 bytes, so released plane
+  addresses are also 64-aligned and `term_len` is a multiple of 64;
 - planes must not overlap; a plane size follows from `count`, `arg_count`,
-  `coef_count`, `cal_count` and `has_period`;
+  `coef_count`, `cal_count` and `has_period`; zero planes have no range;
 - `m` stores little-endian `i16` values as `m[j*count + i]`, coefficients as
   `coefs[j*count + i]` and calibration partials as `partials[k*count + i]`;
-- the bank is padded to 64 bytes, so 0..63 bytes of trailing zero padding are
-  accepted;
-- every `f64` plane and the shared table must be finite;
-- `args_count` is not bounded by the section `term_count`: the owning section
-  of a body carries the whole body table;
+- the bank has 0..63 bytes of trailing zero padding to a 64-byte boundary; the
+  parser rejects non-zero padding and padding of 64 bytes or more;
+- every present `f64` plane and the shared table must be finite;
+- `args_count` is bounded by `65 536` but not by the section `term_count`: the
+  owning section of a body carries the whole body table;
 - there is no per-bank checksum: the header `payload_sha256` covers the section
   table, the shared tables and every bank, and the external `SHA256SUMS` covers
   the whole file.
@@ -300,14 +353,39 @@ time and every plane is addressed in place. The typed views are
 `Section::schema6_bank()` returns the bank and `Section::terms_view()` returns
 the same view.
 
+View API highlights:
+
+- `F64Array` supports contiguous, **zero** (`is_zero()`, logical `len`/`get`/
+  `iter` yield zeros, `as_slice()` is `None`, `as_bytes()` is empty) and
+  **strided** layouts (every other `f64` of an interleaved pair plane;
+  `as_slice()` is `None`, logical `len`/`get`/`iter` work, and `as_bytes()`
+  returns the complete backing pair plane). `F64Array::as_bytes()` for a
+  contiguous array includes any trailing partial bytes.
+- `U16Array`/`U16Iter` are the zero-copy `u16` index views (`as_slice()`
+  requires little-endian, whole elements and alignment; otherwise `get`/`iter`
+  decode with `from_le_bytes`). `U32Array`/`U32Iter` were removed in
+  revision 3.
+- `LinearView` exposes `sine_plane()`, `cosine_plane()`,
+  `has_sine_plane()`, `has_cosine_plane()`, `is_interleaved_sc()`,
+  `pair_plane() -> Option<F64Array>`, `index_plane() -> Option<U16Array>`,
+  `argument_index(index) -> Option<u32>`, `argument_count()`, `phase0_plane()`
+  and `phase1_plane()`. A shared bank has `has_shared_table()` true; a
+  per-term bank has `has_per_term_phases()` true.
+- `MultiArgView` exposes zero or present `A`/`B` planes and, when `HAS_CAL` is
+  set, `calibration_bias_plane() -> Option<F64Array>` and
+  `calibration_partial_plane() -> Option<F64Array>`. With
+  `HAS_CAL | ZERO_CAL_B`, `calibration_bias_plane()` is `Some` logical zero
+  `F64Array`: `cal.b = 0.0` while the partials continue to apply.
+
 ## 5. Calibration and provenance fields
 
 `cal.b`/`cal.partials` and `period_years` are stored for provenance and for the
 theory evaluator; the container never applies them. For ELP82B the raw
 amplitude of the main problem needs calibration (`A_eff`), while perturbation
-series usually carry `cal_count = 0`. The third numeric column of the official
-ELP files is a period in years that the reference Fortran does not read; it is
-stored only when `has_period = 1`.
+series usually carry `cal_count = 0`. The shipped ELP82B main problem stores
+`ZERO_CAL_B` (`cal.b = 0`) but keeps the five partial derivative planes. The
+third numeric column of the official ELP files is a period in years that the
+reference Fortran does not read; it is stored only when `has_period = 1`.
 
 ## 6. Body identifiers
 
@@ -355,22 +433,23 @@ value is documented rather than invented.
 
 ### VSOP87
 
-- `format_version = 2`, `term_schema = 6`, five files;
-- `time_unit = 1`, `bank_mode = 2` (`LINEAR|PER_TERM_PHI`), 192-byte header,
-  four `f64` planes (`S`, `C`, `phi0`, `phi1`), no shared table;
+- `format_version = 3`, `term_schema = 6`, five files;
+- `time_unit = 1`, `bank_mode = 2` (`LINEAR|PER_TERM_PHI|ZERO_S`), 192-byte
+  header, three stored `f64` planes (`C`, `phi0`, `phi1`); `S` is a logical
+  zero plane with no bytes, no shared table;
 - section `kind = 2`, `alpha = 0..=5`, `series_id = 0`;
-- term mapping: `S = 0`, `C = A` (recomputed `sqrt(S² + K²)`), `phi0 = B`,
-  `phi1 = C`;
-- 726 sections, 208 823 terms.
+- term mapping: `S = 0` (omitted via `ZERO_S`), `C = A` (recomputed
+  `sqrt(S² + K²)`), `phi0 = B`, `phi1 = C`;
+- 726 sections, 208 823 terms, 5 296 256 bytes total.
 
 | file | sections | terms | bytes |
 |---|---:|---:|---:|
-| `vsop87a.octant` | 154 | 42 520 | 1 426 048 |
-| `vsop87b.octant` | 135 | 35 080 | 1 180 160 |
-| `vsop87c.octant` | 143 | 47 766 | 1 586 048 |
-| `vsop87d.octant` | 140 | 31 577 | 1 070 272 |
-| `vsop87e.octant` | 154 | 51 880 | 1 725 312 |
-| **total** | **726** | **208 823** | **6 987 840** |
+| `vsop87a.octant` | 154 | 42 520 | 1 081 280 |
+| `vsop87b.octant` | 135 | 35 080 | 895 424 |
+| `vsop87c.octant` | 143 | 47 766 | 1 200 448 |
+| `vsop87d.octant` | 140 | 31 577 | 813 376 |
+| `vsop87e.octant` | 154 | 51 880 | 1 305 728 |
+| **total** | **726** | **208 823** | **5 296 256** |
 
 ### ELP2000-82B
 
@@ -383,53 +462,66 @@ value is documented rather than invented.
   `coef_count = 6`, `arg_max_power = 4`, `cal_kind = 1`, `cal_count = 5`;
   `kind = 2` for longitude/latitude and `kind = 3` for the radius;
 - perturbations: `arg_count` 4–11 depending on the file, `coef_count = 0`,
-  `arg_max_power = 1`, no calibration, optional period;
+  `arg_max_power = 1`, no calibration, no period;
 - `t_power` 0 or 1 for perturbations and `2` for the solar-eccentricity files.
 
 Layouts:
 
-| series | layout | flags | planes |
+| series | layout | flags | stored planes |
 |---|---|---|---|
-| ELP1–3 | multi-argument (`bank_mode = 3`) | `MULTI_ARG \| HAS_COEFS \| HAS_CAL` | `A`, `B`, `m`, `coefs`, `cal.b`, `cal.partials` |
-| ELP4–36 | linear per-term (`bank_mode = 2`) | `LINEAR \| PER_TERM_PHI` | `S`, `C`, `phi0`, `phi1` |
+| ELP1–3 | multi-argument (`bank_mode = 3`) | `MULTI_ARG \| HAS_COEFS \| HAS_CAL \| ZERO_B \| ZERO_CAL_B` | `A`, `m`, `coefs`, `cal.partials` (`B` and `cal.b` logical zero) |
+| ELP4–36 | linear per-term (`bank_mode = 2`) | `LINEAR \| PER_TERM_PHI \| ZERO_C` | `S`, `phi0`, `phi1` (`C` logical zero) |
 
-Perturbations use `S = A`, `C = 0`, `phi0 = B + Σ m_j·c_j0` and
+Perturbations use `S = A`, `C = 0` (logical zero), `phi0 = B + Σ m_j·c_j0` and
 `phi1 = Σ m_j·c_j1`, where `c_j0`/`c_j1` are the constant and linear
 coefficients of the official argument polynomials and `t` is in Julian
 centuries. The raw period column is *not* stored in the linear bank; the
-converter audits `2π/|phi1|` against it. The container is 1 460 224 B with
-36 sections and 37 872 terms (2 645 multi-argument, 35 227 linear).
+converter audits `2π/|phi1|` against it. The container is 1 134 976 B with
+36 sections and 37 872 terms (2 645 multi-argument, 35 227 linear); its
+payload SHA-256 is
+`a586d037ab5be58bf1c5d1649586b6381f3dd2dbe5c3e924a6138348a6146d63`.
 
 ### Planetary theories (fetch-only)
 
 The planetary containers are not committed. `cargo xtask planetary convert`
-writes the same 192-byte revision-2 header with `time_unit = 1`,
+writes the same 192-byte revision-3 header with `time_unit = 1`,
 `bank_mode = 1` (`LINEAR|SHARED_TABLE`): the deduplicated `(φ0, φ1)` table once
-per body and `S`, `C` plus a `u32` index per term (20 bytes per term). Measured
-sizes:
+per body, terms stably sorted by argument index (the table and section order do
+not change), and `u16` indices. The 27 sections whose sine plane is all zero
+use `LINEAR|SHARED_TABLE|ZERO_S` (cosine plane 8 B/term + `u16` index 2 B/term
+= 10 B/term); the remaining 1 910 sections store `S` and `C` interleaved as
+`[S_i, C_i]` with `LINEAR|SHARED_TABLE|INTERLEAVED_SC` (pair plane 16 B/term
++ `u16` index 2 B/term = 18 B/term). Measured sizes:
 
-| file | terms | distinct args | bytes |
-|---|---:|---:|---:|
-| `vsop2013` | 2 607 947 | 327 677 | 57 598 656 (54.9 MiB) |
-| `vsop2010` | 2 525 121 | 318 609 | 55 798 720 (53.2 MiB) |
-| `top2013` | 336 428 | 34 538 | 7 405 488 (7.1 MiB) |
-| `top2010` | 275 738 | 22 303 | 5 994 928 (5.7 MiB) |
-| **total** | 5 745 234 | | 126 797 792 (120.9 MiB) |
+| file | terms | distinct args | sections | bytes |
+|---|---:|---:|---:|---:|
+| `vsop2013` | 2 607 947 | 327 677 | 592 | 52 402 008 (52.40 MB, 49.97 MiB) |
+| `vsop2010` | 2 525 121 | 318 609 | 595 | 50 767 768 (50.77 MB, 48.42 MiB) |
+| `top2013` | 336 428 | 34 538 | 378 | 6 746 248 (6.75 MB, 6.43 MiB) |
+| `top2010` | 275 738 | 22 303 | 372 | 5 455 432 (5.46 MB, 5.20 MiB) |
+| **total** | 5 745 234 | | 1 937 | 115 371 456 (115.37 MB, 110.03 MiB) |
+
+The 27 `ZERO_S` sections are distributed as 8 (VSOP2013), 7 (VSOP2010),
+6 (TOP2013) and 6 (TOP2010). All four containers use `theory_id` 6–9,
+`time_unit = 1` and `bank_mode = 1`.
 
 ## 9. Validation
 
 A reader must validate, in order:
 
-1. minimum length, magic, `format_version = 2`, endianness, header length;
+1. minimum length, magic, `format_version = 3`, endianness, header length;
 2. `total_len == bytes.len()`, alignment, section-table bounds, no overflow;
 3. each section: enums, `body_id`, `coordinate`, `alpha`, validity, term
    bounds/alignment, non-overlap;
 4. the section extension (`arg_count`, `coef_count`, `arg_set`, `param_set`,
    `arg_ids`, `arg_max_power`, calibration, `has_period`, `series_id`,
    `time_unit`/`bank_mode` and reserved bytes);
-5. the schema-6 bank: magic, `bank_version = 2`, known flags, `bank_len`,
-   mode-specific plane offsets, non-overlap, the shared-table
-   ownership/equality rule, every `u32` index and finiteness of every `f64`;
+5. the schema-6 bank: magic, `bank_version = 3`, known flags
+   (`BANK_FLAGS_KNOWN = 0x1FFF`), `bank_len`, mode-specific plane offsets,
+   zero-plane offset invariants, `INTERLEAVED_SC` rules, non-overlap, the
+   shared-table ownership/equality rule, `args_count` in `1..=65 536`, every
+   `u16` index `< args_count`, finiteness of every present `f64` and zero
+   trailing padding shorter than 64 bytes;
 6. key ordering and per-body consistency;
 7. `payload_sha256`;
 8. metadata bounds.
@@ -442,26 +534,36 @@ a panic. The relevant `DataError` variants are `InvalidMagic`,
 `BadTimeUnit`, `UnsupportedFrame`, `UnsupportedCoordinateSystem`,
 `UnsupportedUnits`, `UnsupportedTimeScale`, `UnsupportedSeriesKind`,
 `MissingTheory`, `MissingBody`,
-`BadCoordinate`, `BadArgumentCount`, `BadArgumentId`, `BadArgumentPower`,
-`DuplicateArgument`, `BadCoefficientCount`, `BadCalibrationCount`,
-`BadCalibrationParameter`, `UnsupportedCalibrationKind`, `UnsupportedArgSet`,
-`UnsupportedParamSet`, `InvalidIndex`, `SectionOverlap`, `Unaligned`,
-`InconsistentValidity`, `NonFiniteTerm`, `Truncated` and `ChecksumMismatch`.
-The dataset-level planetary loader additionally returns
-`InvalidValidity { body_id }` for a non-finite/inverted stored window and
-`TheoryWindowMismatch { body_id }` when a stored boundary differs from the
-documented theory window by more than 400 days; the container parser rejects
-non-finite/inverted bounds earlier as `InvalidSection`.
+`BadCoordinate`, `BadArgumentCount`, `BadSharedArgumentCount`,
+`BadArgumentId`, `BadArgumentPower`, `DuplicateArgument`,
+`BadCoefficientCount`, `BadCalibrationCount`, `BadCalibrationParameter`,
+`UnsupportedCalibrationKind`, `UnsupportedArgSet`, `UnsupportedParamSet`,
+`InvalidIndex`, `SectionOverlap`, `Unaligned`, `InconsistentValidity`,
+`NonFiniteTerm`, `Truncated` and `ChecksumMismatch`.
+Legacy containers with `format_version` 1 or 2 fail step 1 with
+`UnsupportedVersion`; a container with the current format version but
+`bank_version` 1 or 2 fails step 5 with `UnsupportedBankVersion`. The
+dataset-level planetary loader additionally returns `InvalidValidity { body_id }`
+for a non-finite/inverted stored window and `TheoryWindowMismatch { body_id }`
+when a stored boundary differs from the documented theory window by more than
+400 days; the container parser rejects non-finite/inverted bounds earlier as
+`InvalidSection`.
 
 ## 10. Compatibility notes
 
-- One layout exists. A container that declares another format version, term
-  schema or bank revision is rejected; there is no fallback reader.
+- One layout exists (schema-6 revision-3). A container that declares another
+  format version, term schema or bank revision is rejected; there is no
+  fallback reader.
+- Revision 3 replaced `u32` shared argument indices with `u16` indices
+  (`U32Array`/`U32Iter` removed, `U16Array`/`U16Iter` added; `args_count` limited
+  to `65 536`), added logical zero planes (`ZERO_*`), added interleaved
+  `[S_i, C_i]` pair planes (`INTERLEAVED_SC`), and sorts planetary linear-shared
+  terms by argument index.
 - `series_id = 0` makes the key equivalent to a single-series key, so
   `Container::find(body, coordinate, alpha)` keeps working; callers that need a
   specific ELP series use
   `Container::find_series(body, coordinate, series_id, alpha)`.
 - `arg_set`/`param_set` accept the values used by the shipped and fetch-only
   converters: `0..=6`.
-- The archive name `octant-data-v2.tar.zst` refers to this container
-  `format_version = 2`; it does not encode a term schema revision.
+- The archive name `octant-data-v3.tar.zst` refers to this container
+  `format_version = 3`; it does not encode a term schema revision.

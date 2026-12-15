@@ -1,15 +1,15 @@
 //! Container-level tests for the unified `.octant` format.
 //!
-//! The fixtures are built byte by byte and use only `format_version = 2` with
-//! `term_schema = 6` and the 192-byte `bank_version = 2` bank. Legacy
-//! container versions, term schemas and the 128-byte revision-1 bank must be
-//! rejected.
+//! The fixtures are built byte by byte and use only `format_version = 3` with
+//! `term_schema = 6` and the 192-byte `bank_version = 3` bank. Legacy
+//! container versions (including format 2), term schemas and older bank
+//! revisions (including bank version 2) must be rejected.
 
 use std::path::{Path, PathBuf};
 
 use octant_data::ids::{SeriesKind, TermSchema, TimeUnit};
 use octant_data::{
-    BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, Container, DataError, FORMAT_VERSION_V2, HEADER_LEN,
+    BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, Container, DataError, FORMAT_VERSION_V3, HEADER_LEN,
     SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2, SHARED_BANK_MAGIC, Schema6View,
     TermView, Verify,
 };
@@ -161,7 +161,7 @@ fn build_with_order(sections: &[SectionSpec], metadata: &[u8], sort: bool) -> Ve
 
     let mut bytes = vec![0_u8; total_len];
     bytes[..8].copy_from_slice(&octant_data::MAGIC);
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V2);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
     write_u16(&mut bytes, 10, HEADER_LEN as u16);
     write_u32(&mut bytes, 12, octant_data::ENDIANNESS_MARKER);
     write_u32(&mut bytes, 16, u32::from(!metadata.is_empty()));
@@ -218,8 +218,8 @@ fn repatch_digest(bytes: &mut [u8]) {
 #[test]
 fn header_dispatches_on_version() {
     let bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
-    let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
-    assert_eq!(container.header().format_version, FORMAT_VERSION_V2);
+    let container = Container::parse(&bytes, Verify::Payload).expect("v3 container");
+    assert_eq!(container.header().format_version, FORMAT_VERSION_V3);
     assert_eq!(container.header().section_len, SECTION_LEN_V2);
     assert_eq!(
         container.header().theory_id,
@@ -229,9 +229,9 @@ fn header_dispatches_on_version() {
 }
 
 #[test]
-fn parses_schema6_revision2_bank() {
+fn parses_schema6_revision3_bank() {
     let bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
-    let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
+    let container = Container::parse(&bytes, Verify::Payload).expect("v3 container");
     let section = container.section(0).expect("section");
 
     assert_eq!(section.body_id, BODY_MERCURY);
@@ -259,7 +259,7 @@ fn v2_metadata_roundtrips() {
         &[SectionSpec::linear(BODY_MERCURY, 1, 0)],
         b"{\"citation\":\"ELP\"}",
     );
-    let container = Container::parse(&bytes, Verify::Payload).expect("v2 container");
+    let container = Container::parse(&bytes, Verify::Payload).expect("v3 container");
     assert_eq!(
         container.metadata(),
         Some(b"{\"citation\":\"ELP\"}".as_slice())
@@ -273,7 +273,7 @@ fn v2_checksum_is_enforced() {
     // finite, so structural validation passes and only the digest fails.
     // (Trailing padding is now rejected structurally.)
     let term_offset = Container::parse(&bytes, Verify::HeaderOnly)
-        .expect("v2 container")
+        .expect("v3 container")
         .section(0)
         .expect("section")
         .term_offset as usize;
@@ -289,7 +289,7 @@ fn v2_checksum_is_enforced() {
 
 #[test]
 fn unsupported_versions_are_rejected() {
-    for version in [1_u16, 3] {
+    for version in [1_u16, 2, 4, 99] {
         let mut bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
         write_u16(&mut bytes, 8, version);
         assert!(matches!(
@@ -327,26 +327,28 @@ fn rejects_revision1_markers() {
 }
 
 #[test]
-fn rejects_unknown_bank_version() {
-    let mut bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
-    let term_offset = Container::parse(&bytes, Verify::Payload)
-        .expect("v2 container")
-        .section(0)
-        .expect("section")
-        .term_offset as usize;
-    write_u16(&mut bytes, term_offset + 144, 3);
-    repatch_digest(&mut bytes);
-    assert_eq!(
-        Container::parse(&bytes, Verify::Payload).unwrap_err(),
-        DataError::UnsupportedBankVersion { found: 3 }
-    );
+fn rejects_old_and_unknown_bank_versions() {
+    for version in [2_u16, 1, 4, 99] {
+        let mut bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
+        let term_offset = Container::parse(&bytes, Verify::Payload)
+            .expect("v3 container")
+            .section(0)
+            .expect("section")
+            .term_offset as usize;
+        write_u16(&mut bytes, term_offset + 144, version);
+        repatch_digest(&mut bytes);
+        assert_eq!(
+            Container::parse(&bytes, Verify::Payload).unwrap_err(),
+            DataError::UnsupportedBankVersion { found: version }
+        );
+    }
 }
 
 #[test]
 fn rejects_corrupt_bank_magic() {
     let mut bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
     let term_offset = Container::parse(&bytes, Verify::Payload)
-        .expect("v2 container")
+        .expect("v3 container")
         .section(0)
         .expect("section")
         .term_offset as usize;
@@ -458,14 +460,34 @@ fn real_vsop87_schema6_containers_parse() {
         return;
     };
     let mut parsed = 0;
+    let mut legacy = 0;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("octant") {
             continue;
         }
         let bytes = std::fs::read(&path).expect("read container");
+        let version = u16::from_le_bytes(
+            bytes
+                .get(8..10)
+                .expect("format version bytes")
+                .try_into()
+                .expect("version slice"),
+        );
+        if version == 2 {
+            // Pre-rev3 data files on disk remain rejected until regenerated.
+            assert!(matches!(
+                Container::parse(&bytes, Verify::Payload),
+                Err(DataError::UnsupportedVersion {
+                    found: 2,
+                    supported: 3
+                })
+            ));
+            legacy += 1;
+            continue;
+        }
         let container = Container::parse(&bytes, Verify::Payload).expect("valid container");
-        assert_eq!(container.header().format_version, FORMAT_VERSION_V2);
+        assert_eq!(container.header().format_version, FORMAT_VERSION_V3);
         for section in container.sections() {
             assert_eq!(section.term_schema, TermSchema::Schema6.id());
             assert_eq!(section.term_size, 0);
@@ -476,7 +498,7 @@ fn real_vsop87_schema6_containers_parse() {
         parsed += 1;
     }
     assert!(
-        parsed >= 1,
+        parsed + legacy >= 1,
         "no VSOP87 containers found in {}",
         dir.display()
     );
@@ -490,8 +512,26 @@ fn real_elp_container_parses_when_present() {
         return;
     }
     let bytes = std::fs::read(&path).expect("read container");
-    let container = Container::parse(&bytes, Verify::Payload).expect("valid v2 container");
-    assert_eq!(container.header().format_version, FORMAT_VERSION_V2);
+    let version = u16::from_le_bytes(
+        bytes
+            .get(8..10)
+            .expect("format version bytes")
+            .try_into()
+            .expect("version slice"),
+    );
+    if version == 2 {
+        // Pre-rev3 data files on disk remain rejected until regenerated.
+        assert_eq!(
+            Container::parse(&bytes, Verify::Payload).unwrap_err(),
+            DataError::UnsupportedVersion {
+                found: 2,
+                supported: 3,
+            }
+        );
+        return;
+    }
+    let container = Container::parse(&bytes, Verify::Payload).expect("valid v3 container");
+    assert_eq!(container.header().format_version, FORMAT_VERSION_V3);
     assert_eq!(
         container.header().theory_id,
         octant_data::ids::theory_id::ELP2000_82B
@@ -505,7 +545,12 @@ fn real_elp_container_parses_when_present() {
         assert_eq!(section.term_schema, TermSchema::Schema6.id());
         terms += section.term_count;
         let bank = section.schema6_bank().expect("schema-6 bank");
-        assert_eq!(bank.revision(), 2, "ELP{}", section.series_id);
+        assert_eq!(
+            bank.revision(),
+            SCHEMA6_BANK_VERSION,
+            "ELP{}",
+            section.series_id
+        );
         match bank.view() {
             Schema6View::MultiArg(view) => {
                 multi += 1;

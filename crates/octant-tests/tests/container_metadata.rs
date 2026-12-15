@@ -1,4 +1,4 @@
-//! Shipped containers use the explicit schema-6 revision-2 layout.
+//! Shipped containers use the explicit schema-6 revision-3 layout.
 //!
 //! Every section is a linear per-term bank (`term_schema = 6`,
 //! `bank_mode = 2`, `time_unit = millennium`, `S = 0`, `C = A`,
@@ -76,7 +76,7 @@ fn section_metadata_is_explicit_and_consistent() {
         let bytes = load_bytes(expected.variant);
         let container =
             Container::parse(&bytes, Verify::Payload).expect("container parses with checksum");
-        assert_eq!(container.header().format_version, 2);
+        assert_eq!(container.header().format_version, 3);
         assert_eq!(container.header().theory_id, expected.theory_id);
         assert_eq!(container.section_count(), expected.section_count);
         assert_eq!(container.header().total_len as usize, bytes.len());
@@ -126,7 +126,7 @@ fn section_metadata_is_explicit_and_consistent() {
             let plane_len = (section.term_count as usize * 8).next_multiple_of(64);
             assert_eq!(
                 section.term_len,
-                (SCHEMA6_BANK_HEADER_LEN + 4 * plane_len) as u64,
+                (SCHEMA6_BANK_HEADER_LEN + 3 * plane_len) as u64,
                 "VSOP87{} section {index} bank length",
                 expected.variant.letter()
             );

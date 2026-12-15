@@ -424,3 +424,270 @@ fn four_date_batch_matches_single_calls_and_term_sum_grouping() {
         }
     }
 }
+
+#[test]
+fn four_date_term_sums_u16_and_pairs_match_old_and_scalar() {
+    // Covers the empty bank, every tail residue (mod 4 and mod 8), the short
+    // vector loops, and a long bank that exercises the prefetch pipeline.
+    let cases = [
+        (0_usize, 0_usize),
+        (1, 0),
+        (1, 1),
+        (3, 2),
+        (3, 3),
+        (3, 4),
+        (5, 5),
+        (7, 7),
+        (7, 8),
+        (7, 9),
+        (17, 37),
+        (257, 4_003),
+    ];
+    for (args, terms) in cases {
+        let mut phases = std::vec::Vec::with_capacity(args * 4);
+        for arg in 0..args {
+            for date in 0..4 {
+                phases.push(0.13 * (arg * 17 + date * 5) as f64 - 0.75);
+            }
+        }
+        let sine: std::vec::Vec<f64> = samples(terms, 2.0, 0x1000 + terms as u64);
+        let cosine: std::vec::Vec<f64> = samples(terms, 2.0, 0x2000 + terms as u64);
+        let index_u16: std::vec::Vec<u16> = if terms == 0 {
+            std::vec::Vec::new()
+        } else {
+            (0..terms)
+                .map(|term| ((term * 5 + 1) % args) as u16)
+                .collect()
+        };
+        let index_u32: std::vec::Vec<u32> =
+            index_u16.iter().map(|&index| u32::from(index)).collect();
+        let mut pairs = std::vec::Vec::with_capacity(terms * 2);
+        for term in 0..terms {
+            pairs.push(sine[term]);
+            pairs.push(cosine[term]);
+        }
+
+        for trig_kernel in [portable::KERNELS, reference::KERNELS] {
+            let mut trig = std::vec![FourDateTrig::zero(); args];
+            trig_kernel.sin_cos_4dates(&phases, &mut trig);
+            let expected = trig_kernel.sum_terms_4dates(&sine, &cosine, &index_u32, &trig);
+            for kernel in kernels() {
+                let old = kernel.sum_terms_4dates(&sine, &cosine, &index_u32, &trig);
+                let u16 = kernel.sum_terms_4dates_u16(&sine, &cosine, &index_u16, &trig);
+                let from_pairs = kernel.sum_terms_4dates_pairs(&pairs, &index_u16, &trig);
+                for date in 0..4 {
+                    assert_eq!(
+                        old[date].to_bits(),
+                        expected[date].to_bits(),
+                        "{} old sum args={args} terms={terms} date={date} trig={}",
+                        kernel.name(),
+                        trig_kernel.name()
+                    );
+                    assert_eq!(
+                        u16[date].to_bits(),
+                        expected[date].to_bits(),
+                        "{} u16 sum args={args} terms={terms} date={date} trig={}",
+                        kernel.name(),
+                        trig_kernel.name()
+                    );
+                    assert_eq!(
+                        from_pairs[date].to_bits(),
+                        expected[date].to_bits(),
+                        "{} pairs sum args={args} terms={terms} date={date} trig={}",
+                        kernel.name(),
+                        trig_kernel.name()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "sine and cosine planes must have the same length")]
+fn four_date_u16_rejects_mismatched_sine_and_cosine() {
+    let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    let _ = kernel.sum_terms_4dates_u16(&[1.0], &[1.0, 2.0], &[0], &[FourDateTrig::zero()]);
+}
+
+#[test]
+#[should_panic(expected = "index plane must have the same length as the amplitudes")]
+fn four_date_u16_rejects_mismatched_index() {
+    let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    let _ = kernel.sum_terms_4dates_u16(&[1.0], &[1.0], &[0, 0], &[FourDateTrig::zero()]);
+}
+
+#[test]
+#[should_panic(expected = "pairs must hold one (sin, cos) pair per term")]
+fn four_date_pairs_rejects_odd_pairs() {
+    let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    let _ = kernel.sum_terms_4dates_pairs(&[1.0], &[0], &[FourDateTrig::zero()]);
+}
+
+#[test]
+#[should_panic]
+fn four_date_u16_rejects_out_of_range_index() {
+    let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    let _ = kernel.sum_terms_4dates_u16(&[1.0], &[1.0], &[1], &[FourDateTrig::zero()]);
+}
+
+fn f64_bytes(values: &[f64]) -> std::vec::Vec<u8> {
+    let mut bytes = std::vec::Vec::with_capacity(values.len() * 8);
+    for &value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn i16_bytes(values: &[i16]) -> std::vec::Vec<u8> {
+    let mut bytes = std::vec::Vec::with_capacity(values.len() * 2);
+    for &value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn multi_arg_empty_phases_match_explicit_zero_plane() {
+    use crate::MultiArgBank;
+
+    let cases = [
+        (0_usize, 1_usize),
+        (1, 1),
+        (2, 2),
+        (3, 1),
+        (5, 3),
+        (17, 2),
+        (37, 4),
+        (53, 1),
+    ];
+    for (count, arg_count) in cases {
+        let values = samples(arg_count, 3.0, 0x3000 + arg_count as u64);
+        let value_rates = samples(arg_count, 2.0, 0x4000 + arg_count as u64);
+        let amplitudes = samples(count, 1.5, 0x5000 + count as u64);
+        let multipliers: std::vec::Vec<i16> = (0..count * arg_count)
+            .map(|index| ((index * 7 + 3) % 11) as i16 - 5)
+            .collect();
+        let multiplier_bytes = i16_bytes(&multipliers);
+        let zero_phase_bytes = f64_bytes(&std::vec![0.0_f64; count]);
+        for cosine in [false, true] {
+            let empty = MultiArgBank {
+                phases: &[],
+                multipliers: &multiplier_bytes,
+                count,
+                arg_count,
+                cosine,
+            };
+            let explicit_zero = MultiArgBank {
+                phases: &zero_phase_bytes,
+                multipliers: &multiplier_bytes,
+                count,
+                arg_count,
+                cosine,
+            };
+            assert!(
+                empty.is_consistent(),
+                "empty count={count} args={arg_count}"
+            );
+            assert!(
+                explicit_zero.is_consistent(),
+                "zero count={count} args={arg_count}"
+            );
+            for kernel in kernels() {
+                let got =
+                    kernel.multi_arg_phase(&empty, &values, &value_rates, amplitudes.as_slice());
+                let want = kernel.multi_arg_phase(
+                    &explicit_zero,
+                    &values,
+                    &value_rates,
+                    amplitudes.as_slice(),
+                );
+                assert_eq!(
+                    got.0.to_bits(),
+                    want.0.to_bits(),
+                    "{} cosine={cosine} count={count} args={arg_count}: value bits",
+                    kernel.name()
+                );
+                assert_eq!(
+                    got.1.to_bits(),
+                    want.1.to_bits(),
+                    "{} cosine={cosine} count={count} args={arg_count}: rate bits",
+                    kernel.name()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_arg_zero_phase_matches_manual_formula() {
+    use crate::MultiArgBank;
+
+    let count = 19;
+    let arg_count = 3;
+    let values = samples(arg_count, 1.5, 0x6001);
+    let value_rates = samples(arg_count, 0.8, 0x6002);
+    let amplitudes = samples(count, 1.2, 0x6003);
+    let multipliers: std::vec::Vec<i16> = (0..count * arg_count)
+        .map(|index| ((index * 13 + 1) % 9) as i16 - 4)
+        .collect();
+    let multiplier_bytes = i16_bytes(&multipliers);
+    let scalar = KernelSet::of(Strategy::Scalar).expect("scalar");
+    for cosine in [false, true] {
+        let bank = MultiArgBank {
+            phases: &[],
+            multipliers: &multiplier_bytes,
+            count,
+            arg_count,
+            cosine,
+        };
+        let (got_value, got_rate) =
+            scalar.multi_arg_phase(&bank, &values, &value_rates, &amplitudes);
+        let mut want_value = 0.0_f64;
+        let mut want_rate = 0.0_f64;
+        for term in 0..count {
+            let mut phase = 0.0_f64;
+            let mut phase_rate = 0.0_f64;
+            for argument in 0..arg_count {
+                let multiplier = f64::from(multipliers[argument * count + term]);
+                phase += multiplier * values[argument];
+                phase_rate += multiplier * value_rates[argument];
+            }
+            let (sin, cos) = portable::sin_cos(phase);
+            let gain = amplitudes[term];
+            if cosine {
+                want_value += gain * cos;
+                want_rate -= gain * phase_rate * sin;
+            } else {
+                want_value += gain * sin;
+                want_rate += gain * phase_rate * cos;
+            }
+        }
+        assert_eq!(
+            got_value.to_bits(),
+            want_value.to_bits(),
+            "cosine={cosine}: value"
+        );
+        assert_eq!(
+            got_rate.to_bits(),
+            want_rate.to_bits(),
+            "cosine={cosine}: rate"
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "inconsistent multi-argument bank")]
+fn multi_arg_phase_rejects_inconsistent_bank() {
+    use crate::MultiArgBank;
+
+    let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    let bank = MultiArgBank {
+        phases: &[],
+        multipliers: &[0_u8; 2],
+        count: 2,
+        arg_count: 1,
+        cosine: false,
+    };
+    let _ = kernel.multi_arg_phase(&bank, &[0.0], &[0.0], &[1.0, 1.0]);
+}

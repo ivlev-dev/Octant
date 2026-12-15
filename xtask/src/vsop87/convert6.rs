@@ -1,4 +1,4 @@
-//! `vsop87 convert6`: build the five schema-6 revision-2 containers.
+//! `vsop87 convert6`: build the five schema-6 revision-3 containers.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -237,7 +237,7 @@ pub fn run(config: &Config) -> Result<String, String> {
     )?;
 
     let mut report = String::new();
-    report.push_str("vsop87 schema-6 rev2 data (shipped containers):\n");
+    report.push_str("vsop87 schema-6 rev3 data (shipped containers):\n");
     report.push_str(&format!(
         "  layout: linear per-term, term_schema {}  bank_mode {BANK_MODE}  time_unit {TIME_UNIT}\n",
         container6::TERM_SCHEMA
@@ -286,4 +286,46 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&temporary);
         format!("{}: {error}", path.display())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::container6::{
+        BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_ZERO_S, BankLayout,
+    };
+
+    #[test]
+    fn builds_rev3_containers_with_zero_s_and_manifest_fields() {
+        let raw = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/vsop87");
+        if !raw.exists() {
+            eprintln!("skipping VSOP87 rebuild test: {} is missing", raw.display());
+            return;
+        }
+        let output = build_outputs(&raw).expect("build");
+        assert_eq!(output.variants.len(), 5);
+        for variant in &output.variants {
+            let view = container6::parse(&variant.built.bytes).expect("parse");
+            assert_eq!(view.header.format_version, 3);
+            for section in &view.sections {
+                assert_eq!(section.layout, BankLayout::LinearPerTerm);
+                assert_eq!(
+                    section.bank.flags,
+                    BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI | BANK_FLAG_ZERO_S
+                );
+                assert_eq!(section.bank.s, 0);
+                assert_ne!(section.bank.c, 0);
+                assert_eq!(section.bank.c % 64, 0);
+                assert_eq!(section.term_len % 64, 0);
+            }
+        }
+        assert!(output.manifest.contains("format_version = 3\n"));
+        assert!(output.manifest.contains("term_schema = 6\n"));
+        assert!(output.manifest.contains("bank_version = 3\n"));
+        assert!(
+            output
+                .manifest
+                .contains("term_layout = \"schema6-rev3-linear-per-term\"\n")
+        );
+    }
 }

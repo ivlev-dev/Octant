@@ -136,12 +136,10 @@ fn try_open_name(root: &DataRoot, name: &str) -> Option<LoadError> {
 }
 
 /// Path of a real container in `OCTANT_PLANETARY_DIR`
-/// (default `/tmp/opencode/planetary-schema6rv2`), or `None` when it is absent.
+/// (default `/tmp/octant-planetary-out`), or `None` when it is absent.
 fn real_container(name: &str) -> Option<PathBuf> {
-    let directory = std::env::var_os("OCTANT_PLANETARY_DIR").map_or_else(
-        || PathBuf::from("/tmp/opencode/planetary-schema6rv2"),
-        PathBuf::from,
-    );
+    let directory = std::env::var_os("OCTANT_PLANETARY_DIR")
+        .map_or_else(|| PathBuf::from("/tmp/octant-planetary-out"), PathBuf::from);
     let path = directory.join(name);
     path.is_file().then_some(path)
 }
@@ -158,13 +156,23 @@ fn corrupt_payload(bytes: &[u8]) -> Vec<u8> {
         .section(0)
         .expect("synthetic container has a section");
     let start = usize::try_from(section.term_offset).expect("term offset fits usize");
-    let header: [u8; 8] = section.terms[40..48]
+    let flags = u64::from_le_bytes(section.terms[8..16].try_into().expect("bank flags field"));
+    let offset_field = if flags & octant_data::BANK_FLAG_INTERLEAVED_SC != 0 {
+        40
+    } else if flags & octant_data::BANK_FLAG_ZERO_C == 0 {
+        48
+    } else if flags & octant_data::BANK_FLAG_ZERO_S == 0 {
+        40
+    } else {
+        panic!("the synthetic section has no amplitude plane to corrupt");
+    };
+    let field: [u8; 8] = section.terms[offset_field..offset_field + 8]
         .try_into()
-        .expect("cosine offset field");
-    let cosine = usize::try_from(u64::from_le_bytes(header)).expect("cosine offset fits usize");
+        .expect("amplitude offset field");
+    let plane = usize::try_from(u64::from_le_bytes(field)).expect("offset fits usize");
 
     let mut corrupted = bytes.to_vec();
-    corrupted[start + cosine] ^= 0x01;
+    corrupted[start + plane] ^= 0x01;
     corrupted
 }
 

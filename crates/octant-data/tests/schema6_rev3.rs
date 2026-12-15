@@ -1,20 +1,23 @@
-//! Structural tests for the unified schema-6 bank.
+//! Structural tests for the unified schema-6 revision-3 bank.
 //!
-//! Fixtures are byte-built so that every layout of the `bank_version = 2` bank
+//! Fixtures are byte-built so that every layout of the `bank_version = 3` bank
 //! can be exercised: VSOP87-like linear per-term phases, planetary linear terms
-//! with a shared body table, and ELP82B multi-argument terms with coefficients,
-//! calibration and period planes. Legacy schemas and the revision-1 layout are
-//! rejected and are covered by `tests/v2_container.rs`.
+//! with a shared body table and `u16` indices, interleaved `S`/`C` pair planes,
+//! logical zero planes, and ELP82B multi-argument terms with coefficients,
+//! calibration and period planes. Legacy schemas, format/bank revisions and
+//! reserved bytes are rejected.
 
 use octant_data::ids::{
     BankMode, SeriesKind, TermSchema, TimeUnit, arg_set, argument_id, calibration_kind,
     calibration_param_id, param_set,
 };
 use octant_data::{
-    BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS, BANK_FLAG_HAS_PERIOD, BANK_FLAG_LINEAR,
-    BANK_FLAG_MULTI_ARG, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE, Container, DataError,
-    F64Array, FORMAT_VERSION_V2, HEADER_LEN, MAX_ARGUMENTS, SCHEMA6_BANK_HEADER_LEN,
-    SCHEMA6_BANK_VERSION, SECTION_LEN_V2, Section, TermView, Verify,
+    BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS, BANK_FLAG_HAS_PERIOD, BANK_FLAG_INTERLEAVED_SC,
+    BANK_FLAG_LINEAR, BANK_FLAG_MULTI_ARG, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE,
+    BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B, BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S,
+    Container, DataError, F64Array, FORMAT_VERSION_V3, HEADER_LEN, MAX_ARGUMENTS,
+    MAX_SHARED_ARGUMENTS, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2, Section,
+    TermView, Verify,
 };
 
 const VALIDITY: (f64, f64) = (2_400_000.0, 2_500_000.0);
@@ -84,7 +87,7 @@ fn push_f64(out: &mut Vec<u8>, values: &[f64]) -> u64 {
     offset as u64
 }
 
-fn push_u32(out: &mut Vec<u8>, values: &[u32]) -> u64 {
+fn push_u16(out: &mut Vec<u8>, values: &[u16]) -> u64 {
     while out.len() % 64 != 0 {
         out.push(0);
     }
@@ -106,7 +109,7 @@ fn push_i16(out: &mut Vec<u8>, values: &[i16]) -> u64 {
     offset as u64
 }
 
-/// Writes the revision-2 header fields shared by every layout.
+/// Writes the revision-3 header fields shared by every layout.
 fn finish_bank(mut out: Vec<u8>, count: usize, flags: u64) -> Vec<u8> {
     while out.len() % 64 != 0 {
         out.push(0);
@@ -122,16 +125,40 @@ fn finish_bank(mut out: Vec<u8>, count: usize, flags: u64) -> Vec<u8> {
 
 /// Linear bank with per-term `(phi0, phi1)` planes (VSOP87-like).
 fn linear_per_term_bank(terms: &[(f64, f64, f64, f64)]) -> Vec<u8> {
+    linear_per_term_bank_with_zero(terms, false, false)
+}
+
+/// Linear per-term bank with optional logical zero `S`/`C` planes.
+fn linear_per_term_bank_with_zero(
+    terms: &[(f64, f64, f64, f64)],
+    zero_s: bool,
+    zero_c: bool,
+) -> Vec<u8> {
     let mut out = new_bank();
-    let s = push_f64(&mut out, &terms.iter().map(|t| t.2).collect::<Vec<_>>());
-    let c = push_f64(&mut out, &terms.iter().map(|t| t.3).collect::<Vec<_>>());
+    let s = if zero_s {
+        0
+    } else {
+        push_f64(&mut out, &terms.iter().map(|t| t.2).collect::<Vec<_>>())
+    };
+    let c = if zero_c {
+        0
+    } else {
+        push_f64(&mut out, &terms.iter().map(|t| t.3).collect::<Vec<_>>())
+    };
     let p0 = push_f64(&mut out, &terms.iter().map(|t| t.0).collect::<Vec<_>>());
     let p1 = push_f64(&mut out, &terms.iter().map(|t| t.1).collect::<Vec<_>>());
     write_u64(&mut out, 40, s);
     write_u64(&mut out, 48, c);
     write_u64(&mut out, 64, p0);
     write_u64(&mut out, 72, p1);
-    finish_bank(out, terms.len(), BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI)
+    let mut flags = BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI;
+    if zero_s {
+        flags |= BANK_FLAG_ZERO_S;
+    }
+    if zero_c {
+        flags |= BANK_FLAG_ZERO_C;
+    }
+    finish_bank(out, terms.len(), flags)
 }
 
 /// Linear bank with a body-level `(phi0, phi1)` table (planetary-like).
@@ -157,15 +184,54 @@ fn linear_shared_bank(
     }
     let s = push_f64(&mut out, &terms.iter().map(|t| t.1).collect::<Vec<_>>());
     let c = push_f64(&mut out, &terms.iter().map(|t| t.2).collect::<Vec<_>>());
-    let idx = push_u32(
+    let idx = push_u16(
         &mut out,
-        &terms.iter().map(|t| t.0 as u32).collect::<Vec<_>>(),
+        &terms.iter().map(|t| t.0 as u16).collect::<Vec<_>>(),
     );
     write_u64(&mut out, 32, arguments.len() as u64);
     write_u64(&mut out, 40, s);
     write_u64(&mut out, 48, c);
     write_u64(&mut out, 56, idx);
     finish_bank(out, terms.len(), BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE)
+}
+
+/// Linear shared bank with an interleaved `[S_i, C_i]` pair plane.
+fn linear_shared_interleaved_bank(
+    arguments: &[(f64, f64)],
+    terms: &[(usize, f64, f64)],
+    own_table: bool,
+) -> Vec<u8> {
+    let mut out = new_bank();
+    if own_table {
+        out.resize(BANK_HEADER + arguments.len() * 16, 0);
+        for (slot, (phase0, phase1)) in arguments.iter().enumerate() {
+            write_f64(&mut out, BANK_HEADER + slot * 8, *phase0);
+            write_f64(
+                &mut out,
+                BANK_HEADER + arguments.len() * 8 + slot * 8,
+                *phase1,
+            );
+        }
+    }
+    let mut pairs = Vec::with_capacity(terms.len() * 2);
+    for (_, s, c) in terms {
+        pairs.push(*s);
+        pairs.push(*c);
+    }
+    let pair = push_f64(&mut out, &pairs);
+    let idx = push_u16(
+        &mut out,
+        &terms.iter().map(|t| t.0 as u16).collect::<Vec<_>>(),
+    );
+    write_u64(&mut out, 32, arguments.len() as u64);
+    write_u64(&mut out, 40, pair);
+    write_u64(&mut out, 48, 0);
+    write_u64(&mut out, 56, idx);
+    finish_bank(
+        out,
+        terms.len(),
+        BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE | BANK_FLAG_INTERLEAVED_SC,
+    )
 }
 
 struct MultiArg {
@@ -183,10 +249,28 @@ struct MultiArg {
 }
 
 fn multi_arg_bank(spec: &MultiArg, flags_extra: u64) -> Vec<u8> {
+    multi_arg_bank_custom(spec, flags_extra, false, false, false)
+}
+
+fn multi_arg_bank_custom(
+    spec: &MultiArg,
+    flags_extra: u64,
+    zero_a: bool,
+    zero_b: bool,
+    zero_cal_b: bool,
+) -> Vec<u8> {
     let count = spec.amplitude.len();
     let mut out = new_bank();
-    let a = push_f64(&mut out, &spec.amplitude);
-    let b = push_f64(&mut out, &spec.phase);
+    let a = if zero_a {
+        0
+    } else {
+        push_f64(&mut out, &spec.amplitude)
+    };
+    let b = if zero_b {
+        0
+    } else {
+        push_f64(&mut out, &spec.phase)
+    };
     let m = if spec.arg_count == 0 {
         0
     } else {
@@ -197,17 +281,30 @@ fn multi_arg_bank(spec: &MultiArg, flags_extra: u64) -> Vec<u8> {
     write_u64(&mut out, 96, m);
 
     let mut flags = BANK_FLAG_MULTI_ARG | flags_extra;
+    if zero_a {
+        flags |= BANK_FLAG_ZERO_A;
+    }
+    if zero_b {
+        flags |= BANK_FLAG_ZERO_B;
+    }
     if spec.coef_count > 0 {
         let coef = push_f64(&mut out, &spec.coefficients);
         write_u64(&mut out, 104, coef);
         flags |= BANK_FLAG_HAS_COEFS;
     }
     if spec.cal_count > 0 {
-        let bias = push_f64(&mut out, &spec.calibration_bias);
+        let bias = if zero_cal_b {
+            0
+        } else {
+            push_f64(&mut out, &spec.calibration_bias)
+        };
         let partials = push_f64(&mut out, &spec.calibration_partials);
         write_u64(&mut out, 112, bias);
         write_u64(&mut out, 120, partials);
         flags |= BANK_FLAG_HAS_CAL;
+        if zero_cal_b {
+            flags |= BANK_FLAG_ZERO_CAL_B;
+        }
     }
     if spec.period {
         let period = push_f64(&mut out, &spec.periods);
@@ -379,7 +476,7 @@ fn build(sections: &[SectionSpec]) -> Vec<u8> {
     let mut bytes = vec![0_u8; total_len];
 
     bytes[..8].copy_from_slice(&octant_data::MAGIC);
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V2);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
     write_u16(&mut bytes, 10, HEADER_LEN as u16);
     write_u32(&mut bytes, 12, octant_data::ENDIANNESS_MARKER);
     write_u16(&mut bytes, 20, 3);
@@ -448,7 +545,7 @@ fn build(sections: &[SectionSpec]) -> Vec<u8> {
 }
 
 fn parse(bytes: &[u8]) -> Container<'_> {
-    Container::parse(bytes, Verify::Payload).expect("valid revision-2 container")
+    Container::parse(bytes, Verify::Payload).expect("valid revision-3 container")
 }
 
 fn repatch_digest(bytes: &mut [u8]) {
@@ -606,6 +703,8 @@ fn parses_planetary_shared_bank() {
     assert_eq!(view.phase1_plane().get(1), Some(2.0));
     assert_eq!(view.index_plane().expect("index").get(1), Some(1));
     assert_eq!(view.index_plane().expect("index").len(), 2);
+    assert_eq!(view.argument_index(0), Some(0));
+    assert_eq!(view.argument_index(2), None);
 
     let other = linear_view(second);
     assert_eq!(other.table_offset(), view.table_offset());
@@ -739,7 +838,7 @@ fn multi_arg_without_optional_planes() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn revision_two_requires_time_unit_and_bank_mode() {
+fn revision_three_requires_time_unit_and_bank_mode() {
     for (time_unit, bank_mode, expected) in [
         (0_u8, 1_u8, DataError::BadTimeUnit { found: 0 }),
         (1, 0, DataError::BadBankMode { found: 0 }),
@@ -759,7 +858,7 @@ fn revision_two_requires_time_unit_and_bank_mode() {
 }
 
 #[test]
-fn revision_two_tail_stays_reserved() {
+fn revision_three_tail_stays_reserved() {
     let mut bytes = build(&[
         SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
             .with_payload(linear_per_term_bank(&VSOP_TERMS)),
@@ -773,7 +872,7 @@ fn revision_two_tail_stays_reserved() {
 }
 
 #[test]
-fn revision_two_reserved_fields_stay_zero() {
+fn revision_three_reserved_fields_stay_zero() {
     let base = build(&[
         SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
             .with_payload(linear_per_term_bank(&VSOP_TERMS)),
@@ -801,33 +900,40 @@ fn patch_bank(bytes: &mut [u8], offset: usize, value: u64) {
 }
 
 #[test]
-fn rejects_unknown_bank_version() {
-    let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
-        .with_payload(linear_per_term_bank(&VSOP_TERMS));
-    let mut bytes = build(&[section]);
-    let term_offset = parse(&bytes).section(0).expect("section").term_offset as usize;
-    write_u16(&mut bytes, term_offset + 144, 3);
-    repatch_digest(&mut bytes);
-    assert_eq!(
-        Container::parse(&bytes, Verify::Payload).unwrap_err(),
-        DataError::UnsupportedBankVersion { found: 3 }
-    );
+fn rejects_old_and_unknown_bank_versions() {
+    for version in [1_u16, 2, 4, 99] {
+        let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
+            .with_payload(linear_per_term_bank(&VSOP_TERMS));
+        let mut bytes = build(&[section]);
+        let term_offset = parse(&bytes).section(0).expect("section").term_offset as usize;
+        write_u16(&mut bytes, term_offset + 144, version);
+        repatch_digest(&mut bytes);
+        assert_eq!(
+            Container::parse(&bytes, Verify::Payload).unwrap_err(),
+            DataError::UnsupportedBankVersion { found: version }
+        );
+    }
 }
 
 #[test]
 fn rejects_unknown_flag_bits() {
-    let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
-        .with_payload(linear_per_term_bank(&VSOP_TERMS));
-    let mut bytes = build(&[section]);
-    patch_bank(
-        &mut bytes,
-        8,
-        (BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI) | (1 << 7),
-    );
-    assert!(matches!(
-        Container::parse(&bytes, Verify::Payload),
-        Err(DataError::BadBankFlags { .. })
-    ));
+    for bit in [13_u32, 32, 63] {
+        let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
+            .with_payload(linear_per_term_bank(&VSOP_TERMS));
+        let mut bytes = build(&[section]);
+        patch_bank(
+            &mut bytes,
+            8,
+            (BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI) | (1_u64 << bit),
+        );
+        assert!(
+            matches!(
+                Container::parse(&bytes, Verify::Payload),
+                Err(DataError::BadBankFlags { .. })
+            ),
+            "bit {bit} must be rejected as unknown"
+        );
+    }
 }
 
 #[test]
@@ -1282,4 +1388,603 @@ fn prefixes_never_panic() {
     for end in 0..=bytes.len() {
         let _ = Container::parse(&bytes[..end], Verify::Payload);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Revision 3: zero planes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn per_term_zero_planes_are_logical_zeros() {
+    let terms = [(-1.5, 0.5, 7.0, 8.0), (0.25, -0.125, -3.0, 4.0)];
+    for (zero_s, zero_c) in [(true, false), (false, true), (true, true)] {
+        let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
+            .with_payload(linear_per_term_bank_with_zero(&terms, zero_s, zero_c));
+        let bytes = build(&[section]);
+        let container = parse(&bytes);
+        let view = linear_view(container.section(0).expect("section"));
+
+        assert_eq!(view.len(), 2);
+        assert_eq!(view.has_sine_plane(), !zero_s);
+        assert_eq!(view.has_cosine_plane(), !zero_c);
+        assert!(!view.is_interleaved_sc());
+        assert!(view.pair_plane().is_none());
+
+        let sine = view.sine_plane();
+        let cosine = view.cosine_plane();
+        assert_eq!(sine.is_zero(), zero_s);
+        assert_eq!(cosine.is_zero(), zero_c);
+        assert_eq!(sine.len(), 2);
+        assert_eq!(cosine.len(), 2);
+        if zero_s {
+            assert!(sine.as_bytes().is_empty());
+            assert!(sine.as_slice().is_none());
+            assert_eq!(sine.get(0), Some(0.0));
+            assert_eq!(sine.get(2), None);
+            assert_eq!(sine.iter().collect::<Vec<_>>(), vec![0.0, 0.0]);
+        } else {
+            assert!(!sine.as_bytes().is_empty());
+        }
+        if zero_c {
+            assert!(cosine.as_bytes().is_empty());
+            assert!(cosine.as_slice().is_none());
+            assert_eq!(cosine.get(1), Some(0.0));
+            assert_eq!(cosine.get(2), None);
+            assert_eq!(cosine.iter().collect::<Vec<_>>(), vec![0.0, 0.0]);
+        } else {
+            assert!(!cosine.as_bytes().is_empty());
+        }
+
+        for (index, term) in terms.iter().enumerate() {
+            let expected_s = if zero_s { 0.0 } else { term.2 };
+            let expected_c = if zero_c { 0.0 } else { term.3 };
+            assert_eq!(view.sine(index), Some(expected_s));
+            assert_eq!(view.cosine(index), Some(expected_c));
+            let decoded = view.term(index).expect("term");
+            assert_eq!(decoded.s, expected_s);
+            assert_eq!(decoded.c, expected_c);
+            assert_eq!(decoded.phase0, term.0);
+            assert_eq!(decoded.phase1, term.1);
+        }
+        let collected: Vec<_> = view.iter().collect();
+        assert_eq!(collected.len(), 2);
+    }
+}
+
+#[test]
+fn fully_zero_section_is_structurally_valid() {
+    let zeroed = [(0.25, -0.125, 0.0, 0.0), (1.5, 0.5, 0.0, 0.0)];
+    let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
+        .with_payload(linear_per_term_bank_with_zero(&zeroed, true, true));
+    let bytes = build(&[section]);
+    let container = parse(&bytes);
+    let view = linear_view(container.section(0).expect("section"));
+    assert_eq!(view.sine_plane().len(), 2);
+    assert_eq!(view.cosine_plane().len(), 2);
+    assert!(view.sine_plane().is_zero());
+    assert!(view.cosine_plane().is_zero());
+    assert_eq!(view.term(0).expect("term").s, 0.0);
+    assert_eq!(view.term(1).expect("term").c, 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// Revision 3: interleaved S/C pair plane
+// ---------------------------------------------------------------------------
+
+#[test]
+fn interleaved_shared_pair_plane_is_strided() {
+    let arguments = [(0.25, 1.5)];
+    let terms = [(0_usize, 1.5, -2.5), (0, 3.0, 4.5)];
+    let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, false)
+        .with_payload(linear_shared_interleaved_bank(&arguments, &terms, true));
+    let bytes = build(&[section]);
+    let container = parse(&bytes);
+    let view = linear_view(container.section(0).expect("section"));
+
+    assert!(view.is_interleaved_sc());
+    assert!(view.has_shared_table());
+    assert!(view.has_sine_plane());
+    assert!(view.has_cosine_plane());
+
+    let pair = view.pair_plane().expect("pair plane");
+    assert!(!pair.is_zero());
+    assert_eq!(pair.len(), 4);
+    assert_eq!(pair.get(0), Some(1.5));
+    assert_eq!(pair.get(1), Some(-2.5));
+    assert_eq!(pair.get(2), Some(3.0));
+    assert_eq!(pair.get(3), Some(4.5));
+    assert_eq!(pair.get(4), None);
+    assert_eq!(pair.iter().collect::<Vec<_>>(), vec![1.5, -2.5, 3.0, 4.5]);
+    if cfg!(target_endian = "little") && bytes.as_ptr() as usize % 8 == 0 {
+        assert_eq!(
+            pair.as_slice().expect("aligned little-endian pair plane"),
+            &[1.5, -2.5, 3.0, 4.5]
+        );
+    }
+
+    let sine = view.sine_plane();
+    let cosine = view.cosine_plane();
+    assert!(!sine.is_zero());
+    assert!(!cosine.is_zero());
+    assert_eq!(sine.len(), 2);
+    assert_eq!(cosine.len(), 2);
+    assert!(sine.as_slice().is_none());
+    assert!(cosine.as_slice().is_none());
+    assert_eq!(sine.as_bytes().len(), 2 * 16);
+    assert_eq!(cosine.as_bytes().len(), 2 * 16);
+    assert_eq!(sine.iter().collect::<Vec<_>>(), vec![1.5, 3.0]);
+    assert_eq!(cosine.iter().collect::<Vec<_>>(), vec![-2.5, 4.5]);
+    assert_eq!(sine.get(1), Some(3.0));
+    assert_eq!(cosine.get(1), Some(4.5));
+    assert_eq!(view.term(1).expect("term").s, 3.0);
+    assert_eq!(view.term(1).expect("term").c, 4.5);
+    assert_eq!(view.term(1).expect("term").phase0, 0.25);
+    assert_eq!(view.argument_index(1), Some(0));
+    assert_eq!(view.index_plane().expect("idx").get(1), Some(0));
+}
+
+#[test]
+fn rejects_invalid_interleaved_flag_and_offset_combinations() {
+    // Per-term linear banks may not use INTERLEAVED_SC.
+    let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
+        .with_payload(linear_per_term_bank(&VSOP_TERMS));
+    let mut bytes = build(&[section]);
+    patch_bank(
+        &mut bytes,
+        8,
+        BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI | BANK_FLAG_INTERLEAVED_SC,
+    );
+    assert!(matches!(
+        Container::parse(&bytes, Verify::Payload),
+        Err(DataError::BadBankFlags { .. })
+    ));
+
+    let interleaved = || {
+        build(&[
+            SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, false).with_payload(
+                linear_shared_interleaved_bank(&[(0.0, 0.0)], &[(0, 1.0, 2.0)], true),
+            ),
+        ])
+    };
+
+    // INTERLEAVED_SC with a zero S or C flag is a flag conflict.
+    for zero_flag in [BANK_FLAG_ZERO_S, BANK_FLAG_ZERO_C] {
+        let mut bytes = interleaved();
+        let term_offset = parse(&bytes).section(0).expect("section").term_offset as usize;
+        let flags = read_u64(&bytes, term_offset + 8);
+        write_u64(&mut bytes, term_offset + 8, flags | zero_flag);
+        repatch_digest(&mut bytes);
+        assert!(matches!(
+            Container::parse(&bytes, Verify::Payload),
+            Err(DataError::BadBankFlags { .. })
+        ));
+    }
+
+    // `c_off` must be zero for an interleaved bank.
+    let mut bytes = interleaved();
+    let term_offset = parse(&bytes).section(0).expect("section").term_offset as usize;
+    let s_off = read_u64(&bytes, term_offset + 40);
+    write_u64(&mut bytes, term_offset + 48, s_off);
+    repatch_digest(&mut bytes);
+    assert_eq!(
+        Container::parse(&bytes, Verify::Payload).unwrap_err(),
+        DataError::CorruptSection
+    );
+
+    // `s_off` must be non-zero and inside the bank.
+    let mut bytes = interleaved();
+    let term_offset = parse(&bytes).section(0).expect("section").term_offset as usize;
+    write_u64(&mut bytes, term_offset + 40, 0);
+    repatch_digest(&mut bytes);
+    assert_eq!(
+        Container::parse(&bytes, Verify::Payload).unwrap_err(),
+        DataError::CorruptSection
+    );
+
+    // The separate u16 index plane must not overlap the pair plane.
+    let mut bytes = interleaved();
+    let term_offset = parse(&bytes).section(0).expect("section").term_offset as usize;
+    let s_off = read_u64(&bytes, term_offset + 40);
+    write_u64(&mut bytes, term_offset + 56, s_off);
+    repatch_digest(&mut bytes);
+    assert_eq!(
+        Container::parse(&bytes, Verify::Payload).unwrap_err(),
+        DataError::CorruptSection
+    );
+
+    // Multi-argument banks may not set INTERLEAVED_SC.
+    let section =
+        SectionSpec::multi_arg(BODY_MOON, 1, 1).with_payload(multi_arg_bank(&elp_multi_arg(), 0));
+    let mut bytes = build(&[section]);
+    patch_bank(
+        &mut bytes,
+        8,
+        BANK_FLAG_MULTI_ARG | BANK_FLAG_INTERLEAVED_SC,
+    );
+    assert!(matches!(
+        Container::parse(&bytes, Verify::Payload),
+        Err(DataError::BadBankFlags { .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Revision 3: multi-argument zero planes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn multi_arg_zero_a_b_and_calibration_bias_planes() {
+    let spec = elp_multi_arg();
+    for (zero_a, zero_b) in [(true, false), (false, true), (true, true)] {
+        let section = SectionSpec::multi_arg(BODY_MOON, 1, 1)
+            .with_payload(multi_arg_bank_custom(&spec, 0, zero_a, zero_b, false));
+        let bytes = build(&[section]);
+        let container = parse(&bytes);
+        let view = multi_arg_view(container.section(0).expect("section"));
+
+        assert_eq!(view.len(), 3);
+        let amplitude = view.amplitude_plane();
+        let phase = view.phase_plane();
+        assert_eq!(amplitude.is_zero(), zero_a);
+        assert_eq!(phase.is_zero(), zero_b);
+        assert_eq!(amplitude.len(), 3);
+        assert_eq!(phase.len(), 3);
+        if zero_a {
+            assert!(amplitude.as_bytes().is_empty());
+            assert!(amplitude.as_slice().is_none());
+            assert_eq!(amplitude.get(1), Some(0.0));
+            assert_eq!(amplitude.iter().collect::<Vec<_>>(), vec![0.0; 3]);
+            assert_eq!(view.amplitude(1), Some(0.0));
+        } else {
+            assert_eq!(view.amplitude(1), Some(spec.amplitude[1]));
+        }
+        if zero_b {
+            assert!(phase.as_bytes().is_empty());
+            assert!(phase.as_slice().is_none());
+            assert_eq!(phase.get(0), Some(0.0));
+            assert_eq!(phase.iter().collect::<Vec<_>>(), vec![0.0; 3]);
+            assert_eq!(view.phase(0), Some(0.0));
+        } else {
+            assert_eq!(view.phase(1), Some(spec.phase[1]));
+        }
+        let term = view.term(2).expect("term");
+        assert_eq!(term.amplitude, if zero_a { 0.0 } else { spec.amplitude[2] });
+        assert_eq!(term.phase, if zero_b { 0.0 } else { spec.phase[2] });
+        assert_eq!(view.calibration_bias(1), Some(spec.calibration_bias[1]));
+    }
+
+    // ZERO_CAL_B is allowed only with HAS_CAL and still yields a logical zero
+    // calibration bias plane for the evaluator.
+    let section = SectionSpec::multi_arg(BODY_MOON, 1, 1)
+        .with_payload(multi_arg_bank_custom(&spec, 0, true, true, true));
+    let bytes = build(&[section]);
+    let container = parse(&bytes);
+    let view = multi_arg_view(container.section(0).expect("section"));
+    let bias = view
+        .calibration_bias_plane()
+        .expect("calibrated bank exposes a bias plane");
+    assert!(bias.is_zero());
+    assert_eq!(bias.len(), 3);
+    assert!(bias.as_bytes().is_empty());
+    assert!(bias.as_slice().is_none());
+    assert_eq!(bias.get(2), Some(0.0));
+    assert_eq!(bias.iter().collect::<Vec<_>>(), vec![0.0; 3]);
+    assert_eq!(view.calibration_bias(2), Some(0.0));
+    assert_eq!(view.calibration_partial(1, 3), Some(1.1));
+}
+
+#[test]
+fn rejects_invalid_zero_flag_and_offset_combinations() {
+    // Linear per-term: ZERO_S/ZERO_C must agree with their offsets.
+    for (offset_field, zero_flag) in [(40_usize, BANK_FLAG_ZERO_S), (48, BANK_FLAG_ZERO_C)] {
+        let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
+            .with_payload(linear_per_term_bank(&VSOP_TERMS));
+
+        // Zero flag set but non-zero offset.
+        let mut bytes = build(std::slice::from_ref(&section));
+        let term_offset = parse(&bytes).section(0).expect("section").term_offset as usize;
+        let flags = read_u64(&bytes, term_offset + 8);
+        write_u64(&mut bytes, term_offset + 8, flags | zero_flag);
+        repatch_digest(&mut bytes);
+        assert_eq!(
+            Container::parse(&bytes, Verify::Payload).unwrap_err(),
+            DataError::CorruptSection
+        );
+
+        // Zero flag clear but zero offset.
+        let mut bytes = build(&[section]);
+        patch_bank(&mut bytes, offset_field, 0);
+        assert_eq!(
+            Container::parse(&bytes, Verify::Payload).unwrap_err(),
+            DataError::CorruptSection
+        );
+    }
+
+    // Multi-argument: ZERO_A/ZERO_B must agree with their offsets.
+    for (bank_offset, zero_flag) in [(80_usize, BANK_FLAG_ZERO_A), (88, BANK_FLAG_ZERO_B)] {
+        let section = SectionSpec::multi_arg(BODY_MOON, 1, 1)
+            .with_payload(multi_arg_bank(&elp_multi_arg(), 0));
+
+        let mut bytes = build(std::slice::from_ref(&section));
+        let term_offset = parse(&bytes).section(0).expect("section").term_offset as usize;
+        let flags = read_u64(&bytes, term_offset + 8);
+        write_u64(&mut bytes, term_offset + 8, flags | zero_flag);
+        repatch_digest(&mut bytes);
+        assert_eq!(
+            Container::parse(&bytes, Verify::Payload).unwrap_err(),
+            DataError::CorruptSection
+        );
+
+        let mut bytes = build(&[section]);
+        patch_bank(&mut bytes, bank_offset, 0);
+        assert_eq!(
+            Container::parse(&bytes, Verify::Payload).unwrap_err(),
+            DataError::CorruptSection
+        );
+    }
+
+    // ZERO_CAL_B must agree with cal_b_off when HAS_CAL is set.
+    let section =
+        SectionSpec::multi_arg(BODY_MOON, 1, 1).with_payload(multi_arg_bank(&elp_multi_arg(), 0));
+    let mut bytes = build(std::slice::from_ref(&section));
+    let term_offset = parse(&bytes).section(0).expect("section").term_offset as usize;
+    let flags = read_u64(&bytes, term_offset + 8);
+    write_u64(&mut bytes, term_offset + 8, flags | BANK_FLAG_ZERO_CAL_B);
+    repatch_digest(&mut bytes);
+    assert_eq!(
+        Container::parse(&bytes, Verify::Payload).unwrap_err(),
+        DataError::CorruptSection
+    );
+    let mut bytes = build(&[section]);
+    patch_bank(&mut bytes, 112, 0);
+    assert_eq!(
+        Container::parse(&bytes, Verify::Payload).unwrap_err(),
+        DataError::CorruptSection
+    );
+}
+
+#[test]
+fn rejects_mode_specific_flag_violations() {
+    let linear = || {
+        let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
+            .with_payload(linear_per_term_bank(&VSOP_TERMS));
+        build(&[section])
+    };
+    for flag in [
+        BANK_FLAG_ZERO_A,
+        BANK_FLAG_ZERO_B,
+        BANK_FLAG_ZERO_CAL_B,
+        BANK_FLAG_HAS_COEFS,
+        BANK_FLAG_HAS_CAL,
+        BANK_FLAG_HAS_PERIOD,
+    ] {
+        let mut bytes = linear();
+        let flags = read_u64(&bytes, {
+            let term_offset = parse(&bytes).section(0).expect("section").term_offset as usize;
+            term_offset + 8
+        });
+        let term_offset = parse(&bytes).section(0).expect("section").term_offset as usize;
+        write_u64(&mut bytes, term_offset + 8, flags | flag);
+        repatch_digest(&mut bytes);
+        assert!(matches!(
+            Container::parse(&bytes, Verify::Payload),
+            Err(DataError::BadBankFlags { .. })
+        ));
+    }
+
+    let multi = || {
+        let section = SectionSpec::multi_arg(BODY_MOON, 1, 1)
+            .with_payload(multi_arg_bank(&elp_multi_arg(), 0));
+        build(&[section])
+    };
+    for flag in [
+        BANK_FLAG_ZERO_S,
+        BANK_FLAG_ZERO_C,
+        BANK_FLAG_SHARED_TABLE,
+        BANK_FLAG_PER_TERM_PHI,
+    ] {
+        let mut bytes = multi();
+        let term_offset = parse(&bytes).section(0).expect("section").term_offset as usize;
+        let flags = read_u64(&bytes, term_offset + 8);
+        write_u64(&mut bytes, term_offset + 8, flags | flag);
+        repatch_digest(&mut bytes);
+        assert!(matches!(
+            Container::parse(&bytes, Verify::Payload),
+            Err(DataError::BadBankFlags { .. })
+        ));
+    }
+
+    // ZERO_CAL_B requires HAS_CAL.
+    let spec = MultiArg {
+        arg_count: 2,
+        coef_count: 0,
+        cal_count: 0,
+        period: false,
+        amplitude: vec![1.0, 2.0],
+        phase: vec![0.0, 0.5],
+        multipliers: vec![1, -1, 0, 2],
+        coefficients: Vec::new(),
+        calibration_bias: Vec::new(),
+        calibration_partials: Vec::new(),
+        periods: Vec::new(),
+    };
+    let mut section = SectionSpec::multi_arg(BODY_MOON, 1, 1)
+        .with_payload(multi_arg_bank(&spec, BANK_FLAG_ZERO_CAL_B));
+    section.arg_count = 2;
+    section.arg_ids = arg_ids([argument_id::D, argument_id::F]);
+    section.coef_count = 0;
+    section.cal_kind = 0;
+    section.cal_count = 0;
+    section.has_period = false;
+    let bytes = build(&[section]);
+    assert!(matches!(
+        Container::parse(&bytes, Verify::Payload),
+        Err(DataError::BadBankFlags { .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Revision 3: u16 shared-table indices and argument-count bounds
+// ---------------------------------------------------------------------------
+
+#[test]
+fn accepts_maximum_shared_argument_count_with_u16_indices() {
+    let mut arguments = vec![(0.0, 0.0); MAX_SHARED_ARGUMENTS];
+    arguments[MAX_SHARED_ARGUMENTS - 1] = (0.5, -0.25);
+    let terms = [(0_usize, 1.0, 2.0), (MAX_SHARED_ARGUMENTS - 1, 3.0, 4.0)];
+    let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, false)
+        .with_payload(linear_shared_bank(&arguments, &terms, true));
+    let bytes = build(&[section]);
+    let container = parse(&bytes);
+    let view = linear_view(container.section(0).expect("section"));
+
+    assert_eq!(MAX_SHARED_ARGUMENTS, 65_536);
+    assert_eq!(view.argument_count(), MAX_SHARED_ARGUMENTS);
+    let indices = view.index_plane().expect("index plane");
+    assert_eq!(indices.get(0), Some(0));
+    assert_eq!(indices.get(1), Some(u16::MAX));
+    assert_eq!(view.argument_index(0), Some(0));
+    assert_eq!(view.argument_index(1), Some(65_535));
+    assert_eq!(view.argument(1), Some((0.5, -0.25)));
+    assert_eq!(view.phase0_plane().get(65_535), Some(0.5));
+    if cfg!(target_endian = "little") && bytes.as_ptr() as usize % 2 == 0 {
+        let slice = indices.as_slice().expect("aligned little-endian u16 slice");
+        assert_eq!(slice, &[0, u16::MAX]);
+    }
+}
+
+#[test]
+fn rejects_too_many_shared_arguments_and_out_of_range_u16_index() {
+    let arguments = [(0.0, 0.0), (1.0, 2.0)];
+    let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, false)
+        .with_payload(linear_shared_bank(&arguments, &[(0, 1.0, 2.0)], true));
+    let source = build(&[section]);
+
+    for count in [MAX_SHARED_ARGUMENTS as u64 + 1, u64::MAX] {
+        let mut bytes = source.clone();
+        let term_offset = parse(&bytes).section(0).expect("section").term_offset as usize;
+        write_u64(&mut bytes, term_offset + 32, count);
+        repatch_digest(&mut bytes);
+        assert_eq!(
+            Container::parse(&bytes, Verify::Payload).unwrap_err(),
+            DataError::BadSharedArgumentCount { found: count }
+        );
+    }
+
+    // An index equal to `u16::MAX` is out of range for a 2-entry table.
+    let mut bytes = source;
+    let term_offset = parse(&bytes).section(0).expect("section").term_offset as usize;
+    let index_off = read_u64(&bytes, term_offset + 56) as usize;
+    write_u16(&mut bytes, term_offset + index_off, u16::MAX);
+    repatch_digest(&mut bytes);
+    assert_eq!(
+        Container::parse(&bytes, Verify::Payload).unwrap_err(),
+        DataError::CorruptSection
+    );
+
+    // With 65_535 arguments the largest valid index is 65_534, so `u16::MAX`
+    // is exactly out of range.
+    let arguments = vec![(0.0, 0.0); MAX_SHARED_ARGUMENTS - 1];
+    let section =
+        SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, false).with_payload(
+            linear_shared_bank(&arguments, &[(u16::MAX as usize, 1.0, 2.0)], true),
+        );
+    let bytes = build(&[section]);
+    assert_eq!(
+        Container::parse(&bytes, Verify::Payload).unwrap_err(),
+        DataError::CorruptSection
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Revision 3: reserved bytes, padding and alignment fallback
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bank_header_reserved_bytes_stay_zero() {
+    let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
+        .with_payload(linear_per_term_bank(&VSOP_TERMS));
+    let base = build(&[section]);
+    let term_offset = parse(&base).section(0).expect("section").term_offset as usize;
+    for offset in [146_usize, 147, 160, 175, 191] {
+        let mut bytes = base.clone();
+        bytes[term_offset + offset] = 1;
+        repatch_digest(&mut bytes);
+        assert_eq!(
+            Container::parse(&bytes, Verify::Payload).unwrap_err(),
+            DataError::CorruptSection,
+            "reserved bank byte at offset {offset} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn header_reserved_words_stay_zero() {
+    let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
+        .with_payload(linear_per_term_bank(&VSOP_TERMS));
+    let base = build(&[section]);
+    for offset in [104_usize, 112, 120] {
+        let mut bytes = base.clone();
+        bytes[offset] = 1;
+        repatch_digest(&mut bytes);
+        assert_eq!(
+            Container::parse(&bytes, Verify::Payload).unwrap_err(),
+            DataError::InvalidHeader,
+            "reserved header byte at offset {offset} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn unaligned_fallback_agrees_on_zero_and_interleaved_banks() {
+    let zero_section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
+        .with_payload(linear_per_term_bank_with_zero(&VSOP_TERMS, true, false));
+    let zero_bytes = build(&[zero_section]);
+    let (storage, offset) = unaligned_copy(&zero_bytes);
+    let unaligned = &storage[offset..offset + zero_bytes.len()];
+    let container =
+        Container::parse(unaligned, Verify::Payload).expect("valid unaligned zero bank");
+    let view = linear_view(container.section(0).expect("section"));
+    assert!(view.sine_plane().is_zero());
+    assert_eq!(
+        view.sine_plane().iter().collect::<Vec<_>>(),
+        vec![0.0, 0.0, 0.0]
+    );
+    assert_eq!(view.cosine(0), Some(-1.0));
+
+    let interleaved =
+        build(&[
+            SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, false).with_payload(
+                linear_shared_interleaved_bank(&[(0.0, 0.0)], &[(0, 1.5, -2.5)], true),
+            ),
+        ]);
+    let (storage, offset) = unaligned_copy(&interleaved);
+    let unaligned = &storage[offset..offset + interleaved.len()];
+    let container =
+        Container::parse(unaligned, Verify::Payload).expect("valid unaligned interleaved bank");
+    let view = linear_view(container.section(0).expect("section"));
+    assert!(view.is_interleaved_sc());
+    assert!(view.sine_plane().as_slice().is_none());
+    assert!(view.cosine_plane().as_slice().is_none());
+    assert_eq!(view.sine(0), Some(1.5));
+    assert_eq!(view.cosine(0), Some(-2.5));
+    assert_eq!(
+        view.pair_plane().expect("pair").iter().collect::<Vec<_>>(),
+        vec![1.5, -2.5]
+    );
+
+    let mut non_finite = linear_shared_interleaved_bank(&[(0.0, 0.0)], &[(0, 1.5, -2.5)], true);
+    let pair_off = read_u64(&non_finite, 40) as usize;
+    write_f64(&mut non_finite, pair_off + 8, f64::NAN);
+    let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, false)
+        .with_payload(non_finite);
+    let bytes = build(&[section]);
+    assert!(matches!(
+        Container::parse(&bytes, Verify::Payload),
+        Err(DataError::NonFiniteTerm { .. })
+    ));
+    let (storage, offset) = unaligned_copy(&bytes);
+    assert!(matches!(
+        Container::parse(&storage[offset..offset + bytes.len()], Verify::Payload),
+        Err(DataError::NonFiniteTerm { .. })
+    ));
 }

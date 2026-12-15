@@ -30,11 +30,16 @@ const VELOCITY_TOLERANCE: f64 = 5e-10;
 
 #[test]
 fn libm_earth_j2000_matches_vsop87_chk() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../data/vsop87/octant/vsop87a.octant"
-    );
-    let bytes = std::fs::read(path).expect("read vsop87a.octant");
+    let path = if let Some(path) = std::env::var_os("OCTANT_VSOP87A_FILE") {
+        std::path::PathBuf::from(path)
+    } else if let Some(dir) = std::env::var_os("OCTANT_DATA_DIR") {
+        std::path::PathBuf::from(dir).join("vsop87a.octant")
+    } else {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/vsop87/octant/vsop87a.octant")
+    };
+    let bytes =
+        std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     let dataset = Dataset::from_bytes(&bytes).expect("parse vsop87a.octant");
 
     let state = dataset

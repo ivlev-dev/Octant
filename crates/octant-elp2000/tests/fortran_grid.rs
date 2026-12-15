@@ -31,10 +31,11 @@ use std::path::{Path, PathBuf};
 use octant_core::{JulianDate, Tdb};
 use octant_elp2000::Elp82b;
 
-const DATA: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../data/elp82b/octant/elp82b.octant"
-);
+mod support;
+
+fn data_path() -> std::path::PathBuf {
+    support::data_path()
+}
 
 fn require_data() -> bool {
     std::env::var("OCTANT_REQUIRE_DATA").is_ok_and(|value| !value.is_empty() && value != "0")
@@ -93,8 +94,8 @@ fn read_reference(path: &Path) -> Vec<[f64; 3]> {
 
 #[test]
 fn matches_the_official_fortran_grid() {
-    let Some(bytes) = std::fs::read(DATA).ok() else {
-        skip_or_fail(format!("{DATA} is not present"));
+    let Some(bytes) = std::fs::read(data_path()).ok() else {
+        skip_or_fail(format!("{} is not present", data_path().display()));
         return;
     };
     let Some(directory) = reference_directory() else {

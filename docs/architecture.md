@@ -1,21 +1,21 @@
 # Octant — архитектура
 
 Статус: архитектурный документ; отражает текущее рабочее состояние поверх
-`a11dd91` (единый schema-6 rev2 контейнер, ELP2000-82B, VSOP/TOP fetch-only;
-аудит unsafe/no_std/env confinement — в рабочем дереве).
-Дата: 2026-12-14.
+`aec3a29` (schema-6 rev3 контейнер, ELP2000-82B, VSOP/TOP fetch-only;
+zero-плоскости, interleaved `S`/`C`, `u16`-индексы — в рабочем дереве).
+Дата: 2026-12-15.
 Область: VSOP87 A–E (v0.1), ELP2000-82B (v0.2), VSOP2013/VSOP2010 и
 TOP2013/TOP2010 (v0.3, fetch-only), общие ядра `octant-series` (v0.4).
 Формат данных: единый self-describing контейнер `.octant`
-(`format_version = 2`, `term_schema = 6`, revision 2); release-архив
-`octant-data-v2.tar.zst` (VSOP87 + ELP2000-82B).
+(`format_version = 3`, `term_schema = 6`, revision 3); release-архив
+`octant-data-v3.tar.zst` (VSOP87 + ELP2000-82B).
 
 Финальные решения, учтённые в документе:
 
 - **B1:** по умолчанию `position/state -> Result`, вне validity — `EvalError::OutOfRange`; экстраполяция только явным `extrapolate()`; clamp отсутствует.
 - **B2:** EMB (A) и Sun (E) — first-class тела; feature-флаги по вариантам.
 - **B6/B7:** mmap **везде** (bundled и пользовательские пути); core `forbid(unsafe_code)`; loader `deny(unsafe_code)` с аудированной allowlist (`mmap.rs` — 1 allow, `container.rs` — 3 allow для zero-copy `as_slice`); checksum, fstat/TOCTOU, read-only, path allowlist, документированный SIGBUS. Copy fallback — опционально, не по умолчанию. Явный `OCTANT_*_FILE` требует `OCTANT_DATA_DIR` и обязан лежать внутри него.
-- **B10 (v0.4, общие ядра, реализовано):** unsafe разрешён в **трёх файлах** (пять `#[allow(unsafe_code)]`): `octant-data/src/mmap.rs` (1, read-only mmap), `octant-data/src/container.rs` (3: `F64Array::as_slice`, `I16Array::as_slice`, `U32Array::as_slice`; проверки little-endian/длины/выравнивания, возврат `Option<&[T]>`) и `octant-series/src/sincos/x86.rs` (1, AVX2 256-bit primary + SSE4.1 fallback intrinsics). У каждого — SAFETY-комментарии; `octant-data`/`octant-series` держат `deny(unsafe_code)` только с этими allow, а остальные крейты — `forbid(unsafe_code)`, включая все теоретические (`octant-vsop87`, `octant-elp2000`, `octant-planetary`). `sin`/`cos`, коэффициенты, редукция и dispatch живут в `octant-series`; в теориях остаются только их термовые циклы. SIMD включается feature `simd` (default), отключается `force-scalar`, параллелизм — `parallel`. См. §6.3 и §9.1.
+- **B10 (v0.4, общие ядра, реализовано):** unsafe разрешён в **трёх файлах** (пять `#[allow(unsafe_code)]`): `octant-data/src/mmap.rs` (1, read-only mmap), `octant-data/src/container.rs` (3: `F64Array::as_slice`, `I16Array::as_slice`, `U16Array::as_slice`; проверки little-endian/длины/выравнивания, возврат `Option<&[T]>`) и `octant-series/src/sincos/x86.rs` (1, AVX2 256-bit primary + SSE4.1 fallback intrinsics). У каждого — SAFETY-комментарии; `octant-data`/`octant-series` держат `deny(unsafe_code)` только с этими allow, а остальные крейты — `forbid(unsafe_code)`, включая все теоретические (`octant-vsop87`, `octant-elp2000`, `octant-planetary`). `sin`/`cos`, коэффициенты, редукция и dispatch живут в `octant-series`; в теориях остаются только их термовые циклы. SIMD включается feature `simd` (default), отключается `force-scalar`, параллелизм — `parallel`. См. §6.3 и §9.1.
 - **B5:** **VSOP87**-данные считаются public domain по решению пользователя; явной лицензии нет; `NOTICE` + атрибуция Bretagnon & Francou (1988); код MIT/Apache; данные не перелицензируются; риск зафиксирован. Для ELP82B/MPP02 статус отдельный (не предполагать public domain автоматически).
 - **B8:** отдельный data-архив `tar.zst` + manifest + `SHA256SUMS`; явный путь только внутри `OCTANT_DATA_DIR`; данные не входят в `.crate`.
 - **Roadmap:** v0.1 VSOP87 A–E → v0.2 **ELP2000-82B** → v0.3 **VSOP2013+TOP2013+VSOP2010+TOP2010** (все четыре в одном крейте `octant-planetary`, fetch-only) → v0.4 `octant-series` (общие ядра, **реализовано**) → v0.5 ELP/MPP02 (official-only) → v0.6 JPL DE.
@@ -64,18 +64,18 @@ Octant/
 │   │   ├── VSOP87A.mer … VSOP87E.sun    # 42 raw-файла
 │   │   ├── PROVENANCE.md, SHA256SUMS
 │   │   └── octant/
-│   │       ├── vsop87a.octant … vsop87e.octant   # v2, schema-6 rev2
+│   │       ├── vsop87a.octant … vsop87e.octant   # v3, schema-6 rev3
 │   │       ├── manifest.toml
 │   │       └── SHA256SUMS
 │   └── elp82b/                          # ELP2000-82B, вендорено byte-for-byte
 │       ├── ELP1 … ELP36, README, elp82b.ps
 │       ├── PROVENANCE.md, SHA256SUMS
 │       └── octant/
-│           ├── elp82b.octant            # v2, schema-6 rev2, 36 sections
+│           ├── elp82b.octant            # v3, schema-6 rev3, 36 sections
 │           ├── manifest.toml
 │           └── SHA256SUMS
 ├── dist/                                # gitignored release output
-│   ├── octant-data-v2.tar.zst
+│   ├── octant-data-v3.tar.zst
 │   └── SHA256SUMS
 ├── crates/
 │   ├── octant-core/
@@ -95,7 +95,7 @@ Octant/
 │   │       ├── ids.rs                   # theory/body/frame/coord/units enums
 │   │       ├── path.rs                  # allowlist, canonicalization, fstat/TOCTOU
 │   │       └── mmap.rs                  # unsafe-сайт (mmap, allow)
-│   │   └── tests/{v2_container,schema6_rev2}.rs
+│   │   └── tests/{v2_container,schema6_rev3}.rs
 │   ├── octant-vsop87/
 │   │   ├── Cargo.toml
 │   │   ├── src/
@@ -111,7 +111,7 @@ Octant/
 │   │   ├── Cargo.toml
 │   │   ├── src/
 │   │   │   ├── lib.rs                   # Elp82b, LunarState, features
-│   │   │   ├── dataset.rs               # schema-6 rev2 validation, state/state_batch
+│   │   │   ├── dataset.rs               # schema-6 rev3 validation, state/state_batch
 │   │   │   ├── series.rs                # MainSeries/LinearSeries, SeriesAudit
 │   │   │   ├── model.rs / args.rs       # constants, argument polynomials, calibration
 │   │   │   ├── precession.rs            # P/Q matrix and its derivative
@@ -126,7 +126,7 @@ Octant/
 │   │   ├── src/
 │   │   │   ├── lib.rs                   # Planetary, Strategy, Workspace, features
 │   │   │   ├── dataset.rs               # container validation, state/state_batch
-│   │   │   ├── series.rs                # shared/dense accumulation over schema-6 rev2 bank
+│   │   │   ├── series.rs                # shared/dense accumulation over schema-6 rev3 bank
 │   │   │   ├── theory.rs                # GM sets, validity windows, Body/Theory
 │   │   │   ├── eval.rs                  # ELLXYZ, normalise, ICRF rotation
 │   │   │   ├── kernel.rs                # scalar/shared/libm dispatch
@@ -270,7 +270,7 @@ pub enum TimeError { NonFinite }
 
 ## 4. `octant-data`: stores, container, security
 
-`#![no_std]` по умолчанию; `std`/`mmap` — features. `#![deny(unsafe_code)]`; в `octant-data` четыре `#[allow(unsafe_code)]` в двух файлах: один в `mmap.rs` (read-only mmap) и три в `container.rs` (`F64Array`/`I16Array`/`U32Array::as_slice`); ещё один allow — в `octant-series/src/sincos/x86.rs` (итого три файла / пять allow в workspace, см. §9.1 и B10).
+`#![no_std]` по умолчанию; `std`/`mmap` — features. `#![deny(unsafe_code)]`; в `octant-data` четыре `#[allow(unsafe_code)]` в двух файлах: один в `mmap.rs` (read-only mmap) и три в `container.rs` (`F64Array`/`I16Array`/`U16Array::as_slice`); ещё один allow — в `octant-series/src/sincos/x86.rs` (итого три файла / пять allow в workspace, см. §9.1 и B10).
 
 ### 4.1. `DataStore`, `DataRoot`, `MmapStore`
 
@@ -465,12 +465,14 @@ pub enum SeriesKind {
 
 #[non_exhaustive]
 pub enum TermSchema {
-    Schema6 = 6, // OCTBANK3, revision 2 (192 B), bank_version = 2
+    Schema6 = 6, // OCTBANK3, revision 3 (192 B), bank_version = 3
 }
 ```
 
 `term_schema` принимает только `6`; любой другой идентификатор →
-`DataError::UnsupportedTermSchema`. `format_version` принимает только `2`.
+`DataError::UnsupportedTermSchema`. `format_version` принимает только `3`;
+`format_version` 1/2 отвергаются как `DataError::UnsupportedVersion`, а
+`bank_version` банка, отличный от `3`, — как `DataError::UnsupportedBankVersion`.
 
 - `theory_id` — **на вариант**: VSOP87A..E — разные ID. Это убирает неоднозначность `body_id` и позволяет грузить только нужный файл.
 - `body_id` — глобальный реестр; официальный код VSOP87 `9` маппится в `EMB` (A) или `SUN` (E); B/C/D кода 9 не имеют.
@@ -490,14 +492,14 @@ pub enum TermSchema {
 
 ## 5. Спецификация контейнера `.octant`
 
-Один контейнер — одна теория/вариант (например, `vsop87a.octant`) и много секций (body × coordinate × series × alpha). Формат единственный: `format_version = 2`, `term_schema = 6`, revision-2 банк `OCTBANK3` (`bank_version = 2`). Все multi-byte значения — **little-endian**; выравнивание 8; скалярное декодирование через `from_le_bytes`, без reliance на выравнивание. Zero-copy `F64Array`/`I16Array`/`U32Array::as_slice` — три аудированных `allow(unsafe_code)` в `container.rs`, каждая с проверками endianness/длины/выравнивания и fallback на `from_le_bytes`; сам парсер/валидация unsafe-free.
+Один контейнер — одна теория/вариант (например, `vsop87a.octant`) и много секций (body × coordinate × series × alpha). Формат единственный: `format_version = 3`, `term_schema = 6`, revision-3 банк `OCTBANK3` (`bank_version = 3`). Все multi-byte значения — **little-endian**; выравнивание 8; скалярное декодирование через `from_le_bytes`, без reliance на выравнивание. Zero-copy `F64Array`/`I16Array`/`U16Array::as_slice` — три аудированных `allow(unsafe_code)` в `container.rs`, каждая с проверками endianness/длины/выравнивания и fallback на `from_le_bytes`; сам парсер/валидация unsafe-free.
 
 ### 5.1. Header — 128 байт
 
 | offset | size | field |
 |---:|---:|---|
 | 0 | 8 | magic `OCTANT\0\0` |
-| 8 | 2 | `format_version: u16 = 2` |
+| 8 | 2 | `format_version: u16 = 3` |
 | 10 | 2 | `header_len: u16 = 128` |
 | 12 | 4 | `endianness: u32 = 0x01020304` |
 | 16 | 4 | `flags: u32` (0; bit 0 — есть metadata) |
@@ -569,11 +571,11 @@ pub enum TermSchema {
 - Секции отсортированы по ключу `(body_id, coordinate, series_id, alpha)`; ключ строго возрастает; тела идут в неубывающем порядке.
 - Все секции одного `body_id` имеют одинаковые `frame/coordinate_system/units/time_scale/validity`, но могут смешивать series, bank mode, counts и kind.
 
-`arg_ids` — глобальные ID фундаментальных аргументов в порядке хранения множителей: `0 D, 1 lp, 2 l, 3 F, 4..11 Mercury..Neptune, 12 zeta, 13..17 Vesta/Iris/Bamberga/Ceres/Pallas`. Используются первые `arg_count`; остальные — нули, дубликаты запрещены.
+`arg_ids` — глобальные ID фундаментальных аргументов в порядке хранения множителей: `0 D, 1 lp, 2 l, 3 F, 4..11 Mercury..Neptune, 12 zeta, 13..17 Vesta/Iris/Bamberga/Ceres/Pallas, 18 mu`. Используются первые `arg_count`; остальные — нули, дубликаты запрещены.
 
 `cal_param_ids` — `0 DELNU, 1 DELNP, 2 DELG, 3 DELE, 4 DELEP`; используется первые `cal_count`; `cal_count > 0` ⇔ `cal_kind != 0`.
 
-### 5.3. Term bank schema 6 revision 2 — 192 байта header
+### 5.3. Term bank schema 6 revision 3 — 192 байта header
 
 | offset | size | field |
 |---:|---:|---|
@@ -581,10 +583,10 @@ pub enum TermSchema {
 | 8 | 8 | flags |
 | 16 | 8 | `count == term_count` |
 | 24 | 8 | `args_off` (absolute; 0 = нет shared table) |
-| 32 | 8 | `args_count` (0 = нет shared table) |
+| 32 | 8 | `args_count` (0 = нет shared table; иначе `1..=65 536`) |
 | 40 | 8 | `s_off` |
 | 48 | 8 | `c_off` |
-| 56 | 8 | `idx_off` (`u32 × count`) |
+| 56 | 8 | `idx_off` (`u16 × count`, 2 B/терм LE) |
 | 64 | 8 | `phi0_off` (per-term) |
 | 72 | 8 | `phi1_off` (per-term) |
 | 80 | 8 | `a_off` (multi-arg `A`) |
@@ -595,23 +597,26 @@ pub enum TermSchema {
 | 120 | 8 | `cal_partials_off` (`f64 × cal_count × count`) |
 | 128 | 8 | `period_off` |
 | 136 | 8 | `bank_len == term_len` |
-| 144 | 2 | `bank_version = 2` |
+| 144 | 2 | `bank_version = 3` |
 | 146 | 46 | reserved (0) |
 
-Flags: bit 0 `LINEAR`, bit 1 `MULTI_ARG`, bit 2 `SHARED_TABLE`, bit 3 `PER_TERM_PHI`, bit 4 `HAS_COEFS`, bit 5 `HAS_CAL`, bit 6 `HAS_PERIOD`; биты 7.. запрещены. Ровно один из `LINEAR`/`MULTI_ARG`; `bank_mode` должен соответствовать: 1 = `LINEAR|SHARED_TABLE`, 2 = `LINEAR|PER_TERM_PHI`, 3 = `MULTI_ARG`.
+Flags (`BANK_FLAGS_KNOWN = 0x1FFF`; биты 13..63 запрещены): bit 0 `LINEAR`, bit 1 `MULTI_ARG`, bit 2 `SHARED_TABLE`, bit 3 `PER_TERM_PHI`, bit 4 `HAS_COEFS`, bit 5 `HAS_CAL`, bit 6 `HAS_PERIOD`, bit 7 `ZERO_S`, bit 8 `ZERO_C`, bit 9 `ZERO_A`, bit 10 `ZERO_B`, bit 11 `ZERO_CAL_B`, bit 12 `INTERLEAVED_SC`. Ровно один из `LINEAR`/`MULTI_ARG`; `bank_mode` должен соответствовать: 1 = `LINEAR|SHARED_TABLE`, 2 = `LINEAR|PER_TERM_PHI`, 3 = `MULTI_ARG`.
 
-- Linear: ровно один из `SHARED_TABLE`/`PER_TERM_PHI`; есть `S` и `C`; `a/b/m/coef/cal/period` нулевые; `coef_count = cal_count = 0`, `has_period = 0`; `kind = 2`.
-- Multi-argument: есть `A`, `B`, `m`, `arg_count >= 1`; `s/c/idx/args/phi` нулевые; `HAS_COEFS` ⇔ `coef_count > 0`, `HAS_CAL` ⇔ `cal_count > 0`, `HAS_PERIOD` ⇔ `has_period`; `kind` 2 или 3.
+- Линейный банк: ровно один из `SHARED_TABLE`/`PER_TERM_PHI`; `kind = 2`; `a/b/m/coef/cal/period` нулевые; `coef_count = cal_count = 0`, `has_period = 0`; multi-флаги `ZERO_A`/`ZERO_B`/`ZERO_CAL_B` и `HAS_*` сняты. Плоскости `S`/`C` могут быть логически нулевыми (`ZERO_S`/`ZERO_C`, offset 0, байтов нет) или присутствовать; обе нулевые допустимы — полностью нулевая секция структурно валидна. Если обе присутствуют: обычно две отдельные плоскости (SoA), но для shared-банка допустим `INTERLEAVED_SC` (тогда `s_off` — одна пара-плоскость `[S_i, C_i]`, `2·count` f64 = 16 B/терм, `c_off = 0`; flag требует `SHARED_TABLE` и снятых `ZERO_S`/`ZERO_C`).
+- Multi-argument: есть `m`, `arg_count >= 1`; `s/c/idx/args/phi` нулевые; `HAS_COEFS` ⇔ `coef_count > 0`, `HAS_CAL` ⇔ `cal_count > 0`, `HAS_PERIOD` ⇔ `has_period`; `kind` 2 или 3; linear-флаги (`SHARED_TABLE`, `PER_TERM_PHI`, `INTERLEAVED_SC`, `ZERO_S`, `ZERO_C`) сняты. `A`/`B` zeroable через `ZERO_A`/`ZERO_B`; при `HAS_CAL` флаг `ZERO_CAL_B` делает `cal.b` логическим нулём (offset 0, `F64Array::is_zero()`, `cal.b = 0.0`), при этом `cal_partials_off` остаётся и частичные производные продолжают применяться.
+
+**Zero-плоскости.** Для отсутствующей (all-zero) плоскости флаг `ZERO_*` установлен, offset = 0, байтов нет; плоскость не сканируется и не входит в ranges/проверки пересечений, но логический `len` равен `count`, `get`/`iter` дают `0.0`. Каноничность (все нули ⇒ флаг) обеспечивает writer (`xtask`); парсер проверяет структурную согласованность: установленный флаг требует offset 0, снятый — ненулевой offset и присутствующую плоскость в банке. Полностью нулевые секции структурно допустимы.
 
 Вклад linear-терма: `S·sin(φ0 + φ1·T) + C·cos(φ0 + φ1·T)`, умноженное на `T^alpha`. Вклад multi-argument: `A_eff·sin_or_cos(B + Σ m_j·arg_j(T))·T^alpha`, где `A_eff = A + cal.b + Σ partials_k·Δ_k`.
 
-### 5.4. Shared table, alignment, checksum
+### 5.4. Shared table, zero/interleaved planes, alignment, checksum
 
-- `args_off` — абсолютный 8-выровненный offset внутри банка после header; две contiguous `f64`-плоскости `phi0[0..n]`, `phi1[0..n]` (`16·n` байт); каждый `idx < args_count`.
+- `args_off` — абсолютный 8-выровненный offset внутри банка после header; две contiguous `f64`-плоскости `phi0[0..n]`, `phi1[0..n]` (`16·n` байт); `args_count` в `1..=65 536` (`MAX_SHARED_ARGUMENTS`; 0 → `CorruptSection`, >65536 → `DataError::BadSharedArgumentCount { found }`). Каждый индекс `idx` — `u16` (`idx_off`, 2 B/терм LE) и `< args_count`; конвертер при числе аргументов >65 536 возвращает ошибку.
 - Таблица — **per body**, хранится в банке первой linear-shared секции тела; остальные linear-shared секции повторяют те же `args_off`/`args_count`. Иначе `CorruptSection`.
-- Все plane offsets: относительно банка, 8-выровнены, `>= 192`; плоскости не пересекаются; размеры следуют из counts. Writer выравнивает плоскости на 64 байта.
+- Все plane offsets (`s_off`, `c_off`, `idx_off`, `phi0_off`, `phi1_off`, `a_off`, `b_off`, `m_off`, `coef_off`, `cal_b_off`, `cal_partials_off`, `period_off`): относительно банка, 8-выровнены, `>= 192`; `args_off` — абсолютный (см. выше). Плоскости (включая интерлевед `s_off`) не пересекаются; размеры следуют из counts; zero-плоскости диапазонов не занимают. Writer выравнивает плоскости на 64 байта.
 - `m` хранится как `m[j*count + i]`, `coefs[j*count + i]`, `partials[k*count + i]`.
-- Банк паддится до 64 байт; допускается 0..63 байт trailing zero padding. Все `f64` и shared table finite.
+- Банк паддится до 64 байт; допускается 0..63 байт trailing zero padding (не нули или ≥64 байт — `CorruptSection`). Все присутствующие `f64` и shared table finite.
+- `F64Array`: zero-плоскость — `is_zero() == true`, `as_slice() == None`, `as_bytes() == &[]`, логические `len`/`get`/`iter`; strided-плоскость (интерлевед `[S_i,C_i]`) — `as_slice() == None`, `as_bytes()` возвращает всю backing pair-плоскость, `get`/`iter` читают свою компоненту через stride 16 B. `U16Array`/`U16Iter` — `u16`-индексы с аудированным zero-copy `as_slice`; `U32Array`/`U32Iter` удалены в rev3.
 - Собственного checksum у банка нет: его покрывает `payload_sha256`, а весь файл — внешний `SHA256SUMS`.
 
 ### 5.5. Metadata (опционально)
@@ -622,19 +627,20 @@ Flags: bit 0 `LINEAR`, bit 1 `MULTI_ARG`, bit 2 `SHARED_TABLE`, bit 3 `PER_TERM_
 
 ### 5.6. Размеры поставляемых данных
 
-- VSOP87 schema-6 rev2 linear per-term: 192 B header + четыре 64-выровненных `f64`-плоскости (`S`, `C`, `phi0`, `phi1`) на секцию, то есть 32 B на терм плюс выравнивание. 208 823 терма, 726 секций, пять файлов: **6 987 840 B** (≈6.66 MiB), без metadata. Разбивка: A 1 426 048, B 1 180 160, C 1 586 048, D 1 070 272, E 1 725 312.
-- ELP2000-82B: 37 872 терма, 36 секций, multi-arg main problem + linear per-term возмущения: **1 460 224 B**.
-- Планетарные данные fetch-only; их контейнеры в репозиторий и архив не входят.
+- VSOP87 schema-6 rev3 linear per-term: flags `LINEAR|PER_TERM_PHI|ZERO_S`, 192 B header + три 64-выровненных `f64`-плоскости (`C`, `phi0`, `phi1`) на секцию (S — логический ноль без байтов), то есть 24 B на терм плюс выравнивание. 208 823 терма, 726 секций, пять файлов: **5 296 256 B** (≈5.05 MiB), без metadata. Разбивка: A 1 081 280, B 895 424, C 1 200 448, D 813 376, E 1 305 728.
+- ELP2000-82B: 37 872 терма, 36 секций, multi-arg main problem (`ZERO_B|ZERO_CAL_B`) + linear per-term возмущения (`ZERO_C`): **1 134 976 B**; payload SHA-256 `a586d037ab5be58bf1c5d1649586b6381f3dd2dbe5c3e924a6138348a6146d63`.
+- Всего committed контейнеров (VSOP87 + ELP82B): 6 431 232 B.
+- Планетарные данные fetch-only; их контейнеры в репозиторий и архив не входят. Размеры rev3: VSOP2013 52 402 008 B, VSOP2010 50 767 768 B, TOP2013 6 746 248 B, TOP2010 5 455 432 B (итого 115 371 456 B; 5 745 234 терма). 27 секций с `ZERO_S`, остальные 1 910 — `INTERLEAVED_SC`.
 
 ### 5.7. Валидация контейнера
 
 `Container::parse(bytes, Verify::Payload)`:
 
-1. Длина ≥ 128; magic; `format_version == 2`; endianness marker; `header_len`.
+1. Длина ≥ 128; magic; `format_version == 3`; endianness marker; `header_len`. `format_version` 1/2 → `UnsupportedVersion`.
 2. `total_len == bytes.len()`; выравнивание; `section_table` bounds; `section_count` без overflow.
 3. Каждая секция: enum-значения, `body_id`, `coordinate`, `alpha`, validity, `term_schema == 6`, `term_size == 0`, bounds/alignment, непересечение.
 4. Extension (`arg_count/coef_count/arg_set/param_set/arg_ids/arg_max_power/cal/period/series_id/time_unit/bank_mode`, reserved tail).
-5. Банк: magic, `bank_version == 2`, flags, `bank_len`, offsets и размеры плоскостей, shared-table ownership/equality, `u32` индексы, finite `f64`.
+5. Банк: magic, `bank_version == 3` (иначе `UnsupportedBankVersion`), flags (`0x1FFF`), `bank_len`, offsets и размеры плоскостей, zero-флаги/offset-инварианты, `INTERLEAVED_SC`, shared-table ownership/equality, `args_count` 1..=65536 (`BadSharedArgumentCount`), `u16` индексы, finite `f64`, нулевой padding < 64 B.
 6. Порядок ключей и per-body consistency.
 7. `payload_sha256` (если `Verify::Payload`).
 8. `metadata` bounds.
@@ -645,8 +651,8 @@ Flags: bit 0 `LINEAR`, bit 1 `MULTI_ARG`, bit 2 `SHARED_TABLE`, bit 3 `PER_TERM_
 
 - `theory_id = 10`, `body_id = Moon (12)`, `frame = GeocentricEclipticJ2000`, `coordinates = LBR`, `units = ArcsecKm`, `time_scale = TDB`; `arg_set=1`, `param_set=1` (DE200/LE200 fixed), `time_unit = 2`.
 - 36 секций, `series_id` = номер файла ELP1..36; `alpha` = амплитудная степень `t_power` 0..2 (t^3 в ELP82B нет).
-- Main problem ELP1–3: multi-argument `bank_mode = 3`, `arg_ids=[D,lp,l,F]`, `arg_count=4`, `coef_count=6`, `arg_max_power=4`, `cal_kind=1`, `cal_count=5`; `kind=2` для λ/β, `kind=3` для r.
-- Возмущения ELP4–36: linear per-term `bank_mode = 2`, `arg_count` 4–11, `coef_count=0`, `arg_max_power=1`, без калибровки, опциональный период.
+- Main problem ELP1–3: multi-argument `bank_mode = 3`, flags `MULTI_ARG|HAS_COEFS|HAS_CAL|ZERO_B|ZERO_CAL_B`, `arg_ids=[D,lp,l,F]`, `arg_count=4`, `coef_count=6`, `arg_max_power=4`, `cal_kind=1`, `cal_count=5`; `kind=2` для λ/β, `kind=3` для r. `B` и `cal.b` — логические нули (байтов нет, `cal.b = 0.0`), `partials` хранятся и применяются.
+- Возмущения ELP4–36: linear per-term `bank_mode = 2`, flags `LINEAR|PER_TERM_PHI|ZERO_C`, `arg_count` 4–11, `coef_count=0`, `arg_max_power=1`, без калибровки, без периода.
 - В линейном банке периода нет: конвертер проверяет `2π/|phi1|` против опубликованного значения, в контейнер период не пишется. Калибровка main problem (`cal.b`, `cal.partials`) применяется evaluator'ом.
 
 ## 6. `octant-vsop87`
@@ -758,8 +764,10 @@ pub enum EvalError {
   - frame/coordinate/units/time_scale;
   - обязательные `body_id` присутствуют (включая EMB/Sun для A/E);
   - все секции тела имеют одинаковые metadata/validity;
-  - `term_schema = 6`, revision 2, `bank_mode = 2`, `time_unit = millennium`,
-    per-term `phi0`/`phi1`, `S = 0`; любые другие раскладки отвергаются.
+  - `term_schema = 6`, revision 3, `bank_mode = 2`, `time_unit = millennium`,
+    per-term `phi0`/`phi1`, `S = 0` (логический `ZERO_S` или явная нулевая
+    плоскость; ненулевой `S` отвергается); `ZERO_C` допустим и даёт нулевой
+    вклад; любые другие раскладки отвергаются.
 - Батчи (`states_into`, `states_for_bodies_into`):
   - пишут в срез вызывающего, ничего не аллоцируют, работают в no_std;
   - **сначала** валидируют все входы, потом пишут: при ошибке `out` не изменён;
@@ -783,11 +791,14 @@ pub(crate) fn state_terms4(k: KernelSet, view: &LinearView<'_>, ts: [f64; 4], al
     -> ([f64; 4], [f64; 4]);
 ```
 
-- `LinearView` — zero-copy view одной schema-6 revision-2 секции: плоскости
-  `S`, `C`, `phi0`, `phi1`, `u64` count, per-term phases.
+- `LinearView` — zero-copy view одной schema-6 revision-3 секции: плоскости
+  `S`, `C`, `phi0`, `phi1` (включая логические zero-плоскости и strided
+  представление `INTERLEAVED_SC`), `u64` count, per-term phases; для
+  shared-банка — `U16Array` индексов, `argument_count()` и `pair_plane()`.
 - `P(T) = Σ_{α=0..5} T^α Σ_i C_i cos(phi0_i + phi1_i T)`, `V(T) = dP/dT / 365250`;
-  `S = 0` проверяется при загрузке, поэтому достаточно одного прохода
-  `KernelSet::linear_phase` с `cosine = true`.
+  `S = 0` проверяется при загрузке (или `ZERO_S`), поэтому достаточно одного
+  прохода `KernelSet::linear_phase` с `cosine = true`; `ZERO_C`-секция даёт
+  нулевой вклад без вызова ядра.
 - `T^α` и производная считаются один раз на секцию (`apply_alpha`), ядро отдаёт
   суммы `Σ C cos` и `−Σ C phi1 sin`.
 - Нет allocations, нет паник на валидных данных.
@@ -855,7 +866,7 @@ planetary shared-путь вызывают `KernelSet::linear_phase`, ELP main p
 #### 6.3.3. Schema-6 plane access
 
 `Dataset` держит `Container` и выбранный `KernelSet`; он не копирует термы.
-Каждая секция — schema-6 revision-2 linear per-term bank. `F64Array::as_slice`
+Каждая секция — schema-6 revision-3 linear per-term bank. `F64Array::as_slice`
 возвращает `&[f64]` без копирования, когда данные little-endian и `f64`-
 выровнены (поставляемые mmap/файлы всегда такие). Эти срезы напрямую
 передаются в `KernelSet::linear_phase` — AVX2 обрабатывает четыре терма за
@@ -868,9 +879,10 @@ planetary shared-путь вызывают `KernelSet::linear_phase`, ELP main p
 свёртки последних битов.
 
 Отдельного предвычисленного кэша нет: плоскости уже лежат отдельными
-колонками, и горячий цикл читает их на месте. Контейнер VSOP87
-занимает 6 987 840 B (≈6.66 MiB) — 32 B/терм плюс 192-байтные банки и
-выравнивание.
+колонками, и горячий цикл читает их на месте (zero-плоскости не читаются).
+Контейнер VSOP87 занимает 5 296 256 B (≈5.05 MiB) — три `f64`-плоскости
+(`C`, `phi0`, `phi1`, 24 B/терм, `ZERO_S` не хранится) плюс 192-байтные банки
+и выравнивание.
 
 ### 6.4. Features
 
@@ -953,7 +965,7 @@ vsop87e = []
 ### 7.1. Команды
 
 ```bash
-cargo xtask convert          # VSOP87 raw -> schema-6 rev2 vsop87{a..e}.octant
+cargo xtask convert          # VSOP87 raw -> schema-6 rev3 vsop87{a..e}.octant
 cargo xtask check            # VSOP87: raw hashes + воспроизводимость + validation
 cargo xtask elp82b convert   # ELP2000-82B -> elp82b.octant + manifest.toml
 cargo xtask elp82b check     # ELP2000-82B: hashes + воспроизводимость
@@ -1025,8 +1037,8 @@ pub struct BodySpec {
 ### 7.5. Сборка `.octant`
 
 1. Header 128 B: magic/version/header_len/endianness/theory_id/flags; `section_table_offset=128`, `section_count`, `total_len` (позже), `payload_sha256` (позже), metadata отсутствует (0/0).
-2. Section table 112 × N: body_id/frame/coord/units/time_scale/kind/term_schema/alpha/term_size (=0)/validity/term_offset/term_len/term_count и v2 extension.
-3. Банк: 192-байтный `OCTBANK3` revision 2 (`bank_version = 2`), четыре `f64`-плоскости `S`, `C`, `phi0`, `phi1` (32 B/терм), плоскости выровнены на 64 B.
+2. Section table 112 × N: body_id/frame/coord/units/time_scale/kind/term_schema/alpha/term_size (=0)/validity/term_offset/term_len/term_count и schema-6 extension (offsets 64..112).
+3. Банк: 192-байтный `OCTBANK3` revision 3 (`bank_version = 3`), flags `LINEAR|PER_TERM_PHI|ZERO_S`, `C`, `phi0`, `phi1` (24 B/терм; `S` — логический ноль без байтов), плоскости выровнены на 64 B.
 4. Offsets: `terms_start = align8(128 + 112*N)`; секции в порядке `(body_id, coordinate, alpha)`; `term_offset` 8-выровнен и последовательно возрастает; `term_len` — длина банка.
 5. `total_len = align8(end_of_last_bank)`; `metadata_offset = metadata_len = 0`.
 6. `payload_sha256 = SHA-256(bytes[128..total_len])`; записать в header.
@@ -1037,11 +1049,11 @@ pub struct BodySpec {
 Человекочитаемый:
 
 ```toml
-format_version = 2
+format_version = 3
 generator = "xtask"
 term_schema = 6
-term_layout = "schema6-rev2-linear-per-term"
-bank_version = 2
+term_layout = "schema6-rev3-linear-per-term"
+bank_version = 3
 time_unit = "millennium"
 
 [[dataset]]
@@ -1055,10 +1067,10 @@ time_scale = "TDB"
 term_schema = 6
 time_unit = "millennium"
 bank_mode = 2
-bank_version = 2
+bank_version = 3
 section_count = 154
 term_count = 42_520
-total_len = 1_426_048
+total_len = 1_081_280
 sha256 = "…"           # весь файл
 payload_sha256 = "…"
 source = ["VSOP87A.mer", "…"]
@@ -1073,7 +1085,7 @@ bank_mode = 2
 time_unit = "millennium"
 term_count = 1449
 term_offset = 17408
-term_len = 46784
+term_len = 35136
 validity_start = 990545.0
 validity_end = 3912545.0
 ```
@@ -1082,7 +1094,7 @@ validity_end = 3912545.0
 - `SHA256SUMS` — raw, `.octant`, theory manifests и merged `manifest.toml`.
 - `PROVENANCE.md` — URL, дата, citation, версия формата, NOTICE.
 - `NOTICE` — атрибуция и статус public domain (B5).
-- ELP2000-82B имеет собственный `manifest.toml` (`format_version = 2`, 36
+- ELP2000-82B имеет собственный `manifest.toml` (`format_version = 3`, 36
   секций, calibration); в архиве оба файла переименованы в
   `manifest-vsop87.toml` и `manifest-elp82b.toml`.
 - Архив дополнительно содержит merged `manifest.toml` — индекс шести
@@ -1102,7 +1114,7 @@ validity_end = 3912545.0
 
 ### 7.8. Упаковка (`scripts/package-data.sh`)
 
-- Release-архив собирает `scripts/package-data.sh`: `dist/octant-data-v2.tar.zst`,
+- Release-архив собирает `scripts/package-data.sh`: `dist/octant-data-v3.tar.zst`,
   13 файлов:
   ```
   NOTICE
@@ -1116,7 +1128,11 @@ validity_end = 3912545.0
   elp82b.octant
   ```
 - Детерминизм: ustar (mode 0644, uid/gid 0, mtime 0), `zstd -19 -T1`, две
-  сборки + `cmp`; SHA архива пишется в `dist/SHA256SUMS`.
+  сборки + `cmp`; SHA архива пишется в `dist/SHA256SUMS`. Текущий архив
+  `octant-data-v3.tar.zst`: 2 973 500 B, SHA-256
+  `5f5218991eb01e257bbf9d77efca1d92d7a3c879c403db9aad895e15948a8f98`,
+  payload 6 684 654 B; все контейнеры `format_version = 3`, `term_schema = 6`,
+  `bank_version = 3`.
 - VSOP2013/VSOP2010/TOP2013/TOP2010 в архив не входят: fetch-only (IMCCE).
 
 ---
@@ -1126,14 +1142,14 @@ validity_end = 3912545.0
 ### 8.1. Поставка (B8, финально)
 
 - **Репозиторий:** raw + `.octant` + manifest + hashes (полный набор для разработки/CI).
-- **Release asset:** `octant-data-v2.tar.zst` + `SHA256SUMS` + оба
+- **Release asset:** `octant-data-v3.tar.zst` + `SHA256SUMS` + оба
   `PROVENANCE` + `NOTICE` + два theory-manifest + merged `manifest.toml`;
-  прикладывается к тегу. Архив содержит VSOP87 и ELP2000-82B в schema-6 rev2;
+  прикладывается к тегу. Архив содержит VSOP87 и ELP2000-82B в schema-6 rev3;
   v0.5 добавит `elpmpp02.octant` (official-only).
 - **Fetch-only:** VSOP2013/VSOP2010/TOP2013/TOP2010 никогда не входят в
   репозиторий, `.crate` или архив; `scripts/fetch-planetary-data.sh` пишет
   только во внешний scratch-каталог, конвертер отказывается писать в репозиторий.
-- **crates.io:** только кодовые крейты; raw (26.6 MiB) и `.octant` (~5 MB) **не входят** в `.crate`. `cargo package --list`/size-check в CI.
+- **crates.io:** только кодовые крейты; raw (26.6 MiB) и `.octant` (6 431 232 B) **не входят** в `.crate`. `cargo package --list`/size-check в CI.
 - **Установка:** пользователь распаковывает архив в каталог и задаёт `OCTANT_DATA_DIR`; явный `OCTANT_*_FILE` допустим только внутри него. Библиотека не ходит в сеть.
 - **Пути:** `OCTANT_DATA_DIR` → `DataRoot`; явный путь confined к нему; path allowlist; mmap read-only.
 - **Почему не в `.crate`:** Cargo не устанавливает data-файлы в стабильное место; `CARGO_MANIFEST_DIR` — compile-time и ненадёжен для развёрнутого приложения. Для будущих сотен МБ это тем более неприменимо. Data-архив — единый механизм для всех теорий.
@@ -1159,7 +1175,7 @@ validity_end = 3912545.0
 ### 9.1. Unsafe
 
 - `octant-core`: `#![forbid(unsafe_code)]`.
-- `octant-data`: `#![deny(unsafe_code)]`; **четыре** `#[allow(unsafe_code)]` в двух файлах: один на создание read-only mmap в `src/mmap.rs` (один `unsafe`-блок вокруг `MmapOptions::map`) и три zero-copy helper'а в `src/container.rs` (`F64Array::as_slice`, `I16Array::as_slice`, `U32Array::as_slice`). Каждый helper проверяет little-endian, целое число элементов и выравнивание и возвращает `Option<&[T]>`; иначе вызывающий декодирует через `from_le_bytes`.
+- `octant-data`: `#![deny(unsafe_code)]`; **четыре** `#[allow(unsafe_code)]` в двух файлах: один на создание read-only mmap в `src/mmap.rs` (один `unsafe`-блок вокруг `MmapOptions::map`) и три zero-copy helper'а в `src/container.rs` (`F64Array::as_slice`, `I16Array::as_slice`, `U16Array::as_slice`). Каждый helper проверяет little-endian, целое число элементов и выравнивание и возвращает `Option<&[T]>`; иначе вызывающий декодирует через `from_le_bytes`.
 - `octant-series`: `#![deny(unsafe_code)]`; **один** `#![allow(unsafe_code)]` — модуль `src/sincos/x86.rs` (AVX2 256-bit primary `sin`/`cos`, SSE4.1 fallback). Внутри — `#[target_feature]`-функции с SAFETY-комментариями; модуль достижим только через `is_x86_feature_detected!`, поэтому безопасный API не может выполнить неподдерживаемую инструкцию.
 - `octant-vsop87`, `octant-elp2000`, `octant-planetary`: `#![forbid(unsafe_code)]`, **без собственных `unsafe`-сайтов**; все SIMD-ядра берутся из `octant-series`. `octant-planetary` сохраняет `kernel.rs` только как dispatch/скалярный слой.
 - `MmapStore` — только read-only mapping; никаких `map_mut`, `flush`, записи.
@@ -1178,10 +1194,11 @@ validity_end = 3912545.0
 
 ### 9.3. Проверки
 
-- `magic`, `format_version`, `endianness`, `header_len`, `total_len`, `section_table` bounds, `section_count` overflow.
-- Alignment 8: header/table/terms/metadata; `term_offset % 8 == 0`; `term_len == term_count*term_size`.
-- Bounds: все offset/len/count через checked arithmetic; `get` вместо индексации; непересечение секций.
+- `magic`, `format_version` (только 3), `endianness`, `header_len`, `total_len`, `section_table` bounds, `section_count` overflow.
+- Alignment 8: header/table/terms/metadata; `term_offset % 8 == 0`; `term_size == 0` (schema-6 банк).
+- Bounds: все offset/len/count через checked arithmetic; `get` вместо индексации; непересечение секций и плоскостей; zero-плоскости не занимают диапазонов.
 - Enum-значения: theory/frame/coord/units/time_scale/kind/schema; неизвестные → `DataError`.
+- Банк: magic, `bank_version == 3`, flags в `0x1FFF`, zero-флаги ↔ offset 0, `INTERLEAVED_SC` только для shared linear с обеими ненулевыми `S`/`C` (`c_off = 0`, `s_off` — пары `[S_i,C_i]`), `args_count` 1..=65536 (`BadSharedArgumentCount`), каждый `u16`-индекс < `args_count`, trailing padding < 64 B и только нули.
 - `payload_sha256`; внешний SHA256.
 - `validity_start/end`; `OutOfRange`.
 - Никаких паник на произвольных байтах; fuzz prefix/truncation.
@@ -1199,11 +1216,12 @@ validity_end = 3912545.0
 
 ## 10. Тесты
 
-### 10.1. Контейнер (`container.rs` unit tests, `octant-data/tests/{v2_container,schema6_rev2}.rs`)
+### 10.1. Контейнер (`container.rs` unit tests, `octant-data/tests/{v2_container,schema6_rev3}.rs`)
 
 - Валидный минимальный контейнер (1 секция, 1 терм) → parse/term read.
 - Ошибки: короткий header, bad magic/version/theory/frame/coord/units/time_scale/kind/schema, endianness, `total_len != len`, `section_table` bounds, `section_count` overflow, alignment, `term_len` mismatch, overlap, unsorted, duplicate, term range out of bounds, SHA256 mismatch, metadata bounds, missing body, inconsistent validity, non-finite/inverted validity.
-- LE-декодирование вручную сформированных байтов; `as_slice` alignment/endianness fallback для `F64Array`/`I16Array`/`U32Array`.
+- LE-декодирование вручную сформированных байтов; `as_slice` alignment/endianness fallback для `F64Array`/`I16Array`/`U16Array`; zero/strided `F64Array` (`is_zero`, логические `len`/`get`/`iter`, `as_slice() == None`, `as_bytes()`); `U16Array` индексы и их проверка.
+- Schema-6 rev3: zero-плоскости `ZERO_S`/`ZERO_C`/`ZERO_A`/`ZERO_B`/`ZERO_CAL_B`, `INTERLEAVED_SC` (пары `[S_i,C_i]`, `c_off = 0`), `args_count` 1..=65536 (`BadSharedArgumentCount`), полностью нулевые секции структурно допустимы, отклонение rev1/rev2 (`UnsupportedVersion`/`UnsupportedBankVersion`).
 - Fuzz-lite: все префиксы валидного файла не паникуют; случайные байты → `DataError`.
 - SHA-256 known-answer (`sha2`).
 
@@ -1211,7 +1229,7 @@ validity_end = 3912545.0
 
 - `vsop87.chk`: 500 блоков; 80 version-0 пропущены; 420 A–E сверены (A 90, B/C/D 80, E 90).
 - Загружает `vsop87{a..e}.octant`; для каждой версии — `Dataset::from_bytes`.
-- Сравнивает 3 позиции + 3 скорости; допуск `5e-10` (AU/рад, AU/день, рад/день).
+- Сравнивает 3 позиции + 3 скорости; допуск `1e-8` AU/рад и `5e-10` AU/день (рад/день).
 - Проверяет покрытие всех тел/эпох, включая EMB (A) и Sun (E).
 - **B1:** на границах validity — Ok; за границей — `EvalError::OutOfRange`; `extrapolate()` — считает.
 - **B2:** EMB/Sun — first-class, не пропущены в oracle.
@@ -1226,8 +1244,10 @@ validity_end = 3912545.0
 
 ### 10.3a. Schema-6 plane access (`tests/batch.rs`, `boundaries.rs`)
 
-- `Dataset::from_bytes` отвергает non-per-term banks, `S != 0`,
-  `time_unit != millennium` и чужой `bank_mode`.
+- `Dataset::from_bytes` отвергает non-per-term banks, ненулевой `S`
+  (логический `ZERO_S` или явные нули допустимы), `time_unit != millennium`,
+  чужой `bank_mode` и неверную revision банка; `ZERO_C`-секция даёт нулевой
+  вклад без вызова ядра.
 - `F64Array::as_slice` fast path (выровненные little-endian данные) и
   стековый decode (невыровненный контейнер) дают одну серию; тест
   `unaligned_container_matches_aligned` сверяет их с допуском `1e-12` AU /
@@ -1235,7 +1255,8 @@ validity_end = 3912545.0
 - `boundaries.rs` вычисляет `alpha = 0` сумму при `T = 0` прямо из плоскостей
   `C`/`phi0`, независимо от evaluator.
 - Отдельного предвычисленного кэша нет; `as_slice` в `container.rs` —
-  единственный zero-copy путь (три allow).
+  единственный zero-copy путь (три allow). Zero-плоскости не читаются и в
+  диапазоны/сканирование не входят.
 
 ### 10.4. Производная (`tests/consistency.rs`, continuity probe)
 
@@ -1260,7 +1281,7 @@ validity_end = 3912545.0
 - Copy fallback (feature) — те же результаты; off by default.
 - `OutOfRange` на границах и вне; `extrapolate()` явно.
 - `unsafe` audit: allow'ы в `octant-data/src/mmap.rs` (1),
-  `octant-data/src/container.rs` (3: `F64Array`/`I16Array`/`U32Array::as_slice`)
+  `octant-data/src/container.rs` (3: `F64Array`/`I16Array`/`U16Array::as_slice`)
   и `octant-series/src/sincos/x86.rs` (1).
 - Windows final-component TOCTOU не тестируется (документированный residual); SIGBUS не тестируется разрушающе; оба документированы.
 
@@ -1317,13 +1338,13 @@ Workflow: `.github/workflows/ci.yml`, `permissions: contents: read`.
 3. `test` — `cargo test --workspace --all-features` + `xtask`.
 4. `docs` — rustdoc `-D warnings`.
 5. `data` — `cargo xtask check` + `git diff --exit-code`.
-6. `package` — deterministic `octant-data-v2.tar.zst` + upload.
+6. `package` — deterministic `octant-data-v3.tar.zst` + upload.
 7. `feature-matrix` — std/no_std, mmap, copy-fallback, libm smoke, portable/force-scalar, planetary reference.
 8. `no-std` — `thumbv7em-none-eabihf`: `octant-data`, `octant-series` и `octant`/`octant-vsop87` без `libm`; ELP/planetary с `libm`; mixed facade с `libm`.
 9. `msrv` — 1.85.
 10. `benches` — `cargo bench --no-run`.
 11. `package-size` — `./scripts/check-crate-contents.sh`; raw/`.octant` не в `.crate`.
-12. `unsafe-audit` — allow'ы только в трёх файлах: `octant-data/src/mmap.rs` (1), `octant-data/src/container.rs` (3: `F64Array`/`I16Array`/`U32Array::as_slice`), `octant-series/src/sincos/x86.rs` (1); `unsafe {`-блоки вне них запрещены.
+12. `unsafe-audit` — allow'ы только в трёх файлах: `octant-data/src/mmap.rs` (1), `octant-data/src/container.rs` (3: `F64Array`/`I16Array`/`U16Array::as_slice`), `octant-series/src/sincos/x86.rs` (1); `unsafe {`-блоки вне них запрещены.
 13. `generated-constants` — `scripts/gen_sincos.py` byte-for-byte.
 14. `perf-gate` — non-blocking `tests/perf.rs`.
 
@@ -1334,8 +1355,8 @@ Workflow: `.github/workflows/ci.yml`, `permissions: contents: read`.
 ### 13.1. Зафиксированный порядок roadmap
 
 1. **v0.1 — VSOP87 A–E.** Self-contained; no_std/`&[u8]`; mmap.
-2. **v0.2 — ELP2000-82B.** IMCCE, 36 официальных файлов, 37 872 терма; schema-6 rev2 container; Moon; arcsec/km; аргументы D,l′,l,F + планетные; main args до t^4, возмущения t^0..t^1, амплитуда t^0..t^2.
-3. **v0.3 — VSOP2013 + VSOP2010 + TOP2013 + TOP2010.** Один крейт `octant-planetary`, schema-6 revision-2 linear per-term (реализовано); официальные `.dat` — **fetch-only**, в репозиторий/архив не входят.
+2. **v0.2 — ELP2000-82B.** IMCCE, 36 официальных файлов, 37 872 терма; schema-6 rev3 container; Moon; arcsec/km; аргументы D,l′,l,F + планетные; main args до t^4, возмущения t^0..t^1, амплитуда t^0..t^2.
+3. **v0.3 — VSOP2013 + VSOP2010 + TOP2013 + TOP2010.** Один крейт `octant-planetary`, schema-6 revision-3 linear per-term (реализовано); официальные `.dat` — **fetch-only**, в репозиторий/архив не входят.
 4. **v0.4 — `octant-series`.** Общие `sin`/`cos`-ядра и SIMD dispatch; теории без собственного `unsafe` (реализовано в `9109b42`).
 5. **v0.5 — ELP/MPP02.** Позже; **только официальный SYRTE/IMCCE источник**; 6 файлов; параметры LLR/DE405/DE406; GitHub-зеркало — только сверка.
 6. **v0.6 — JPL DE.** SPK/бинарные ядра; отдельный loader; не смешивать с ELP/VSOP.
@@ -1351,18 +1372,20 @@ Workflow: `.github/workflows/ci.yml`, `permissions: contents: read`.
   - `body_id` глобальные (Pluto=11, etc.);
   - `frame` J2000; `time_scale` TDB;
   - `validity` по документации теории;
-  - `term_schema = 6` revision 2 (реализовано, v0.3): 192-байтный `OCTBANK3`
-    с одной таблицей `(φ0, φ1)` на тело.
-- ELP использует schema 6 revision 2 (§5.8): main problem в multi-argument
-  `bank_mode = 3`, возмущения — в linear per-term `bank_mode = 2`
-  (`phi0 = B + Σ m_j·c_j0`, `phi1 = Σ m_j·c_j1`, период не хранится). Файл —
-  `data/elp82b/octant/elp82b.octant`, 1 460 224 B; evaluator читает его
+  - `term_schema = 6` revision 3 (реализовано, v0.3): 192-байтный `OCTBANK3`
+    (`bank_version = 3`) с одной таблицей `(φ0, φ1)` на тело, `u16`
+    индексами, `ZERO_S` или `INTERLEAVED_SC`, и сортировкой термов по индексу.
+- ELP использует schema 6 revision 3 (§5.8): main problem в multi-argument
+  `bank_mode = 3` (`ZERO_B|ZERO_CAL_B`, `cal.b = 0`, partials применяются),
+  возмущения — в linear per-term `bank_mode = 2` (`S = A`, `ZERO_C`,
+  `phi0 = B + Σ m_j·c_j0`, `phi1 = Σ m_j·c_j1`, период не хранится). Файл —
+  `data/elp82b/octant/elp82b.octant`, 1 134 976 B; evaluator читает его
   напрямую.
-- VSOP87 в поставляемых данных — schema-6 revision 2 linear per-term
-  (`bank_mode = 2`, `time_unit = 1`); конвертер `xtask vsop87
+- VSOP87 в поставляемых данных — schema-6 revision 3 linear per-term
+  (`bank_mode = 2`, `ZERO_S`, `time_unit = 1`); конвертер `xtask vsop87
   convert6/check6`, он же `cargo xtask convert/check`, пишет
-  `data/vsop87/octant/`.
-- `term_schema`/`term_size` — extension point; неизвестная схема → `DataError::UnsupportedTermSchema`.
+  `data/vsop87/octant/` (5 296 256 B).
+- `term_schema`/`term_size` — extension point; неизвестная схема → `DataError::UnsupportedTermSchema`; неподдерживаемая revision банка → `DataError::UnsupportedBankVersion`.
 - **B9:** спецификация парсинга официальных `.dat` VSOP2013/TOP2013 — **v0.3**, VSOP2010/TOP2010 — **v0.4**. В v0.2 — только ELP82B; в v0.1 — только VSOP87.
 
 ### 13.3. ELP2000-82B (v0.2)
@@ -1372,14 +1395,14 @@ Workflow: `.github/workflows/ci.yml`, `permissions: contents: read`.
 - **Порядок аргументов в файлах: D, l′, l, F** (подтверждено ELP1/ELP2); не D,F,l,l′ из README. Базис 13 аргументов: `D, lp, l, F, Me, Ve, EM, Ma, Ju, Sa, Ur, Ne, zeta`.
 - **Степени разделены:** `t_power` (амплитуда) — `t^0..t^2`; `arg_max_power` (полином аргументов) — main до `t^4`, возмущения `t^0..t^1`; `t^3` в ELP82B нет.
 - **Layouts:** A (ELP1–3) 99 символов; B (ELP4–9, 22–36) 45; C (ELP10–21) 63. Всего **37 872 терма**.
-- **Main problem calibration:** сырая амплитуда требует калибровки по официальному Fortran/PS. Официальные значения (Table G/H, проверено компиляцией `ELP82B_1`): `22639.55″ → 22639.585779999783″`, `385000.52719 км → 385000.5289868033 км`, `-20905.32206 км → -20905.35504324328 км`. Research-примеры `22639.38868`/`385000.518662` ошибочны (DELG применён к столбцу производной по `e`). В контейнере — `cal.b` и `cal.partials` (DELNU/DELNP/DELG/DELE/DELEP; `B2=dA/dDELG`, `B3=dA/dDELE`, `B4=dA/dDELEP`, `-2A·DELNU/3` для всех термов ELP3); `A` остаётся сырой.
+- **Main problem calibration:** сырая амплитуда требует калибровки по официальному Fortran/PS. Официальные значения (Table G/H, проверено компиляцией `ELP82B_1`): `22639.55″ → 22639.585779999783″`, `385000.52719 км → 385000.5289868033 км`, `-20905.32206 км → -20905.35504324328 км`. Research-примеры `22639.38868`/`385000.518662` ошибочны (DELG применён к столбцу производной по `e`). В контейнере — `cal.b` (логический ноль через `ZERO_CAL_B`, т.е. 0.0) и `cal.partials` (DELNU/DELNP/DELG/DELE/DELEP; `B2=dA/dDELG`, `B3=dA/dDELE`, `B4=dA/dDELEP`, `-2A·DELNU/3` для всех термов ELP3), `B` хранится как `ZERO_B`; `A` остаётся сырой, partials продолжают применяться.
 - **Третья числовая колонка B/C** — период в годах; официальный Fortran её не читает. В schema-6 linear bank периода нет: конвертер проверяет `2π/|phi1|` против опубликованного значения, в контейнер период не пишется.
-- Контейнер: `theory_id=10`, `body_id=Moon (12)`, `frame=GeocentricEclipticJ2000`, `coordinates=LBR`, `units=ArcsecKm`, `time_scale=TDB`; schema-6 rev2 section/term bank (см. §5.3–5.4); `arg_set=1`, `param_set=1`.
+- Контейнер: `theory_id=10`, `body_id=Moon (12)`, `frame=GeocentricEclipticJ2000`, `coordinates=LBR`, `units=ArcsecKm`, `time_scale=TDB`; schema-6 rev3 section/term bank (см. §5.3–5.4); `arg_set=1`, `param_set=1`; main flags `MULTI_ARG|HAS_COEFS|HAS_CAL|ZERO_B|ZERO_CAL_B`, linear flags `LINEAR|PER_TERM_PHI|ZERO_C`.
 - `xtask` converter: 36 файлов → `elp82b.octant` + manifest; строгий парсер layouts A/B/C (`4i3/5i3/11i3`) + phase/amplitude/coefs; проверка `arg_ids`, `A/cal`, `B1..B6`, `t_power`, `arg_max_power`, `period_years`, сортировка/диапазоны; **фаза ELP82B в градусах → радианы**; arcsec/km сохраняются; raw-текст — provenance.
 - API (**реализовано в v0.2**, подробности — [`elp2000.md`](elp2000.md)):
   ```rust
   // octant-elp2000
-  pub struct Elp82b<'a> { /* Container + schema-6 rev2 checks + multi-arg/linear banks + kernels */ }
+  pub struct Elp82b<'a> { /* Container + schema-6 rev3 checks + multi-arg/linear banks + kernels */ }
   impl Elp82b<'a> {
       pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError>;
       pub fn from_store<S: DataStore + ?Sized>(store: &'a S) -> Result<Self, DataError>;
@@ -1411,14 +1434,14 @@ Workflow: `.github/workflows/ci.yml`, `permissions: contents: read`.
   }
   ```
   `Mpp02Model` — параметр вычисления; DE405/DE406 в источнике — одна посадка, но API различает; `param_set` в секции фиксирует 2/3/4 при предвычислении.
-- `theory_id=11`, `body_id=Moon (12)`; тот же schema-6 rev2 container.
+- `theory_id=11`, `body_id=Moon (12)`; тот же schema-6 rev3 container.
 - Лицензирование: официальный источник; статус проверить; зеркало GPL-3.0 не перелицензировать и не поставлять.
 
 ### 13.5. VSOP2013/TOP2013 (v0.3) и VSOP2010/TOP2010 (v0.4)
 
 - Официальные `.dat` — текст (см. §1.9); mmap текста + parser; опционально compact cache в `.octant`.
 - Объёмы: VSOP2010 ~280 МБ, VSOP2013 solution ~290 МБ (+ ephemerides ~392 МБ/файл — не для библиотеки), TOP2010 ~58 МБ, TOP2013 ~68 МБ.
-- `octant-data-v2.tar.zst` содержит только VSOP87 и ELP2000-82B. VSOP/TOP
+- `octant-data-v3.tar.zst` содержит только VSOP87 и ELP2000-82B. VSOP/TOP
   остаются **fetch-only** и в архив не входят: `scripts/fetch-planetary-data.sh`
   + `cargo xtask planetary convert` пишут во внешний каталог; конвертер
   отказывается писать в репозиторий.
@@ -1460,7 +1483,7 @@ Workflow: `.github/workflows/ci.yml`, `permissions: contents: read`.
 | Риск | Влияние | Мера |
 |---|---|---|
 | Данные обязательны во runtime | без файла нет расчёта | `LoadError`, env/path, data archive, docs |
-| Поставка данных vs crates.io | 27 МБ raw + 5 МБ bin | data archive/release; `.crate` без данных; package-size CI |
+| Поставка данных vs crates.io | 27 МБ raw + 6.4 МБ bin | data archive/release; `.crate` без данных; package-size CI |
 | mmap на экзотических платформах | нет `MmapStore` | `mmap` feature; optional `copy-fallback`; no_std slice |
 | mmap SIGBUS/изменение файла | падение/мусор | read-only, fstat/TOCTOU, checksum, immutable data dir; риск документирован |
 | Path traversal/symlink | чтение чужого файла | `DataRoot`, path allowlist, env confinement, `O_NOFOLLOW`/reparse check; Windows residual |
@@ -1468,7 +1491,7 @@ Workflow: `.github/workflows/ci.yml`, `permissions: contents: read`.
 | SHA256 больших файлов | startup cost | v0.1 full; future header/per-section checks |
 | Неверный `theory_id`/`body_id` | чужие данные | numeric registry + semantic checks |
 | `OutOfRange` строг | нельзя считать вне | `extrapolate()`; validity в manifest; no clamp |
-| 208 823 терма × 32 B | 6 987 840 B ≈ 6.66 MiB | f64 LE плоскости `S/C/phi0/phi1`; сжатие/f32 — отдельное решение |
+| 208 823 терма × 24 B | 5 296 256 B ≈ 5.05 MiB | f64 LE плоскости `C/phi0/phi1`, `S` — `ZERO_S` без байтов; сжатие/f32 — отдельное решение |
 | Формат эволюционирует | старые файлы | magic/version/schema/term_size; unknown → error |
 | VSOP2010/2013 `.dat` — текст | неверная предпосылка | v0.3/v0.4 spec; binary variant — по spec |
 | ELP82B: 36 разнородных файлов, layouts 99/45/63 | сложность конвертера | manifest по группам ELP1–3/4–9/10–21/22–33/34–36; 37 872 терма; golden tests |
@@ -1481,7 +1504,7 @@ Workflow: `.github/workflows/ci.yml`, `permissions: contents: read`.
 | MPP02 mirror GPL-3.0 | заражение лицензии | не копировать данные/код; только сверка результатов |
 | ELP arcsec/km vs AU/rad | путаница единиц | `LunarState` с явными единицами; не выдавать молча `Cartesian` AU |
 | term_schema / variable term_size | ошибки парсинга | строгая формула `align8(2*arg_count+16+8*coef_count)`; bounds/fuzz |
-| Сортировка | неверный порядок | validate |S|+|K| non-increasing; preserve |
+| Сортировка | неверный порядок | VSOP87: validate |S|+|K| non-increasing; preserve; planetary shared-linear: stable sort terms by argument index (таблица и порядок секций не меняются) |
 | A=sqrt(S²+K²) rounding | ложные ошибки | tolerance; B/C validation |
 | EMB/Sun validity | нет p0 | conservative ±4000; docs |
 | VSOP87 public domain без лицензии | юридическая неопределённость | NOTICE, attribution, не перелицензировать; риск зафиксирован |
@@ -1501,7 +1524,7 @@ Workflow: `.github/workflows/ci.yml`, `permissions: contents: read`.
 5. B–E, feature matrix, oracle 420/420 (EMB/Sun), consistency/derivative, OutOfRange/extrapolate.
 6. Facade `octant`, docs, no_std/libm, mmap/path security, data archive.
 7. Бенчмарки, CI, `cargo xtask check`, security audit.
-8. v0.2 ELP2000-82B: отдельный крейт, schema-6 rev2 container; 36 файлов IMCCE; Moon.
+8. v0.2 ELP2000-82B: отдельный крейт, schema-6 rev3 container; 36 файлов IMCCE; Moon.
 9. v0.3 VSOP2013+TOP2013; v0.4 VSOP2010+TOP2010; v0.5 ELP/MPP02 official-only; v0.6 JPL DE.
 
 DoD v0.1:
@@ -1526,7 +1549,7 @@ DoD v0.1:
 
 1. **`theory_id` на вариант** (VSOP87A..E = 1..5) vs family+`variant` field. Выбран per-variant: проще, однозначнее, feature-gated файлы. Если нужен один файл на семейство — добавить `variant` в header/section и пересмотреть ID.
 2. **Validity EMB/Sun:** p0 не опубликован; консервативно ±4000 лет; при желании — separate metadata.
-3. **Размер 6 987 840 B ≈ 6.66 MB:** следствие 208 823 × 32 B (плюс 192-байтные банки и выравнивание) и f64 LE. Жёсткий лимит потребует f32/квантования/сжатия — отдельное решение.
+3. **Размер 5 296 256 B ≈ 5.05 MiB:** следствие 208 823 × 24 B (три `f64`-плоскости `C/phi0/phi1` после `ZERO_S`, плюс 192-байтные банки и выравнивание) и f64 LE. Жёсткий лимит потребует f32/квантования/сжатия — отдельное решение.
 4. **B9:** формат `.dat` 2013 — v0.3, 2010 — v0.4; ELP82B — v0.2; в v0.1 только VSOP87.
 5. **Юридический статус VSOP87:** пользователь решил считать public domain; явной лицензии нет; NOTICE/риск зафиксированы; не перелицензировать.
 6. **ELP82B (v0.2):** точная validity из notice; калибровочная процедура main problem — из официального Fortran/PS (не угадывать); статус лицензии IMCCE проверить; вендорить только данные, не Fortran/бинарники; не предполагать public domain автоматически.

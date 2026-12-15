@@ -5,7 +5,7 @@
 # DATA IS SUBJECTED TO CONDITIONS" and https://www.imcce.fr/mentions-legales
 # requires authorisation to reproduce them. The series are therefore never
 # committed, vendored, cached or uploaded: every run downloads them into
-# /tmp/octant-planetary-data, converts them into schema-6 revision-2
+# /tmp/octant-planetary-data, converts them into schema-6 revision-3
 # containers in /tmp/octant-planetary-out, and both directories die with the
 # runner.
 #
@@ -58,8 +58,8 @@ jobs:
       - name: Fetch the IMCCE series into /tmp
         run: ./scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
 
-      - name: Convert to schema-6 revision-2 containers in /tmp
-        run: cargo xtask planetary convert --schema6 --raw /tmp/octant-planetary-data --out /tmp/octant-planetary-out
+      - name: Convert to schema-6 revision-3 containers in /tmp
+        run: cargo xtask planetary convert --raw /tmp/octant-planetary-data --out /tmp/octant-planetary-out
 
       # `tests/reference.rs` is a no-op when the data are absent, so fail here
       # instead of silently passing a skipped run.

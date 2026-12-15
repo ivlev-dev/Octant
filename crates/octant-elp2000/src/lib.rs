@@ -1,7 +1,7 @@
 //! ELP2000-82B lunar theory: geocentric positions and analytical velocities.
 //!
 //! The crate evaluates the official ELP2000-82B series (36 files, 37 872 terms)
-//! from a schema-6 revision-2 `elp82b.octant` container and reproduces the
+//! from a schema-6 revision-3 `elp82b.octant` container and reproduces the
 //! reference Fortran (`ELP82B_1`/`ELP82B_2`, BDL MCJCGF.9601). It is `no_std`
 //! compatible (with `libm` and an allocator) and performs no allocations while
 //! evaluating a state.
@@ -69,7 +69,9 @@
 //! The main problem (ELP1–3) stores the published amplitude `A` plus five
 //! partial derivatives with respect to the DE200/LE200 parameter deviations
 //! `DELNU, DELNP, DELG, DELE, DELEP`; the evaluator forms
-//! `A_eff = A + cal.b + sum(partials * Delta)`. The partial-derivative order
+//! `A_eff = A + cal.b + sum(partials * Delta)`. The shipped rev3 banks omit
+//! the phase and bias planes as `ZERO_B` and `ZERO_CAL_B` (`cal.b = 0`), but
+//! retain and apply the partial derivatives. The partial-derivative order
 //! matches notice Table G (`B2 = dA/dDELG`, `B3 = dA/dDELE`,
 //! `B4 = dA/dDELEP`), and the ELP3 distance term `-2A/3 * DELNU` is already
 //! folded into the stored partial. Calibration is the difference between a
@@ -182,7 +184,7 @@
 //! `#[allow(unsafe_code)]` attributes, all outside the theory crates:
 //! `octant-data/src/mmap.rs` (1, read-only memory map),
 //! `octant-data/src/container.rs` (3, checked zero-copy
-//! `F64Array`/`I16Array`/`U32Array::as_slice` helpers) and
+//! `F64Array`/`I16Array`/`U16Array::as_slice` helpers) and
 //! `octant-series/src/sincos/x86.rs` (1, AVX2/SSE4.1 intrinsics, only reachable
 //! through `is_x86_feature_detected!`). Every other crate is
 //! `#![forbid(unsafe_code)]`.

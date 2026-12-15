@@ -3,7 +3,7 @@
 //! The parser is the trust boundary for `.octant` files: it must return `Ok`
 //! or a typed `Err` for every byte sequence, never panic, never walk an
 //! unchecked offset, and never allocate or loop without a bound. These tests
-//! use a small, self-contained synthetic schema-6 revision-2 container and a
+//! use a small, self-contained synthetic schema-6 revision-3 container and a
 //! fixed xorshift64* generator, so failures are reproducible without external
 //! crates or a clock.
 
@@ -11,8 +11,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use octant_data::ids::{BankMode, SeriesKind, TermSchema, TimeUnit, theory_id};
 use octant_data::{
-    Container, ENDIANNESS_MARKER, FORMAT_VERSION_V2, HEADER_LEN, MAGIC, SCHEMA6_BANK_HEADER_LEN,
-    SCHEMA6_BANK_VERSION, SECTION_LEN_V2, Schema6View, TermView, Verify,
+    BANK_FLAG_INTERLEAVED_SC, BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE,
+    BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_S, Container, ENDIANNESS_MARKER, FORMAT_VERSION_V3,
+    HEADER_LEN, MAGIC, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2,
+    SHARED_BANK_MAGIC, Schema6View, TermView, Verify,
 };
 
 const VALIDITY: (f64, f64) = (2_400_000.0, 2_500_000.0);
@@ -42,7 +44,7 @@ fn align(value: usize, alignment: usize) -> usize {
     value.div_ceil(alignment) * alignment
 }
 
-/// Builds a linear per-term schema-6 revision-2 bank.
+/// Builds a linear per-term schema-6 revision-3 bank.
 fn linear_per_term_bank(terms: &[(f64, f64, f64, f64)]) -> Vec<u8> {
     let count = terms.len();
     let mut bytes = vec![0_u8; SCHEMA6_BANK_HEADER_LEN];
@@ -91,7 +93,7 @@ fn valid_container(metadata: &[u8]) -> Vec<u8> {
 
     let mut bytes = vec![0_u8; total_len];
     bytes[..8].copy_from_slice(&MAGIC);
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V2);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
     write_u16(&mut bytes, 10, HEADER_LEN as u16);
     write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
     write_u32(&mut bytes, 16, u32::from(!metadata.is_empty()));
@@ -126,6 +128,135 @@ fn valid_container(metadata: &[u8]) -> Vec<u8> {
         write_u64(&mut bytes, 96, metadata.len() as u64);
         bytes[metadata_offset..metadata_offset + metadata.len()].copy_from_slice(metadata);
     }
+    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
+    bytes[56..88].copy_from_slice(&digest);
+    bytes
+}
+
+/// Builds a per-term linear bank with both amplitude planes logically zero.
+fn rev3_zero_per_term_bank() -> Vec<u8> {
+    let mut bytes = vec![0_u8; SCHEMA6_BANK_HEADER_LEN];
+    let mut push_plane = |values: &[f64]| -> usize {
+        let start = align(bytes.len(), 64);
+        bytes.resize(start, 0);
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        start
+    };
+    let phi0 = push_plane(&[0.25]);
+    let phi1 = push_plane(&[0.5]);
+    let bank_len = align(bytes.len(), 64);
+    bytes.resize(bank_len, 0);
+    bytes[..8].copy_from_slice(&SHARED_BANK_MAGIC);
+    write_u64(
+        &mut bytes,
+        8,
+        BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI | BANK_FLAG_ZERO_S | BANK_FLAG_ZERO_C,
+    );
+    write_u64(&mut bytes, 16, 1);
+    write_u64(&mut bytes, 64, phi0 as u64);
+    write_u64(&mut bytes, 72, phi1 as u64);
+    write_u64(&mut bytes, 136, bank_len as u64);
+    write_u16(&mut bytes, 144, SCHEMA6_BANK_VERSION);
+    bytes
+}
+
+/// Builds a shared linear bank with an interleaved pair plane and a `u16`
+/// index plane. `args_absolute` is the absolute file offset of the table.
+fn rev3_interleaved_shared_bank(args_absolute: u64) -> Vec<u8> {
+    let mut bytes = vec![0_u8; SCHEMA6_BANK_HEADER_LEN];
+    // Body-level table: one `(phi0, phi1)` pair directly after the header.
+    bytes.resize(SCHEMA6_BANK_HEADER_LEN + 16, 0);
+    write_f64(&mut bytes, SCHEMA6_BANK_HEADER_LEN, 0.25);
+    write_f64(&mut bytes, SCHEMA6_BANK_HEADER_LEN + 8, 1.5);
+    let pair = align(bytes.len(), 64);
+    bytes.resize(pair, 0);
+    bytes.extend_from_slice(&1.5_f64.to_le_bytes());
+    bytes.extend_from_slice(&(-2.5_f64).to_le_bytes());
+    let index = align(bytes.len(), 64);
+    bytes.resize(index, 0);
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    let bank_len = align(bytes.len(), 64);
+    bytes.resize(bank_len, 0);
+    bytes[..8].copy_from_slice(&SHARED_BANK_MAGIC);
+    write_u64(
+        &mut bytes,
+        8,
+        BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE | BANK_FLAG_INTERLEAVED_SC,
+    );
+    write_u64(&mut bytes, 16, 1);
+    write_u64(&mut bytes, 24, args_absolute);
+    write_u64(&mut bytes, 32, 1);
+    write_u64(&mut bytes, 40, pair as u64);
+    write_u64(&mut bytes, 48, 0);
+    write_u64(&mut bytes, 56, index as u64);
+    write_u64(&mut bytes, 136, bank_len as u64);
+    write_u16(&mut bytes, 144, SCHEMA6_BANK_VERSION);
+    bytes
+}
+
+/// Builds a rev3 container with a zero-plane per-term section and an
+/// interleaved shared-table section, exercising the new layouts during
+/// mutation tests.
+fn rev3_feature_container() -> Vec<u8> {
+    let table_len = 2 * SECTION_LEN_V2;
+    let first_offset = align(HEADER_LEN + table_len, 64);
+    let first_bank = rev3_zero_per_term_bank();
+    let second_offset = align(first_offset + first_bank.len(), 64);
+    let second_bank =
+        rev3_interleaved_shared_bank((second_offset + SCHEMA6_BANK_HEADER_LEN) as u64);
+    let total_len = align(second_offset + second_bank.len(), 8);
+    let mut bytes = vec![0_u8; total_len];
+    bytes[..8].copy_from_slice(&MAGIC);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
+    write_u16(&mut bytes, 10, HEADER_LEN as u16);
+    write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
+    write_u16(&mut bytes, 20, theory_id::ELP2000_82B);
+    write_u64(&mut bytes, 24, total_len as u64);
+    write_u64(&mut bytes, 32, HEADER_LEN as u64);
+    write_u64(&mut bytes, 40, table_len as u64);
+    write_u32(&mut bytes, 48, 2);
+
+    let sections = [
+        (
+            10_u16,
+            1_u8,
+            first_offset,
+            first_bank.len(),
+            BankMode::LinearPerTerm,
+        ),
+        (
+            11,
+            2,
+            second_offset,
+            second_bank.len(),
+            BankMode::LinearShared,
+        ),
+    ];
+    for (index, (body, coordinate, offset, bank_len, bank_mode)) in sections.into_iter().enumerate()
+    {
+        let base = HEADER_LEN + index * SECTION_LEN_V2;
+        write_u16(&mut bytes, base, body);
+        bytes[base + 2] = 1;
+        bytes[base + 3] = 1;
+        write_u16(&mut bytes, base + 4, 1);
+        bytes[base + 6] = 1;
+        bytes[base + 7] = SeriesKind::Sine.id();
+        write_u16(&mut bytes, base + 8, TermSchema::Schema6.id());
+        bytes[base + 10] = 0;
+        bytes[base + 11] = coordinate;
+        write_u16(&mut bytes, base + 12, 0);
+        write_f64(&mut bytes, base + 16, VALIDITY.0);
+        write_f64(&mut bytes, base + 24, VALIDITY.1);
+        write_u64(&mut bytes, base + 32, offset as u64);
+        write_u64(&mut bytes, base + 40, bank_len as u64);
+        write_u64(&mut bytes, base + 48, 1);
+        bytes[base + 99] = TimeUnit::Millennium.id();
+        bytes[base + 100] = bank_mode.id();
+    }
+    bytes[first_offset..first_offset + first_bank.len()].copy_from_slice(&first_bank);
+    bytes[second_offset..second_offset + second_bank.len()].copy_from_slice(&second_bank);
     let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
     bytes[56..88].copy_from_slice(&digest);
     bytes
@@ -200,12 +331,37 @@ fn walk_terms(view: &TermView<'_>) {
         let _ = bank.is_multi_arg();
         match bank.view() {
             Schema6View::Linear(view) => {
+                let _ = view.has_shared_table();
+                let _ = view.has_per_term_phases();
+                let _ = view.has_sine_plane();
+                let _ = view.has_cosine_plane();
+                let _ = view.is_interleaved_sc();
+                let _ = view.pair_plane();
+                if let Some(pair) = view.pair_plane() {
+                    for index in 0..=pair.len() {
+                        let _ = pair.get(index);
+                    }
+                    let _ = pair.as_slice();
+                    let _ = pair.is_zero();
+                    let _ = pair.iter().take(4).count();
+                }
+                if let Some(indices) = view.index_plane() {
+                    for index in 0..=indices.len() {
+                        let _ = indices.get(index);
+                    }
+                    let _ = indices.as_slice();
+                    let _ = indices.as_bytes();
+                }
                 for plane in [
                     view.sine_plane(),
                     view.cosine_plane(),
                     view.phase0_plane(),
                     view.phase1_plane(),
                 ] {
+                    let _ = plane.is_zero();
+                    let _ = plane.as_slice();
+                    let _ = plane.as_bytes();
+                    let _ = plane.iter().take(4).count();
                     for index in 0..=plane.len() {
                         let _ = plane.get(index);
                     }
@@ -225,6 +381,16 @@ fn walk_terms(view: &TermView<'_>) {
                 let arg_count = usize::from(view.arg_count());
                 let coef_count = usize::from(view.coefficient_count());
                 let cal_count = usize::from(view.calibration_count());
+                let _ = view.multiplier_plane().as_slice();
+                let _ = view.multiplier_plane().as_bytes();
+                if let Some(bias) = view.calibration_bias_plane() {
+                    let _ = bias.is_zero();
+                    let _ = bias.as_slice();
+                    let _ = bias.as_bytes();
+                    for index in 0..=bias.len() {
+                        let _ = bias.get(index);
+                    }
+                }
                 for plane in [
                     Some(view.amplitude_plane()),
                     Some(view.phase_plane()),
@@ -236,6 +402,10 @@ fn walk_terms(view: &TermView<'_>) {
                 .into_iter()
                 .flatten()
                 {
+                    let _ = plane.is_zero();
+                    let _ = plane.as_slice();
+                    let _ = plane.as_bytes();
+                    let _ = plane.iter().take(4).count();
                     for index in 0..=plane.len() {
                         let _ = plane.get(index);
                     }
@@ -245,6 +415,7 @@ fn walk_terms(view: &TermView<'_>) {
                     let _ = view.phase(index);
                     let _ = view.term(index);
                     let _ = view.period(index);
+                    let _ = view.calibration_bias(index);
                     for argument in 0..=arg_count {
                         let _ = view.multiplier(index, argument);
                     }
@@ -367,7 +538,9 @@ fn structural_field_mutations_never_panic() {
     let section_offsets = [
         0usize, 2, 4, 6, 7, 8, 10, 11, 12, 16, 24, 32, 40, 48, 64, 65, 66, 67, 85, 88, 97, 99, 100,
     ];
-    let bank_offsets = [8usize, 16, 24, 32, 40, 48, 56, 64, 72, 136, 144];
+    let bank_offsets = [
+        8usize, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 146,
+    ];
 
     let mut interesting: Vec<usize> = header_offsets.to_vec();
     interesting.extend(section_offsets.iter().map(|offset| section_base + offset));
@@ -452,7 +625,7 @@ fn random_buffers_never_panic() {
         }
         if case % 4 == 0 && bytes.len() >= HEADER_LEN {
             bytes[..8].copy_from_slice(&MAGIC);
-            write_u16(&mut bytes, 8, FORMAT_VERSION_V2);
+            write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
             write_u16(&mut bytes, 10, HEADER_LEN as u16);
             write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
         }
@@ -466,6 +639,63 @@ fn random_buffers_never_panic() {
                 "payload panic for random buffer case {case}"
             );
         }
+    }
+}
+
+#[test]
+fn rev3_feature_container_exercises_zero_interleaved_and_u16() {
+    let bytes = rev3_feature_container();
+    let container = Container::parse(&bytes, Verify::Payload).expect("valid rev3 seed");
+    walk_container(&container);
+    assert_eq!(container.section_count(), 2);
+    let first = container.section(0).expect("zero section");
+    let TermView::Schema6(bank) = first.terms_view().expect("schema-6 view") else {
+        panic!("expected schema-6 view");
+    };
+    let Schema6View::Linear(view) = bank.view() else {
+        panic!("expected linear view");
+    };
+    assert!(view.sine_plane().is_zero());
+    assert!(view.cosine_plane().is_zero());
+    assert_eq!(view.sine(0), Some(0.0));
+    assert_eq!(view.cosine(0), Some(0.0));
+
+    let second = container.section(1).expect("interleaved section");
+    let TermView::Schema6(bank) = second.terms_view().expect("schema-6 view") else {
+        panic!("expected schema-6 view");
+    };
+    let Schema6View::Linear(view) = bank.view() else {
+        panic!("expected linear view");
+    };
+    assert!(view.is_interleaved_sc());
+    assert_eq!(view.sine_plane().len(), 1);
+    assert_eq!(view.cosine_plane().len(), 1);
+    assert!(view.sine_plane().as_slice().is_none());
+    assert_eq!(view.sine(0), Some(1.5));
+    assert_eq!(view.cosine(0), Some(-2.5));
+    let pair = view.pair_plane().expect("pair plane");
+    assert_eq!(pair.len(), 2);
+    assert_eq!(view.index_plane().expect("u16 index").get(0), Some(0));
+    assert_eq!(view.argument_index(0), Some(0));
+}
+
+#[test]
+fn rev3_feature_prefixes_and_mutations_never_panic() {
+    let seed = rev3_feature_container();
+    for end in 0..=seed.len() {
+        assert!(
+            parse_and_walk(&seed[..end], Verify::HeaderOnly),
+            "panic at rev3 prefix length {end}"
+        );
+    }
+    let mut random = XorShift::new(0x7e30_0000_0000_0001);
+    for case in 0..128 {
+        let mut bytes = seed.clone();
+        mutate(&mut bytes, &mut random);
+        assert!(
+            parse_and_walk(&bytes, Verify::HeaderOnly),
+            "panic for rev3 mutation case {case}"
+        );
     }
 }
 

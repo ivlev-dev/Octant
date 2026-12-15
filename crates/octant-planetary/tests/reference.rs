@@ -3,10 +3,9 @@
 //! The IMCCE data are licence-restricted and never committed, so this test is a
 //! no-op unless the containers and the reference files are present:
 //!
-//! * `OCTANT_PLANETARY_DIR` (default `/tmp/opencode/planetary-schema6rv2`)
-//!   holds the schema-6 revision-2 containers produced by
-//!   `cargo xtask planetary convert`;
-//! * `OCTANT_PLANETARY_DATA` (default `/tmp/opencode/planetary/full`) holds the
+//! * `OCTANT_PLANETARY_DIR` (default `/tmp/octant-planetary-out`) holds the
+//!   schema-6 revision-3 containers produced by `cargo xtask planetary convert`;
+//! * `OCTANT_PLANETARY_DATA` (default `/tmp/octant-planetary-data`) holds the
 //!   official `.ctl` files fetched by `scripts/fetch-planetary-data.sh`.
 //!
 //! Because it needs the fetch-only data it is **not** a pull-request gate:
@@ -49,11 +48,11 @@ fn dir(variable: &str, default: &str) -> PathBuf {
 }
 
 fn containers() -> PathBuf {
-    dir("OCTANT_PLANETARY_DIR", "/tmp/opencode/planetary-schema6rv2")
+    dir("OCTANT_PLANETARY_DIR", "/tmp/octant-planetary-out")
 }
 
 fn raw() -> PathBuf {
-    dir("OCTANT_PLANETARY_DATA", "/tmp/opencode/planetary/full")
+    dir("OCTANT_PLANETARY_DATA", "/tmp/octant-planetary-data")
 }
 
 fn jd(value: f64) -> JulianDate<Tdb> {

@@ -6,7 +6,7 @@ use octant_data::DataError;
 use octant_planetary::{Body, Planetary, Theory};
 
 #[test]
-fn accepts_a_minimal_schema_six_revision_two_container() {
+fn accepts_a_minimal_schema_six_revision_three_container() {
     let bytes = support::single_body(vec![support::Term {
         phase0: 0.0,
         phase1: 1.0,

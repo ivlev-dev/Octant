@@ -25,7 +25,7 @@ responsible for their own assessment.
 | Third-party crates | `Cargo.lock` | their own licenses (all permissive today) | via crates.io, not vendored |
 
 The archive produced by `scripts/package-data.sh`
-(`octant-data-v2.tar.zst`) contains six containers (VSOP87 and ELP2000-82B),
+(`octant-data-v3.tar.zst`) contains six containers (VSOP87 and ELP2000-82B),
 three manifests (`manifest-vsop87.toml`, `manifest-elp82b.toml` and the merged
 `manifest.toml` index), both provenance files, `NOTICE` and `SHA256SUMS`. It
 never contains planetary VSOP2013/VSOP2010/TOP2013/TOP2010 data.

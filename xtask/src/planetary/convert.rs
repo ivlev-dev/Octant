@@ -69,7 +69,7 @@ pub fn container_name(theory: &Theory) -> String {
 
 /// Parses, validates and builds everything in memory.
 ///
-/// Every container is written in the canonical schema-6 revision-2 layout.
+/// Every container is written in the canonical schema-6 revision-3 layout.
 pub fn build_outputs(raw_dir: &Path, theories: &[&'static Theory]) -> Result<Output, String> {
     let inputs = inputs::verify(raw_dir)?;
     let mut outputs = Vec::with_capacity(theories.len());

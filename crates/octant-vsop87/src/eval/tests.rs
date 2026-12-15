@@ -7,7 +7,7 @@
 use super::*;
 use crate::dataset::fixture::{self, SectionSpec};
 use octant_core::JD_J2000;
-use octant_data::{Container, Verify};
+use octant_data::{Container, DataError, Verify};
 use octant_series::Strategy;
 
 /// Deterministic pseudo-random generator (xorshift64*).
@@ -251,6 +251,159 @@ fn four_dates_match_four_single_evaluations() {
             }
         }
     }
+}
+
+/// Builds a one-section container with explicit zero-plane flags.
+fn container_bytes_with_flags(
+    terms: Vec<(f64, f64, f64)>,
+    alpha: u8,
+    zero_sine: bool,
+    zero_cosine: bool,
+) -> Vec<u8> {
+    let mut section = SectionSpec::new(1, 1, alpha, (JD_J2000 - 1000.0, JD_J2000 + 1000.0), terms);
+    section.zero_sine = zero_sine;
+    section.zero_cosine = zero_cosine;
+    fixture::build(1, 1, 1, vec![section])
+}
+
+#[test]
+fn zero_sine_flag_matches_an_explicit_zero_plane() {
+    let terms = mixed_terms(37, 0x5151_0001);
+    let zero_s = container_bytes(terms.clone(), 0);
+    let explicit = container_bytes_with_flags(terms.clone(), 0, false, false);
+
+    let zero_view = view_of(&zero_s);
+    let explicit_view = view_of(&explicit);
+    assert!(!zero_view.has_sine_plane());
+    assert!(zero_view.sine_plane().is_zero());
+    assert_eq!(zero_view.sine_plane().len(), terms.len());
+    assert!(explicit_view.has_sine_plane());
+    assert!(!explicit_view.sine_plane().is_zero());
+    assert_eq!(zero_view.cosine_plane().len(), terms.len());
+
+    let ts = [0.0_f64, 0.37, -2.0, 6.0];
+    for kernel in kernels() {
+        for t in ts {
+            let (value, rate) = linear_sums(kernel, &zero_view, t);
+            let (expected_value, expected_rate) = linear_sums(kernel, &explicit_view, t);
+            assert_eq!(value.to_bits(), expected_value.to_bits());
+            assert_eq!(rate.to_bits(), expected_rate.to_bits());
+            let (position, velocity) = state_terms(kernel, &zero_view, t, 2);
+            let (expected_position, expected_velocity) = state_terms(kernel, &explicit_view, t, 2);
+            assert_eq!(position.to_bits(), expected_position.to_bits());
+            assert_eq!(velocity.to_bits(), expected_velocity.to_bits());
+        }
+        let (positions, velocities) = state_terms4(kernel, &zero_view, ts, 1);
+        let (expected_positions, expected_velocities) = state_terms4(kernel, &explicit_view, ts, 1);
+        for lane in 0..4 {
+            assert_eq!(
+                positions[lane].to_bits(),
+                expected_positions[lane].to_bits()
+            );
+            assert_eq!(
+                velocities[lane].to_bits(),
+                expected_velocities[lane].to_bits()
+            );
+        }
+    }
+}
+
+#[test]
+fn zero_cosine_section_uses_the_zero_fast_path() {
+    let terms = mixed_terms(53, 0xC051_0002);
+    let zero_c = container_bytes_with_flags(terms.clone(), 0, true, true);
+    let view = view_of(&zero_c);
+    assert!(!view.has_sine_plane());
+    assert!(!view.has_cosine_plane());
+    assert!(view.sine_plane().is_zero());
+    assert!(view.cosine_plane().is_zero());
+    assert_eq!(view.cosine_plane().len(), terms.len());
+    assert!(matches!(Planes::from_view(&view), Planes::Zero));
+
+    let explicit = container_bytes_with_flags(
+        terms
+            .iter()
+            .map(|&(phi0, phi1, _)| (phi0, phi1, 0.0))
+            .collect(),
+        0,
+        true,
+        false,
+    );
+    let explicit_view = view_of(&explicit);
+    assert!(explicit_view.has_cosine_plane());
+
+    let ts = [0.0_f64, 0.5, -1.25, 6.0];
+    for kernel in kernels() {
+        for t in ts {
+            assert_eq!(linear_sums(kernel, &view, t), (0.0, 0.0));
+            assert_eq!(position_terms(kernel, &view, t, 3), 0.0);
+            assert_eq!(state_terms(kernel, &view, t, 2), (0.0, 0.0));
+            let (value, rate) = linear_sums(kernel, &explicit_view, t);
+            assert_eq!(value, 0.0);
+            assert_eq!(rate, 0.0);
+            let (position, velocity) = state_terms(kernel, &explicit_view, t, 2);
+            assert_eq!(position, 0.0);
+            assert_eq!(velocity, 0.0);
+        }
+        assert_eq!(state_terms4(kernel, &view, ts, 4), ([0.0; 4], [0.0; 4]));
+    }
+}
+
+#[test]
+fn zero_sine_and_zero_cosine_keep_the_term_count() {
+    let terms = mixed_terms(19, 0xB07A_0003);
+    let bytes = container_bytes_with_flags(terms.clone(), 1, true, true);
+    let view = view_of(&bytes);
+    assert_eq!(view.len(), terms.len());
+    assert!(!view.has_sine_plane());
+    assert!(!view.has_cosine_plane());
+    assert_eq!(view.sine_plane().len(), terms.len());
+    assert_eq!(view.cosine_plane().len(), terms.len());
+    assert_eq!(view.phase0_plane().len(), terms.len());
+    assert_eq!(view.phase1_plane().len(), terms.len());
+    assert_eq!(position_terms(scalar(), &view, 2.5, 1), 0.0);
+    assert_eq!(state_terms(scalar(), &view, 2.5, 1), (0.0, 0.0));
+}
+
+#[test]
+fn nonzero_explicit_sine_plane_is_rejected() {
+    let terms = vec![(0.0, 1.0, 2.0)];
+    let bytes = container_bytes_with_flags(terms, 0, false, false);
+    let container = Container::parse(&bytes, Verify::HeaderOnly).expect("fixture container");
+    let section = container.section(0).expect("one section");
+    let base = usize::try_from(section.term_offset).expect("offset");
+    let sine = usize::try_from(u64::from_le_bytes(
+        section.terms[40..48].try_into().expect("sine offset"),
+    ))
+    .expect("sine offset");
+    let mut mutated = bytes;
+    mutated[base + sine] = 1;
+    let digest = octant_data::sha256(&mutated[octant_data::HEADER_LEN..]);
+    mutated[56..88].copy_from_slice(&digest);
+
+    let spec = crate::dataset::TheorySpec {
+        theory_id: 1,
+        frame: 1,
+        coordinate_system: 1,
+        units: 1,
+        time_scale: 1,
+        bodies: &[1],
+    };
+    assert!(matches!(
+        crate::dataset::parse(&mutated, &spec),
+        Err(DataError::InvalidSection)
+    ));
+}
+
+#[test]
+fn max_argument_skips_zero_cosine_sections() {
+    let validity = (JD_J2000 - 365.25, JD_J2000 + 365.25);
+    let contributing = SectionSpec::new(1, 1, 0, validity, vec![(0.5, 1000.0, 1.0)]);
+    let dead = SectionSpec::new(1, 2, 0, validity, vec![(0.0, 1.0e9, 0.0)]).with_zero_cosine();
+    let bytes = fixture::build(1, 1, 1, vec![contributing, dead]);
+    let container = Container::parse(&bytes, Verify::HeaderOnly).expect("fixture container");
+    let bound = max_argument(&container);
+    assert!((bound - 1.5).abs() <= 1e-9, "bound was {bound}");
 }
 
 /// Section banks may start at any address: `Dataset::from_bytes` takes an

@@ -56,16 +56,15 @@ profile, AVX2 + FMA selected.
 The historical v0.1/v0.4 tables below were recorded with
 `scaling_governor = conservative`, `scaling_max_freq = 2.1 GHz` and frequency
 during the runs 1.1–1.5 GHz. The schema-6 revision-2 measurements in the
-Planetary series and Composite system sections (and the current-vs-previous
-figures in the README) were recorded on 2026-12-14 with
-`scaling_governor = performance`, frequency ~2.3–3.4 GHz and loadavg 3–5 on
-8 logical CPUs. The P1 multi-date blocking table was measured on 2026-12-14 in
-release with thin LTO, and the P2 load-time table on 2026-12-14 in release,
-pinned with `taskset`, reporting medians; both contrast the previous tree
-(`HEAD` `fff53fe`) with the current tree. Absolute numbers from the two
-frequency regimes are not directly comparable; compare ratios and same-run A/B
-tables. The machine is noisy, so read the ratios rather than small absolute
-differences.
+Planetary series, P1/P2/P4 and Composite system sections (and the
+current-vs-previous figures in the README) were recorded on 2026-12-14/15
+with `scaling_governor = performance`, frequency ~2.3–3.4 GHz and loadavg 3–5
+on 8 logical CPUs; they remain the baseline for the revision-3 comparisons in
+[Schema-6 revision 3](#schema-6-revision-3-r5-2026-12-15) below. Unless noted,
+those absolute tables were measured on revision-2 containers. Absolute numbers
+from the two frequency regimes are not directly comparable; compare ratios and
+same-run A/B tables. The machine is noisy, so read the ratios rather than
+small absolute differences.
 
 Absolute numbers on this laptop are roughly half of what a desktop Zen 2+ gives;
 the ratios are what the design was tuned against. Re-record the data archive
@@ -132,13 +131,17 @@ latency-bound enough for SMT to add ~10 % more.
 The date batch keeps four epochs in one call and decodes each schema-6 plane
 chunk once, but the shared `linear_phase` kernel sums one epoch per pass. It
 reaches about the same throughput as the single-epoch kernel; the remaining
-difference is cache reuse of the four planes.
+difference is cache reuse of the planes.
 
 ### Schema-6 plane access (variant A)
 
-The shipped containers store per-term linear banks (`S`, `C`, `phi0`, `phi1`).
-`F64Array::as_slice` exposes the aligned little-endian planes as `&[f64]`, so
-`KernelSet::linear_phase` reads them in place. There is no `prepare` copy and no
+The shipped revision-3 containers store per-term linear banks with flags
+`LINEAR | PER_TERM_PHI | ZERO_S`: the sine plane is a logical zero with no
+bytes, and `C`, `phi0`, `phi1` are present as separate `f64` planes.
+`F64Array::as_slice` exposes the aligned little-endian present planes as
+`&[f64]`, so `KernelSet::linear_phase` reads them in place; zero planes are
+skipped, and strided views (interleaved `[S_i, C_i]`) decode through
+`get`/`iter` because `as_slice()` is `None`. There is no `prepare` copy and no
 `AoS -> SoA` transpose. Short local comparison against the former v1 AoS build
 (same machine and data, release, AVX2+FMA, one date at J2000):
 
@@ -155,10 +158,10 @@ These are short best-of runs, not Criterion medians; treat them as a
 no-regression check. An unaligned container falls back to a stack decode and
 stays within `1e-12` AU of the aligned path.
 
-### Planetary series (VSOP2013, schema-6 revision 2)
+### Planetary series (VSOP2013, schema-6 revision 2 baseline)
 
 `cargo bench -p octant-planetary` with the containers in
-`OCTANT_PLANETARY_DIR` (default `/tmp/opencode/planetary-schema6rv2`). All nine
+`OCTANT_PLANETARY_DIR` (default `/tmp/octant-planetary-out`). All nine
 bodies at one date, 11 dates of the `.ctl` grid, 2 607 947 terms, 327 677
 distinct arguments (7.96× reuse).
 
@@ -168,8 +171,10 @@ Measured on 2026-12-14 with AMD Ryzen 5 3500U (Zen+, 4C/8T), release,
 containers, AVX2 + FMA, default `Shared` strategy unless noted. The
 single-date `state`/per-date `Shared`/`Dense` rows are unaffected by P1/P2; the
 batch rows in this table are pre-P1 baselines — see
-[Multi-date blocking (P1)](#multi-date-blocking-p1-2026-12) for the current
-before/after figures:
+[Multi-date blocking (P1)](#multi-date-blocking-p1-2026-12) for the historical
+rev2 before/after figures and
+[Schema-6 revision 3](#schema-6-revision-3-r5-2026-12-15) for the current
+revision:
 
 | Path | ns/term | µs per date |
 |---|---:|---:|
@@ -202,23 +207,48 @@ TOP2013 container stays cache-bound. `state_batch`, `states_batch` and
 `states_for_bodies_batch` use a rayon pool only for at least
 `PARALLEL_MIN_DATES = 128` dates.
 
-Revision 2 reads the shared argument table zero-copy from the container and is
+Revision 2 read the shared argument table zero-copy from the container and was
 57.64 MB instead of ≈83 MB; the pre-rev2 loader rebuilt that table in a
-`BTreeMap` of 327 k entries. The benchmark's own `Planetary::from_bytes` parse
-(which uses `Verify::Payload`) was historically 100.46 ms for VSOP2013 and
-11.64 ms for TOP2013; the current P2 load-time A/B measurements are below.
-Loading through `File::dataset` adds the payload SHA-256 pass in the default
-`Verify::Payload` mode.
+`BTreeMap` of 327 k entries. Revision 3 shrinks VSOP2013 to 52 402 008 B
+(52.40 MB) with `u16` indices, `ZERO_S` and interleaved `[S_i, C_i]` pair
+planes, and sorts terms by argument index. The benchmark's own
+`Planetary::from_bytes` parse (which uses `Verify::Payload`) was historically
+100.46 ms for VSOP2013 and 11.64 ms for TOP2013; the P2 load-time A/B
+measurements are below. Loading through `File::dataset` adds the payload
+SHA-256 pass in the default `Verify::Payload` mode.
+
+### Schema-6 revision 3 (R5, 2026-12-15)
+
+Measured on the same AMD Ryzen 5 3500U (Zen+, 4C/8T), release profile, pinned
+with `taskset`, medians, against the revision-2 baseline. Revision 3 adds
+`u16` shared-table indices (max 65 536 arguments), `ZERO_S`/`ZERO_C` logical
+zero planes, interleaved `[S_i, C_i]` pair planes for shared linear banks and
+stable sorting of planetary terms by argument index.
+
+| Case | rev 3 vs rev 2 |
+|---|---:|
+| VSOP2013 single-date | **−10.5 %** |
+| VSOP2013 batch of 4 dates | **−12.9 %** |
+| VSOP2013 batch of 64 dates | **−11.9 %** |
+| TOP2013 (all cases) | within noise (±1–2 %) |
+| Term sorting alone, VSOP2013 | ~12–15 % |
+| Interleaved pair plane, batches | +1.7–3.3 % |
+| Load time | unchanged within noise |
+
+Accuracy on the revision-3 containers: the official `.ctl` grid worst
+difference is **5.106×10⁻¹¹** (tolerance 5.198×10⁻¹¹) over 308 records and the
+long-range Chebyshev vectors worst **4.814×10⁻⁹ au** (tolerance 10⁻⁸ au).
 
 ### Multi-date blocking (P1, 2026-12)
 
-VSOP2013 schema-6 revision-2, AMD Ryzen 5 3500U, release, thin LTO, measured on
-2026-12-14 with the current tree against `HEAD` `fff53fe`. Complete groups of
-four dates in `state_batch`/`states_batch`/`states_for_bodies_batch` use four
-lanes under `Strategy::Shared`; `Strategy::Dense` and tails of fewer than four
-dates keep the single-date path. Results remain bit-identical to per-date
-calls, so accuracy is unchanged (worst `.ctl` difference 5.026×10⁻¹¹ against
-the 5.198×10⁻¹¹ tolerance; long-range Chebyshev worst 4.813×10⁻⁹ au against
+VSOP2013 schema-6 revision-2 baseline, AMD Ryzen 5 3500U, release, thin LTO,
+measured on 2026-12-14 with the current tree against `HEAD` `fff53fe`.
+Complete groups of four dates in
+`state_batch`/`states_batch`/`states_for_bodies_batch` use four lanes under
+`Strategy::Shared`; `Strategy::Dense` and tails of fewer than four dates keep
+the single-date path. Results remain bit-identical to per-date calls. On the
+current revision-3 build the `.ctl` worst difference is 5.106×10⁻¹¹ (tolerance
+5.198×10⁻¹¹) and the long-range Chebyshev worst is 4.814×10⁻⁹ au (tolerance
 10⁻⁸ au). The single-date `state()` hot path is unchanged.
 
 | Case | Before | After | Speed-up |
@@ -238,9 +268,11 @@ The public safe primitives used by the blocked path are
 ### Load-time verification (P2, 2026-12)
 
 AMD Ryzen 5 3500U, release, pinned with `taskset`, medians, 2026-12-14, current
-tree against `HEAD` `fff53fe`, schema-6 revision-2 containers. The P2 changes
-vectorise the finite/index validation in `octant-data` (same semantics) and
-leave the default `Verify::Payload` unchanged; hot `state()` is unchanged.
+tree against `HEAD` `fff53fe`, measured on schema-6 revision-2 containers
+(VSOP2013 57.64 MB). Revision-3 load time is unchanged within noise. The P2
+changes vectorise the finite/index validation in `octant-data` (same
+semantics) and leave the default `Verify::Payload` unchanged; hot `state()` is
+unchanged.
 `sha2` already selects SHA-NI at run time on x86/x86-64 (1.02 GB/s versus
 0.15 GB/s with the software fallback); the `asm` feature is not enabled.
 
@@ -261,7 +293,7 @@ checks still run), keeps `payload_verified() == false`, and leaves the digest
 to a later `File::verify_payload()`. The default constructors remain
 `Verify::Payload` in all three theory crates.
 
-### Composite system (VSOP2013 + TOP2013 + ELP2000-82B)
+### Composite system (VSOP2013 + TOP2013 + ELP2000-82B, revision-2 baseline)
 
 `cargo bench -p octant-tests --bench system` exercises
 `octant::system::System`: five targets in one call, namely VSOP2013 EMB
@@ -270,7 +302,7 @@ to a later `File::verify_payload()`. The default constructors remain
 planetary containers are read from `OCTANT_PLANETARY_DIR`; set it explicitly
 when both benches run against the same conversion. The `system` bench defaults
 to `/tmp/opencode/planetary-out`, while the planetary bench defaults to
-`/tmp/opencode/planetary-schema6rv2`; the Moon comes from
+`/tmp/octant-planetary-out`; the Moon comes from
 `data/elp82b/octant/elp82b.octant`. When a file is absent the bench prints the
 missing path and exits successfully. The bench uses
 `DataRoot::with_max_file_size` (256 MiB) and passes the files through
@@ -328,7 +360,7 @@ The A/B and single-sweep tables are separate runs on the same noisy machine, so
 their absolute values differ slightly; both show the same ordering. The P4
 subsection below supersedes the long-series `Auto` rows above.
 
-### Composite system multi-date batch (P4, 2026-12)
+### Composite system multi-date batch (P4, 2026-12, revision-2 baseline)
 
 `System` switches at `BATCH_MIN_DATES = 4` dates (with at least one planetary
 target) from per-date scalar calls to the four-date blocked planetary batch
@@ -346,10 +378,10 @@ Memory is bounded per worker: staging is at most 256 states per target, so a
 1000-date request does not stage the whole matrix.
 
 Measured on 2026-12-15 on the same AMD Ryzen 5 3500U (Zen+, 4C/8T), release,
-thin LTO, schema-6 revision-2 planetary containers in
-`/tmp/opencode/planetary-schema6rv2` and the checkout ELP2000-82B container,
-with the external harness `/tmp/opencode/t-p4-bench` and baseline snapshot
-`/tmp/opencode/t-p4-before` (`git archive HEAD 9142448`). Five targets:
+thin LTO, schema-6 revision-2 planetary containers and the checkout
+ELP2000-82B container, with the external harness `/tmp/opencode/t-p4-bench` and
+baseline snapshot `/tmp/opencode/t-p4-before` (`git archive HEAD 9142448`).
+Five targets:
 VSOP2013 EMB and Mars, TOP2013 Uranus and Neptune, ELP2000-82B Moon. Each
 binary was run in three alternating process rounds per mode; each invocation
 reports the median of its warmed calls (9 calls for 1–32 dates, 7/5 for 64,
@@ -458,8 +490,9 @@ chunks of **16** (`TERM_CHUNK` in `crates/octant-vsop87/src/eval/mod.rs`), not
 32. The workspace `unsafe` allowlist is now three files / five
 `#[allow(unsafe_code)]` attributes (see [architecture B10](architecture.md)):
 `octant-data/src/mmap.rs` (1), `octant-data/src/container.rs` (3 zero-copy
-`as_slice` helpers) and `octant-series/src/sincos/x86.rs` (1); the earlier
-two-file count predates the `I16Array`/`U32Array` helpers.
+`as_slice` helpers: `F64Array`/`I16Array`/`U16Array`) and
+`octant-series/src/sincos/x86.rs` (1); the earlier two-file count predates the
+`I16Array`/`U16Array` helpers.
 
 AVX2 256-bit remains the primary path after the move: `Strategy::select` still
 returns `Strategy::Avx2` first when AVX2+FMA is present, with SSE4.1 and scalar
@@ -482,12 +515,14 @@ run-to-run spread on this laptop is ±5 %):
 | Planetary VSOP2013 all bodies (dense, test-only) | 16.3 ns/term | 19.6 ns/term | +20 % |
 | ELP2000 `state` (schema-3, superseded) | 375 µs | 533 µs | **+42 %** |
 
-The ELP row is historical: the crate now reads the schema-6 revision-2 banks
+The ELP row is historical: the crate now reads the schema-6 revision-3 banks
 directly and evaluates a state in **143.2 µs** with AVX2 (~3.8 ns/term), i.e.
 faster than both schema-3 figures. The planetary rows are pre-rev2 (schema-5)
-baselines; the current revision-2 figures are in the Planetary series section
-above. The container revision changes only where the shared argument table
-comes from, not the shared-kernel comparison, so the delta is expected to
+baselines; the revision-2 figures are in the Planetary series section above and
+the current revision-3 deltas are in
+[Schema-6 revision 3](#schema-6-revision-3-r5-2026-12-15). The container
+revision changes where the shared argument table comes from and how the planes
+are packed, not the shared-kernel comparison, so the delta is expected to
 remain within noise.
 
 Why the schema-3 ELP2000 path regressed: its phase accumulation multiplied 13 fundamental
@@ -509,7 +544,7 @@ terms.
 
 Recovering the old ELP2000 path required moving its lane loop into
 `octant-series` as a shared multi-argument bank kernel. That is exactly what the
-schema-6 revision-2 migration did: the main problem now calls
+schema-6 migration (now revision 3) did: the main problem calls
 `KernelSet::multi_arg_phase` and the perturbations call
 `KernelSet::linear_phase`, so the theory crate stays on the three-file
 `unsafe` allowlist (five `#[allow(unsafe_code)]` attributes, see architecture

@@ -1,16 +1,18 @@
 //! Validated ELP2000-82B dataset and its public evaluation API.
 //!
-//! The container is a v2 file whose 36 sections use `term_schema = 6`
-//! revision 2: `theory_id = 10`, `frame = 4` (geocentric ecliptic J2000),
-//! `coordinate_system = 2` (LBR), `units = 4` (arcsec, arcsec, km),
-//! `time_scale = 1` (TDB), `time_unit = 2` (Julian century),
+//! The container is a `format_version = 3` file whose 36 sections use
+//! `term_schema = 6` revision 3: `theory_id = 10`, `frame = 4` (geocentric
+//! ecliptic J2000), `coordinate_system = 2` (LBR), `units = 4` (arcsec,
+//! arcsec, km), `time_scale = 1` (TDB), `time_unit = 2` (Julian century),
 //! `arg_set = 1` (ELP82B), `param_set = 1` (DE200/LE200), and one section per
 //! ELP file (`series_id = 1..36`).
 //!
-//! ELP1–3 are multi-argument banks (`bank_mode = 3`): raw `A`, phase `B`,
-//! `i16` multipliers, `B1..B6`, `cal.b` and five calibration partials. ELP4–36
-//! are linear per-term banks (`bank_mode = 2`): `S*sin(phi0 + phi1*t) +
-//! C*cos(phi0 + phi1*t)` with `S = A`, `C = 0`.
+//! ELP1–3 are multi-argument banks (`bank_mode = 3`): raw `A`, phase `B`
+//! (stored as `BANK_FLAG_ZERO_B`), `i16` multipliers, `B1..B6`, `cal.b`
+//! (stored as `BANK_FLAG_ZERO_CAL_B`; the five calibration partials remain
+//! present and are still applied) and five calibration partials. ELP4–36 are
+//! linear per-term banks (`bank_mode = 2`): `S*sin(phi0 + phi1*t) +
+//! C*cos(phi0 + phi1*t)` with `S = A`, `C = 0` (stored as `BANK_FLAG_ZERO_C`).
 
 use alloc::vec::Vec;
 
@@ -20,7 +22,7 @@ use octant_data::ids::{
     body_id, param_set, theory_id,
 };
 use octant_data::{
-    Container, DataError, DataStore, FORMAT_VERSION_V2, SCHEMA6_BANK_VERSION, Schema6View, Verify,
+    Container, DataError, DataStore, FORMAT_VERSION_V3, SCHEMA6_BANK_VERSION, Schema6View, Verify,
 };
 use octant_series::{KernelSet, LIMIT};
 
@@ -127,9 +129,12 @@ impl ArgumentBound {
         for series in main {
             let view = series.view();
             let ids = &series.arg_ids[..series.arg_count];
+            let zero_phase = view.phase_plane().is_zero();
             for index in 0..series.len() {
-                bound.main_phase =
-                    max_magnitude(bound.main_phase, view.phase(index).unwrap_or(f64::NAN));
+                if !zero_phase {
+                    bound.main_phase =
+                        max_magnitude(bound.main_phase, view.phase(index).unwrap_or(f64::NAN));
+                }
                 for (position, &argument) in ids.iter().enumerate() {
                     let multiplier = f64::from(view.multiplier(index, position).unwrap_or(0)).abs();
                     let slot = &mut bound.multipliers[usize::from(argument)];
@@ -199,7 +204,7 @@ impl<'a> Elp82b<'a> {
     /// Returns [`DataError`] for a malformed container, checksum mismatch, a
     /// wrong theory/body/frame/coordinate system/units/time scale/time
     /// unit/argument set/parameter set, a missing Moon body, a term layout other
-    /// than schema-6 revision 2 (including `UnsupportedTermSchema` and
+    /// than schema-6 revision 3 (including `UnsupportedTermSchema` and
     /// `UnsupportedBankVersion`), or a missing/duplicated/invalid ELP series or
     /// calibration block.
     ///
@@ -250,10 +255,10 @@ impl<'a> Elp82b<'a> {
 
     fn build(container: Container<'a>) -> Result<Self, DataError> {
         let header = container.header();
-        if header.format_version != FORMAT_VERSION_V2 {
+        if header.format_version != FORMAT_VERSION_V3 {
             return Err(DataError::UnsupportedVersion {
                 found: header.format_version,
-                supported: FORMAT_VERSION_V2,
+                supported: FORMAT_VERSION_V3,
             });
         }
         if header.theory_id != THEORY_ID {
@@ -957,12 +962,19 @@ fn validate_linear(
 mod tests {
     use super::*;
 
+    fn data_path() -> std::path::PathBuf {
+        if let Some(path) = std::env::var_os("OCTANT_ELP82B_FILE") {
+            return path.into();
+        }
+        if let Some(dir) = std::env::var_os("OCTANT_DATA_DIR") {
+            return std::path::PathBuf::from(dir).join("elp82b.octant");
+        }
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/elp82b/octant/elp82b.octant")
+    }
+
     fn bytes() -> Option<Vec<u8>> {
-        std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../data/elp82b/octant/elp82b.octant"
-        ))
-        .ok()
+        std::fs::read(data_path()).ok()
     }
 
     #[test]

@@ -6,8 +6,9 @@ use std::fs;
 use std::path::Path;
 
 use crate::container6::{
-    self, BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, BANK_MODE_LINEAR_PER_TERM, BankLayout,
-    SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SectionView, TERM_SCHEMA, TIME_UNIT_MILLENNIUM,
+    self, BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_ZERO_S, BANK_MODE_LINEAR_PER_TERM,
+    BankLayout, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SectionView, TERM_SCHEMA,
+    TIME_UNIT_MILLENNIUM,
 };
 use crate::sha256;
 use crate::sums;
@@ -39,8 +40,8 @@ pub fn run(config: &Config) -> Result<String, String> {
                 path.display()
             )
         })?;
-        compare_bytes(&path, &variant.built.bytes, &committed)?;
         check_container(variant, &committed)?;
+        compare_bytes(&path, &variant.built.bytes, &committed)?;
         total_bytes += variant.built.bytes.len() as u64;
         total_sections += variant.built.sections.len();
     }
@@ -176,14 +177,17 @@ fn check_section(section: &SectionView, bytes: &[u8], file: &str) -> Result<(), 
         return Err(format!("{file}: unexpected section extension values"));
     }
     let flags = section.bank.flags;
-    if flags != BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI {
+    if flags != BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI | BANK_FLAG_ZERO_S {
         return Err(format!("{file}: unexpected bank flags {flags:#x}"));
     }
     if section.bank.idx != 0 || section.bank.args_offset != 0 || section.bank.arg_table_count != 0 {
         return Err(format!("{file}: per-term bank references a shared table"));
     }
-    if section.bank.phi0 == 0 || section.bank.phi1 == 0 {
-        return Err(format!("{file}: per-term phase planes are missing"));
+    if section.bank.s != 0 {
+        return Err(format!("{file}: zero S plane has a non-zero offset"));
+    }
+    if section.bank.c == 0 || section.bank.phi0 == 0 || section.bank.phi1 == 0 {
+        return Err(format!("{file}: per-term planes are missing"));
     }
     if section.term_len < SCHEMA6_BANK_HEADER_LEN as u64 || section.term_len % 64 != 0 {
         return Err(format!(

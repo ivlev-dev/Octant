@@ -1,4 +1,4 @@
-//! Shared `.octant` v2 container machinery for `term_schema = 6`.
+//! Shared `.octant` v3 container machinery for `term_schema = 6`.
 //!
 //! The module owns the wire format of schema-6 containers so that every
 //! converter (VSOP87, VSOP/TOP and ELP) writes the same header, section
@@ -6,16 +6,16 @@
 //! `docs/container.md`:
 //!
 //! ```text
-//! header        128 B, format_version = 2
+//! header        128 B, format_version = 3
 //! section table 112 B * N
-//! banks         64-byte aligned; 192-byte header with `bank_version = 2`,
+//! banks         64-byte aligned; 192-byte header with `bank_version = 3`,
 //!               optional per-body shared phi0/phi1 table,
 //!               S, C, optional phi0/phi1 or u32 index planes, or the
 //!               multi-argument A/B/i16-m planes with optional coefs/cal/period
 //! metadata      optional UTF-8 JSON, 8-byte aligned, last
 //! ```
 //!
-//! Only `bank_version = 2` is written and accepted. The writer is
+//! Only `bank_version = 3` is written and accepted. The writer is
 //! deterministic: the same inputs always produce the same bytes.
 
 use crate::sha256;
@@ -23,7 +23,7 @@ use crate::sha256;
 /// Container magic.
 pub const MAGIC: [u8; 8] = *b"OCTANT\0\0";
 /// Container format version written by this module.
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = 3;
 /// Header length.
 pub const HEADER_LEN: usize = 128;
 /// Section record length.
@@ -37,7 +37,7 @@ pub const SHARED_BANK_MAGIC: [u8; 8] = *b"OCTBANK3";
 /// Schema-6 bank header length.
 pub const SCHEMA6_BANK_HEADER_LEN: usize = 192;
 /// Schema-6 `bank_version`.
-pub const SCHEMA6_BANK_VERSION: u16 = 2;
+pub const SCHEMA6_BANK_VERSION: u16 = 3;
 /// Bank flag: linear `S`/`C` terms.
 pub const BANK_FLAG_LINEAR: u64 = 1 << 0;
 /// Bank flag: multi-argument `A`/`B`/`m` terms.
@@ -52,6 +52,32 @@ pub const BANK_FLAG_HAS_COEFS: u64 = 1 << 4;
 pub const BANK_FLAG_HAS_CAL: u64 = 1 << 5;
 /// Bank flag: multi-argument period plane present.
 pub const BANK_FLAG_HAS_PERIOD: u64 = 1 << 6;
+/// Bank flag: the sine plane is all-zero and not stored (`s_off = 0`).
+pub const BANK_FLAG_ZERO_S: u64 = 1 << 7;
+/// Bank flag: the cosine plane is all-zero and not stored (`c_off = 0`).
+pub const BANK_FLAG_ZERO_C: u64 = 1 << 8;
+/// Bank flag: the multi-argument amplitude plane is all-zero (`a_off = 0`).
+pub const BANK_FLAG_ZERO_A: u64 = 1 << 9;
+/// Bank flag: the multi-argument phase plane is all-zero (`b_off = 0`).
+pub const BANK_FLAG_ZERO_B: u64 = 1 << 10;
+/// Bank flag: the calibration-bias plane is all-zero (`cal_b_off = 0`).
+pub const BANK_FLAG_ZERO_CAL_B: u64 = 1 << 11;
+/// Bank flag: shared linear bank stores `[S_0, C_0, ...]` in `s_off`.
+pub const BANK_FLAG_INTERLEAVED_SC: u64 = 1 << 12;
+/// All bank flag bits defined by schema-6 revision 3.
+pub const BANK_FLAGS_KNOWN: u64 = BANK_FLAG_LINEAR
+    | BANK_FLAG_MULTI_ARG
+    | BANK_FLAG_SHARED_TABLE
+    | BANK_FLAG_PER_TERM_PHI
+    | BANK_FLAG_HAS_COEFS
+    | BANK_FLAG_HAS_CAL
+    | BANK_FLAG_HAS_PERIOD
+    | BANK_FLAG_ZERO_S
+    | BANK_FLAG_ZERO_C
+    | BANK_FLAG_ZERO_A
+    | BANK_FLAG_ZERO_B
+    | BANK_FLAG_ZERO_CAL_B
+    | BANK_FLAG_INTERLEAVED_SC;
 /// Section `time_unit`: Julian millennium.
 pub const TIME_UNIT_MILLENNIUM: u8 = 1;
 /// Section `time_unit`: Julian century.
@@ -85,9 +111,9 @@ impl BankLayout {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::LinearShared => "schema6 rev2 linear-shared",
-            Self::LinearPerTerm => "schema6 rev2 linear-per-term",
-            Self::MultiArg => "schema6 rev2 multi-argument",
+            Self::LinearShared => "schema6 rev3 linear-shared",
+            Self::LinearPerTerm => "schema6 rev3 linear-per-term",
+            Self::MultiArg => "schema6 rev3 multi-argument",
         }
     }
 
@@ -171,8 +197,8 @@ pub enum BankData<'a> {
     LinearShared {
         /// Terms; `phi0`/`phi1` are ignored in favour of the shared table.
         terms: &'a [LinearTerm],
-        /// One table slot per term.
-        index: &'a [u32],
+        /// One `u16` table slot per term.
+        index: &'a [u16],
         /// Owned table, or `None` when another section already owns it.
         table: Option<&'a [(f64, f64)]>,
     },
@@ -443,7 +469,7 @@ pub fn build(
                 input.spec.bank_mode, input.spec.time_unit
             ));
         }
-        let (length, args) = match &input.bank {
+        let (geometry, args) = match &input.bank {
             BankData::LinearShared {
                 terms,
                 index: indices,
@@ -461,6 +487,12 @@ pub fn build(
                     let args = table.expect("checked above");
                     if args.is_empty() {
                         return Err(format!("section {index}: empty shared argument table"));
+                    }
+                    if args.len() > 65_536 {
+                        return Err(format!(
+                            "section {index}: argument table has {} entries, exceeds the u16 limit 65_536 (rev3)",
+                            args.len()
+                        ));
                     }
                     if let Some((body, _, _)) = body_args {
                         if body == input.spec.body_id {
@@ -493,7 +525,12 @@ pub fn build(
                     }
                     (offset, count)
                 };
-                if indices.iter().any(|&slot| slot as usize >= args_count) {
+                if args_count == 0 || args_count > 65_536 {
+                    return Err(format!(
+                        "section {index}: argument table has {args_count} entries, outside 1..=65_536"
+                    ));
+                }
+                if indices.iter().any(|&slot| usize::from(slot) >= args_count) {
                     return Err(format!(
                         "section {index}: argument index is outside the body table"
                     ));
@@ -503,21 +540,23 @@ pub fn build(
                 }
                 let owned_len = if owned { Some(args_count) } else { None };
                 (
-                    bank_len_linear(terms.len(), owned_len),
+                    linear_shared_geometry(terms, owned_len),
                     Some((args_offset, args_count)),
                 )
             }
-            BankData::LinearPerTerm { terms } => (bank_len_per_term(terms.len()), None),
+            BankData::LinearPerTerm { terms } => (linear_per_term_geometry(terms), None),
             BankData::MultiArg(bank) => {
                 validate_multi_arg_bank(index, input.spec, bank)?;
-                (bank_len_multi_arg(bank), None)
+                (multi_arg_geometry(bank), None)
             }
         };
+        let length = geometry.length;
 
         plans.push(BankPlan {
             offset: cursor,
             length,
             args,
+            geometry,
         });
         cursor = cursor
             .checked_add(length)
@@ -724,6 +763,151 @@ struct BankPlan {
     offset: usize,
     length: usize,
     args: Option<(u64, usize)>,
+    geometry: BankGeometry,
+}
+
+/// Bank-relative plane offsets, flags and total length of one bank.
+#[derive(Clone, Copy, Debug)]
+struct BankGeometry {
+    flags: u64,
+    length: usize,
+    s: usize,
+    c: usize,
+    idx: usize,
+    phi0: usize,
+    phi1: usize,
+    a: usize,
+    b: usize,
+    m: usize,
+    coefs: usize,
+    cal_b: usize,
+    cal_partials: usize,
+    period: usize,
+}
+
+impl BankGeometry {
+    fn empty(flags: u64) -> Self {
+        Self {
+            flags,
+            length: SCHEMA6_BANK_HEADER_LEN,
+            s: 0,
+            c: 0,
+            idx: 0,
+            phi0: 0,
+            phi1: 0,
+            a: 0,
+            b: 0,
+            m: 0,
+            coefs: 0,
+            cal_b: 0,
+            cal_partials: 0,
+            period: 0,
+        }
+    }
+
+    fn plane(&mut self, items: usize, size: usize) -> usize {
+        self.length = align(self.length, 64);
+        let start = self.length;
+        self.length += items * size;
+        start
+    }
+
+    fn finish(mut self) -> Self {
+        self.length = align(self.length, 64);
+        self
+    }
+}
+
+fn linear_shared_geometry(terms: &[LinearTerm], table_args: Option<usize>) -> BankGeometry {
+    let count = terms.len();
+    let s_zero = terms.iter().all(|term| term.s == 0.0);
+    let c_zero = terms.iter().all(|term| term.c == 0.0);
+    let interleaved = !s_zero && !c_zero;
+    let mut geometry = BankGeometry::empty(BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE);
+    if let Some(args) = table_args {
+        geometry.length += args * 16;
+    }
+    if interleaved {
+        geometry.flags |= BANK_FLAG_INTERLEAVED_SC;
+        geometry.s = geometry.plane(count * 2, 8);
+    } else {
+        if s_zero {
+            geometry.flags |= BANK_FLAG_ZERO_S;
+        } else {
+            geometry.s = geometry.plane(count, 8);
+        }
+        if c_zero {
+            geometry.flags |= BANK_FLAG_ZERO_C;
+        } else {
+            geometry.c = geometry.plane(count, 8);
+        }
+    }
+    geometry.idx = geometry.plane(count, 2);
+    geometry.finish()
+}
+
+fn linear_per_term_geometry(terms: &[LinearTerm]) -> BankGeometry {
+    let count = terms.len();
+    let s_zero = terms.iter().all(|term| term.s == 0.0);
+    let c_zero = terms.iter().all(|term| term.c == 0.0);
+    let mut geometry = BankGeometry::empty(BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI);
+    if s_zero {
+        geometry.flags |= BANK_FLAG_ZERO_S;
+    } else {
+        geometry.s = geometry.plane(count, 8);
+    }
+    if c_zero {
+        geometry.flags |= BANK_FLAG_ZERO_C;
+    } else {
+        geometry.c = geometry.plane(count, 8);
+    }
+    geometry.phi0 = geometry.plane(count, 8);
+    geometry.phi1 = geometry.plane(count, 8);
+    geometry.finish()
+}
+
+fn multi_arg_geometry(bank: &MultiArgBank<'_>) -> BankGeometry {
+    let count = bank.term_count();
+    let arg_count = usize::from(bank.arg_count);
+    let coef_count = usize::from(bank.coef_count);
+    let cal_count = usize::from(bank.cal_count);
+    let mut geometry = BankGeometry::empty(BANK_FLAG_MULTI_ARG);
+    let a_zero = bank.amplitudes.iter().all(|value| *value == 0.0);
+    let b_zero = bank.phases.iter().all(|value| *value == 0.0);
+    if a_zero {
+        geometry.flags |= BANK_FLAG_ZERO_A;
+    } else {
+        geometry.a = geometry.plane(count, 8);
+    }
+    if b_zero {
+        geometry.flags |= BANK_FLAG_ZERO_B;
+    } else {
+        geometry.b = geometry.plane(count, 8);
+    }
+    geometry.m = geometry.plane(arg_count * count, 2);
+    if coef_count > 0 {
+        geometry.flags |= BANK_FLAG_HAS_COEFS;
+        geometry.coefs = geometry.plane(coef_count * count, 8);
+    }
+    if cal_count > 0 {
+        geometry.flags |= BANK_FLAG_HAS_CAL;
+        let zero_cal_b = bank
+            .cal_bias
+            .unwrap_or(&[])
+            .iter()
+            .all(|value| *value == 0.0);
+        if zero_cal_b {
+            geometry.flags |= BANK_FLAG_ZERO_CAL_B;
+        } else {
+            geometry.cal_b = geometry.plane(count, 8);
+        }
+        geometry.cal_partials = geometry.plane(cal_count * count, 8);
+    }
+    if bank.periods.is_some() {
+        geometry.flags |= BANK_FLAG_HAS_PERIOD;
+        geometry.period = geometry.plane(count, 8);
+    }
+    geometry.finish()
 }
 
 fn write_section(
@@ -833,57 +1017,42 @@ fn write_header(
     Ok(())
 }
 
-/// Bank length for a linear bank, including alignment and padding.
+/// Bank length for a shared linear bank with both S and C planes present
+/// (canonical interleaved layout), including alignment and padding.
 ///
-/// `table_args` is `Some(n)` for the section that owns the shared table and
-/// `None` for every other section.
+/// The writer sizes actual banks from the values so that all-zero planes are
+/// omitted; this helper is the full-plane reference size.
+#[allow(dead_code)]
 #[must_use]
 pub fn bank_len_linear(count: usize, table_args: Option<usize>) -> usize {
     let mut length = SCHEMA6_BANK_HEADER_LEN;
     if let Some(args) = table_args {
         length += args * 16;
     }
-    for size in [8_usize, 8, 4] {
-        length = align(length, 64);
-        length += count * size;
-    }
+    length = align(length, 64);
+    length += count * 16;
+    length = align(length, 64);
+    length += count * 2;
     align(length, 64)
 }
 
-/// Bank length for a per-term phase bank (revision 2 only).
+/// Bank length for a per-term phase bank with both S and C planes present.
+#[allow(dead_code)]
 #[must_use]
 pub fn bank_len_per_term(count: usize) -> usize {
     let mut length = SCHEMA6_BANK_HEADER_LEN;
-    for size in [8_usize, 8, 8, 8] {
+    for _ in 0..4 {
         length = align(length, 64);
-        length += count * size;
+        length += count * 8;
     }
     align(length, 64)
 }
 
-/// Bank length for a multi-argument bank (revision 2 only).
+/// Bank length for a multi-argument bank, accounting for absent zero planes.
+#[allow(dead_code)]
 #[must_use]
 pub fn bank_len_multi_arg(bank: &MultiArgBank<'_>) -> usize {
-    let count = bank.term_count();
-    let mut length = SCHEMA6_BANK_HEADER_LEN;
-    let mut plane = |items: usize, size: usize| {
-        length = align(length, 64);
-        length += items * size;
-    };
-    plane(count, 8); // A
-    plane(count, 8); // B
-    plane(usize::from(bank.arg_count) * count, 2); // m
-    if bank.coef_count > 0 {
-        plane(usize::from(bank.coef_count) * count, 8);
-    }
-    if bank.cal_count > 0 {
-        plane(count, 8); // cal.b
-        plane(usize::from(bank.cal_count) * count, 8);
-    }
-    if bank.periods.is_some() {
-        plane(count, 8);
-    }
-    align(length, 64)
+    multi_arg_geometry(bank).length
 }
 
 fn validate_multi_arg_bank(
@@ -984,21 +1153,10 @@ fn validate_multi_arg_bank(
 }
 
 fn write_bank(buffer: &mut [u8], input: &SectionInput<'_>, plan: &BankPlan) -> Result<(), String> {
-    let expected = match &input.bank {
-        BankData::LinearShared { terms, table, .. } => {
-            bank_len_linear(terms.len(), table.map(<[(f64, f64)]>::len))
-        }
-        BankData::LinearPerTerm { terms } => bank_len_per_term(terms.len()),
-        BankData::MultiArg(bank) => bank_len_multi_arg(bank),
-    };
-    if buffer.len() != expected {
+    let geometry = plan.geometry;
+    if buffer.len() != plan.length || buffer.len() != geometry.length || plan.length % 64 != 0 {
         return Err("bank buffer has the wrong length".to_string());
     }
-    if buffer.len() != plan.length {
-        return Err("bank plan length mismatch".to_string());
-    }
-
-    let mut cursor = SCHEMA6_BANK_HEADER_LEN;
 
     match &input.bank {
         BankData::LinearShared {
@@ -1013,54 +1171,48 @@ fn write_bank(buffer: &mut [u8], input: &SectionInput<'_>, plan: &BankPlan) -> R
                 if table.len() != args_count {
                     return Err("owned table length does not match args_count".to_string());
                 }
+                let table_base = SCHEMA6_BANK_HEADER_LEN;
                 for (slot, &(phase0, phase1)) in table.iter().enumerate() {
                     if !phase0.is_finite() || !phase1.is_finite() {
                         return Err("non-finite shared argument".to_string());
                     }
-                    write_f64(buffer, cursor + slot * 8, phase0);
-                    write_f64(buffer, cursor + args_count * 8 + slot * 8, phase1);
+                    write_f64(buffer, table_base + slot * 8, phase0);
+                    write_f64(buffer, table_base + args_count * 8 + slot * 8, phase1);
                 }
-                cursor += args_count * 16;
             }
-            let mut plane = |bytes: usize| -> usize {
-                cursor = align(cursor, 64);
-                let start = cursor;
-                cursor += bytes;
-                start
-            };
-            let s_off = plane(terms.len() * 8);
-            let c_off = plane(terms.len() * 8);
-            let idx_off = plane(terms.len() * 4);
+            let interleaved = geometry.flags & BANK_FLAG_INTERLEAVED_SC != 0;
+            let zero_s = geometry.flags & BANK_FLAG_ZERO_S != 0;
+            let zero_c = geometry.flags & BANK_FLAG_ZERO_C != 0;
             for (slot, term) in terms.iter().enumerate() {
                 if !term.s.is_finite() || !term.c.is_finite() {
                     return Err("non-finite term".to_string());
                 }
-                write_f64(buffer, s_off + slot * 8, term.s);
-                write_f64(buffer, c_off + slot * 8, term.c);
-                buffer[idx_off + slot * 4..idx_off + slot * 4 + 4]
-                    .copy_from_slice(&index[slot].to_le_bytes());
+                if interleaved {
+                    write_f64(buffer, geometry.s + slot * 16, term.s);
+                    write_f64(buffer, geometry.s + slot * 16 + 8, term.c);
+                } else {
+                    if !zero_s {
+                        write_f64(buffer, geometry.s + slot * 8, term.s);
+                    }
+                    if !zero_c {
+                        write_f64(buffer, geometry.c + slot * 8, term.c);
+                    }
+                }
+                write_u16(buffer, geometry.idx + slot * 2, index[slot]);
             }
             write_bank_header(
                 buffer,
-                BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE,
+                geometry.flags,
                 terms.len(),
                 Some((args_offset, args_count)),
-                Some((s_off, c_off, idx_off)),
+                Some((geometry.s, geometry.c, geometry.idx)),
                 None,
                 None,
             );
         }
         BankData::LinearPerTerm { terms } => {
-            let mut plane = |bytes: usize| -> usize {
-                cursor = align(cursor, 64);
-                let start = cursor;
-                cursor += bytes;
-                start
-            };
-            let s_off = plane(terms.len() * 8);
-            let c_off = plane(terms.len() * 8);
-            let phi0_off = plane(terms.len() * 8);
-            let phi1_off = plane(terms.len() * 8);
+            let zero_s = geometry.flags & BANK_FLAG_ZERO_S != 0;
+            let zero_c = geometry.flags & BANK_FLAG_ZERO_C != 0;
             for (slot, term) in terms.iter().enumerate() {
                 if !term.s.is_finite()
                     || !term.c.is_finite()
@@ -1069,18 +1221,22 @@ fn write_bank(buffer: &mut [u8], input: &SectionInput<'_>, plan: &BankPlan) -> R
                 {
                     return Err("non-finite term".to_string());
                 }
-                write_f64(buffer, s_off + slot * 8, term.s);
-                write_f64(buffer, c_off + slot * 8, term.c);
-                write_f64(buffer, phi0_off + slot * 8, term.phi0);
-                write_f64(buffer, phi1_off + slot * 8, term.phi1);
+                if !zero_s {
+                    write_f64(buffer, geometry.s + slot * 8, term.s);
+                }
+                if !zero_c {
+                    write_f64(buffer, geometry.c + slot * 8, term.c);
+                }
+                write_f64(buffer, geometry.phi0 + slot * 8, term.phi0);
+                write_f64(buffer, geometry.phi1 + slot * 8, term.phi1);
             }
             write_bank_header(
                 buffer,
-                BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI,
+                geometry.flags,
                 terms.len(),
                 None,
-                Some((s_off, c_off, 0)),
-                Some((phi0_off, phi1_off)),
+                Some((geometry.s, geometry.c, 0)),
+                Some((geometry.phi0, geometry.phi1)),
                 None,
             );
         }
@@ -1089,119 +1245,99 @@ fn write_bank(buffer: &mut [u8], input: &SectionInput<'_>, plan: &BankPlan) -> R
             let arg_count = usize::from(bank.arg_count);
             let coef_count = usize::from(bank.coef_count);
             let cal_count = usize::from(bank.cal_count);
-            let mut plane = |bytes: usize| -> usize {
-                cursor = align(cursor, 64);
-                let start = cursor;
-                cursor += bytes;
-                start
-            };
-            let a_off = plane(count * 8);
-            let b_off = plane(count * 8);
-            let m_off = plane(arg_count * count * 2);
-            let coef_off = if coef_count > 0 {
-                plane(coef_count * count * 8)
-            } else {
-                0
-            };
-            let (cal_b_off, cal_partials_off) = if cal_count > 0 {
-                (plane(count * 8), plane(cal_count * count * 8))
-            } else {
-                (0, 0)
-            };
-            let period_off = if bank.periods.is_some() {
-                plane(count * 8)
-            } else {
-                0
-            };
-
-            for slot in 0..count {
-                if !bank.amplitudes[slot].is_finite() || !bank.phases[slot].is_finite() {
-                    return Err("non-finite multi-argument term".to_string());
+            if bank.amplitudes.iter().any(|value| !value.is_finite())
+                || bank.phases.iter().any(|value| !value.is_finite())
+                || bank.coefficients.iter().any(|value| !value.is_finite())
+            {
+                return Err("non-finite multi-argument coefficient".to_string());
+            }
+            if let Some(bias) = bank.cal_bias {
+                if bias.iter().any(|value| !value.is_finite()) {
+                    return Err("non-finite calibration bias".to_string());
                 }
-                write_f64(buffer, a_off + slot * 8, bank.amplitudes[slot]);
-                write_f64(buffer, b_off + slot * 8, bank.phases[slot]);
+            }
+            if let Some(partials) = bank.cal_partials {
+                if partials.iter().any(|value| !value.is_finite()) {
+                    return Err("non-finite calibration partial".to_string());
+                }
+            }
+            if let Some(periods) = bank.periods {
+                if periods.iter().any(|value| !value.is_finite()) {
+                    return Err("non-finite period".to_string());
+                }
+            }
+
+            let zero_a = geometry.flags & BANK_FLAG_ZERO_A != 0;
+            let zero_b = geometry.flags & BANK_FLAG_ZERO_B != 0;
+            let zero_cal_b = geometry.flags & BANK_FLAG_ZERO_CAL_B != 0;
+            for slot in 0..count {
+                if !zero_a {
+                    write_f64(buffer, geometry.a + slot * 8, bank.amplitudes[slot]);
+                }
+                if !zero_b {
+                    write_f64(buffer, geometry.b + slot * 8, bank.phases[slot]);
+                }
             }
             for argument in 0..arg_count {
                 for slot in 0..count {
                     write_i16(
                         buffer,
-                        m_off + (argument * count + slot) * 2,
+                        geometry.m + (argument * count + slot) * 2,
                         bank.multipliers[argument * count + slot],
                     );
                 }
             }
             for coefficient in 0..coef_count {
                 for slot in 0..count {
-                    let value = bank.coefficients[coefficient * count + slot];
-                    if !value.is_finite() {
-                        return Err("non-finite multi-argument coefficient".to_string());
-                    }
-                    write_f64(buffer, coef_off + (coefficient * count + slot) * 8, value);
+                    write_f64(
+                        buffer,
+                        geometry.coefs + (coefficient * count + slot) * 8,
+                        bank.coefficients[coefficient * count + slot],
+                    );
                 }
             }
             if let (Some(bias), Some(partials)) = (bank.cal_bias, bank.cal_partials) {
-                for (slot, &value) in bias.iter().enumerate() {
-                    if !value.is_finite() {
-                        return Err("non-finite calibration bias".to_string());
+                if !zero_cal_b {
+                    for (slot, &value) in bias.iter().enumerate() {
+                        write_f64(buffer, geometry.cal_b + slot * 8, value);
                     }
-                    write_f64(buffer, cal_b_off + slot * 8, value);
                 }
                 for partial in 0..cal_count {
                     for slot in 0..count {
-                        let value = partials[partial * count + slot];
-                        if !value.is_finite() {
-                            return Err("non-finite calibration partial".to_string());
-                        }
                         write_f64(
                             buffer,
-                            cal_partials_off + (partial * count + slot) * 8,
-                            value,
+                            geometry.cal_partials + (partial * count + slot) * 8,
+                            partials[partial * count + slot],
                         );
                     }
                 }
             }
             if let Some(periods) = bank.periods {
                 for (slot, &value) in periods.iter().enumerate() {
-                    if !value.is_finite() {
-                        return Err("non-finite period".to_string());
-                    }
-                    write_f64(buffer, period_off + slot * 8, value);
+                    write_f64(buffer, geometry.period + slot * 8, value);
                 }
             }
 
-            let mut flags = BANK_FLAG_MULTI_ARG;
-            if coef_count > 0 {
-                flags |= BANK_FLAG_HAS_COEFS;
-            }
-            if cal_count > 0 {
-                flags |= BANK_FLAG_HAS_CAL;
-            }
-            if period_off != 0 {
-                flags |= BANK_FLAG_HAS_PERIOD;
-            }
             write_bank_header(
                 buffer,
-                flags,
+                geometry.flags,
                 count,
                 None,
                 None,
                 None,
                 Some(MultiOffsets {
-                    a: a_off,
-                    b: b_off,
-                    m: m_off,
-                    coefs: coef_off,
-                    cal_b: cal_b_off,
-                    cal_partials: cal_partials_off,
-                    period: period_off,
+                    a: geometry.a,
+                    b: geometry.b,
+                    m: geometry.m,
+                    coefs: geometry.coefs,
+                    cal_b: geometry.cal_b,
+                    cal_partials: geometry.cal_partials,
+                    period: geometry.period,
                 }),
             );
         }
     }
 
-    if cursor > buffer.len() {
-        return Err("bank planes overflow the buffer".to_string());
-    }
     let bank_len = buffer.len();
     write_u64(buffer, 136, bank_len as u64);
     write_u16(buffer, 144, SCHEMA6_BANK_VERSION);
@@ -1241,9 +1377,7 @@ fn write_bank_header(
     if let Some((s, c, idx)) = linear {
         write_u64(buffer, 40, s as u64);
         write_u64(buffer, 48, c as u64);
-        if idx != 0 {
-            write_u64(buffer, 56, idx as u64);
-        }
+        write_u64(buffer, 56, idx as u64);
     }
     if let Some((phi0, phi1)) = phases {
         write_u64(buffer, 64, phi0 as u64);
@@ -1446,7 +1580,10 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
     }
     let format_version = read_u16(bytes, 8).ok_or("truncated header")?;
     if format_version != FORMAT_VERSION {
-        return Err(format!("unsupported format_version {format_version}"));
+        return Err(format!(
+            "unsupported format_version {format_version} (expected {FORMAT_VERSION}; \
+             schema-6 revision 2 and older formats are rejected)"
+        ));
     }
     let header_len = read_u16(bytes, 10).ok_or("truncated header")?;
     if usize::from(header_len) != HEADER_LEN {
@@ -1843,13 +1980,17 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
     if bank[0..8] != SHARED_BANK_MAGIC {
         return Err("bad schema 6 bank magic".to_string());
     }
-    if bank.len() % 8 != 0 {
-        return Err("schema 6 bank length is not 8-aligned".to_string());
+    if bank.len() % 64 != 0 {
+        return Err("schema 6 bank length is not 64-aligned".to_string());
     }
     let count = usize::try_from(section.term_count).map_err(|_| "term count too large")?;
 
-    if read_u16(bank, 144) != Some(SCHEMA6_BANK_VERSION) {
-        return Err("bad schema 6 bank version".to_string());
+    let bank_version = read_u16(bank, 144).ok_or("truncated bank")?;
+    if bank_version != SCHEMA6_BANK_VERSION {
+        return Err(format!(
+            "unsupported schema 6 bank_version {bank_version} (expected {SCHEMA6_BANK_VERSION}; \
+             revision 2 is no longer accepted)"
+        ));
     }
     if bank[146..header_len].iter().any(|&byte| byte != 0) {
         return Err("reserved schema 6 bank header bytes are not zero".to_string());
@@ -1858,14 +1999,7 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
         return Err("schema 6 bank count does not match the section".to_string());
     }
     let flags = read_u64(bank, 8).ok_or("truncated bank")?;
-    let known = BANK_FLAG_LINEAR
-        | BANK_FLAG_MULTI_ARG
-        | BANK_FLAG_SHARED_TABLE
-        | BANK_FLAG_PER_TERM_PHI
-        | BANK_FLAG_HAS_COEFS
-        | BANK_FLAG_HAS_CAL
-        | BANK_FLAG_HAS_PERIOD;
-    if flags & !known != 0 {
+    if flags & !BANK_FLAGS_KNOWN != 0 {
         return Err(format!("unexpected schema 6 bank flags {flags:#x}"));
     }
     let linear = flags & BANK_FLAG_LINEAR != 0;
@@ -1892,12 +2026,26 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
             return Err("linear schema 6 bank carries multi-argument planes".to_string());
         }
     }
+    let linear_extra_flags = BANK_FLAG_HAS_COEFS
+        | BANK_FLAG_HAS_CAL
+        | BANK_FLAG_HAS_PERIOD
+        | BANK_FLAG_ZERO_A
+        | BANK_FLAG_ZERO_B
+        | BANK_FLAG_ZERO_CAL_B;
+    if flags & linear_extra_flags != 0 {
+        return Err("linear schema 6 bank carries multi-argument flags".to_string());
+    }
     let s = read_u64(bank, 40).ok_or("truncated bank")?;
     let c = read_u64(bank, 48).ok_or("truncated bank")?;
     let idx = read_u64(bank, 56).ok_or("truncated bank")?;
+    let zero_s = flags & BANK_FLAG_ZERO_S != 0;
+    let zero_c = flags & BANK_FLAG_ZERO_C != 0;
     if section.layout.is_per_term() {
         if flags & (BANK_FLAG_SHARED_TABLE | BANK_FLAG_PER_TERM_PHI) != BANK_FLAG_PER_TERM_PHI {
             return Err("per-term bank flags do not match the section".to_string());
+        }
+        if flags & BANK_FLAG_INTERLEAVED_SC != 0 {
+            return Err("per-term bank cannot set INTERLEAVED_SC".to_string());
         }
         if read_u64(bank, 24) != Some(0)
             || read_u64(bank, 32) != Some(0)
@@ -1907,16 +2055,16 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
         }
         let phi0 = read_u64(bank, 64).ok_or("truncated bank")?;
         let phi1 = read_u64(bank, 72).ok_or("truncated bank")?;
-        validate_plane_ranges(
-            bank,
-            &section.layout,
-            &[
-                (s, count, 8),
-                (c, count, 8),
-                (phi0, count, 8),
-                (phi1, count, 8),
-            ],
-        )?;
+        let mut planes = vec![(phi0, count, 8), (phi1, count, 8)];
+        validate_linear_plane_offsets(&mut planes, s, count, zero_s, "S", "ZERO_S")?;
+        validate_linear_plane_offsets(&mut planes, c, count, zero_c, "C", "ZERO_C")?;
+        validate_plane_ranges(bank, &section.layout, &planes)?;
+        if !zero_s {
+            require_plane_nonzero(bank, s, count, "S")?;
+        }
+        if !zero_c {
+            require_plane_nonzero(bank, c, count, "C")?;
+        }
         return Ok(BankView {
             count: section.term_count,
             s,
@@ -1944,20 +2092,52 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
     }
     let args_offset = read_u64(bank, 24).ok_or("truncated bank")?;
     let arg_table_count = read_u64(bank, 32).ok_or("truncated bank")?;
-    validate_plane_ranges(
-        bank,
-        &section.layout,
-        &[(s, count, 8), (c, count, 8), (idx, count, 4)],
-    )?;
     validate_shared_args(args_offset, arg_table_count)?;
     if idx == 0 {
         return Err("shared bank has no index plane".to_string());
     }
+    let interleaved = flags & BANK_FLAG_INTERLEAVED_SC != 0;
+    let mut planes = vec![(idx, count, 2)];
+    if interleaved {
+        if zero_s || zero_c {
+            return Err("interleaved S/C bank cannot also set ZERO_S or ZERO_C".to_string());
+        }
+        if s == 0 || c != 0 {
+            return Err("interleaved S/C plane must live at s_off with c_off zero".to_string());
+        }
+        planes.push((s, count * 2, 8));
+    } else {
+        if !zero_s && !zero_c {
+            return Err(
+                "shared linear bank with both S and C present must set INTERLEAVED_SC".to_string(),
+            );
+        }
+        validate_linear_plane_offsets(&mut planes, s, count, zero_s, "S", "ZERO_S")?;
+        validate_linear_plane_offsets(&mut planes, c, count, zero_c, "C", "ZERO_C")?;
+    }
+    validate_plane_ranges(bank, &section.layout, &planes)?;
     let start = usize::try_from(idx).map_err(|_| "index plane offset too large")?;
     for slot in 0..count {
-        let value = read_u32(bank, start + slot * 4).ok_or("truncated index plane")?;
+        let value = read_u16(bank, start + slot * 2).ok_or("truncated index plane")?;
         if u64::from(value) >= arg_table_count {
             return Err("argument index is outside the body table".to_string());
+        }
+    }
+    if interleaved {
+        let start = usize::try_from(s).map_err(|_| "interleaved SC offset too large")?;
+        let (s_nonzero, c_nonzero) = interleaved_sc_nonzero(bank, start, count);
+        if !s_nonzero || !c_nonzero {
+            return Err(
+                "interleaved S/C plane has an all-zero component; use ZERO_S/ZERO_C instead"
+                    .to_string(),
+            );
+        }
+    } else {
+        if !zero_s {
+            require_plane_nonzero(bank, s, count, "S")?;
+        }
+        if !zero_c {
+            require_plane_nonzero(bank, c, count, "C")?;
         }
     }
     Ok(BankView {
@@ -1980,6 +2160,60 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
     })
 }
 
+fn validate_linear_plane_offsets(
+    planes: &mut Vec<(u64, usize, usize)>,
+    offset: u64,
+    count: usize,
+    zero: bool,
+    plane: &str,
+    flag: &str,
+) -> Result<(), String> {
+    if zero {
+        if offset != 0 {
+            return Err(format!(
+                "{plane} plane is all zero ({flag}) but its offset is {offset}"
+            ));
+        }
+    } else {
+        if offset == 0 {
+            return Err(format!(
+                "{plane} plane offset is zero without the {flag} flag"
+            ));
+        }
+        planes.push((offset, count, 8));
+    }
+    Ok(())
+}
+
+fn require_plane_nonzero(
+    bank: &[u8],
+    offset: u64,
+    items: usize,
+    plane: &str,
+) -> Result<(), String> {
+    let start = usize::try_from(offset).map_err(|_| "plane offset too large")?;
+    if (0..items).all(|index| read_f64(bank, start + index * 8) == Some(0.0)) {
+        return Err(format!(
+            "{plane} plane is all zero but its ZERO flag is not set"
+        ));
+    }
+    Ok(())
+}
+
+fn interleaved_sc_nonzero(bank: &[u8], start: usize, count: usize) -> (bool, bool) {
+    let mut s_nonzero = false;
+    let mut c_nonzero = false;
+    for index in 0..count {
+        if read_f64(bank, start + index * 16) != Some(0.0) {
+            s_nonzero = true;
+        }
+        if read_f64(bank, start + index * 16 + 8) != Some(0.0) {
+            c_nonzero = true;
+        }
+    }
+    (s_nonzero, c_nonzero)
+}
+
 fn parse_multi_arg_bank(
     bank: &[u8],
     section: &SectionView,
@@ -1988,6 +2222,9 @@ fn parse_multi_arg_bank(
 ) -> Result<BankView, String> {
     if flags & (BANK_FLAG_SHARED_TABLE | BANK_FLAG_PER_TERM_PHI) != 0 {
         return Err("multi-argument bank carries linear phase flags".to_string());
+    }
+    if flags & (BANK_FLAG_ZERO_S | BANK_FLAG_ZERO_C | BANK_FLAG_INTERLEAVED_SC) != 0 {
+        return Err("multi-argument bank carries linear zero/interleaved flags".to_string());
     }
     for offset in [24_usize, 32, 56, 64, 72] {
         if read_u64(bank, offset) != Some(0) {
@@ -2013,28 +2250,60 @@ fn parse_multi_arg_bank(
     let has_cal = flags & BANK_FLAG_HAS_CAL != 0;
     if has_cal != (section.cal_count != 0)
         || has_cal != (section.cal_kind != 0)
-        || ((cal_b == 0) != !has_cal)
         || ((cal_partials == 0) != !has_cal)
     {
         return Err("multi-argument calibration planes disagree with the section".to_string());
+    }
+    let zero_a = flags & BANK_FLAG_ZERO_A != 0;
+    let zero_b = flags & BANK_FLAG_ZERO_B != 0;
+    let zero_cal_b = flags & BANK_FLAG_ZERO_CAL_B != 0;
+    if !has_cal && zero_cal_b {
+        return Err("multi-argument bank sets ZERO_CAL_B without HAS_CAL".to_string());
+    }
+    if zero_a != (a == 0) || zero_b != (b == 0) {
+        return Err("multi-argument A/B zero flags disagree with their offsets".to_string());
+    }
+    if has_cal {
+        if zero_cal_b != (cal_b == 0) {
+            return Err("multi-argument ZERO_CAL_B disagrees with cal_b_off".to_string());
+        }
+    } else if cal_b != 0 {
+        return Err("multi-argument bank carries cal_b without HAS_CAL".to_string());
     }
     let has_period = flags & BANK_FLAG_HAS_PERIOD != 0;
     if has_period != (section.has_period != 0) || (period == 0) != !has_period {
         return Err("multi-argument period plane disagrees with the section".to_string());
     }
 
-    let mut planes = vec![(a, count, 8), (b, count, 8), (m, arg_count * count, 2)];
+    let mut planes = vec![(m, arg_count * count, 2)];
+    if !zero_a {
+        planes.push((a, count, 8));
+    }
+    if !zero_b {
+        planes.push((b, count, 8));
+    }
     if has_coefs {
         planes.push((coefs, usize::from(section.coef_count) * count, 8));
     }
     if has_cal {
-        planes.push((cal_b, count, 8));
+        if !zero_cal_b {
+            planes.push((cal_b, count, 8));
+        }
         planes.push((cal_partials, usize::from(section.cal_count) * count, 8));
     }
     if has_period {
         planes.push((period, count, 8));
     }
     validate_plane_ranges(bank, &section.layout, &planes)?;
+    if !zero_a {
+        require_plane_nonzero(bank, a, count, "A")?;
+    }
+    if !zero_b {
+        require_plane_nonzero(bank, b, count, "B")?;
+    }
+    if has_cal && !zero_cal_b {
+        require_plane_nonzero(bank, cal_b, count, "cal.b")?;
+    }
 
     Ok(BankView {
         count: section.term_count,
@@ -2071,8 +2340,8 @@ fn validate_plane_ranges(
             return Err("required plane offset is zero".to_string());
         }
         let start = usize::try_from(offset).map_err(|_| "plane offset too large")?;
-        if start % 8 != 0 || start < header_len {
-            return Err("plane offset is not 8-aligned".to_string());
+        if start % 64 != 0 || start < header_len {
+            return Err("plane offset is not 64-aligned or lies in the bank header".to_string());
         }
         let end = start
             .checked_add(items.checked_mul(item_size).ok_or("plane size overflow")?)
@@ -2092,12 +2361,20 @@ fn validate_plane_ranges(
     if bank.len() - end >= 64 {
         return Err("bank has more than 63 bytes of trailing padding".to_string());
     }
+    if bank[end..].iter().any(|&byte| byte != 0) {
+        return Err("bank trailing padding is not zero".to_string());
+    }
     Ok(())
 }
 
 fn validate_shared_args(args_offset: u64, args_count: u64) -> Result<(), String> {
     if args_offset == 0 || args_count == 0 {
         return Err("shared bank has an empty argument table".to_string());
+    }
+    if args_count > 65_536 {
+        return Err(format!(
+            "shared argument table has {args_count} entries, exceeds 65_536"
+        ));
     }
     if args_offset % 8 != 0 {
         return Err("shared argument table is not 8-aligned".to_string());
@@ -2107,8 +2384,9 @@ fn validate_shared_args(args_offset: u64, args_count: u64) -> Result<(), String>
 
 /// Decodes the four planes of a bank as `[phi0, phi1, S, C]`.
 ///
-/// Shared phases are expanded through the `u32` index plane, so callers see
-/// one phase pair per term.
+/// Shared phases are expanded through the `u16` index plane, zero-flagged
+/// planes decode as zeros, and interleaved shared S/C pairs are split, so
+/// callers see one phase pair and one S/C pair per term.
 #[must_use]
 pub fn read_planes(bytes: &[u8], section: &SectionView) -> [Vec<f64>; 4] {
     if section.layout.is_multi_arg() {
@@ -2118,6 +2396,9 @@ pub fn read_planes(bytes: &[u8], section: &SectionView) -> [Vec<f64>; 4] {
     let bank = &bytes[start..start + section.term_len as usize];
     let count = section.bank.count as usize;
     let read = |offset: u64| -> Vec<f64> {
+        if offset == 0 {
+            return vec![0.0; count];
+        }
         let offset = offset as usize;
         (0..count)
             .map(|index| {
@@ -2138,16 +2419,31 @@ pub fn read_planes(bytes: &[u8], section: &SectionView) -> [Vec<f64>; 4] {
     let mut phi0 = Vec::with_capacity(count);
     let mut phi1 = Vec::with_capacity(count);
     for slot in index {
-        let slot = slot as usize;
+        let slot = usize::from(slot);
         phi0.push(table0.get(slot).copied().unwrap_or(0.0));
         phi1.push(table1.get(slot).copied().unwrap_or(0.0));
+    }
+    if section.bank.flags & BANK_FLAG_INTERLEAVED_SC != 0 {
+        let offset = section.bank.s as usize;
+        let mut s = Vec::with_capacity(count);
+        let mut c = Vec::with_capacity(count);
+        for term in 0..count {
+            let at = offset + term * 16;
+            s.push(f64::from_le_bytes(
+                bank[at..at + 8].try_into().unwrap_or([0; 8]),
+            ));
+            c.push(f64::from_le_bytes(
+                bank[at + 8..at + 16].try_into().unwrap_or([0; 8]),
+            ));
+        }
+        return [phi0, phi1, s, c];
     }
     [phi0, phi1, read(section.bank.s), read(section.bank.c)]
 }
 
 /// Decodes the shared argument table and the per-term index of a shared bank.
 #[must_use]
-pub fn read_shared(bytes: &[u8], section: &SectionView) -> (Vec<f64>, Vec<f64>, Vec<u32>) {
+pub fn read_shared(bytes: &[u8], section: &SectionView) -> (Vec<f64>, Vec<f64>, Vec<u16>) {
     if section.layout.is_per_term() {
         return (Vec::new(), Vec::new(), Vec::new());
     }
@@ -2167,8 +2463,8 @@ pub fn read_shared(bytes: &[u8], section: &SectionView) -> (Vec<f64>, Vec<f64>, 
     let idx_off = section.bank.idx as usize;
     let index = (0..count)
         .map(|slot| {
-            let at = idx_off + slot * 4;
-            u32::from_le_bytes(bank[at..at + 4].try_into().unwrap_or([0; 4]))
+            let at = idx_off + slot * 2;
+            u16::from_le_bytes(bank[at..at + 2].try_into().unwrap_or([0; 2]))
         })
         .collect();
     (table0, table1, index)
@@ -2221,6 +2517,9 @@ pub fn read_multi_arg(bytes: &[u8], section: &SectionView) -> MultiArgPlanes {
     let bank = &bytes[start..start + section.term_len as usize];
     let count = section.bank.count as usize;
     let read = |offset: u64, items: usize| -> Vec<f64> {
+        if offset == 0 {
+            return vec![0.0; items];
+        }
         let offset = offset as usize;
         (0..items)
             .map(|index| {
@@ -2230,6 +2529,9 @@ pub fn read_multi_arg(bytes: &[u8], section: &SectionView) -> MultiArgPlanes {
             .collect()
     };
     let read_m = |offset: u64, items: usize| -> Vec<i16> {
+        if offset == 0 {
+            return vec![0; items];
+        }
         let offset = offset as usize;
         (0..items)
             .map(|index| {
@@ -2245,21 +2547,13 @@ pub fn read_multi_arg(bytes: &[u8], section: &SectionView) -> MultiArgPlanes {
         amplitudes: read(section.bank.a, count),
         phases: read(section.bank.b, count),
         multipliers: read_m(section.bank.m, arg_count * count),
-        coefficients: if coef_count > 0 {
-            read(section.bank.coefs, coef_count * count)
-        } else {
-            Vec::new()
-        },
+        coefficients: read(section.bank.coefs, coef_count * count),
         cal_bias: if cal_count > 0 {
             read(section.bank.cal_b, count)
         } else {
             Vec::new()
         },
-        cal_partials: if cal_count > 0 {
-            read(section.bank.cal_partials, cal_count * count)
-        } else {
-            Vec::new()
-        },
+        cal_partials: read(section.bank.cal_partials, cal_count * count),
         periods: if section.has_period != 0 {
             read(section.bank.period, count)
         } else {
@@ -2270,6 +2564,13 @@ pub fn read_multi_arg(bytes: &[u8], section: &SectionView) -> MultiArgPlanes {
 
 /// Resolves the bank layout of every section, rejecting a mixed container.
 pub fn detect_layout(bytes: &[u8]) -> Result<BankLayout, String> {
+    let format_version = read_u16(bytes, 8).ok_or("truncated header")?;
+    if format_version != FORMAT_VERSION {
+        return Err(format!(
+            "unsupported format_version {format_version} (expected {FORMAT_VERSION}; \
+             schema-6 revision 2 is no longer accepted)"
+        ));
+    }
     let section_count = read_u32(bytes, 48).ok_or("truncated header")?;
     if section_count == 0 {
         return Err("container has no sections".to_string());
@@ -2416,7 +2717,7 @@ mod tests {
                 phi1: 0.0,
             },
         ];
-        let index = [0_u32, 1];
+        let index = [0_u16, 1];
         let first = spec(1, 1, 0, BANK_MODE_LINEAR_SHARED);
         let second = spec(1, 2, 0, BANK_MODE_LINEAR_SHARED);
         let sections = [
@@ -2752,5 +3053,533 @@ mod tests {
                 .unwrap_err()
                 .contains("coefficients")
         );
+    }
+    fn reseal(bytes: &mut [u8]) {
+        let digest = crate::sha256::hash(&bytes[HEADER_LEN..]);
+        bytes[56..88].copy_from_slice(&digest);
+    }
+
+    fn plan_offsets(view: &SectionView) -> Vec<u64> {
+        let bank = view.bank;
+        [
+            bank.s,
+            bank.c,
+            bank.idx,
+            bank.phi0,
+            bank.phi1,
+            bank.a,
+            bank.b,
+            bank.m,
+            bank.coefs,
+            bank.cal_b,
+            bank.cal_partials,
+            bank.period,
+        ]
+        .into_iter()
+        .filter(|offset| *offset != 0)
+        .collect()
+    }
+
+    #[test]
+    fn rejects_revision_2_header_and_bank() {
+        let terms = [LinearTerm {
+            s: 1.0,
+            c: 2.0,
+            phi0: 0.5,
+            phi1: 1.5,
+        }];
+        let spec = spec(1, 1, 0, BANK_MODE_LINEAR_PER_TERM);
+        let input = SectionInput {
+            spec: &spec,
+            bank: BankData::LinearPerTerm { terms: &terms },
+        };
+        let built = build(7, "", &[input]).expect("build");
+        assert_eq!(read_u16(&built.bytes, 8), Some(3));
+        let view = parse(&built.bytes).expect("parse");
+        let offset = view.sections[0].term_offset as usize;
+        assert_eq!(read_u16(&built.bytes, offset + 144), Some(3));
+
+        let mut old_header = built.bytes.clone();
+        write_u16(&mut old_header, 8, 2);
+        reseal(&mut old_header);
+        let error = parse(&old_header).expect_err("rev2 header");
+        assert!(error.contains("format_version 2"), "{error}");
+
+        let mut old_bank = built.bytes.clone();
+        write_u16(&mut old_bank, offset + 144, 2);
+        reseal(&mut old_bank);
+        let error = parse(&old_bank).expect_err("rev2 bank");
+        assert!(error.contains("bank_version 2"), "{error}");
+        assert!(
+            detect_layout(&old_bank).is_ok(),
+            "layout ignores bank version"
+        );
+        let mut old_layout = built.bytes.clone();
+        write_u16(&mut old_layout, 8, 2);
+        let error = detect_layout(&old_layout).expect_err("rev2 detect_layout");
+        assert!(error.contains("format_version 2"), "{error}");
+    }
+
+    #[test]
+    fn per_term_zero_flags_omit_planes() {
+        let terms = [
+            LinearTerm {
+                s: 0.0,
+                c: -2.0,
+                phi0: 0.25,
+                phi1: 3.0,
+            },
+            LinearTerm {
+                s: -0.0,
+                c: 1.5,
+                phi0: -1.0,
+                phi1: 0.5,
+            },
+        ];
+        let spec = spec(1, 1, 0, BANK_MODE_LINEAR_PER_TERM);
+        let input = SectionInput {
+            spec: &spec,
+            bank: BankData::LinearPerTerm { terms: &terms },
+        };
+        let built = build(1, "", &[input]).expect("build");
+        let view = parse(&built.bytes).expect("parse");
+        let section = &view.sections[0];
+        assert_eq!(
+            section.bank.flags,
+            BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI | BANK_FLAG_ZERO_S
+        );
+        assert_eq!(section.bank.s, 0);
+        assert_ne!(section.bank.c, 0);
+        assert!(section.bank.c >= SCHEMA6_BANK_HEADER_LEN as u64);
+        assert_eq!(section.bank.c % 64, 0);
+        assert_eq!(section.term_len % 64, 0);
+        let [_, _, s, c] = read_planes(&built.bytes, section);
+        assert_eq!(s, vec![0.0, 0.0]);
+        assert_eq!(c[0].to_bits(), (-2.0_f64).to_bits());
+        assert_eq!(c[1].to_bits(), 1.5_f64.to_bits());
+
+        let both_zero = [
+            LinearTerm {
+                s: 0.0,
+                c: -0.0,
+                phi0: 0.5,
+                phi1: 1.0,
+            },
+            LinearTerm {
+                s: -0.0,
+                c: 0.0,
+                phi0: 2.0,
+                phi1: 3.0,
+            },
+        ];
+        let input = SectionInput {
+            spec: &spec,
+            bank: BankData::LinearPerTerm { terms: &both_zero },
+        };
+        let built = build(1, "", &[input]).expect("build");
+        let view = parse(&built.bytes).expect("parse");
+        let section = &view.sections[0];
+        assert_eq!(
+            section.bank.flags,
+            BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI | BANK_FLAG_ZERO_S | BANK_FLAG_ZERO_C
+        );
+        assert_eq!(section.bank.s, 0);
+        assert_eq!(section.bank.c, 0);
+        assert_ne!(section.bank.phi0, 0);
+        assert_ne!(section.bank.phi1, 0);
+        assert_eq!(section.term_len % 64, 0);
+
+        // Clearing a mandatory zero flag makes the bank non-canonical.
+        let mut broken = built.bytes.clone();
+        let flags = read_u64(&broken, section.term_offset as usize + 8).expect("flags");
+        write_u64(
+            &mut broken,
+            section.term_offset as usize + 8,
+            flags & !BANK_FLAG_ZERO_C,
+        );
+        reseal(&mut broken);
+        let error = parse(&broken).expect_err("missing ZERO_C flag");
+        assert!(error.contains("C plane"), "{error}");
+    }
+
+    #[test]
+    fn shared_linear_interleaves_present_sc_and_omits_zeros() {
+        let table = [(0.0, 1.0), (2.0, 3.0)];
+        let terms = [
+            LinearTerm {
+                s: 1.0,
+                c: 2.0,
+                phi0: 0.0,
+                phi1: 0.0,
+            },
+            LinearTerm {
+                s: 3.0,
+                c: 4.0,
+                phi0: 0.0,
+                phi1: 0.0,
+            },
+        ];
+        let index = [1_u16, 0];
+        let spec = spec(1, 1, 0, BANK_MODE_LINEAR_SHARED);
+        let input = SectionInput {
+            spec: &spec,
+            bank: BankData::LinearShared {
+                terms: &terms,
+                index: &index,
+                table: Some(&table),
+            },
+        };
+        let built = build(1, "", &[input]).expect("build");
+        let view = parse(&built.bytes).expect("parse");
+        let section = &view.sections[0];
+        assert_eq!(
+            section.bank.flags,
+            BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE | BANK_FLAG_INTERLEAVED_SC
+        );
+        assert_eq!(section.bank.c, 0);
+        assert_ne!(section.bank.s, 0);
+        assert_eq!(section.bank.s % 64, 0);
+        assert_eq!(section.bank.idx % 64, 0);
+        assert_eq!(section.term_len % 64, 0);
+        // Table is 2 entries = 32 B after the 192-byte header, so the first
+        // aligned plane starts at 256.
+        assert_eq!(section.bank.args_offset, section.term_offset + 192);
+        assert_eq!(section.bank.s, 256);
+        assert_eq!(
+            section.bank.idx,
+            align(section.bank.s as usize + 2 * 16, 64) as u64
+        );
+        let bank = &built.bytes[section.term_offset as usize..][..section.term_len as usize];
+        let pairs: Vec<f64> = (0..4)
+            .map(|i| read_f64(bank, section.bank.s as usize + i * 8).expect("pair"))
+            .collect();
+        assert_eq!(pairs, vec![1.0, 2.0, 3.0, 4.0]);
+        let (table0, table1, indices) = read_shared(&built.bytes, section);
+        assert_eq!(indices, vec![1, 0]);
+        assert_eq!(table0, vec![0.0, 2.0]);
+        assert_eq!(table1, vec![1.0, 3.0]);
+        let [phi0, phi1, s, c] = read_planes(&built.bytes, section);
+        assert_eq!(phi0, vec![2.0, 0.0]);
+        assert_eq!(phi1, vec![3.0, 1.0]);
+        assert_eq!(s, vec![1.0, 3.0]);
+        assert_eq!(c, vec![2.0, 4.0]);
+        assert_eq!(
+            section.bank.args_offset,
+            section.term_offset + SCHEMA6_BANK_HEADER_LEN as u64
+        );
+
+        // Only S present: C is zero-flagged and omitted, no interleaving.
+        let only_s = [
+            LinearTerm {
+                s: 1.0,
+                c: -0.0,
+                phi0: 0.0,
+                phi1: 0.0,
+            },
+            LinearTerm {
+                s: 0.0,
+                c: 0.0,
+                phi0: 0.0,
+                phi1: 0.0,
+            },
+        ];
+        let input = SectionInput {
+            spec: &spec,
+            bank: BankData::LinearShared {
+                terms: &only_s,
+                index: &index,
+                table: Some(&table),
+            },
+        };
+        let built = build(1, "", &[input]).expect("build");
+        let view = parse(&built.bytes).expect("parse");
+        let section = &view.sections[0];
+        assert_eq!(
+            section.bank.flags,
+            BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE | BANK_FLAG_ZERO_C
+        );
+        assert_eq!(section.bank.c, 0);
+        assert_ne!(section.bank.s, 0);
+        let [_, _, s, c] = read_planes(&built.bytes, section);
+        assert_eq!(s, vec![1.0, 0.0]);
+        assert_eq!(c, vec![0.0, 0.0]);
+
+        // Both zero: both offsets are zero; only the index plane remains.
+        let both_zero = [
+            LinearTerm {
+                s: 0.0,
+                c: 0.0,
+                phi0: 0.0,
+                phi1: 0.0,
+            },
+            LinearTerm {
+                s: -0.0,
+                c: -0.0,
+                phi0: 0.0,
+                phi1: 0.0,
+            },
+        ];
+        let input = SectionInput {
+            spec: &spec,
+            bank: BankData::LinearShared {
+                terms: &both_zero,
+                index: &index,
+                table: Some(&table),
+            },
+        };
+        let built = build(1, "", &[input]).expect("build");
+        let view = parse(&built.bytes).expect("parse");
+        let section = &view.sections[0];
+        assert_eq!(
+            section.bank.flags,
+            BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE | BANK_FLAG_ZERO_S | BANK_FLAG_ZERO_C
+        );
+        assert_eq!(section.bank.s, 0);
+        assert_eq!(section.bank.c, 0);
+        assert_ne!(section.bank.idx, 0);
+        let [_, _, s, c] = read_planes(&built.bytes, section);
+        assert_eq!(s, vec![0.0, 0.0]);
+        assert_eq!(c, vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn shared_linear_rejects_noncanonical_sc_and_bad_indices() {
+        let table = [(0.0, 1.0)];
+        let terms = [LinearTerm {
+            s: 1.0,
+            c: 2.0,
+            phi0: 0.0,
+            phi1: 0.0,
+        }];
+        let index = [0_u16];
+        let spec = spec(1, 1, 0, BANK_MODE_LINEAR_SHARED);
+        let input = SectionInput {
+            spec: &spec,
+            bank: BankData::LinearShared {
+                terms: &terms,
+                index: &index,
+                table: Some(&table),
+            },
+        };
+        let built = build(1, "", &[input]).expect("build");
+        let view = parse(&built.bytes).expect("parse");
+        let section = &view.sections[0];
+
+        // Index is u16 and must stay inside the table.
+        let mut bad_index = built.bytes.clone();
+        let base = section.term_offset as usize + section.bank.idx as usize;
+        write_u16(&mut bad_index, base, 7);
+        reseal(&mut bad_index);
+        let error = parse(&bad_index).expect_err("out of range index");
+        assert!(error.contains("argument index"), "{error}");
+
+        // Both S and C present without INTERLEAVED_SC is non-canonical.
+        let mut not_interleaved = built.bytes.clone();
+        let bank_base = section.term_offset as usize;
+        let flags = read_u64(&not_interleaved, bank_base + 8).expect("flags");
+        write_u64(
+            &mut not_interleaved,
+            bank_base + 8,
+            flags & !BANK_FLAG_INTERLEAVED_SC,
+        );
+        reseal(&mut not_interleaved);
+        let error = parse(&not_interleaved).expect_err("missing interleave");
+        assert!(error.contains("INTERLEAVED_SC"), "{error}");
+
+        // Interleaved component all-zero is also non-canonical.
+        let mut zero_component = built.bytes.clone();
+        let s_base = section.term_offset as usize + section.bank.s as usize;
+        write_f64(&mut zero_component, s_base, 0.0);
+        reseal(&mut zero_component);
+        let error = parse(&zero_component).expect_err("zero S component");
+        assert!(error.contains("all-zero component"), "{error}");
+    }
+
+    #[test]
+    fn shared_argument_table_u16_limit() {
+        let terms = [LinearTerm {
+            s: 1.0,
+            c: 2.0,
+            phi0: 0.0,
+            phi1: 0.0,
+        }];
+        let index = [0_u16];
+        let spec = spec(1, 1, 0, BANK_MODE_LINEAR_SHARED);
+        let table: Vec<(f64, f64)> = (0..=65_536).map(|i| (i as f64, 0.0)).collect();
+        let input = SectionInput {
+            spec: &spec,
+            bank: BankData::LinearShared {
+                terms: &terms,
+                index: &index,
+                table: Some(&table),
+            },
+        };
+        let error = build(1, "", &[input]).expect_err("too many arguments");
+        assert_eq!(
+            error,
+            "section 0: argument table has 65537 entries, exceeds the u16 limit 65_536 (rev3)"
+        );
+
+        // Exactly 65_536 entries is allowed and the last slot fits in u16.
+        let table = &table[..65_536];
+        let last = [65_535_u16];
+        let input = SectionInput {
+            spec: &spec,
+            bank: BankData::LinearShared {
+                terms: &terms,
+                index: &last,
+                table: Some(table),
+            },
+        };
+        let built = build(1, "", &[input]).expect("max table");
+        let view = parse(&built.bytes).expect("parse max table");
+        assert_eq!(view.sections[0].bank.arg_table_count, 65_536);
+        let (_, _, indices) = read_shared(&built.bytes, &view.sections[0]);
+        assert_eq!(indices, vec![65_535]);
+    }
+
+    #[test]
+    fn multi_arg_zero_flags_omit_planes() {
+        let amplitudes = [0.0, 0.0];
+        let phases = [0.0, -0.0];
+        let multipliers = [1, 2, 3, 4];
+        let coefficients = [0.0; 12];
+        let cal_bias = [0.0, -0.0];
+        let cal_partials = [1.0; 10];
+        let periods = [1.0, 2.0];
+        let spec = multi_spec(BANK_MODE_MULTI_ARG);
+        let bank = multi_bank(
+            &amplitudes,
+            &phases,
+            &multipliers,
+            &coefficients,
+            &cal_bias,
+            &cal_partials,
+            &periods,
+            2,
+            6,
+            5,
+        );
+        let input = SectionInput {
+            spec: &spec,
+            bank: BankData::MultiArg(bank),
+        };
+        let built = build(10, "", &[input]).expect("build");
+        let view = parse(&built.bytes).expect("parse");
+        let section = &view.sections[0];
+        assert_eq!(
+            section.bank.flags,
+            BANK_FLAG_MULTI_ARG
+                | BANK_FLAG_HAS_COEFS
+                | BANK_FLAG_HAS_CAL
+                | BANK_FLAG_HAS_PERIOD
+                | BANK_FLAG_ZERO_A
+                | BANK_FLAG_ZERO_B
+                | BANK_FLAG_ZERO_CAL_B
+        );
+        assert_eq!(section.bank.a, 0);
+        assert_eq!(section.bank.b, 0);
+        assert_eq!(section.bank.cal_b, 0);
+        for offset in plan_offsets(section) {
+            assert!(offset >= SCHEMA6_BANK_HEADER_LEN as u64);
+            assert_eq!(offset % 64, 0);
+        }
+        let planes = read_multi_arg(&built.bytes, section);
+        assert_eq!(planes.amplitudes, vec![0.0, 0.0]);
+        assert_eq!(planes.phases, vec![0.0, 0.0]);
+        assert_eq!(planes.cal_bias, vec![0.0, 0.0]);
+        assert_eq!(planes.cal_partials.len(), 10);
+
+        // A present plane with an all-zero component must set its flag.
+        let mut broken = built.bytes.clone();
+        let bank_base = section.term_offset as usize;
+        let flags = read_u64(&broken, bank_base + 8).expect("flags");
+        write_u64(&mut broken, bank_base + 8, flags & !BANK_FLAG_ZERO_A);
+        reseal(&mut broken);
+        let error = parse(&broken).expect_err("inconsistent ZERO_A");
+        assert!(error.contains("A/B zero flags"), "{error}");
+    }
+
+    #[test]
+    fn header_reserved_padding_and_tail_are_zero() {
+        let terms = [LinearTerm {
+            s: 1.0,
+            c: 0.0,
+            phi0: 0.5,
+            phi1: 1.5,
+        }];
+        let spec = spec(1, 1, 0, BANK_MODE_LINEAR_PER_TERM);
+        let input = SectionInput {
+            spec: &spec,
+            bank: BankData::LinearPerTerm { terms: &terms },
+        };
+        let built = build(1, "", &[input]).expect("build");
+        let view = parse(&built.bytes).expect("parse");
+        let section = &view.sections[0];
+        let bank_base = section.term_offset as usize;
+        let bank = &built.bytes[bank_base..bank_base + section.term_len as usize];
+        assert_eq!(section.term_offset % 64, 0);
+        assert_eq!(section.term_len % 64, 0);
+        assert_eq!(read_u16(bank, 144), Some(3));
+        assert!(bank[146..192].iter().all(|&byte| byte == 0));
+        let count = section.term_count as usize;
+        let last_end = [
+            (section.bank.s, 8),
+            (section.bank.c, 8),
+            (section.bank.phi0, 8),
+            (section.bank.phi1, 8),
+        ]
+        .into_iter()
+        .filter(|(offset, _)| *offset != 0)
+        .map(|(offset, size)| offset as usize + count * size)
+        .max()
+        .expect("planes");
+        assert!(bank[last_end..].iter().all(|&byte| byte == 0));
+        let padding = bank.len() - last_end;
+        assert!(padding < 64);
+
+        let mut broken = built.bytes.clone();
+        let last = bank_base + section.term_len as usize - 1;
+        broken[last] = 0x7f;
+        reseal(&mut broken);
+        let error = parse(&broken).expect_err("non-zero trailing padding");
+        assert!(error.contains("padding"), "{error}");
+    }
+
+    #[test]
+    fn bank_reserved_bytes_and_alignment_are_validated() {
+        let terms = [LinearTerm {
+            s: 1.0,
+            c: 2.0,
+            phi0: 0.5,
+            phi1: 1.5,
+        }];
+        let spec = spec(1, 1, 0, BANK_MODE_LINEAR_PER_TERM);
+        let input = SectionInput {
+            spec: &spec,
+            bank: BankData::LinearPerTerm { terms: &terms },
+        };
+        let built = build(1, "", &[input]).expect("build");
+        let view = parse(&built.bytes).expect("parse");
+        let section = &view.sections[0];
+        let bank_base = section.term_offset as usize;
+
+        let mut reserved = built.bytes.clone();
+        reserved[bank_base + 150] = 1;
+        reseal(&mut reserved);
+        let error = parse(&reserved).expect_err("reserved nonzero");
+        assert!(error.contains("reserved"), "{error}");
+
+        // An offset that is only 8- but not 64-aligned must be rejected.
+        let mut unaligned = built.bytes.clone();
+        let bank = &unaligned[bank_base..bank_base + section.term_len as usize];
+        let c_off = section.bank.c as usize;
+        let count = section.term_count as usize;
+        let c_bytes: Vec<u8> = bank[c_off..c_off + count * 8].to_vec();
+        unaligned[bank_base + 200..bank_base + 200 + count * 8].copy_from_slice(&c_bytes);
+        write_u64(&mut unaligned, bank_base + 48, 200);
+        reseal(&mut unaligned);
+        let error = parse(&unaligned).expect_err("8-aligned plane offset");
+        assert!(error.contains("64-aligned"), "{error}");
     }
 }

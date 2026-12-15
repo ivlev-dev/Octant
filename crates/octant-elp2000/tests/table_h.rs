@@ -10,10 +10,11 @@
 use octant_core::{JulianDate, Tdb};
 use octant_elp2000::Elp82b;
 
-const DATA: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../data/elp82b/octant/elp82b.octant"
-);
+mod support;
+
+fn data_path() -> std::path::PathBuf {
+    support::data_path()
+}
 
 /// Official Table H (km, J2000 mean ecliptic/equinox).
 const TABLE_H: [(f64, [f64; 3]); 5] = [
@@ -53,10 +54,10 @@ fn skip_or_fail(message: impl AsRef<str>) {
 }
 
 fn dataset() -> Option<Elp82b<'static>> {
-    let bytes = match std::fs::read(DATA) {
+    let bytes = match std::fs::read(data_path()) {
         Ok(bytes) => bytes,
         Err(_) => {
-            skip_or_fail(format!("{DATA} is not present"));
+            skip_or_fail(format!("{} is not present", data_path().display()));
             return None;
         }
     };

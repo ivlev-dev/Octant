@@ -29,7 +29,7 @@ pub fn run(
     theories: &[&'static Theory],
     quick: bool,
 ) -> Result<String, String> {
-    // The on-disk containers must be the canonical revision 2: `check`
+    // The on-disk containers must be the canonical revision 3: `check`
     // rebuilds exactly what `convert` writes.
     let mut on_disk: Vec<Vec<u8>> = Vec::with_capacity(theories.len());
     for theory in theories {

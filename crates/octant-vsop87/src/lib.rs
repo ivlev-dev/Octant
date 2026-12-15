@@ -77,9 +77,11 @@
 //!
 //! # Container layout
 //!
-//! Every variant is a schema-6 revision-2 container (`format_version = 2`).
-//! Each section is a linear per-term bank with `S = 0`, `C = A`, `phi0 = B`,
-//! `phi1 = C`, `time_unit = millennium` and `bank_mode = linear per-term`.
+//! Every variant is a schema-6 revision-3 container (`format_version = 3`).
+//! Each section is a linear per-term bank with `S = 0` (normally a `ZERO_S`
+//! plane with no bytes; a `ZERO_C` bank likewise omits a logically zero cosine
+//! plane), `C = A`, `phi0 = B`, `phi1 = C`, `time_unit = millennium` and
+//! `bank_mode = linear per-term`.
 //! The evaluator decodes the little-endian planes into fixed-size stack
 //! buffers (chunks of 16 terms) and calls
 //! [`octant_series::KernelSet::linear_phase`], so it neither allocates nor
@@ -182,7 +184,7 @@
 //!
 //! * `octant-data/src/mmap.rs` — creating the read-only map (one allow);
 //! * `octant-data/src/container.rs` — the checked zero-copy
-//!   `F64Array`/`I16Array`/`U32Array::as_slice` helpers (three allows);
+//!   `F64Array`/`I16Array`/`U16Array::as_slice` helpers (three allows);
 //! * `octant-series/src/sincos/x86.rs` — the AVX2/SSE4.1 intrinsics (one
 //!   allow).
 //!

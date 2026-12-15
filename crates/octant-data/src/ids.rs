@@ -47,9 +47,9 @@ pub mod theory_id {
     pub const TOP2010: u16 = 8;
     /// TOP2013 (future).
     pub const TOP2013: u16 = 9;
-    /// ELP2000-82B lunar theory (future, container v2).
+    /// ELP2000-82B lunar theory (future, schema-6 containers).
     pub const ELP2000_82B: u16 = 10;
-    /// ELP/MPP02 lunar theory (future, container v2).
+    /// ELP/MPP02 lunar theory (future, schema-6 containers).
     pub const ELP_MPP02: u16 = 11;
     /// JPL DE kernels (future).
     pub const JPL_DE: u16 = 12;
@@ -253,13 +253,13 @@ impl SeriesKind {
 
 /// Term record schema.
 ///
-/// Only schema `6` (the unified `OCTBANK3` revision-2 bank) is accepted by
+/// Only schema `6` (the unified `OCTBANK3` revision-3 bank) is accepted by
 /// this crate. The enum is `#[non_exhaustive]` to allow future schemas.
 #[repr(u16)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TermSchema {
-    /// Unified schema-6 bank (`OCTBANK3`, `bank_version = 2`) with linear
+    /// Unified schema-6 bank (`OCTBANK3`, `bank_version = 3`) with linear
     /// shared, linear per-term and multi-argument layouts.
     Schema6 = 6,
 }
@@ -350,7 +350,7 @@ impl BankMode {
     }
 }
 
-/// Fundamental argument identifiers used by v2 sections.
+/// Fundamental argument identifiers used by schema-6 sections.
 ///
 /// The identifiers are global and stable across theories; a section lists the
 /// ones it uses in `arg_ids` and stores multipliers in that order. The count of
@@ -398,7 +398,7 @@ pub mod argument_id {
     pub const COUNT: usize = 19;
 }
 
-/// Calibration parameter identifiers used by v2 sections.
+/// Calibration parameter identifiers used by schema-6 sections.
 ///
 /// The identifiers index the `cal_param_ids` array of a section and the
 /// `partials` plane of a multi-argument bank.
@@ -473,7 +473,7 @@ pub const fn frame_from_id(id: u8) -> Option<octant_core::Frame> {
 /// Container frame identifier for geocentric ecliptic coordinates referred to
 /// the J2000.0 equinox (ELP82B and later lunar theories).
 ///
-/// Matches [`octant_core::Frame::GeocentricEclipticJ2000`] in the v2 container
+/// Matches [`octant_core::Frame::GeocentricEclipticJ2000`] in the container
 /// format (numeric value `4`).
 pub const FRAME_GEOCENTRIC_ECLIPTIC_J2000: u8 = octant_core::Frame::GeocentricEclipticJ2000.id();
 

@@ -1,8 +1,10 @@
-//! Term kernels over the schema-6 revision-2 banks.
+//! Term kernels over the schema-6 revision-3 banks.
 //!
 //! The arithmetic that is specific to ELP2000 lives here. The main problem is a
-//! multi-argument bank (`B + Σ m_j·arg_j`), and the perturbations are linear
-//! per-term banks (`phi0 + phi1·t`); the rate is the derivative with respect to
+//! multi-argument bank (`B + Σ m_j·arg_j`) whose `ZERO_B` phase plane is passed
+//! to `octant_series` as an empty byte slice, and the perturbations are linear
+//! per-term banks (`phi0 + phi1·t`) whose `ZERO_C` cosine plane is skipped
+//! entirely; the rate is the derivative with respect to
 //! Julian centuries. The `sin`/`cos` calls themselves come from
 //! [`octant_series`], which also owns the `unsafe` SIMD boundary.
 //!
@@ -191,17 +193,40 @@ pub(crate) mod scalar {
         series: &LinearSeries<'_>,
         t: f64,
     ) -> (f64, f64) {
-        let s = series.sine();
-        let c = series.cosine_plane();
+        if !series.has_sine && !series.has_cosine {
+            return (0.0, 0.0);
+        }
+        let count = series.len();
         let phi0 = series.phase0();
         let phi1 = series.phase1();
         let mut sum = 0.0;
         let mut rate = 0.0;
-        for index in 0..s.len() {
-            let phase = phi0[index] + phi1[index] * t;
-            let (sine, cosine_value) = kernel.sin_cos(phase);
-            sum += s[index] * sine + c[index] * cosine_value;
-            rate += (s[index] * cosine_value - c[index] * sine) * phi1[index];
+        if series.has_sine {
+            let s = series.sine();
+            if series.has_cosine {
+                let c = series.cosine_plane();
+                for index in 0..count {
+                    let phase = phi0[index] + phi1[index] * t;
+                    let (sine, cosine_value) = kernel.sin_cos(phase);
+                    sum += s[index] * sine + c[index] * cosine_value;
+                    rate += (s[index] * cosine_value - c[index] * sine) * phi1[index];
+                }
+            } else {
+                for index in 0..count {
+                    let phase = phi0[index] + phi1[index] * t;
+                    let (sine, cosine_value) = kernel.sin_cos(phase);
+                    sum += s[index] * sine;
+                    rate += s[index] * cosine_value * phi1[index];
+                }
+            }
+        } else {
+            let c = series.cosine_plane();
+            for index in 0..count {
+                let phase = phi0[index] + phi1[index] * t;
+                let (sine, cosine_value) = kernel.sin_cos(phase);
+                sum += c[index] * cosine_value;
+                rate -= c[index] * sine * phi1[index];
+            }
         }
         (sum, rate)
     }
@@ -224,8 +249,15 @@ pub(crate) mod lanes {
     ) -> (f64, f64) {
         let view = series.view();
         let arg_count = series.arg_count;
+        let phases = view.phase_plane();
+        // A `ZERO_B` plane has no backing bytes; the empty slice tells
+        // `octant_series` that every stored phase offset is `0.0`.
         let bank = MultiArgBank {
-            phases: view.phase_plane().as_bytes(),
+            phases: if phases.is_zero() {
+                &[]
+            } else {
+                phases.as_bytes()
+            },
             multipliers: view.multiplier_plane().as_bytes(),
             count: series.len(),
             arg_count,
@@ -241,15 +273,23 @@ pub(crate) mod lanes {
 
     /// `(sum, sum_rate)` for one linear perturbation series.
     ///
-    /// The shipped banks have `C = 0`, so this is one `linear_phase` pass over
-    /// the sine amplitudes. A non-zero cosine plane adds the second pass.
+    /// The shipped banks use `ZERO_C`, so this is one `linear_phase` pass over
+    /// the sine amplitudes and the cosine kernel is never invoked. A `ZERO_S`
+    /// bank skips the sine pass; a present non-zero cosine plane adds the
+    /// second pass.
     pub(crate) fn accumulate_linear(
         kernel: KernelSet,
         series: &LinearSeries<'_>,
         t: f64,
     ) -> (f64, f64) {
-        let (mut sum, mut rate) =
-            kernel.linear_phase(series.phase0(), series.phase1(), series.sine(), false, t);
+        let mut sum = 0.0;
+        let mut rate = 0.0;
+        if series.has_sine {
+            let (sine_sum, sine_rate) =
+                kernel.linear_phase(series.phase0(), series.phase1(), series.sine(), false, t);
+            sum += sine_sum;
+            rate += sine_rate;
+        }
         if series.has_cosine {
             let (cosine_sum, cosine_rate) = kernel.linear_phase(
                 series.phase0(),
@@ -270,12 +310,19 @@ mod tests {
     use super::*;
     use crate::dataset::Elp82b;
 
+    fn data_path() -> std::path::PathBuf {
+        if let Some(path) = std::env::var_os("OCTANT_ELP82B_FILE") {
+            return path.into();
+        }
+        if let Some(dir) = std::env::var_os("OCTANT_DATA_DIR") {
+            return std::path::PathBuf::from(dir).join("elp82b.octant");
+        }
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/elp82b/octant/elp82b.octant")
+    }
+
     fn dataset_bytes() -> Option<Vec<u8>> {
-        std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../data/elp82b/octant/elp82b.octant"
-        ))
-        .ok()
+        std::fs::read(data_path()).ok()
     }
 
     #[test]

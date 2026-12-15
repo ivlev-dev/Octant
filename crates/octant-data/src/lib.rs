@@ -16,7 +16,7 @@
 //!   allocation-free. Scalar decoding uses `from_le_bytes` on unaligned slices,
 //!   so arbitrary byte slices are accepted. The only `unsafe` code in the
 //!   parser is the three checked zero-copy helpers [`F64Array::as_slice`],
-//!   [`I16Array::as_slice`] and [`U32Array::as_slice`] (see below).
+//!   [`I16Array::as_slice`] and [`U16Array::as_slice`] (see below).
 //! * **Stores** — [`DataStore`] is the common infallible byte-source trait,
 //!   implemented for `&[u8]`, arrays, `&T` and the concrete stores.
 //!   `MmapStore` (feature `mmap`, default) maps a file read-only with
@@ -34,8 +34,9 @@
 //! at a zero-copy [`Schema6Bank`], which is either a [`LinearView`] (terms
 //! `S*sin(F) + C*cos(F)`) or a [`MultiArgView`] (terms
 //! `A*sin_or_cos(B + Σ m_j*arg_j)`). Planes are little-endian `f64`, `i16` or
-//! `u32` columns; [`Section::terms_view`] and [`Section::schema6_bank`] expose
-//! them without allocating.
+//! `u16` columns; optional zero planes carry no bytes and interleaved `S`/`C`
+//! planes share one pair plane. [`Section::terms_view`] and
+//! [`Section::schema6_bank`] expose them without allocating.
 //!
 //! # Container invariants
 //!
@@ -54,8 +55,8 @@
 //!   out-of-range is reported as [`DataError::BadCoordinate`], never guessed);
 //! * a payload SHA-256 mismatch when [`Verify::Payload`] is requested.
 //!
-//! Only `format_version = 2` and `term_schema = 6` with the 192-byte
-//! [`Schema6Bank`] header (`bank_version = 2`) are accepted. See
+//! Only `format_version = 3` and `term_schema = 6` with the 192-byte
+//! [`Schema6Bank`] header (`bank_version = 3`) are accepted. See
 //! [`Container::parse`], [`Section::terms_view`] and
 //! [`Section::schema6_bank`] for the detailed contracts.
 //!
@@ -135,7 +136,7 @@
 //!
 //! * `octant-data/src/mmap.rs` — one allow for the read-only mapping;
 //! * `octant-data/src/container.rs` — three allows for the checked zero-copy
-//!   `as_slice` helpers of [`F64Array`], [`I16Array`] and [`U32Array`];
+//!   `as_slice` helpers of [`F64Array`], [`I16Array`] and [`U16Array`];
 //! * `octant-series/src/sincos/x86.rs` — one allow for the x86-64 SIMD
 //!   intrinsics.
 //!
@@ -202,14 +203,16 @@ mod store;
 
 pub use checksum::{sha256, verify_sha256};
 pub use container::{
-    BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS, BANK_FLAG_HAS_PERIOD, BANK_FLAG_LINEAR,
-    BANK_FLAG_MULTI_ARG, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE, BANK_FLAGS_KNOWN,
-    COORDINATE_OFFSET, Calibration, Container, ENDIANNESS_MARKER, F64Array, F64Iter,
-    FORMAT_VERSION_V2, HEADER_LEN, Header, I16Array, I16Iter, LATEST_FORMAT_VERSION, LinearIter,
-    LinearTerm, LinearView, MAGIC, MAX_ARGUMENTS, MAX_CALIBRATION_PARAMS, MAX_COEFFICIENTS,
-    MultiArgIter, MultiArgTerm, MultiArgView, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION,
-    SECTION_LEN_V2, SHARED_ARGUMENT_LEN, SHARED_BANK_MAGIC, Schema6Bank, Schema6View, Section,
-    Sections, SharedTable, TermView, U32Array, U32Iter, Verify,
+    BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS, BANK_FLAG_HAS_PERIOD, BANK_FLAG_INTERLEAVED_SC,
+    BANK_FLAG_LINEAR, BANK_FLAG_MULTI_ARG, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE,
+    BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B, BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S,
+    BANK_FLAGS_KNOWN, COORDINATE_OFFSET, Calibration, Container, ENDIANNESS_MARKER, F64Array,
+    F64Iter, FORMAT_VERSION_V3, HEADER_LEN, Header, I16Array, I16Iter, LATEST_FORMAT_VERSION,
+    LinearIter, LinearTerm, LinearView, MAGIC, MAX_ARGUMENTS, MAX_CALIBRATION_PARAMS,
+    MAX_COEFFICIENTS, MAX_SHARED_ARGUMENTS, MultiArgIter, MultiArgTerm, MultiArgView,
+    SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2, SHARED_ARGUMENT_LEN,
+    SHARED_BANK_MAGIC, Schema6Bank, Schema6View, Section, Sections, SharedTable, TermView,
+    U16Array, U16Iter, Verify,
 };
 pub use error::DataError;
 

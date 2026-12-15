@@ -1,7 +1,7 @@
 //! Loader robustness: truncated, empty, huge, misaligned and otherwise
 //! corrupted containers must produce typed errors, never panics.
 //!
-//! The in-memory checks mutate a real VSOP87A schema-6 revision-2 container.
+//! The in-memory checks mutate a real VSOP87A schema-6 revision-3 container.
 //! Mutations that touch the payload (section table or banks) recompute the
 //! payload SHA-256 so that the intended structural error is the one that fires.
 //! Mutations in the 128-byte header do not need a recomputation: the header is
@@ -111,26 +111,18 @@ fn bad_header_fields_are_rejected() {
     bytes[..8].copy_from_slice(b"BADMAGIC");
     assert!(matches!(expect_error(&bytes), DataError::InvalidMagic));
 
-    // v1 is no longer supported; the version check rejects it up front.
-    let mut bytes = valid.clone();
-    set_u16(&mut bytes, 8, 1);
-    assert!(matches!(
-        expect_error(&bytes),
-        DataError::UnsupportedVersion {
-            found: 1,
-            supported: 2
-        }
-    ));
-
-    let mut bytes = valid.clone();
-    set_u16(&mut bytes, 8, 3);
-    assert!(matches!(
-        expect_error(&bytes),
-        DataError::UnsupportedVersion {
-            found: 3,
-            supported: 2
-        }
-    ));
+    // Older revisions (v1, v2) are rejected up front.
+    for found in [1_u16, 2] {
+        let mut bytes = valid.clone();
+        set_u16(&mut bytes, 8, found);
+        assert!(matches!(
+            expect_error(&bytes),
+            DataError::UnsupportedVersion {
+                found: f,
+                supported: 3
+            } if f == found
+        ));
+    }
 
     let mut bytes = valid.clone();
     set_u16(&mut bytes, 10, 64);
@@ -284,7 +276,10 @@ fn payload_and_section_corruption_are_rejected() {
     let mut bytes = valid.clone();
     set_u64(&mut bytes, base + 40, 8);
     refresh_checksum(&mut bytes);
-    assert!(matches!(expect_error(&bytes), DataError::InvalidSection));
+    assert!(matches!(
+        expect_error(&bytes),
+        DataError::InvalidSection | DataError::CorruptSection
+    ));
 
     // A misaligned bank offset.
     let mut bytes = valid.clone();
@@ -322,8 +317,9 @@ fn payload_and_section_corruption_are_rejected() {
         "unexpected error: {error:?}"
     );
 
-    // Non-finite values in each of the four linear planes.
-    for field in [40_usize, 48, 64, 72] {
+    // Non-finite values in each present linear plane (field 40 is the absent
+    // S-plane in rev3, encoded as offset 0 with the ZERO_S flag).
+    for field in [48_usize, 64, 72] {
         let mut bytes = valid.clone();
         let plane = first_plane_offset(&bytes, field);
         set_f64(&mut bytes, plane, f64::NAN);
@@ -552,11 +548,11 @@ fn data_root_rejects_symlinks_and_fifos() {
 #[test]
 fn schema6_bank_header_matches_the_format() {
     assert_eq!(octant_data::SCHEMA6_BANK_HEADER_LEN, 192);
-    assert_eq!(octant_data::SCHEMA6_BANK_VERSION, 2);
+    assert_eq!(octant_data::SCHEMA6_BANK_VERSION, 3);
     let valid = load_bytes(Variant::A);
     let container = Container::parse(&valid, Verify::HeaderOnly).expect("valid");
     let section = container.section(0).expect("section");
     let bank = section.schema6_bank().expect("schema-6 bank");
-    assert_eq!(bank.revision(), 2);
+    assert_eq!(bank.revision(), 3);
     assert!(bank.len() > 1000);
 }

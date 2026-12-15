@@ -12,10 +12,11 @@ use octant_core::{JulianDate, Tdb};
 use octant_elp2000::Elp82b;
 use octant_elp2000::bench::Kernel;
 
-const DATA: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../data/elp82b/octant/elp82b.octant"
-);
+mod support;
+
+fn data_path() -> std::path::PathBuf {
+    support::data_path()
+}
 
 /// Position and velocity deviation allowed between kernels, in km and km/day.
 ///
@@ -48,8 +49,8 @@ fn dates() -> Vec<f64> {
 
 #[test]
 fn kernels_agree() {
-    let Some(bytes) = std::fs::read(DATA).ok() else {
-        skip_or_fail(format!("{DATA} is not present"));
+    let Some(bytes) = std::fs::read(data_path()).ok() else {
+        skip_or_fail(format!("{} is not present", data_path().display()));
         return;
     };
     let dataset = Elp82b::from_bytes(&bytes).expect("valid container");
@@ -95,8 +96,8 @@ fn kernels_agree() {
 
 #[test]
 fn automatic_kernel_matches_the_scalar_reference() {
-    let Some(bytes) = std::fs::read(DATA).ok() else {
-        skip_or_fail(format!("{DATA} is not present"));
+    let Some(bytes) = std::fs::read(data_path()).ok() else {
+        skip_or_fail(format!("{} is not present", data_path().display()));
         return;
     };
     let dataset = Elp82b::from_bytes(&bytes).expect("valid container");

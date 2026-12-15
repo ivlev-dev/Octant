@@ -24,7 +24,10 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use octant_data::{Container, Schema6View, TermView, Verify};
+use octant_data::{
+    Container, F64Array, I16Array, Schema6View, TermView, U16Array, Verify, FORMAT_VERSION_V3,
+    SCHEMA6_BANK_VERSION,
+};
 
 /// A seed file and its bytes.
 struct Seed {
@@ -75,6 +78,7 @@ fn main() {
         } else {
             match Container::parse(&seed.bytes, Verify::Payload) {
                 Ok(container) => {
+                    assert_eq!(container.header().format_version, FORMAT_VERSION_V3);
                     payload_parses += 1;
                     walk_container(&container);
                 }
@@ -235,11 +239,14 @@ fn mutate(bytes: &mut Vec<u8>, random: &mut XorShift) {
 }
 
 fn walk_container(container: &Container<'_>) {
+    assert_eq!(container.header().format_version, FORMAT_VERSION_V3);
     let _ = container.metadata();
     let _ = container.has_body(1);
     let _ = container.has_body(u16::MAX);
     for section in container.sections() {
         let _ = section.key();
+        let _ = section.time_unit();
+        let _ = section.bank_mode();
         let _ = container.body_validity(section.body_id);
         let _ = container.find(section.body_id, section.coordinate, section.alpha);
         let _ = container.find_series(
@@ -257,19 +264,73 @@ fn walk_container(container: &Container<'_>) {
     }
 }
 
+fn walk_f64_plane(plane: F64Array<'_>) {
+    let _ = plane.is_zero();
+    let _ = plane.is_empty();
+    let _ = plane.as_bytes();
+    let _ = plane.as_slice();
+    let len = plane.len();
+    for index in [0, len, len.saturating_add(1)] {
+        let _ = plane.get(index);
+    }
+    let _ = plane.iter().next();
+}
+
+fn walk_i16_plane(plane: I16Array<'_>) {
+    let _ = plane.is_empty();
+    let _ = plane.as_bytes();
+    let _ = plane.as_slice();
+    let len = plane.len();
+    for index in [0, len, len.saturating_add(1)] {
+        let _ = plane.get(index);
+    }
+    let _ = plane.iter().next();
+}
+
+fn walk_u16_plane(plane: U16Array<'_>) {
+    let _ = plane.is_empty();
+    let _ = plane.as_bytes();
+    let _ = plane.as_slice();
+    let len = plane.len();
+    for index in [0, len, len.saturating_add(1)] {
+        let _ = plane.get(index);
+    }
+    let _ = plane.iter().next();
+}
+
 fn walk_terms(view: &TermView<'_>) {
     match view {
         TermView::Schema6(bank) => {
             let _ = bank.revision();
+            let _ = bank.len();
+            let _ = bank.bank_len();
             let _ = bank.is_multi_arg();
+            assert_eq!(bank.revision(), SCHEMA6_BANK_VERSION);
             match bank.view() {
                 Schema6View::Linear(view) => {
+                    let _ = view.has_shared_table();
+                    let _ = view.has_per_term_phases();
+                    let _ = view.has_sine_plane();
+                    let _ = view.has_cosine_plane();
+                    let _ = view.is_interleaved_sc();
+                    let _ = view.table_offset();
+                    let _ = view.argument_count();
+                    if let Some(pair) = view.pair_plane() {
+                        walk_f64_plane(pair);
+                    }
+                    if let Some(indices) = view.index_plane() {
+                        walk_u16_plane(indices);
+                    }
                     for plane in [
                         view.sine_plane(),
                         view.cosine_plane(),
                         view.phase0_plane(),
                         view.phase1_plane(),
                     ] {
+                        let _ = plane.is_zero();
+                        let _ = plane.as_bytes();
+                        let _ = plane.as_slice();
+                        let _ = plane.iter().next();
                         for index in 0..=plane.len() {
                             let _ = plane.get(index);
                         }
@@ -277,6 +338,9 @@ fn walk_terms(view: &TermView<'_>) {
                     for index in 0..=view.len() {
                         let _ = view.sine(index);
                         let _ = view.cosine(index);
+                        let _ = view.argument_index(index);
+                        let _ = view.phase0(index);
+                        let _ = view.phase1(index);
                         let _ = view.argument(index);
                         let _ = view.term(index);
                     }
@@ -285,9 +349,8 @@ fn walk_terms(view: &TermView<'_>) {
                     }
                 }
                 Schema6View::MultiArg(view) => {
-                    let arg_count = usize::from(view.arg_count());
-                    let coef_count = usize::from(view.coefficient_count());
-                    let cal_count = usize::from(view.calibration_count());
+                    let _ = view.has_period();
+                    walk_i16_plane(view.multiplier_plane());
                     for plane in [
                         Some(view.amplitude_plane()),
                         Some(view.phase_plane()),
@@ -299,13 +362,21 @@ fn walk_terms(view: &TermView<'_>) {
                     .into_iter()
                     .flatten()
                     {
+                        let _ = plane.is_zero();
+                        let _ = plane.as_bytes();
+                        let _ = plane.as_slice();
+                        let _ = plane.iter().next();
                         for index in 0..=plane.len() {
                             let _ = plane.get(index);
                         }
                     }
+                    let arg_count = usize::from(view.arg_count());
+                    let coef_count = usize::from(view.coefficient_count());
+                    let cal_count = usize::from(view.calibration_count());
                     for index in 0..=view.len() {
                         let _ = view.amplitude(index);
                         let _ = view.phase(index);
+                        let _ = view.calibration_bias(index);
                         let _ = view.term(index);
                         let _ = view.period(index);
                         for argument in 0..=arg_count {

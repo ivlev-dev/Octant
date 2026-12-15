@@ -1,13 +1,17 @@
 //! Decoded series and the public audit view.
 //!
-//! The schema-6 revision-2 container stores the theory in two shapes:
+//! The schema-6 revision-3 container stores the theory in two shapes:
 //!
 //! * the main problem (ELP1–3) as one multi-argument bank per section: raw `A`,
 //!   phase `B`, `i16` multipliers, the six source coefficients `B1..B6`,
-//!   `cal.b` and the five DE200/LE200 calibration partials;
+//!   `cal.b` and the five DE200/LE200 calibration partials. The published data
+//!   omit the all-zero phase and bias planes through `BANK_FLAG_ZERO_B` and
+//!   `BANK_FLAG_ZERO_CAL_B`; the calibration partials remain present and
+//!   still alter the effective amplitudes;
 //! * every perturbation series (ELP4–36) as a linear per-term bank:
-//!   `S*sin(phi0 + phi1*t) + C*cos(phi0 + phi1*t)`, with `S = A`, `C = 0` and
-//!   `phi0`/`phi1` already reduced to Julian centuries by the converter.
+//!   `S*sin(phi0 + phi1*t) + C*cos(phi0 + phi1*t)`, with `S = A`, `C = 0`
+//!   (omitted through `BANK_FLAG_ZERO_C`) and `phi0`/`phi1` already reduced to
+//!   Julian centuries by the converter.
 //!
 //! [`MainSeries`] keeps the borrowed [`MultiArgView`] plus the calibrated
 //! amplitudes (they do not depend on the date), and [`LinearSeries`] keeps the
@@ -32,10 +36,15 @@ pub(crate) enum Plane<'a> {
     Borrowed(&'a [f64]),
     /// Decoded copy.
     Owned(Vec<f64>),
+    /// Logical all-zero plane (`ZERO_C`/`ZERO_B`/...): no bytes, no allocation.
+    Zero(usize),
 }
 
 impl<'a> Plane<'a> {
     fn from_array(array: F64Array<'a>) -> Self {
+        if array.is_zero() {
+            return Self::Zero(array.len());
+        }
         match array.as_slice() {
             Some(slice) => Self::Borrowed(slice),
             None => Self::Owned(array.iter().collect()),
@@ -43,18 +52,42 @@ impl<'a> Plane<'a> {
     }
 
     /// Returns the plane as a native slice.
+    ///
+    /// A zero plane has no backing slice and returns `&[]`; callers must use
+    /// [`Plane::get`] or [`Plane::len`] when a zero plane is possible.
     #[inline(always)]
     pub(crate) fn as_slice(&self) -> &[f64] {
         match self {
             Self::Borrowed(slice) => slice,
             Self::Owned(values) => values,
+            Self::Zero(_) => &[],
         }
+    }
+
+    /// Returns the element at `index`, or `None` when out of bounds.
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> Option<f64> {
+        match self {
+            Self::Borrowed(slice) => slice.get(index).copied(),
+            Self::Owned(values) => values.get(index).copied(),
+            Self::Zero(len) => (index < *len).then_some(0.0),
+        }
+    }
+
+    /// Returns whether the plane is a logical all-zero plane.
+    #[inline]
+    pub(crate) fn is_zero(&self) -> bool {
+        matches!(self, Self::Zero(_))
     }
 
     /// Returns the number of values.
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.as_slice().len()
+        match self {
+            Self::Borrowed(slice) => slice.len(),
+            Self::Owned(values) => values.len(),
+            Self::Zero(len) => *len,
+        }
     }
 }
 
@@ -209,8 +242,12 @@ pub(crate) struct LinearSeries<'a> {
     phi0: Plane<'a>,
     /// Phase rate, radians per Julian century.
     phi1: Plane<'a>,
-    /// Whether the cosine plane contributes at all. The shipped data has
-    /// `C = 0`, so the kernel skips the second pass.
+    /// Whether the sine plane contributes at all. A `ZERO_S` bank skips the
+    /// sine pass instead of reading the logical zero plane as a slice.
+    pub(crate) has_sine: bool,
+    /// Whether the cosine plane contributes at all. The shipped data sets
+    /// `ZERO_C`, so the kernel never reads a cosine plane or runs the second
+    /// pass.
     pub(crate) has_cosine: bool,
 }
 
@@ -218,10 +255,15 @@ impl<'a> LinearSeries<'a> {
     /// Builds the series from a validated per-term linear view.
     pub(crate) fn new(meta: SeriesMeta, view: LinearView<'a>) -> Self {
         let s = Plane::from_array(view.sine_plane());
-        let c = Plane::from_array(view.cosine_plane());
+        let c = if view.has_cosine_plane() {
+            Plane::from_array(view.cosine_plane())
+        } else {
+            Plane::Zero(view.len())
+        };
         let phi0 = Plane::from_array(view.phase0_plane());
         let phi1 = Plane::from_array(view.phase1_plane());
-        let has_cosine = c.as_slice().iter().any(|value| *value != 0.0);
+        let has_sine = !s.is_zero();
+        let has_cosine = !c.is_zero() && c.as_slice().iter().any(|value| *value != 0.0);
         Self {
             series_id: meta.series_id,
             coordinate: meta.coordinate,
@@ -234,6 +276,7 @@ impl<'a> LinearSeries<'a> {
             c,
             phi0,
             phi1,
+            has_sine,
             has_cosine,
         }
     }
@@ -271,29 +314,33 @@ impl<'a> LinearSeries<'a> {
     /// Sine amplitude of term `index`.
     #[inline]
     fn amplitude(&self, index: usize) -> f64 {
-        self.s.as_slice().get(index).copied().unwrap_or(f64::NAN)
+        self.s.get(index).unwrap_or(f64::NAN)
     }
 
-    /// Cosine amplitude of term `index`.
+    /// Cosine amplitude of term `index` (`0.0` for a `ZERO_C` plane in range).
     #[inline]
     fn cosine_amplitude(&self, index: usize) -> f64 {
-        self.c.as_slice().get(index).copied().unwrap_or(f64::NAN)
+        self.c.get(index).unwrap_or(f64::NAN)
     }
 
     /// Phase at `t = 0` of term `index`.
     #[inline]
     fn phase(&self, index: usize) -> f64 {
-        self.phi0.as_slice().get(index).copied().unwrap_or(f64::NAN)
+        self.phi0.get(index).unwrap_or(f64::NAN)
     }
 
     /// Phase rate of term `index`.
     #[inline]
     fn phase_rate(&self, index: usize) -> f64 {
-        self.phi1.as_slice().get(index).copied().unwrap_or(f64::NAN)
+        self.phi1.get(index).unwrap_or(f64::NAN)
     }
 }
 
 /// Computes `A_eff = A + cal.b + Σ partials[k] * Δ[k]`.
+///
+/// A `ZERO_CAL_B` calibrated bank still returns `Some(0.0)` from
+/// `calibration_bias`, so the bias term is zero while the required partial
+/// plane keeps contributing.
 fn effective_amplitude(view: &MultiArgView<'_>, index: usize) -> f64 {
     let raw = view.amplitude(index).unwrap_or(f64::NAN);
     let Some(bias) = view.calibration_bias(index) else {
@@ -518,7 +565,7 @@ impl SeriesAudit<'_> {
 
     /// Optional period of the term, years.
     ///
-    /// Always `None`: the schema-6 revision-2 banks cannot store the
+    /// Always `None`: the schema-6 revision-3 banks cannot store the
     /// audit-only period column. `check` cross-checks `phi1` against the
     /// published period during conversion.
     #[must_use]
@@ -552,5 +599,16 @@ mod tests {
         let plane = Plane::from_array(F64Array::new(&bytes));
         assert_eq!(plane.len(), 3);
         assert_eq!(plane.as_slice(), &[1.5, -2.25, 0.0]);
+    }
+
+    #[test]
+    fn zero_plane_is_logical_without_backing_bytes() {
+        let plane = Plane::Zero(3);
+        assert!(plane.is_zero());
+        assert_eq!(plane.len(), 3);
+        assert_eq!(plane.get(0), Some(0.0));
+        assert_eq!(plane.get(2), Some(0.0));
+        assert_eq!(plane.get(3), None);
+        assert!(plane.as_slice().is_empty());
     }
 }

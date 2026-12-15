@@ -134,7 +134,7 @@ pub enum DataError {
     /// validity window, zero term count/length, a term range outside the
     /// payload, or other per-section structural violations.
     InvalidSection,
-    /// The v2 section extension or its term bank is corrupt.
+    /// The section extension or its schema-6 term bank is corrupt.
     ///
     /// Covers inconsistent schema-6 flags/planes, wrong bank magic or length,
     /// bad padding, a shared table with the wrong offset, missing or reserved
@@ -144,6 +144,12 @@ pub enum DataError {
     BadArgumentCount {
         /// Value found in the section.
         found: u8,
+    },
+    /// `args_count` of a shared argument table is above
+    /// [`crate::MAX_SHARED_ARGUMENTS`] (`65_536`).
+    BadSharedArgumentCount {
+        /// Value found in the bank header.
+        found: u64,
     },
     /// An argument identifier is outside the known range.
     BadArgumentId {
@@ -329,6 +335,9 @@ impl fmt::Display for DataError {
             Self::CorruptSection => f.write_str("corrupt section extension or term bank"),
             Self::BadArgumentCount { found } => {
                 write!(f, "invalid argument count {found}")
+            }
+            Self::BadSharedArgumentCount { found } => {
+                write!(f, "invalid shared argument count {found}")
             }
             Self::BadArgumentId { found } => {
                 write!(f, "unknown fundamental argument id {found}")

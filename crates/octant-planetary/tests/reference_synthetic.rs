@@ -1,4 +1,4 @@
-//! A synthetic schema-6 revision-2 reference: known coefficients, independent
+//! A synthetic schema-6 revision-3 reference: known coefficients, independent
 //! Kepler.
 //!
 //! The PR CI cannot use the official VSOP2013/VSOP2010/TOP2013/TOP2010 series:

@@ -1,7 +1,7 @@
 # Octant threat model
 
-Status: applies to the current workspace (container format v2 with
-`term_schema = 6` revision 2, data archive v2): VSOP87 A–E, ELP2000-82B, and
+Status: applies to the current workspace (container format v3 with
+`term_schema = 6` revision 3, data archive v3): VSOP87 A–E, ELP2000-82B, and
 the fetch-only VSOP2013/VSOP2010/TOP2013/TOP2010 theories. Container and
 archive formats are specified in [`docs/container.md`](docs/container.md) and
 [`docs/data.md`](docs/data.md).
@@ -19,7 +19,7 @@ and no privileged daemon.
 | Container parser | memory safety and availability for any caller | `crates/octant-data/src/container.rs` |
 | File loader | path confinement, symlink and race handling | `crates/octant-data/src/{store,path,mmap}.rs` |
 | Payload digest | detects corruption and tampering, not forgery | container header, `SHA256SUMS` |
-| Release archive | the artifact users actually install | `dist/octant-data-v2.tar.zst` |
+| Release archive | the artifact users actually install | `dist/octant-data-v3.tar.zst` |
 | License boundary | VSOP/TOP data must not be redistributed | `NOTICE`, `docs/licenses.md`, packaging script |
 | Build reproducibility | a rebuilt archive must be byte-identical | `scripts/package-data.sh`, `xtask` |
 
@@ -204,15 +204,21 @@ infinite loop.
 contains no `unsafe`, and validates in the order documented in
 `docs/container.md` §9: magic, version, endianness, header length,
 `total_len == bytes.len()`, 8-byte alignment, section-table bounds, per-section
-enums and validity, term bounds and non-overlap, v2 extension fields, key
+enums and validity, term bounds and non-overlap, section extension fields, key
 ordering, per-body consistency, payload digest, metadata bounds. All size
 arithmetic is checked (`checked_mul`, `checked_add`, `try_from`); every slice
 access goes through `get(..)`. `term_offset` must not decrease across sections,
 so term ranges are disjoint. Bank planes must be 8-aligned, inside `term_len`,
 non-overlapping and match the declared counts; schema 6 rejects non-finite
-`f64` values. Malformed input maps to a typed `DataError`, never to a panic.
-The only `unsafe` in `container.rs` is the three audited `as_slice` zero-copy
-helpers (T-06/T-11), not parser logic.
+`f64` values. Revision 3 also validates zero-plane flags against offsets (a set
+`ZERO_*` flag requires offset `0`, a clear flag a non-zero offset), rejects
+`INTERLEAVED_SC` unless it is a shared linear bank with both `S` and `C`
+present (`s_off` pair plane, `c_off = 0`), bounds `args_count` to `1..=65 536`
+(`BadSharedArgumentCount`), checks every `u16` index against `args_count`, and
+requires zero trailing padding shorter than 64 bytes. Zero planes carry no
+bytes and are not scanned or added to overlap ranges. Malformed input maps to a
+typed `DataError`, never to a panic. The only `unsafe` in `container.rs` is the
+three audited `as_slice` zero-copy helpers (T-06/T-11), not parser logic.
 
 **Residual.** Validation is hand-written. A missing check is a bug; the fuzz
 targets and the deterministic `fuzz_like` harness exist to find it. Coverage is
@@ -220,7 +226,7 @@ not exhaustive, and `cargo-fuzz` is not run in CI yet.
 
 **Evidence.** `container.rs` (parser and unit tests),
 `crates/octant-data/tests/v2_container.rs`,
-`crates/octant-data/tests/schema6_rev2.rs`, `fuzz/**`.
+`crates/octant-data/tests/schema6_rev3.rs`, `fuzz/**`.
 
 ### T-06 — Endianness and alignment
 
@@ -232,7 +238,7 @@ an unaligned pointer to `f64`/`u64`, or assumes the mapping is aligned.
 **Mitigation.** The format is explicitly little-endian with a magic endianness
 marker `0x01020304`; a wrong marker is rejected. Scalar decoding uses
 `from_le_bytes` on byte slices (`read_u16/u32/u64/f64`). The zero-copy
-`F64Array`/`I16Array`/`U32Array::as_slice` helpers in `container.rs` are the
+`F64Array`/`I16Array`/`U16Array::as_slice` helpers in `container.rs` are the
 only pointer casts (three audited `#[allow(unsafe_code)]` sites); each checks
 little-endian target endianness, whole-element length and alignment before
 casting, and returns `Option<&[T]>`, with `None` falling back to
@@ -242,7 +248,7 @@ address.
 
 **Residual.** None identified beyond the invariants above.
 
-**Evidence.** `container.rs` readers; `docs/container.md` §2.
+**Evidence.** `container.rs` readers; `docs/container.md` §2–§4.
 
 ### T-07 — Non-finite and absurd coefficients
 
@@ -253,8 +259,11 @@ evaluator produces `NaN` silently.
 if the caller loops on non-finite values.
 
 **Mitigation.** Every stored `f64` is checked with `is_finite` during
-validation: schema-6 bank planes (linear, shared, per-term and multi-argument)
-and multi-argument coefs/calibration/period planes. Validity bounds must be
+validation: schema-6 bank planes (linear, shared, per-term and multi-argument,
+including the interleaved `[S_i, C_i]` pair plane) and multi-argument
+coefs/calibration/period planes. Logical zero planes (`ZERO_*`) store no bytes
+and are not scanned; accessors yield `0.0` and a calibrated bank with
+`HAS_CAL | ZERO_CAL_B` still applies its stored partials. Validity bounds must be
 finite and ordered in the container parser, and `octant-planetary` re-checks
 them at runtime (`DataError::InvalidValidity { body_id }`) and rejects a stored
 window more than 400 days from the documented theory window
@@ -267,12 +276,13 @@ multipliers) can still produce large angles. The evaluator handles argument
 reduction; extreme inputs are a correctness concern for the theory crate, not a
 memory-safety one.
 
-**Evidence.** `validate_section`, `TermBank::all_finite`,
-`Schema6Bank::all_finite`.
+**Evidence.** `validate_section`, `Schema6Bank::all_finite`,
+`crates/octant-data/tests/schema6_rev3.rs` (zero planes, interleaved pairs,
+`u16` indices, `BadSharedArgumentCount`).
 
 ### T-08 — Archive tampering and authenticity
 
-**Scenario.** A user downloads `octant-data-v2.tar.zst` from a mirror that
+**Scenario.** A user downloads `octant-data-v3.tar.zst` from a mirror that
 serves a modified archive and a matching `SHA256SUMS`.
 
 **Impact.** Arbitrary coefficients, or extra files such as fetch-only VSOP2013
@@ -281,10 +291,14 @@ containers.
 **Mitigation.** The archive is deterministic and its contents are allowlisted:
 `scripts/verify-data.sh` rejects any member outside the expected thirteen, checks
 metadata (mode 0644, uid/gid 0, mtime 0), verifies `SHA256SUMS` inside the
-archive, validates every container header and payload digest, and checks the
-merged `manifest.toml` index against the archived bytes. The packaging script
-refuses to include planetary data. The archive bit pattern is reproducible, so
-independent rebuilds can be compared out of band.
+archive, validates every container header (`format_version = 3`,
+`term_schema = 6`, `bank_version = 3`, known flags `0x1FFF`, zero/interleaved
+offset invariants, `u16` indices) and payload digest, verifies the exact
+container sizes and checks the merged/index `manifest.toml` against the
+archived bytes. The packaging script refuses to include planetary data. The
+archive bit pattern is reproducible, so independent rebuilds can be compared
+out of band; the current artifact is `octant-data-v3.tar.zst` (2 973 500 B,
+SHA-256 `5f5218991eb01e257bbf9d77efca1d92d7a3c879c403db9aad895e15948a8f98`).
 
 **Residual.** There is no signature or transparency log. A mirror that controls
 both files defeats the checksum. Downstreams should pin the archive SHA-256 in
@@ -355,7 +369,7 @@ keep `#![deny(unsafe_code)]` with the allowlist below; every other crate is
    `MmapOptions::map` call. The `File` stays open, the map is never writable,
    and the checked metadata window is described in T-01/T-02.
 2. `crates/octant-data/src/container.rs` — three allows: the zero-copy
-   `F64Array::as_slice`, `I16Array::as_slice` and `U32Array::as_slice`
+   `F64Array::as_slice`, `I16Array::as_slice` and `U16Array::as_slice`
    conversions, each guarded by little-endian, length and alignment checks and
    returning `Option<&[T]>` (fallback: `from_le_bytes`).
 3. `crates/octant-series/src/sincos/x86.rs` — one allow: the shared AVX2/FMA
@@ -407,21 +421,26 @@ size-policed by the library.
 
 ### T-13 — Version confusion and downgrade
 
-**Scenario.** A v2 file is relabelled v1 (or vice versa), or a future version is
-fed to an old reader, so section records are interpreted with the wrong size.
+**Scenario.** A revision-2 (or earlier) container is relabelled with
+`format_version = 3`, a `bank_version` other than 3 is supplied, or a future
+version is fed to an old reader, so section records, flags or planes are
+interpreted with the wrong layout.
 
-**Impact.** Misparsed sections or a crash.
+**Impact.** Misparsed sections, wrong coefficients or a crash.
 
-**Mitigation.** Only `format_version = 2` (112-byte section records) and
-`term_schema = 6` revision 2 are accepted; any other value is rejected with
-`UnsupportedVersion`, `UnsupportedTermSchema` or `UnsupportedBankVersion`.
-Relabelling changes the required `section_table_len = 112 * section_count` and
-fails the header invariant. There is no legacy fallback reader.
+**Mitigation.** Only `format_version = 3` (112-byte section records),
+`term_schema = 6` and revision-3 banks (`bank_version = 3`, flags in
+`0x1FFF`) are accepted; any other value is rejected with `UnsupportedVersion`,
+`UnsupportedTermSchema` or `UnsupportedBankVersion`. Revision-1/2 containers
+fail at the header (`format_version` 1/2) and a relabelled rev2 bank fails at
+the bank header (`bank_version` 2). Relabelling also changes the required
+`section_table_len = 112 * section_count` and fails the header invariant.
+There is no legacy fallback reader.
 
 **Residual.** A future schema added without bumping `format_version` would be
 read as an unknown schema and rejected (`UnsupportedTermSchema`), not guessed.
 
-**Evidence.** `Header::parse`, `validate_section`, `docs/container.md` §12.
+**Evidence.** `Header::parse`, `validate_section`, `docs/container.md` §9–§10.
 
 ### T-14 — Change after checksum verification
 
@@ -471,7 +490,7 @@ These must remain true; a change that breaks one needs a threat-model update:
 | No data in crates | `./scripts/check-crate-contents.sh` |
 | Parser tests | `cargo test -p octant-data --all-features` |
 | Fuzzing (fallback) | `./fuzz/run-fuzz-like.sh` |
-| Fuzzing (coverage-guided) | `cargo +nightly fuzz run container_v2` (see `fuzz/README.md`) |
+| Fuzzing (coverage-guided) | `cargo +nightly fuzz run container_v3` (see `fuzz/README.md`) |
 | Path confinement | unit tests in `crates/octant-data/src/path.rs` and `store.rs` |
 
 ## 6. Review triggers

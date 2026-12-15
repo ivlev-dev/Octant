@@ -160,6 +160,57 @@ pub(crate) fn sum_terms_4dates(
     out
 }
 
+/// Sums a shared linear term bank for four dates with the scalar grouping,
+/// using `u16` argument indices.
+pub(crate) fn sum_terms_4dates_u16(
+    sine: &[f64],
+    cosine: &[f64],
+    index: &[u16],
+    trig: &[FourDateTrig],
+) -> [f64; 4] {
+    let mut acc = [[0.0_f64; 4]; 4];
+    for term in 0..sine.len() {
+        let row = &trig[index[term] as usize].values;
+        let s = sine[term];
+        let c = cosine[term];
+        let lane = term & 3;
+        for date in 0..4 {
+            acc[lane][date] += s * row[date] + c * row[4 + date];
+        }
+    }
+    fold4(acc)
+}
+
+/// Sums a shared linear term bank for four dates from interleaved `[S, C]`
+/// pairs with the scalar grouping.
+pub(crate) fn sum_terms_4dates_pairs(
+    pairs: &[f64],
+    index: &[u16],
+    trig: &[FourDateTrig],
+) -> [f64; 4] {
+    let mut acc = [[0.0_f64; 4]; 4];
+    for (term, &argument) in index.iter().enumerate() {
+        let row = &trig[argument as usize].values;
+        let s = pairs[term * 2];
+        let c = pairs[term * 2 + 1];
+        let lane = term & 3;
+        for date in 0..4 {
+            acc[lane][date] += s * row[date] + c * row[4 + date];
+        }
+    }
+    fold4(acc)
+}
+
+/// Folds the four term-lane accumulators as `(lane0 + lane1) + (lane2 + lane3)`.
+#[inline]
+fn fold4(acc: [[f64; 4]; 4]) -> [f64; 4] {
+    let mut out = [0.0_f64; 4];
+    for date in 0..4 {
+        out[date] = (acc[0][date] + acc[1][date]) + (acc[2][date] + acc[3][date]);
+    }
+    out
+}
+
 /// Sine and cosine of `x`.
 #[inline]
 pub(crate) fn sin_cos(x: f64) -> (f64, f64) {

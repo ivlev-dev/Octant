@@ -22,8 +22,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "container_v2"
-path = "fuzz_targets/container_v2.rs"
+name = "container_v3"
+path = "fuzz_targets/container_v3.rs"
 test = false
 doc = false
 bench = false
