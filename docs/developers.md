@@ -410,13 +410,27 @@ J2000-реперах.
   наклонением/смещением полюса из официальных `.ctl`:
   `ε = 23°26′21.41136″`, `φ = −0.05188″` (TOP2010: `21.40960″`/`−0.05028″`).
 
-### Валидность и экстраполяция: различия API
+### Валидность и экстраполяция: единый контракт
+
+Все три семейства теорий предоставляют одинаковый контракт:
+
+- `validity(...) -> Option<(f64, f64)>` возвращает окно валидности из
+  контейнера в JD (TDB), включительные границы;
+- `extrapolate(&self) -> Extrapolating<'_>` возвращает **заимствованный** view
+  (не `bool`-геттер и не owned-копию). Методы view не проверяют окно и никогда
+  не возвращают `OutOfRange`; остальные ошибки (несовпадение длин срезов,
+  отсутствующее тело, `Degenerate`) сохраняют обычный смысл. Исходный датасет
+  продолжает проверять окно, его `validity()` не меняется.
 
 | Крейт | Получить окно | Экстраполяция | Примечание |
 |---|---|---|---|
-| `octant-vsop87` | нет отдельного `validity()`; окна секций через `dataset.container()` | `dataset.extrapolate() -> Extrapolating<'_>` | заимствованный view; методы возвращают значения, не `Result` |
-| `octant-elp2000` | `moon.validity() -> (f64, f64)` | `moon.extrapolate() -> Extrapolating<'_>` | то же; при выходе за `LIMIT` по аргументу runtime-переключение на reference-ядро |
-| `octant-planetary` | `dataset.validity(body) -> Option<(f64, f64)>` | `dataset.with_extrapolation() -> Self` | `dataset.extrapolate() -> bool` — **геттер**, а не view; возвращает owned-копию handle |
+| `octant-vsop87` | `dataset.validity() -> Option<(f64, f64)>` | `dataset.extrapolate() -> Extrapolating<'_>` | `validity()` возвращает `Some((start_jd, end_jd))`, только если все тела варианта имеют одинаковое окно; у поставляемых VSOP87 окна различаются по телам, поэтому `None` (per-body — `container().body_validity(body_id)`). View: `position`/`state` возвращают значения, `states_into`/`states_for_bodies_into` — `Result<(), EvalError>` только для `LengthMismatch` |
+| `octant-elp2000` | `moon.validity() -> Option<(f64, f64)>` | `moon.extrapolate() -> Extrapolating<'_>` | всегда `Some` с окном из контейнера; `state`/`state_cartesian` возвращают значения, `state_batch` — `Result` для `LengthMismatch`; при выходе за `LIMIT` по аргументу runtime-переключение на reference-ядро |
+| `octant-planetary` | `dataset.validity(body) -> Option<(f64, f64)>` | `dataset.extrapolate() -> Extrapolating<'_>` | `None` для тела, отсутствующего в теории; view поддерживает `elements`, `state`, `state_with`, `state_xyz`, `state_icrf`, `state_batch`, `state_batch_parallel`, `states_for_bodies_at`, `states_for_bodies_batch`, `states_batch` и их `_with`-варианты; методы возвращают `Result` из-за `UnsupportedBody`/`LengthMismatch`/`Degenerate` |
+
+`Extrapolating` публичен в каждом крейте (`octant_planetary::Extrapolating`,
+`octant_elp2000::Extrapolating`, а для VSOP87 — в модуле варианта, например
+`octant_vsop87::vsop87::a::Extrapolating`).
 
 Поведение при ошибках и загрузке:
 
@@ -426,7 +440,7 @@ J2000-реперах.
   остаются конечными, но младшие цифры теряют смысл.
 - ELP2000: официальный контейнер хранит `J2000 ± 4000` юлианских лет
   (`990545..3912545` JD TDB); вне окна — `EvalError::OutOfRange`.
-  `Extrapolating::state/state_cartesian` не проверяют диапазон.
+  `Extrapolating::state/state_cartesian/state_batch` не проверяют диапазон.
 - Планетарные: окно хранится в секциях по каждому телу и проверяется **при
   загрузке**:
   - не-конечное/инвертированное окно секции отклоняет парсер контейнера
@@ -437,10 +451,11 @@ J2000-реперах.
     (календарные окна: `-4000..+8000` для VSOP2013/TOP2013, `-3000..+3000`
     для VSOP2010/TOP2010, Плутон `1500..3000` для всех) —
     `DataError::TheoryWindowMismatch { body_id }`.
-  - вне окна — `EvalError::OutOfRange`; `with_extrapolation()` снимает проверку
-    для всех тел. В `System` планетарный датасет, зарегистрированный через
-    `with_extrapolation()`, пропускает проверку окна; для Луны `System` всегда
-    проверяет `Elp82b::validity()`.
+  - вне окна — `EvalError::OutOfRange`; `dataset.extrapolate()` снимает проверку
+    для всех тел контейнера на время работы view. `System` хранит неизменяемые
+    ссылки на датасеты (`&Planetary`, `&Elp82b`), поэтому всегда проверяет окна
+    зарегистрированных контейнеров (`Planetary::validity(body)` и
+    `Elp82b::validity()`); view в `System` не регистрируется.
 
 ## 6. Ошибки и их обработка
 
@@ -466,8 +481,8 @@ J2000-реперах.
   называются одинаково, но лежат в `elp2000::EvalError` и
   `planetary::EvalError`.
 - `OutOfRange` содержит `body_id` и границы `start_jd..=end_jd` вместе с
-  запрошенным `jd`; границы включительны. Для планетарной ошибки используйте
-  `with_extrapolation()` (не `extrapolate()`); для VSOP87/ELP — `extrapolate()`.
+  запрошенным `jd`; границы включительны. Для всех трёх теорий вне окна
+  используйте заимствованный view из `dataset.extrapolate()`.
 - В `SystemError` ошибки запроса (`LengthMismatch`, `MissingTheory`,
   `MissingMoon`, `UnsupportedBody`, `OutOfRange`) проверяются **до** первой
   записи; `Planet`/`Moon` (например `Degenerate`) могут возникнуть после

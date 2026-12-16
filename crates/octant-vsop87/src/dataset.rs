@@ -284,6 +284,24 @@ pub(crate) fn build_cache<'a, const N: usize>(
     Ok((bodies, max_phase0 + max_phase1 * max_t))
 }
 
+/// Returns the dataset-wide validity window when every cached body agrees.
+///
+/// VSOP87 stores one validity interval per body: sections of one body are
+/// guaranteed by the container parser to share the same window, but different
+/// bodies may have different windows (for example Jupiter/Saturn are
+/// ±2000 years while Uranus/Neptune are ±6000 years). This helper returns
+/// `Some((start_jd, end_jd))` only when every body in the variant has the same
+/// interval; otherwise, or if any cached body is missing, it returns `None`.
+pub(crate) fn common_validity<const N: usize>(bodies: &[BodyCache<'_>; N]) -> Option<(f64, f64)> {
+    let mut windows = bodies.iter().map(BodyCache::validity);
+    let first = windows.next()?;
+    if first.0.is_finite() && first.1.is_finite() && windows.all(|window| window == first) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
 /// Returns an error unless `jd` lies inside the body's validity interval.
 pub(crate) fn ensure_in_range(
     body: &BodyCache<'_>,

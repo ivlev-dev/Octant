@@ -26,17 +26,17 @@
 //! [`Elp82b::state`] and [`Elp82b::state_cartesian`] return
 //! [`EvalError::OutOfRange`] outside the interval stored in the container
 //! (`J2000 +/- 4000` Julian years for the official data: JD `990545` …
-//! `3912545`). There is no clamping. [`Elp82b::validity`] returns the stored
-//! `(start_jd, end_jd)` pair in TDB, and [`Elp82b::extrapolate`] returns a
-//! borrowed [`Extrapolating`] view whose methods evaluate outside the interval
-//! on purpose (and return values directly, not `Result`).
+//! `3912545`). There is no clamping. [`Elp82b::validity`] returns
+//! `Some((start_jd, end_jd))` in TDB (the container window, which the parser
+//! guarantees is shared by every section), and [`Elp82b::extrapolate`] returns
+//! a borrowed [`Extrapolating`] view whose methods evaluate outside the
+//! interval on purpose (`state`/`state_cartesian` return values directly, not
+//! `Result`; `state_batch` still reports a slice-length mismatch).
 //!
-//! The API names differ across the workspace: `Elp82b::extrapolate()` returns an
-//! extrapolating view; `octant-vsop87` variant `Dataset::extrapolate()` also
-//! returns a borrowed view (but has no `validity()` helper); and
-//! `octant-planetary::Planetary::with_extrapolation()` returns an owned copy
-//! view while `Planetary::extrapolate()` is only a boolean getter, with a
-//! per-body `Planetary::validity(body) -> Option<(f64, f64)>`.
+//! The borrowed `extrapolate() -> Extrapolating<'_>` view and the
+//! `validity() -> Option<(f64, f64)>` accessor are the same contract as
+//! `octant-vsop87::Dataset` and `octant-planetary::Planetary` (whose
+//! `validity(body)` is per body).
 //!
 //! # Errors
 //!

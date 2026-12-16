@@ -174,7 +174,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Evaluation outside a body's validity window returns
-`EvalError::OutOfRange`. Extrapolation is explicit and opt-in:
+`EvalError::OutOfRange`. Extrapolation is explicit and opt-in: all three theory
+families expose `validity(...) -> Option<(f64, f64)>` (JD, TDB; planetary takes
+the body) and `extrapolate() -> Extrapolating<'_>`, a borrowed view that skips
+the range check:
 
 ```rust
 let state = dataset.extrapolate().state(Body::Earth, time);

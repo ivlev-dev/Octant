@@ -341,14 +341,15 @@ impl<'a> Elp82b<'a> {
 
     /// Returns the validity interval stored in the container, TDB Julian dates.
     ///
-    /// For the official container this is `(990545.0, 3912545.0)`
-    /// (`J2000 ± 4000` Julian years). Unlike `Planetary::validity(body)` in
-    /// `octant-planetary`, there is a single body (the Moon), so no `Option` or
-    /// body argument is needed; the VSOP87 variant datasets expose their bounds
-    /// only through container section metadata.
+    /// For the official container this is `Some((990545.0, 3912545.0))`
+    /// (`J2000 ± 4000` Julian years). The dataset has a single body (the Moon)
+    /// and the container parser guarantees all sections agree on its window, so
+    /// this accessor always returns `Some((start_jd, end_jd))`; the `Option`
+    /// spelling matches the cross-crate `validity()` contract of
+    /// `octant-vsop87::Dataset` and the per-body `octant-planetary::Planetary`.
     #[must_use]
-    pub fn validity(&self) -> (f64, f64) {
-        self.validity
+    pub fn validity(&self) -> Option<(f64, f64)> {
+        Some(self.validity)
     }
 
     /// Returns the number of series (36 for the official data).
@@ -519,14 +520,25 @@ impl<'a> Elp82b<'a> {
         times: &[JulianDate<Tdb>],
         out: &mut [crate::LunarState],
     ) -> Result<(), EvalError> {
+        self.state_batch_impl(times, out, true)
+    }
+
+    fn state_batch_impl(
+        &self,
+        times: &[JulianDate<Tdb>],
+        out: &mut [crate::LunarState],
+        check_range: bool,
+    ) -> Result<(), EvalError> {
         if times.len() != out.len() {
             return Err(EvalError::LengthMismatch {
                 expected: times.len(),
                 found: out.len(),
             });
         }
-        for &time in times {
-            self.check(time)?;
+        if check_range {
+            for &time in times {
+                self.check(time)?;
+            }
         }
         self.state_batch_validated(times, out);
         Ok(())
@@ -534,16 +546,18 @@ impl<'a> Elp82b<'a> {
 
     /// Returns the explicit extrapolating view.
     ///
-    /// Methods on [`Extrapolating`] skip the validity check and return
+    /// Methods on [`Extrapolating`] skip the validity check: `state` and
+    /// `state_cartesian` return
     /// [`LunarState`](crate::LunarState) /
-    /// [`LunarCartesianState`](crate::LunarCartesianState) directly. The bound
-    /// over the stored coefficients is re-evaluated per state, so the kernel
-    /// switches to the slower reference path automatically if `t` moves far
-    /// enough for `|phase|` to approach `octant_series::LIMIT`.
+    /// [`LunarCartesianState`](crate::LunarCartesianState) directly, while
+    /// `state_batch` still returns `Result<(), EvalError>` for a slice-length
+    /// mismatch. The bound over the stored coefficients is re-evaluated per
+    /// state, so the kernel switches to the slower reference path automatically
+    /// if `t` moves far enough for `|phase|` to approach `octant_series::LIMIT`.
     ///
-    /// Note the cross-crate naming: `Elp82b::extrapolate()` returns a borrowed
-    /// view; `Planetary::with_extrapolation()` in `octant-planetary` returns an
-    /// owned copy view and `Planetary::extrapolate()` is a boolean getter.
+    /// This is a borrowed view returned by `extrapolate()`, the same contract
+    /// as `Dataset::extrapolate()` in `octant-vsop87` and
+    /// `Planetary::extrapolate()` in `octant-planetary`.
     ///
     /// # Examples
     ///
@@ -557,7 +571,7 @@ impl<'a> Elp82b<'a> {
     /// let file = File::open_from_env()?;
     /// let moon = file.dataset()?;
     ///
-    /// let (start, _end) = moon.validity();
+    /// let (start, _end) = moon.validity().expect("the Moon window");
     /// let outside = JulianDate::from_jd(start - 1.0)?;
     /// let state = moon.extrapolate().state(outside);
     /// # let _ = state;
@@ -737,10 +751,10 @@ impl core::fmt::Debug for Elp82b<'_> {
 
 /// Extrapolating evaluator: skips the validity check.
 ///
-/// Obtained from [`Elp82b::extrapolate`]. It borrows the dataset and evaluates
-/// any finite date; the per-state argument bound check still protects the
-/// polynomial kernel by switching to the reference path when needed. There is
-/// no `cumulative` or `validity` accessor here; the underlying dataset's
+/// Obtained from [`Elp82b::extrapolate`]. It borrows the dataset (no owned copy
+/// is created) and evaluates any finite date; the per-state argument bound check
+/// still protects the polynomial kernel by switching to the reference path when
+/// needed. There is no `validity` accessor here; the underlying dataset's
 /// [`Elp82b::validity`] remains unchanged.
 #[derive(Clone, Copy)]
 pub struct Extrapolating<'a> {
@@ -764,6 +778,20 @@ impl Extrapolating<'_> {
     #[must_use]
     pub fn state_cartesian(&self, time: JulianDate<Tdb>) -> crate::LunarCartesianState {
         self.dataset.state_cartesian_unchecked(time)
+    }
+
+    /// Evaluates a batch of spherical states without a validity check.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::LengthMismatch`] when `times` and `out` differ in
+    /// length; range errors are never returned.
+    pub fn state_batch(
+        &self,
+        times: &[JulianDate<Tdb>],
+        out: &mut [crate::LunarState],
+    ) -> Result<(), EvalError> {
+        self.dataset.state_batch_impl(times, out, false)
     }
 }
 
@@ -986,7 +1014,7 @@ mod tests {
         assert_eq!(dataset.series_count(), 36);
         assert_eq!(dataset.term_count(), 37_872);
         assert_eq!(dataset.linear_terms(), 35_227);
-        assert_eq!(dataset.validity(), (990_545.0, 3_912_545.0));
+        assert_eq!(dataset.validity(), Some((990_545.0, 3_912_545.0)));
         let elp1 = dataset.series(1).expect("ELP1");
         assert_eq!(elp1.arg_names(), vec!["D", "lp", "l", "F"]);
         assert_eq!(elp1.arg_max_power(), 4);

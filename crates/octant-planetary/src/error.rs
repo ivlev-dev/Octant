@@ -19,11 +19,9 @@ pub enum EvalError {
     },
     /// The requested Julian date lies outside the body's validity interval.
     ///
-    /// Use [`crate::Planetary::with_extrapolation`] to obtain a view that
-    /// evaluates outside the interval explicitly; note that
-    /// [`crate::Planetary::extrapolate`] itself is only a boolean getter, not
-    /// an extrapolating view. The caller gets the bounds together with the
-    /// request.
+    /// Use [`crate::Planetary::extrapolate`] to obtain a borrowed
+    /// [`crate::Extrapolating`] view that evaluates outside the interval
+    /// explicitly. The caller gets the bounds together with the request.
     OutOfRange {
         /// Global body identifier.
         body_id: u16,
@@ -67,7 +65,7 @@ impl fmt::Display for EvalError {
             } => write!(
                 f,
                 "body {body_id} is valid in JD {start_jd}..={end_jd}, requested {jd}; \
-                 use with_extrapolation() to evaluate outside"
+                 use extrapolate() to evaluate outside"
             ),
             Self::LengthMismatch { expected, found } => write!(
                 f,
@@ -96,7 +94,7 @@ mod tests {
             jd: 30.0,
         };
         let text = error.to_string();
-        assert!(text.contains("with_extrapolation()"));
+        assert!(text.contains("extrapolate()"));
         assert!(text.contains("30"));
     }
 

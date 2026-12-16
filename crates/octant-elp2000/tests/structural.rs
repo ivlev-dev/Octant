@@ -47,7 +47,7 @@ fn official_structure() {
     assert_eq!(dataset.series_count(), 36);
     assert_eq!(dataset.term_count(), 37_872);
     assert_eq!(dataset.linear_terms(), 35_227);
-    assert_eq!(dataset.validity(), (990_545.0, 3_912_545.0));
+    assert_eq!(dataset.validity(), Some((990_545.0, 3_912_545.0)));
     assert_eq!(dataset.container().header().theory_id, THEORY_ID);
     assert_eq!(THEORY_ID, 10);
     assert_eq!(BODY_ID, 12);

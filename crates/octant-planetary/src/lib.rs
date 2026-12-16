@@ -58,15 +58,14 @@
 //!   with the body id.
 //!
 //! A date outside the stored interval returns [`EvalError::OutOfRange`]; there
-//! is no clamping. [`Planetary::with_extrapolation`] returns an owned copy of
-//! the dataset view whose evaluation skips the range check on purpose. Note the
-//! cross-crate naming difference: on `Planetary`, `extrapolate()` is a boolean
-//! getter and the extrapolating view is created by `with_extrapolation() -> Self`;
-//! on `octant-vsop87` and `octant-elp2000`, `extrapolate()` itself returns a
-//! borrowed `Extrapolating<'_>` view. `Elp82b::validity()` returns the lunar
-//! window and `Planetary::validity(body)` returns `Option<(f64, f64)>`; the
-//! VSOP87 variant `Dataset` has no dedicated `validity()` accessor (its bounds
-//! live in the section metadata reachable through `Dataset::container()`).
+//! is no clamping. [`Planetary::extrapolate`] returns a borrowed
+//! [`Extrapolating`] view whose evaluation methods skip the range check on
+//! purpose (the dataset itself remains checked). [`Planetary::validity`]
+//! returns `Option<(f64, f64)>` per body (`None` when the theory does not carry
+//! the body). This is the same borrowed-view and `validity() ->
+//! Option<(f64, f64)>` contract as `octant-vsop87::Dataset` and
+//! `octant-elp2000::Elp82b`, with the body argument added here because a
+//! planetary container holds several bodies.
 //!
 //! # Errors
 //!
@@ -273,7 +272,9 @@ mod kernel;
 mod math;
 mod series;
 mod theory;
-pub use dataset::{FILE_ENV, FILE_NAMES, PARALLEL_MIN_DATES, Planetary, Strategy, Workspace};
+pub use dataset::{
+    Extrapolating, FILE_ENV, FILE_NAMES, PARALLEL_MIN_DATES, Planetary, Strategy, Workspace,
+};
 pub use error::EvalError;
 pub use eval::{Elements, TAU, normalise};
 #[cfg(all(feature = "std", any(feature = "mmap", feature = "copy-fallback")))]

@@ -97,7 +97,7 @@ fn batch_rejects_out_of_range_before_writing() {
     let Some(dataset) = dataset() else {
         return;
     };
-    let (start, _) = dataset.validity();
+    let (start, _) = dataset.validity().expect("Moon validity window");
     let dates = [
         JulianDate::<Tdb>::J2000,
         JulianDate::<Tdb>::from_jd(start - 1.0).expect("finite"),

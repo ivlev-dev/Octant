@@ -188,7 +188,7 @@ fn out_of_range_leaves_output_untouched() {
         skip_or_fail("elp82b.octant not present");
         return;
     };
-    let (start, _) = moon.validity();
+    let (start, _) = moon.validity().expect("Moon validity window");
     let system = System::new().with_moon(&moon);
     let targets = [Target::moon()];
     let times = [jd(start - 1.0)];

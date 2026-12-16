@@ -220,7 +220,7 @@ fn matches_the_long_range_chebyshev_vectors() {
         skip_or_fail(format!("{path:?} not present"));
         return;
     };
-    let dataset = dataset.with_extrapolation();
+    let extrapolating = dataset.extrapolate();
 
     // Pair each `JD` line with the following velocity line.
     let mut vectors: Vec<Vector> = Vec::new();
@@ -260,7 +260,7 @@ fn matches_the_long_range_chebyshev_vectors() {
         if !dataset.has(body) {
             continue;
         }
-        let state = dataset.state(body, jd(*jd_value)).expect("state");
+        let state = extrapolating.state(body, jd(*jd_value)).expect("state");
         for index in 0..3 {
             let p = [state.position.x, state.position.y, state.position.z][index];
             let v = [state.velocity.x, state.velocity.y, state.velocity.z][index];

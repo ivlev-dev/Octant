@@ -276,7 +276,6 @@ pub struct Planetary<'a> {
     /// Independent variable of the term banks, read from the sections.
     time_unit: TimeUnit,
     strategy: Strategy,
-    extrapolate: bool,
 }
 
 impl<'a> Planetary<'a> {
@@ -498,7 +497,6 @@ impl<'a> Planetary<'a> {
             kernels,
             time_unit,
             strategy: Strategy::Shared,
-            extrapolate: false,
         })
     }
 
@@ -540,36 +538,25 @@ impl<'a> Planetary<'a> {
     /// Returns `None` when the theory in this container does not carry `body`
     /// (for example Mercury in a TOP container). The window is the one stored
     /// in the container; [`Theory::validity_jd`] is the documented cross-check.
-    /// Unlike the VSOP87 variant datasets (`octant-vsop87`), which have no
-    /// `validity()` helper, and like `Elp82b::validity()` (which returns a
-    /// single tuple for the Moon), this accessor is per body.
+    /// This matches the `validity() -> Option<(f64, f64)>` contract of the other
+    /// theories, except that the planetary dataset has several bodies and
+    /// therefore takes `body` as an argument.
     #[must_use]
     pub fn validity(&self, body: Body) -> Option<(f64, f64)> {
         self.body(body).map(|data| data.validity)
     }
 
-    /// Whether dates outside the validity window are evaluated anyway.
+    /// Returns a borrowed view that evaluates outside the validity window on
+    /// purpose.
     ///
-    /// This is a boolean getter (it returns `true` only on a view produced by
-    /// [`Planetary::with_extrapolation`]). It is **not** the extrapolating view
-    /// itself: use `with_extrapolation()` to evaluate outside the window. This
-    /// differs from `octant-vsop87` and `octant-elp2000`, where `extrapolate()`
-    /// directly returns a borrowed extrapolating view.
-    #[must_use]
-    pub const fn extrapolate(&self) -> bool {
-        self.extrapolate
-    }
-
-    /// Returns a view that evaluates outside the validity window on purpose.
-    ///
-    /// The returned value is an owned copy of the dataset handle that borrows
-    /// the same container bytes, keeps the selected kernel and strategy, and
-    /// sets [`Planetary::extrapolate`] to `true`. Evaluation on it skips
-    /// [`EvalError::OutOfRange`] for every body; the caller owns the accuracy
-    /// risk. Unlike `Dataset::extrapolate()` in `octant-vsop87` and
-    /// `Elp82b::extrapolate()` in `octant-elp2000`, this constructor is named
-    /// `with_extrapolation()` and returns `Self` rather than a separate
-    /// `Extrapolating` wrapper.
+    /// The returned [`Extrapolating`] borrows the dataset (no owned copy is
+    /// created), keeps the selected kernel and strategy, and mirrors the
+    /// evaluation API (`elements`, `state`, `state_with`, `state_xyz`,
+    /// `state_icrf`, the batch/matrix methods) while skipping only
+    /// [`EvalError::OutOfRange`]; `UnsupportedBody`, `LengthMismatch` and
+    /// `Degenerate` are still reported. The caller owns the accuracy risk.
+    /// This is the same borrowed-view contract as `Dataset::extrapolate()` in
+    /// `octant-vsop87` and `Elp82b::extrapolate()` in `octant-elp2000`.
     ///
     /// # Examples
     ///
@@ -586,8 +573,7 @@ impl<'a> Planetary<'a> {
     /// let outside = JulianDate::<Tdb>::from_jd(start - 10.0)?;
     /// assert!(dataset.state(Body::Mercury, outside).is_err());
     ///
-    /// let extrapolating = dataset.with_extrapolation();
-    /// assert!(extrapolating.extrapolate());
+    /// let extrapolating = dataset.extrapolate();
     /// assert!(extrapolating.state(Body::Mercury, outside).is_ok());
     /// # }
     /// # Ok(())
@@ -596,17 +582,8 @@ impl<'a> Planetary<'a> {
     /// # fn main() {}
     /// ```
     #[must_use]
-    pub fn with_extrapolation(&self) -> Self {
-        Self {
-            container: self.container,
-            theory: self.theory,
-            bodies: self.bodies.clone(),
-            kernel: self.kernel,
-            kernels: self.kernels,
-            time_unit: self.time_unit,
-            strategy: self.strategy,
-            extrapolate: true,
-        }
+    pub fn extrapolate(&self) -> Extrapolating<'_> {
+        Extrapolating { dataset: self }
     }
 
     /// The evaluation strategy.
@@ -715,7 +692,17 @@ impl<'a> Planetary<'a> {
         time: JulianDate<Tdb>,
         workspace: &mut Workspace,
     ) -> Result<Elements, EvalError> {
-        let data = self.checked(body, time.to_jd())?;
+        self.elements_with_mode(body, time, workspace, false)
+    }
+
+    fn elements_with_mode(
+        &self,
+        body: Body,
+        time: JulianDate<Tdb>,
+        workspace: &mut Workspace,
+        extrapolate: bool,
+    ) -> Result<Elements, EvalError> {
+        let data = self.checked(body, time.to_jd(), extrapolate)?;
         Ok(self.elements_at(data, time.julian_millennia(), workspace))
     }
 
@@ -755,6 +742,15 @@ impl<'a> Planetary<'a> {
         self.with_scratch(|workspace| self.state_with(body, time, workspace))
     }
 
+    fn state_mode(
+        &self,
+        body: Body,
+        time: JulianDate<Tdb>,
+        extrapolate: bool,
+    ) -> Result<State<Cartesian>, EvalError> {
+        self.with_scratch(|workspace| self.state_with_mode(body, time, workspace, extrapolate))
+    }
+
     /// Runs `f` with the calling thread's scratch workspace.
     ///
     /// With `std` the buffer is thread-local and reused across calls; without
@@ -787,7 +783,17 @@ impl<'a> Planetary<'a> {
         time: JulianDate<Tdb>,
         workspace: &mut Workspace,
     ) -> Result<State<Cartesian>, EvalError> {
-        let data = self.checked(body, time.to_jd())?;
+        self.state_with_mode(body, time, workspace, false)
+    }
+
+    fn state_with_mode(
+        &self,
+        body: Body,
+        time: JulianDate<Tdb>,
+        workspace: &mut Workspace,
+        extrapolate: bool,
+    ) -> Result<State<Cartesian>, EvalError> {
+        let data = self.checked(body, time.to_jd(), extrapolate)?;
         self.state_unchecked(data, time, workspace)
     }
 
@@ -799,7 +805,16 @@ impl<'a> Planetary<'a> {
     ///
     /// See [`Planetary::elements`].
     pub fn state_xyz(&self, body: Body, time: JulianDate<Tdb>) -> Result<[f64; 6], EvalError> {
-        let state = self.state(body, time)?;
+        self.state_xyz_mode(body, time, false)
+    }
+
+    fn state_xyz_mode(
+        &self,
+        body: Body,
+        time: JulianDate<Tdb>,
+        extrapolate: bool,
+    ) -> Result<[f64; 6], EvalError> {
+        let state = self.state_mode(body, time, extrapolate)?;
         Ok([
             state.position.x,
             state.position.y,
@@ -825,7 +840,16 @@ impl<'a> Planetary<'a> {
         body: Body,
         time: JulianDate<Tdb>,
     ) -> Result<State<Cartesian>, EvalError> {
-        let state = self.state(body, time)?;
+        self.state_icrf_mode(body, time, false)
+    }
+
+    fn state_icrf_mode(
+        &self,
+        body: Body,
+        time: JulianDate<Tdb>,
+        extrapolate: bool,
+    ) -> Result<State<Cartesian>, EvalError> {
+        let state = self.state_mode(body, time, extrapolate)?;
         let position = eval::to_icrf(
             [state.position.x, state.position.y, state.position.z],
             self.theory,
@@ -867,7 +891,7 @@ impl<'a> Planetary<'a> {
         times: &[JulianDate<Tdb>],
         out: &mut [State<Cartesian>],
     ) -> Result<(), EvalError> {
-        self.state_batch_impl(body, times, out, false)
+        self.state_batch_impl(body, times, out, false, false)
     }
 
     /// States of one body at many dates with the parallel shared dispatch
@@ -894,7 +918,7 @@ impl<'a> Planetary<'a> {
         times: &[JulianDate<Tdb>],
         out: &mut [State<Cartesian>],
     ) -> Result<(), EvalError> {
-        self.state_batch_impl(body, times, out, true)
+        self.state_batch_impl(body, times, out, true, false)
     }
 
     /// [`Planetary::state_batch_parallel`] with a caller-owned [`Workspace`].
@@ -917,7 +941,7 @@ impl<'a> Planetary<'a> {
         out: &mut [State<Cartesian>],
         workspace: &mut Workspace,
     ) -> Result<(), EvalError> {
-        self.state_batch_dispatch(body, times, out, true, Some(workspace))
+        self.state_batch_dispatch(body, times, out, true, Some(workspace), false)
     }
 
     fn state_batch_impl(
@@ -926,8 +950,9 @@ impl<'a> Planetary<'a> {
         times: &[JulianDate<Tdb>],
         out: &mut [State<Cartesian>],
         force_parallel: bool,
+        extrapolate: bool,
     ) -> Result<(), EvalError> {
-        self.state_batch_dispatch(body, times, out, force_parallel, None)
+        self.state_batch_dispatch(body, times, out, force_parallel, None, extrapolate)
     }
 
     fn state_batch_dispatch(
@@ -937,6 +962,7 @@ impl<'a> Planetary<'a> {
         out: &mut [State<Cartesian>],
         force_parallel: bool,
         caller: Option<&mut Workspace>,
+        extrapolate: bool,
     ) -> Result<(), EvalError> {
         if times.len() != out.len() {
             return Err(EvalError::LengthMismatch {
@@ -948,7 +974,7 @@ impl<'a> Planetary<'a> {
             .body(body)
             .ok_or(EvalError::UnsupportedBody { body_id: body.id() })?;
         for time in times {
-            self.check_range(body, data, time.to_jd())?;
+            self.check_range(body, data, time.to_jd(), extrapolate)?;
         }
 
         #[cfg(not(feature = "parallel"))]
@@ -1130,6 +1156,17 @@ impl<'a> Planetary<'a> {
         out: &mut [State<Cartesian>],
         workspace: &mut Workspace,
     ) -> Result<(), EvalError> {
+        self.states_for_bodies_at_with_mode(bodies, time, out, workspace, false)
+    }
+
+    fn states_for_bodies_at_with_mode(
+        &self,
+        bodies: &[Body],
+        time: JulianDate<Tdb>,
+        out: &mut [State<Cartesian>],
+        workspace: &mut Workspace,
+        extrapolate: bool,
+    ) -> Result<(), EvalError> {
         if bodies.len() != out.len() {
             return Err(EvalError::LengthMismatch {
                 expected: bodies.len(),
@@ -1138,7 +1175,7 @@ impl<'a> Planetary<'a> {
         }
         let jd = time.to_jd();
         for &body in bodies {
-            self.checked(body, jd)?;
+            self.checked(body, jd, extrapolate)?;
         }
 
         self.eval_matrix_block(
@@ -1179,7 +1216,17 @@ impl<'a> Planetary<'a> {
         times: &[JulianDate<Tdb>],
         out: &mut [State<Cartesian>],
     ) -> Result<(), EvalError> {
-        self.states_matrix(bodies.len(), times, out, |index| bodies[index])
+        self.states_for_bodies_batch_mode(bodies, times, out, false)
+    }
+
+    fn states_for_bodies_batch_mode(
+        &self,
+        bodies: &[Body],
+        times: &[JulianDate<Tdb>],
+        out: &mut [State<Cartesian>],
+        extrapolate: bool,
+    ) -> Result<(), EvalError> {
+        self.states_matrix(bodies.len(), times, out, extrapolate, |index| bodies[index])
     }
 
     /// States of every body at every date, date-major.
@@ -1202,7 +1249,16 @@ impl<'a> Planetary<'a> {
         times: &[JulianDate<Tdb>],
         out: &mut [State<Cartesian>],
     ) -> Result<(), EvalError> {
-        self.states_matrix(self.bodies.len(), times, out, |index| {
+        self.states_batch_mode(times, out, false)
+    }
+
+    fn states_batch_mode(
+        &self,
+        times: &[JulianDate<Tdb>],
+        out: &mut [State<Cartesian>],
+        extrapolate: bool,
+    ) -> Result<(), EvalError> {
+        self.states_matrix(self.bodies.len(), times, out, extrapolate, |index| {
             self.bodies[index].body
         })
     }
@@ -1214,6 +1270,7 @@ impl<'a> Planetary<'a> {
         width: usize,
         times: &[JulianDate<Tdb>],
         out: &mut [State<Cartesian>],
+        extrapolate: bool,
         body_at: impl Fn(usize) -> Body + Sync,
     ) -> Result<(), EvalError> {
         let expected = times.len().saturating_mul(width);
@@ -1234,7 +1291,7 @@ impl<'a> Planetary<'a> {
         for &time in times {
             let jd = time.to_jd();
             for index in 0..width {
-                self.checked(body_at(index), jd)?;
+                self.checked(body_at(index), jd, extrapolate)?;
             }
         }
         if expected == 0 {
@@ -1383,16 +1440,22 @@ impl<'a> Planetary<'a> {
         self.bodies.iter().find(|data| data.body == body)
     }
 
-    fn checked(&self, body: Body, jd: f64) -> Result<&BodyData<'a>, EvalError> {
+    fn checked(&self, body: Body, jd: f64, extrapolate: bool) -> Result<&BodyData<'a>, EvalError> {
         let data = self
             .body(body)
             .ok_or(EvalError::UnsupportedBody { body_id: body.id() })?;
-        self.check_range(body, data, jd)?;
+        self.check_range(body, data, jd, extrapolate)?;
         Ok(data)
     }
 
-    fn check_range(&self, body: Body, data: &BodyData<'a>, jd: f64) -> Result<(), EvalError> {
-        if self.extrapolate {
+    fn check_range(
+        &self,
+        body: Body,
+        data: &BodyData<'a>,
+        jd: f64,
+        extrapolate: bool,
+    ) -> Result<(), EvalError> {
+        if extrapolate {
             return Ok(());
         }
         let (start_jd, end_jd) = data.validity;
@@ -1528,6 +1591,213 @@ impl<'a> Planetary<'a> {
     }
 }
 
+/// Explicitly extrapolating view over a [`Planetary`] dataset.
+///
+/// Obtained from [`Planetary::extrapolate`]. The view borrows the dataset (no
+/// owned copy is created) and exposes the evaluation API — `elements`, `state`,
+/// `state_with`, `state_xyz`, `state_icrf`, the single-body batch methods and
+/// the multi-body matrix methods — without the range check: dates outside a
+/// body's validity window evaluate instead of returning [`EvalError::OutOfRange`].
+/// The dataset's own evaluation still rejects those dates, and
+/// [`Planetary::validity`] is unchanged. Other errors (`UnsupportedBody`,
+/// `LengthMismatch`, `Degenerate`) keep their usual meaning; note that the
+/// methods return `Result` because those errors can still occur, unlike the
+/// single-date methods of the VSOP87/ELP views which have no other error to
+/// report.
+#[derive(Clone, Copy, Debug)]
+pub struct Extrapolating<'a> {
+    dataset: &'a Planetary<'a>,
+}
+
+impl Extrapolating<'_> {
+    /// Elliptic elements `[a, l, k, h, q, p]` without a range check.
+    ///
+    /// # Errors
+    ///
+    /// [`EvalError::UnsupportedBody`] for a body absent from this theory, or
+    /// [`EvalError::Degenerate`] for degenerate elements; range errors are
+    /// never returned.
+    pub fn elements(&self, body: Body, time: JulianDate<Tdb>) -> Result<Elements, EvalError> {
+        self.dataset
+            .with_scratch(|workspace| self.dataset.elements_with_mode(body, time, workspace, true))
+    }
+
+    /// Elliptic elements using a caller-owned workspace, without a range check.
+    ///
+    /// # Errors
+    ///
+    /// See [`Extrapolating::elements`].
+    pub fn elements_with(
+        &self,
+        body: Body,
+        time: JulianDate<Tdb>,
+        workspace: &mut Workspace,
+    ) -> Result<Elements, EvalError> {
+        self.dataset.elements_with_mode(body, time, workspace, true)
+    }
+
+    /// Heliocentric ecliptic-J2000 state without a range check.
+    ///
+    /// # Errors
+    ///
+    /// [`EvalError::UnsupportedBody`] or [`EvalError::Degenerate`]; range
+    /// errors are never returned.
+    pub fn state(&self, body: Body, time: JulianDate<Tdb>) -> Result<State<Cartesian>, EvalError> {
+        self.dataset.state_mode(body, time, true)
+    }
+
+    /// State using a caller-owned workspace, without a range check.
+    ///
+    /// # Errors
+    ///
+    /// See [`Extrapolating::state`].
+    pub fn state_with(
+        &self,
+        body: Body,
+        time: JulianDate<Tdb>,
+        workspace: &mut Workspace,
+    ) -> Result<State<Cartesian>, EvalError> {
+        self.dataset.state_with_mode(body, time, workspace, true)
+    }
+
+    /// State as `[x, y, z, vx, vy, vz]` in au and au/day, without a range check.
+    ///
+    /// # Errors
+    ///
+    /// See [`Extrapolating::state`].
+    pub fn state_xyz(&self, body: Body, time: JulianDate<Tdb>) -> Result<[f64; 6], EvalError> {
+        self.dataset.state_xyz_mode(body, time, true)
+    }
+
+    /// State rotated into the ICRF frame, without a range check.
+    ///
+    /// # Errors
+    ///
+    /// See [`Extrapolating::state`].
+    pub fn state_icrf(
+        &self,
+        body: Body,
+        time: JulianDate<Tdb>,
+    ) -> Result<State<Cartesian>, EvalError> {
+        self.dataset.state_icrf_mode(body, time, true)
+    }
+
+    /// States of one body at many dates, without a range check.
+    ///
+    /// # Errors
+    ///
+    /// [`EvalError::UnsupportedBody`], [`EvalError::LengthMismatch`] or
+    /// [`EvalError::Degenerate`]; range errors are never returned.
+    pub fn state_batch(
+        &self,
+        body: Body,
+        times: &[JulianDate<Tdb>],
+        out: &mut [State<Cartesian>],
+    ) -> Result<(), EvalError> {
+        self.dataset.state_batch_impl(body, times, out, false, true)
+    }
+
+    /// [`Planetary::state_batch`] parallel dispatch for any series length,
+    /// without a range check.
+    ///
+    /// # Errors
+    ///
+    /// See [`Extrapolating::state_batch`].
+    pub fn state_batch_parallel(
+        &self,
+        body: Body,
+        times: &[JulianDate<Tdb>],
+        out: &mut [State<Cartesian>],
+    ) -> Result<(), EvalError> {
+        self.dataset.state_batch_impl(body, times, out, true, true)
+    }
+
+    /// [`Planetary::state_batch_parallel_with`] with a caller-owned workspace,
+    /// without a range check.
+    ///
+    /// # Errors
+    ///
+    /// See [`Extrapolating::state_batch`].
+    pub fn state_batch_parallel_with(
+        &self,
+        body: Body,
+        times: &[JulianDate<Tdb>],
+        out: &mut [State<Cartesian>],
+        workspace: &mut Workspace,
+    ) -> Result<(), EvalError> {
+        self.dataset
+            .state_batch_dispatch(body, times, out, true, Some(workspace), true)
+    }
+
+    /// States of a chosen set of bodies at one date, without a range check.
+    ///
+    /// # Errors
+    ///
+    /// [`EvalError::LengthMismatch`] or [`EvalError::UnsupportedBody`]; range
+    /// errors are never returned. A later [`EvalError::Degenerate`] can follow
+    /// partial writes.
+    pub fn states_for_bodies_at(
+        &self,
+        bodies: &[Body],
+        time: JulianDate<Tdb>,
+        out: &mut [State<Cartesian>],
+    ) -> Result<(), EvalError> {
+        self.dataset.with_scratch(|workspace| {
+            self.dataset
+                .states_for_bodies_at_with_mode(bodies, time, out, workspace, true)
+        })
+    }
+
+    /// [`Planetary::states_for_bodies_at_with`] with a caller-owned workspace,
+    /// without a range check.
+    ///
+    /// # Errors
+    ///
+    /// See [`Extrapolating::states_for_bodies_at`].
+    pub fn states_for_bodies_at_with(
+        &self,
+        bodies: &[Body],
+        time: JulianDate<Tdb>,
+        out: &mut [State<Cartesian>],
+        workspace: &mut Workspace,
+    ) -> Result<(), EvalError> {
+        self.dataset
+            .states_for_bodies_at_with_mode(bodies, time, out, workspace, true)
+    }
+
+    /// States of a chosen set of bodies at many dates, date-major, without a
+    /// range check.
+    ///
+    /// # Errors
+    ///
+    /// [`EvalError::LengthMismatch`] or [`EvalError::UnsupportedBody`]; range
+    /// errors are never returned. A later [`EvalError::Degenerate`] can follow
+    /// partial writes.
+    pub fn states_for_bodies_batch(
+        &self,
+        bodies: &[Body],
+        times: &[JulianDate<Tdb>],
+        out: &mut [State<Cartesian>],
+    ) -> Result<(), EvalError> {
+        self.dataset
+            .states_for_bodies_batch_mode(bodies, times, out, true)
+    }
+
+    /// States of every body at every date, date-major, without a range check.
+    ///
+    /// # Errors
+    ///
+    /// [`EvalError::LengthMismatch`]; range errors are never returned. A later
+    /// [`EvalError::Degenerate`] can follow partial writes.
+    pub fn states_batch(
+        &self,
+        times: &[JulianDate<Tdb>],
+        out: &mut [State<Cartesian>],
+    ) -> Result<(), EvalError> {
+        self.dataset.states_batch_mode(times, out, true)
+    }
+}
+
 impl core::fmt::Debug for Planetary<'_> {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
@@ -1539,7 +1809,6 @@ impl core::fmt::Debug for Planetary<'_> {
             .field("time_unit", &self.time_unit)
             .field("kernel", &self.kernel)
             .field("strategy", &self.strategy)
-            .field("extrapolate", &self.extrapolate)
             .finish()
     }
 }
@@ -1554,7 +1823,6 @@ impl Clone for Planetary<'_> {
             kernels: self.kernels,
             time_unit: self.time_unit,
             strategy: self.strategy,
-            extrapolate: self.extrapolate,
         }
     }
 }

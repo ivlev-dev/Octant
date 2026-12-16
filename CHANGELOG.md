@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking API alignment: validity and extrapolation
+
+#### Changed
+
+- **Breaking:** all three theory families now share one validity/extrapolation
+  contract: `validity(...) -> Option<(f64, f64)>` in JD (TDB) and
+  `extrapolate(&self) -> Extrapolating<'_>` returning a borrowed view whose
+  evaluation methods skip the range check and never return `OutOfRange`.
+  - `octant-planetary`: `Planetary::extrapolate()` now returns the borrowed
+    `Extrapolating<'_>` view (re-exported as `octant_planetary::Extrapolating`)
+    instead of a boolean getter; `Planetary::with_extrapolation() -> Self` was
+    removed. The view covers the evaluation API: `elements`, `elements_with`,
+    `state`, `state_with`, `state_xyz`, `state_icrf`, `state_batch`,
+    `state_batch_parallel`, `state_batch_parallel_with`,
+    `states_for_bodies_at`, `states_for_bodies_at_with`,
+    `states_for_bodies_batch` and `states_batch`; only `OutOfRange` is skipped
+    (`UnsupportedBody`, `LengthMismatch`, `Degenerate` remain).
+    `EvalError::OutOfRange` now points to `extrapolate()`.
+  - `octant-elp2000`: `Elp82b::validity()` now returns
+    `Option<(f64, f64)>` (always `Some` with the container window); the
+    `Extrapolating` view gains `state_batch`.
+  - `octant-vsop87`: variant `Dataset` gains `validity() -> Option<(f64, f64)>`
+    (`Some` only when every body of the variant shares the stored window; `None`
+    when the bodies have different windows, as in the shipped containers) and
+    `Extrapolating` gains `states_into`/`states_for_bodies_into` batch methods.
+- `octant::system` no longer checks a planetary extrapolation flag; because it
+  registers immutable dataset references it always validates against the
+  container windows (`Planetary::validity(body)` / `Elp82b::validity()`).
+- Docs, doctests, tests and benchmarks updated to the unified borrowed-view
+  contract (`docs/developers.md`, `docs/planetary.md`, `docs/elp2000.md`,
+  `docs/architecture.md`, `docs/system.md`, `README.md`).
+
 ### Schema-6 revision 3 (breaking)
 
 #### Changed
@@ -218,8 +250,9 @@ in 2026-12 (noisy machine; compare ratios). `Before` is the previous tree.
   schema-6 revision-2 linear bank, 9 bodies (VSOP) and 5 (TOP), 5 745 234 terms
   over the four containers. Heliocentric ecliptic-J2000 states (au, au/day) and elliptic
   elements, ICRF rotation, `state`, `state_xyz`, `state_batch` (date-major,
-  rayon with `parallel`), `with_extrapolation`, `validity` **from the container
-  sections** with the documented calendar-year window checked at load time.
+  rayon with `parallel`), `extrapolate()` (borrowed view), `validity` **from the
+  container sections** with the documented calendar-year window checked at load
+  time.
   Errors: `EvalError::{UnsupportedBody, OutOfRange, LengthMismatch, Degenerate}`;
   `DataError::{InvalidValidity, TheoryWindowMismatch}` for a bad stored window.
 - Planetary evaluation strategies: `Shared` (one `sin`/`cos` per distinct

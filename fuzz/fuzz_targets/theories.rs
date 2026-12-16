@@ -53,6 +53,6 @@ fuzz_target!(|data: &[u8]| {
             let _ = dataset.validity(body);
             let _ = dataset.term_count_of(body);
         }
-        let _ = dataset.with_extrapolation();
+        let _ = dataset.extrapolate();
     }
 });

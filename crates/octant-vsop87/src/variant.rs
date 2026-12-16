@@ -228,11 +228,29 @@ macro_rules! define_vsop87_variant {
                 /// Returns the underlying container view.
                 ///
                 /// The view exposes the header and section table, including the
-                /// per-body validity windows stored in the container (this
-                /// crate has no dedicated `validity()` method on `Dataset`).
+                /// per-body validity windows stored in the container (also
+                /// available through [`octant_data::Container::body_validity`]).
                 #[must_use]
                 pub fn container(&self) -> &Container<'a> {
                     &self.container
+                }
+
+                /// Returns the dataset-wide validity window in JD (TDB), when
+                /// every body of this variant shares it.
+                ///
+                /// VSOP87 stores the validity interval per body in the container
+                /// sections; the parser guarantees that all sections of one body
+                /// agree. This accessor returns `Some((start_jd, end_jd))` only
+                /// when every body in this variant has the same stored interval,
+                /// and `None` when the bodies have different windows (as in the
+                /// shipped VSOP87 containers, where Jupiter/Saturn are ±2000
+                /// years while Uranus/Neptune are ±6000 years). Read per-body
+                /// windows with
+                /// [`Dataset::container`] and
+                /// [`octant_data::Container::body_validity`].
+                #[must_use]
+                pub fn validity(&self) -> Option<(f64, f64)> {
+                    crate::dataset::common_validity(&self.bodies)
                 }
 
                 /// Evaluates the position of `body` at `time`.
@@ -378,6 +396,16 @@ macro_rules! define_vsop87_variant {
                     times: &[JulianDate<Tdb>],
                     out: &mut [State<$position>],
                 ) -> Result<(), crate::EvalError> {
+                    self.states_into_impl(body, times, out, true)
+                }
+
+                fn states_into_impl(
+                    &self,
+                    body: Body,
+                    times: &[JulianDate<Tdb>],
+                    out: &mut [State<$position>],
+                    check_range: bool,
+                ) -> Result<(), crate::EvalError> {
                     if times.len() != out.len() {
                         return Err(crate::EvalError::LengthMismatch {
                             expected: times.len(),
@@ -386,8 +414,10 @@ macro_rules! define_vsop87_variant {
                     }
                     let body_id = body.body_id();
                     let cache = self.body_cache(body_id);
-                    for time in times {
-                        crate::dataset::ensure_in_range(cache, body_id, time.to_jd())?;
+                    if check_range {
+                        for time in times {
+                            crate::dataset::ensure_in_range(cache, body_id, time.to_jd())?;
+                        }
                     }
 
                     let mut index = 0;
@@ -470,6 +500,16 @@ macro_rules! define_vsop87_variant {
                     time: JulianDate<Tdb>,
                     out: &mut [State<$position>],
                 ) -> Result<(), crate::EvalError> {
+                    self.states_for_bodies_into_impl(bodies, time, out, true)
+                }
+
+                fn states_for_bodies_into_impl(
+                    &self,
+                    bodies: &[Body],
+                    time: JulianDate<Tdb>,
+                    out: &mut [State<$position>],
+                    check_range: bool,
+                ) -> Result<(), crate::EvalError> {
                     if bodies.len() != out.len() {
                         return Err(crate::EvalError::LengthMismatch {
                             expected: bodies.len(),
@@ -477,10 +517,12 @@ macro_rules! define_vsop87_variant {
                         });
                     }
                     let jd = time.to_jd();
-                    for body in bodies {
-                        let body_id = body.body_id();
-                        let cache = self.body_cache(body_id);
-                        crate::dataset::ensure_in_range(cache, body_id, jd)?;
+                    if check_range {
+                        for body in bodies {
+                            let body_id = body.body_id();
+                            let cache = self.body_cache(body_id);
+                            crate::dataset::ensure_in_range(cache, body_id, jd)?;
+                        }
                     }
                     let t = crate::dataset::time_argument(time);
 
@@ -562,9 +604,13 @@ macro_rules! define_vsop87_variant {
 
                 /// Returns an explicit extrapolating view.
                 ///
-                /// Methods on the returned value do not check the validity
-                /// interval and return values directly (not `Result`). Use it
-                /// only when extrapolation is intended.
+                /// Methods on the returned [`Extrapolating`] value do not check
+                /// the validity interval: single-date methods (`position`,
+                /// `state`) return values directly (not `Result`), while batch
+                /// methods (`states_into`, `states_for_bodies_into`) still
+                /// return `Result<(), EvalError>` because a slice-length
+                /// mismatch is reported as [`crate::EvalError::LengthMismatch`].
+                /// Use it only when extrapolation is intended.
                 ///
                 /// Accuracy holds while `|B + C*T| <= 1e8`; for VSOP87
                 /// frequencies that is about ±200 millennia from J2000. Far
@@ -572,12 +618,9 @@ macro_rules! define_vsop87_variant {
                 /// accuracy: results stay finite but the trailing digits are no
                 /// longer meaningful.
                 ///
-                /// This is a borrowed view returned by `extrapolate()`. The
-                /// other crates differ: `octant-elp2000::Elp82b::extrapolate()`
-                /// also returns a borrowed view (with `state`/`state_cartesian`),
-                /// while `octant-planetary::Planetary::with_extrapolation()`
-                /// returns an owned copy view and `Planetary::extrapolate()` is
-                /// only a boolean getter.
+                /// This is a borrowed view returned by `extrapolate()`, the
+                /// same contract as `Elp82b::extrapolate()` in `octant-elp2000`
+                /// and `Planetary::extrapolate()` in `octant-planetary`.
                 ///
                 /// # Examples
                 ///
@@ -607,10 +650,13 @@ macro_rules! define_vsop87_variant {
             /// Explicitly extrapolating view over a [`Dataset`].
             ///
             /// Obtained from [`Dataset::extrapolate`]; no validity checks are
-            /// performed and methods return values directly. The view borrows
-            /// the dataset and keeps its copy; the dataset's own validity bounds
-            /// are unchanged. See [`Dataset::extrapolate`] for the accuracy
-            /// limit and the cross-crate API naming differences.
+            /// performed. Single-date methods return values directly and batch
+            /// methods return `Result<(), EvalError>` only for slice-length
+            /// mismatches. The view borrows the dataset (no owned copy is
+            /// created), and the dataset's own validity bounds are unchanged;
+            /// [`Dataset::validity`] still reports the same window. See
+            /// [`Dataset::extrapolate`] for the accuracy limit.
+            #[derive(Clone, Copy, Debug)]
             pub struct Extrapolating<'a> {
                 dataset: &'a Dataset<'a>,
             }
@@ -640,6 +686,40 @@ macro_rules! define_vsop87_variant {
                         <$position>::new(position[0], position[1], position[2]),
                         <$position>::new(velocity[0], velocity[1], velocity[2]),
                     )
+                }
+
+                /// Evaluates position and velocity of one body for many times
+                /// without a range check.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`crate::EvalError::LengthMismatch`] when `times` and
+                /// `out` differ in length; range errors are never returned.
+                pub fn states_into(
+                    &self,
+                    body: Body,
+                    times: &[JulianDate<Tdb>],
+                    out: &mut [State<$position>],
+                ) -> Result<(), crate::EvalError> {
+                    self.dataset
+                        .states_into_impl(body, times, out, false)
+                }
+
+                /// Evaluates position and velocity of many bodies at one time
+                /// without a range check.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`crate::EvalError::LengthMismatch`] when `bodies`
+                /// and `out` differ in length; range errors are never returned.
+                pub fn states_for_bodies_into(
+                    &self,
+                    bodies: &[Body],
+                    time: JulianDate<Tdb>,
+                    out: &mut [State<$position>],
+                ) -> Result<(), crate::EvalError> {
+                    self.dataset
+                        .states_for_bodies_into_impl(bodies, time, out, false)
                 }
             }
 
@@ -1175,6 +1255,87 @@ macro_rules! define_vsop87_variant {
                             .velocity
                             .to_array(),
                         [0.0, 0.0, 0.0]
+                    );
+                }
+
+                #[test]
+                fn unified_validity_and_extrapolating_view() {
+                    let bytes = basic_bytes();
+                    let dataset = Dataset::from_bytes(&bytes).expect("valid fixture");
+                    assert_eq!(dataset.validity(), Some(VALIDITY));
+
+                    let inside = JulianDate::from_jd(VALIDITY.0 + 1.0).expect("inside");
+                    let outside = JulianDate::from_jd(VALIDITY.1 + 1.0).expect("outside");
+                    let view: Extrapolating<'_> = dataset.extrapolate();
+                    let inside_state = dataset.state(Body::ALL[0], inside).expect("inside state");
+                    assert_eq!(
+                        view.state(Body::ALL[0], inside).position.to_array(),
+                        inside_state.position.to_array()
+                    );
+                    assert!(matches!(
+                        dataset.state(Body::ALL[0], outside),
+                        Err(crate::EvalError::OutOfRange { .. })
+                    ));
+                    let outside_state = view.state(Body::ALL[0], outside);
+                    assert!(
+                        outside_state
+                            .position
+                            .to_array()
+                            .iter()
+                            .all(|value| value.is_finite())
+                    );
+
+                    let times = [inside, outside];
+                    let mut out = vec![inside_state; times.len()];
+                    view.states_into(Body::ALL[0], &times, &mut out)
+                        .expect("extrapolating batch");
+                    assert_eq!(
+                        out[1].position.to_array(),
+                        outside_state.position.to_array()
+                    );
+                    assert!(matches!(
+                        view.states_into(Body::ALL[0], &times, &mut out[..1]),
+                        Err(crate::EvalError::LengthMismatch { .. })
+                    ));
+
+                    let bodies = Body::ALL;
+                    let mut states = vec![inside_state; bodies.len()];
+                    view.states_for_bodies_into(&bodies, outside, &mut states)
+                        .expect("extrapolating body batch");
+                    for state in &states {
+                        assert_eq!(
+                            state.position.to_array(),
+                            outside_state.position.to_array()
+                        );
+                    }
+                    assert!(matches!(
+                        view.states_for_bodies_into(&bodies, outside, &mut states[..1]),
+                        Err(crate::EvalError::LengthMismatch { .. })
+                    ));
+                }
+
+                #[test]
+                fn validity_is_none_when_bodies_have_different_windows() {
+                    let mut sections = Vec::new();
+                    for (index, &body_id) in BODY_IDS.iter().enumerate() {
+                        let window = if index == 0 {
+                            VALIDITY
+                        } else {
+                            (VALIDITY.0 + 1000.0, VALIDITY.1 + 1000.0)
+                        };
+                        sections.extend(fixture::basic_sections(&[body_id], window));
+                    }
+                    let bytes = fixture::build(
+                        THEORY_ID,
+                        FRAME.id(),
+                        COORDINATES.id(),
+                        sections,
+                    );
+                    let dataset = Dataset::from_bytes(&bytes).expect("valid fixture");
+                    assert_eq!(dataset.validity(), None);
+                    assert_eq!(
+                        dataset.container().body_validity(BODY_IDS[0]),
+                        Some(VALIDITY)
                     );
                 }
 

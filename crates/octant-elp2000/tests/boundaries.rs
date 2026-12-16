@@ -1,7 +1,7 @@
 //! Validity boundaries, extrapolation and the spherical/Cartesian agreement.
 
 use octant_core::{JulianDate, Tdb};
-use octant_elp2000::{BODY_ID, Elp82b, EvalError};
+use octant_elp2000::{BODY_ID, Elp82b, EvalError, Extrapolating};
 
 mod support;
 
@@ -39,11 +39,59 @@ fn jd(value: f64) -> JulianDate<Tdb> {
 }
 
 #[test]
+fn extrapolating_view_and_validity_contract() {
+    let Some(dataset) = dataset() else {
+        return;
+    };
+    let window: Option<(f64, f64)> = dataset.validity();
+    let (start, end) = window.expect("the Moon has a stored window");
+    assert_eq!(
+        dataset.container().body_validity(BODY_ID),
+        Some((start, end))
+    );
+
+    let inside = jd(start + 1.0);
+    let outside = jd(start - 10.0);
+    let view: Extrapolating<'_> = dataset.extrapolate();
+    assert!(matches!(
+        dataset.state(outside),
+        Err(EvalError::OutOfRange { .. })
+    ));
+    assert!(matches!(
+        dataset.state_cartesian(outside),
+        Err(EvalError::OutOfRange { .. })
+    ));
+
+    let inside_state = dataset.state(inside).expect("inside state");
+    assert_eq!(
+        view.state(inside).distance_km.to_bits(),
+        inside_state.distance_km.to_bits()
+    );
+    let outside_state = view.state(outside);
+    assert!(outside_state.distance_km > 300_000.0 && outside_state.distance_km.is_finite());
+    let outside_cartesian = view.state_cartesian(outside);
+    assert!(outside_cartesian.x_km.is_finite() && outside_cartesian.vx_km_per_day.is_finite());
+
+    let times = [inside, outside];
+    let mut out = vec![inside_state; times.len()];
+    view.state_batch(&times, &mut out)
+        .expect("extrapolating batch");
+    assert_eq!(
+        out[1].distance_km.to_bits(),
+        outside_state.distance_km.to_bits()
+    );
+    assert!(matches!(
+        view.state_batch(&times, &mut out[..1]),
+        Err(EvalError::LengthMismatch { .. })
+    ));
+}
+
+#[test]
 fn closed_interval_is_accepted() {
     let Some(dataset) = dataset() else {
         return;
     };
-    let (start, end) = dataset.validity();
+    let (start, end) = dataset.validity().expect("Moon validity window");
     assert!(dataset.state(jd(start)).is_ok());
     assert!(dataset.state(jd(end)).is_ok());
     assert!(dataset.state_cartesian(jd(start)).is_ok());
@@ -55,7 +103,7 @@ fn outside_the_interval_is_rejected_with_the_bounds() {
     let Some(dataset) = dataset() else {
         return;
     };
-    let (start, end) = dataset.validity();
+    let (start, end) = dataset.validity().expect("Moon validity window");
     for requested in [start - 1.0, end + 1.0, start - 10_000.0] {
         match dataset.state_cartesian(jd(requested)) {
             Err(EvalError::OutOfRange {
@@ -79,7 +127,7 @@ fn extrapolation_is_explicit_and_continuous() {
     let Some(dataset) = dataset() else {
         return;
     };
-    let (start, _) = dataset.validity();
+    let (start, _) = dataset.validity().expect("Moon validity window");
     let inside = dataset.extrapolate().state_cartesian(jd(start));
     let outside = dataset.extrapolate().state_cartesian(jd(start - 1.0));
     // One day outside must not jump: the Moon moves ~13 degrees per day.

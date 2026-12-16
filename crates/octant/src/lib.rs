@@ -150,13 +150,18 @@
 //! `Some`; the `Option` is kept because `SystemState` is `#[non_exhaustive]`
 //! and a future slot kind may have no au representation.
 //!
-//! Each theory exposes its validity bounds differently: VSOP87 variant
-//! `Dataset` uses `extrapolate() -> Extrapolating<'_>` with no `validity()`
-//! helper (section windows are reachable via `container()`); ELP2000 has
-//! `Elp82b::validity() -> (f64, f64)` and `extrapolate() -> Extrapolating<'_>`;
-//! planetary has per-body `Planetary::validity(body) ->
-//! Option<(f64, f64)>`, a boolean `Planetary::extrapolate()` getter and an
-//! owned copy view from `Planetary::with_extrapolation() -> Self`.
+//! All three theory families share the same validity/extrapolation contract:
+//! `validity()` returns `Option<(f64, f64)>` in JD (TDB) and `extrapolate()`
+//! returns a borrowed `Extrapolating<'_>` view whose evaluation methods skip
+//! the range check (`OutOfRange` is never returned by the view). VSOP87 variant
+//! `Dataset::validity()` returns `Some` only when every body shares the stored
+//! window (shipped variants have per-body windows, reachable through
+//! `container().body_validity(body_id)`); `Elp82b::validity()` returns `Some`
+//! with the lunar window; planetary is per body
+//! (`Planetary::validity(body) -> Option<(f64, f64)>`, `None` for a body absent
+//! from the theory). The view types are re-exported as `Extrapolating` from
+//! each crate (the VSOP87 one lives in each variant module, e.g.
+//! `vsop87::a::Extrapolating`).
 //!
 //! # Errors
 //!

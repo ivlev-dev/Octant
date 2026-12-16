@@ -281,8 +281,10 @@ The request-dependent variants carry the offending `Target`, whose `Display`
 is `vsop2013 Mars` or `Moon`, so an error names the exact slot that failed
 without the caller mapping a body id back to a theory. The windows come from the
 registered containers (section metadata), not from the documented theory spans.
-A planetary view registered through `Planetary::with_extrapolation()` skips the
-range check exactly as its own `state` does.
+`System` registers immutable dataset references (`&Planetary`, `&Elp82b`), not
+extrapolating views, so every registered dataset is range-checked against its
+container window (`Planetary::validity(body)` / `Elp82b::validity()`); use the
+`Extrapolating` view of the theory directly to evaluate outside the window.
 
 Evaluation errors that cannot be predicted from metadata wrap the original
 errors in `SystemError::Planet` / `SystemError::Moon` (for example a degenerate

@@ -27,10 +27,10 @@
 //! exists for forward compatibility with the `#[non_exhaustive]` enum (a future
 //! slot kind might have no au representation).
 //!
-//! Validity is enforced per registered dataset: a planetary dataset registered
-//! through `Planetary::with_extrapolation()` skips the range check, while a
-//! lunar dataset (`with_moon`) is always checked against `Elp82b::validity()`
-//! because the system registry only takes the immutable lunar dataset itself.
+//! Validity is enforced per registered dataset against the container window
+//! (`Planetary::validity` per body and `Elp82b::validity()` for the Moon); the
+//! system registry takes immutable dataset references, not extrapolating views,
+//! so every registered dataset is range-checked.
 //!
 //! # What is parallel
 //!
@@ -602,8 +602,8 @@ pub enum SystemError {
     /// A date lies outside the validity window of a target.
     ///
     /// The window comes from the registered container, not from the theory's
-    /// documented span. A planetary dataset registered through
-    /// [`Planetary::with_extrapolation`] skips this check.
+    /// documented span. [`System`] validates every registered dataset against
+    /// its container window.
     OutOfRange {
         /// The target whose window rejected the date.
         target: Target,
@@ -994,9 +994,6 @@ impl<'a> System<'a> {
             match target {
                 Target::Planet { body, .. } => {
                     let dataset = self.dataset(*target)?;
-                    if dataset.extrapolate() {
-                        continue;
-                    }
                     let Some((start_jd, end_jd)) = dataset.validity(*body) else {
                         continue;
                     };
@@ -1014,7 +1011,9 @@ impl<'a> System<'a> {
                 }
                 Target::Moon => {
                     let moon = self.moon.ok_or(SystemError::MissingMoon)?;
-                    let (start_jd, end_jd) = moon.validity();
+                    let Some((start_jd, end_jd)) = moon.validity() else {
+                        continue;
+                    };
                     for time in times {
                         let jd = time.to_jd();
                         if jd < start_jd || jd > end_jd {

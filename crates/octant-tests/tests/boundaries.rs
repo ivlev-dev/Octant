@@ -60,6 +60,7 @@ macro_rules! boundary_variant {
         let dataset = $module::Dataset::from_bytes(&bytes)
             .unwrap_or_else(|error| panic!("cannot parse {}: {error}", variant.file_name()));
         let container = dataset.container();
+        let validity: Option<(f64, f64)> = dataset.validity();
 
         for &body in &$module::Body::ALL {
             let body_id = body.body_id();
@@ -158,7 +159,12 @@ macro_rules! boundary_variant {
             );
 
             // J2000: finite, and identical through extrapolate().
+            let view: $module::Extrapolating<'_> = dataset.extrapolate();
             let state_j2000 = dataset.state(body, JulianDate::J2000).expect("J2000");
+            assert_eq!(
+                view.state(body, JulianDate::J2000).position.to_array(),
+                state_j2000.position.to_array()
+            );
             assert!(
                 state_j2000
                     .position
@@ -199,6 +205,12 @@ macro_rules! boundary_variant {
 
             $checked += 1;
         }
+        assert_eq!(
+            validity,
+            None,
+            "shipped VSOP87{} bodies have different per-body windows",
+            variant.letter()
+        );
     }};
 }
 

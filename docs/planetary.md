@@ -46,8 +46,8 @@ Main entry points:
 | `state_icrf` | the same state rotated into the ICRF frame of the reference code |
 | `elements` | `a` (au), `l` (rad), `k, h, q, p` (dimensionless) |
 | `state_batch`, `states_batch` | caller-owned output slices, validated before writing |
-| `validity`, `has`, `bodies` | metadata |
-| `with_extrapolation` | view that evaluates outside the validity window |
+| `validity`, `has`, `bodies` | metadata (`validity(body) -> Option<(f64, f64)>`) |
+| `extrapolate` | borrowed `Extrapolating<'_>` view that evaluates outside the validity window (state/elements/batch/matrix methods) |
 | `set_strategy` | `Shared` (default) or `Dense` (reference path) |
 | `kernel`, `term_count`, `argument_count` | diagnostics |
 
@@ -226,7 +226,10 @@ published theory-window rounding).
 Pluto is published only for 1500–3000 (`VSOP2013/ephemerides/README.pdf`,
 "Remark for Pluto"), which is why every container stores that narrower window
 for Pluto. A date outside the window returns `OutOfRange`; there is no clamping.
-`with_extrapolation()` evaluates anyway, and the caller owns the risk.
+`dataset.extrapolate()` returns a borrowed `Extrapolating<'_>` view that
+evaluates anyway (`state`, `state_with`, `state_batch`, `states_batch`,
+`states_for_bodies_batch`, …); the original dataset still rejects out-of-window
+dates, and the caller owns the risk.
 
 ## Accuracy
 

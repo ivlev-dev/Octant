@@ -715,12 +715,20 @@ pub mod a {
                                       out: &mut [State<Cartesian>]) -> Result<(), EvalError>;
 
         pub fn extrapolate(&self) -> Extrapolating<'_>;
+        /// `Some((start_jd, end_jd))` только если все тела варианта имеют
+        /// одинаковое окно; иначе `None` (per-body — `container().body_validity`).
+        pub fn validity(&self) -> Option<(f64, f64)>;
     }
 
     pub struct Extrapolating<'a> { dataset: &'a Dataset<'a> }
     impl Extrapolating<'_> {
         pub fn position(&self, body: Body, time: JulianDate<Tdb>) -> Cartesian;
         pub fn state(&self, body: Body, time: JulianDate<Tdb>) -> State<Cartesian>;
+        // batch-методы: без проверки диапазона, Result только для LengthMismatch
+        pub fn states_into(&self, body: Body, times: &[JulianDate<Tdb>],
+                           out: &mut [State<Cartesian>]) -> Result<(), EvalError>;
+        pub fn states_for_bodies_into(&self, bodies: &[Body], time: JulianDate<Tdb>,
+                                      out: &mut [State<Cartesian>]) -> Result<(), EvalError>;
     }
 
     #[cfg(all(feature = "std", any(feature = "mmap", feature = "copy-fallback")))]
@@ -750,7 +758,8 @@ pub mod a {
 - `position/state`:
   - проверяют `time` в `validity_start..=validity_end`; иначе `EvalError::OutOfRange`.
   - **никакого clamp**; вне диапазона — ошибка.
-- `extrapolate()` — единственный явный способ считать вне validity; возвращает `Extrapolating`, чьи `position/state` не проверяют диапазон. Использование: `ds.extrapolate().state(body, jd)`.
+- `extrapolate()` — единственный явный способ считать вне validity; возвращает заимствованный `Extrapolating`, чьи `position/state` не проверяют диапазон, а `states_into`/`states_for_bodies_into` сохраняют только проверку длины (`LengthMismatch`). Использование: `ds.extrapolate().state(body, jd)`.
+- Единый контракт с ELP2000 и `octant-planetary`: `validity(...) -> Option<(f64, f64)>` (в JD TDB) и `extrapolate(&self) -> Extrapolating<'_>` — заимствованный view, а не `bool`-геттер и не owned-копия; методы view никогда не возвращают `OutOfRange`, исходный датасет продолжает проверять окно.
 - `EvalError`:
 
 ```rust
@@ -1426,7 +1435,7 @@ Workflow: `.github/workflows/ci.yml`, `permissions: contents: read`.
       pub fn state_cartesian(&self, time: JulianDate<Tdb>) -> Result<LunarCartesianState, EvalError>;
       pub fn state_batch(&self, times: &[JulianDate<Tdb>], out: &mut [LunarState]) -> Result<(), EvalError>;
       pub fn extrapolate(&self) -> Extrapolating<'_>;
-      pub fn validity(&self) -> (f64, f64);
+      pub fn validity(&self) -> Option<(f64, f64)>; // всегда Some: окно из контейнера
   }
   ```
   `LunarState`/`LunarCartesianState` — теория-локальные типы с явными единицами (arcsec/km и km; km/day); **не** выдавать молча `Cartesian` в AU. `EvalError::{OutOfRange, LengthMismatch}`; ядро AVX2+FMA с `force-scalar`/`simd`/`parallel`; линейные фазы уже в контейнере, evaluator вызывает `KernelSet::linear_phase`.

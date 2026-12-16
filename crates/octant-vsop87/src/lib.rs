@@ -27,21 +27,25 @@
 //!
 //! `Dataset::position` and `Dataset::state` return [`EvalError::OutOfRange`]
 //! outside the per-body validity interval stored in the container sections.
-//! There is no clamping. Calling `Dataset::extrapolate` returns a borrowed
+//! There is no clamping. [`Dataset::validity`](vsop87::a::Dataset::validity)
+//! returns `Option<(f64, f64)>` in JD (TDB): `Some((start_jd, end_jd))` when
+//! every body in the variant shares the same stored window, and `None` when
+//! the bodies have different windows (per-body windows remain available
+//! through [`Dataset::container`](vsop87::a::Dataset::container) and
+//! [`octant_data::Container::body_validity`]). Calling
+//! `Dataset::extrapolate` returns a borrowed
 //! [`Extrapolating`](vsop87::a::Extrapolating) view whose `position`/`state`
-//! methods evaluate outside the interval on purpose and return values directly.
-//! Accuracy is useful while `|B + C·T| <= 1e8` (about ±200 millennia for VSOP87
-//! frequencies); far beyond that the polynomial reduction loses quadrant
-//! accuracy and results stay finite but meaningless in the trailing digits.
+//! methods evaluate outside the interval on purpose and return values directly;
+//! its batch methods mirror `Dataset::{states_into, states_for_bodies_into}`
+//! without the range check. Accuracy is useful while `|B + C·T| <= 1e8` (about
+//! ±200 millennia for VSOP87 frequencies); far beyond that the polynomial
+//! reduction loses quadrant accuracy and results stay finite but meaningless in
+//! the trailing digits.
 //!
-//! The API names differ across the workspace: this crate's `Dataset` has no
-//! `validity()` convenience accessor (read the section windows through
-//! [`Dataset::container`](vsop87::a::Dataset::container)), and `extrapolate()`
-//! returns a borrowed view; `octant-elp2000::Elp82b` has `validity() -> (f64,
-//! f64)` and the same borrowed `extrapolate()` view; and
-//! `octant-planetary::Planetary` has per-body `validity(body) ->
-//! Option<(f64, f64)>`, a boolean `extrapolate()` getter, and an owned copy
-//! view from `with_extrapolation() -> Self`.
+//! The borrowed `extrapolate() -> Extrapolating<'_>` view and the
+//! `validity() -> Option<(f64, f64)>` accessor are the same contract as
+//! `octant-elp2000::Elp82b` and `octant-planetary::Planetary` (the latter is
+//! per body: `validity(body) -> Option<(f64, f64)>`).
 //!
 //! # Errors
 //!

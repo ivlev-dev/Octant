@@ -4,7 +4,7 @@ mod support;
 
 use octant_core::{JulianDate, Tdb};
 use octant_data::DataError;
-use octant_planetary::{Body, EvalError, Planetary, Theory};
+use octant_planetary::{Body, EvalError, Extrapolating, Planetary, Theory, Workspace};
 
 const WINDOW_TOLERANCE_DAYS: f64 = 400.0;
 
@@ -91,9 +91,139 @@ fn extrapolation_evaluates_outside_the_window() {
     let (start, _) = dataset.validity(Body::Mercury).expect("window");
     let outside = jd(start - 10.0);
     assert!(dataset.state(Body::Mercury, outside).is_err());
-    let view = dataset.with_extrapolation();
-    assert!(view.extrapolate());
+    let view = dataset.extrapolate();
     assert!(view.state(Body::Mercury, outside).is_ok());
+}
+
+#[test]
+fn extrapolating_view_supports_the_evaluation_api() {
+    let dataset = dataset();
+    let (start, end) = dataset.validity(Body::Mercury).expect("window");
+    let inside = jd(start + 1.0);
+    let outside = jd(start - 10.0);
+    let view: Extrapolating<'_> = dataset.extrapolate();
+
+    // The view is borrowed: the dataset still range-checks and its validity
+    // window is unchanged.
+    assert_eq!(dataset.validity(Body::Mercury), Some((start, end)));
+    assert!(matches!(
+        dataset.state(Body::Mercury, outside),
+        Err(EvalError::OutOfRange { .. })
+    ));
+
+    let inside_state = dataset.state(Body::Mercury, inside).expect("inside state");
+    assert_eq!(
+        view.state(Body::Mercury, inside)
+            .expect("view state")
+            .position
+            .x
+            .to_bits(),
+        inside_state.position.x.to_bits()
+    );
+    let outside_state = view.state(Body::Mercury, outside).expect("outside state");
+    assert!(outside_state.position.x.is_finite());
+    let mut workspace = Workspace::new();
+    let via_workspace = view
+        .state_with(Body::Mercury, outside, &mut workspace)
+        .expect("state_with");
+    assert_eq!(
+        via_workspace.position.x.to_bits(),
+        outside_state.position.x.to_bits()
+    );
+    assert_eq!(
+        view.elements(Body::Mercury, outside).expect("elements")[0].to_bits(),
+        view.elements_with(Body::Mercury, outside, &mut workspace)
+            .expect("elements_with")[0]
+            .to_bits()
+    );
+    let xyz = view.state_xyz(Body::Mercury, outside).expect("state_xyz");
+    assert_eq!(xyz[0].to_bits(), outside_state.position.x.to_bits());
+    assert!(
+        view.state_icrf(Body::Mercury, outside)
+            .expect("state_icrf")
+            .position
+            .x
+            .is_finite()
+    );
+
+    let times = [inside, outside];
+    let mut batch = vec![inside_state; times.len()];
+    view.state_batch(Body::Mercury, &times, &mut batch)
+        .expect("state_batch");
+    assert_eq!(
+        batch[0].position.x.to_bits(),
+        inside_state.position.x.to_bits()
+    );
+    assert_eq!(
+        batch[1].position.x.to_bits(),
+        outside_state.position.x.to_bits()
+    );
+
+    let mut parallel = vec![inside_state; times.len()];
+    view.state_batch_parallel(Body::Mercury, &times, &mut parallel)
+        .expect("state_batch_parallel");
+    assert_eq!(
+        parallel[1].position.x.to_bits(),
+        outside_state.position.x.to_bits()
+    );
+    let mut parallel_with = vec![inside_state; times.len()];
+    view.state_batch_parallel_with(Body::Mercury, &times, &mut parallel_with, &mut workspace)
+        .expect("state_batch_parallel_with");
+    assert_eq!(
+        parallel_with[1].position.x.to_bits(),
+        outside_state.position.x.to_bits()
+    );
+
+    let bodies = [Body::Mercury, Body::Mars];
+    let mut at = vec![inside_state; bodies.len()];
+    view.states_for_bodies_at(&bodies, outside, &mut at)
+        .expect("states_for_bodies_at");
+    let at_mercury = at[0].position.x.to_bits();
+    let at_mars = at[1].position.x.to_bits();
+    assert_eq!(
+        at_mercury,
+        view.state(Body::Mercury, outside)
+            .expect("Mercury")
+            .position
+            .x
+            .to_bits()
+    );
+    let mut at_with = vec![inside_state; bodies.len()];
+    view.states_for_bodies_at_with(&bodies, outside, &mut at_with, &mut workspace)
+        .expect("states_for_bodies_at_with");
+    assert_eq!(at_with[0].position.x.to_bits(), at_mercury);
+    assert_eq!(at_with[1].position.x.to_bits(), at_mars);
+
+    let mut matrix = vec![inside_state; times.len() * bodies.len()];
+    view.states_for_bodies_batch(&bodies, &times, &mut matrix)
+        .expect("states_for_bodies_batch");
+    assert_eq!(
+        matrix[0].position.x.to_bits(),
+        inside_state.position.x.to_bits()
+    );
+    assert_eq!(matrix[3].position.x.to_bits(), at_mars);
+
+    let all_bodies = dataset.bodies();
+    let mut full = vec![inside_state; times.len() * all_bodies.len()];
+    view.states_batch(&times, &mut full).expect("states_batch");
+    assert_eq!(
+        full[all_bodies.len()].position.x.to_bits(),
+        view.state(all_bodies[0], outside)
+            .expect("first body")
+            .position
+            .x
+            .to_bits()
+    );
+
+    // Non-range errors still surface on the view.
+    assert!(matches!(
+        view.state_batch(Body::Mercury, &times, &mut batch[..1]),
+        Err(EvalError::LengthMismatch { .. })
+    ));
+    assert!(matches!(
+        view.state_batch_parallel(Body::Mercury, &times, &mut parallel[..1]),
+        Err(EvalError::LengthMismatch { .. })
+    ));
 }
 
 #[test]
