@@ -24,8 +24,10 @@ that produced them.
 | Data archive v1 | Legacy | superseded by v2; hashes remain verifiable |
 
 Third-party dependencies are supported at the versions pinned in `Cargo.lock`.
-Report vulnerabilities in `memmap2`, `sha2`, `rayon` or the Rust toolchain to
-their maintainers; Octant will bump or pin once a fixed version exists.
+Report vulnerabilities in `memmap2`, `sha2`, `rayon` (now also an optional
+dependency of `octant-data` behind `parallel`, pinned `=1.12.0`) or the Rust
+toolchain to their maintainers; Octant will bump or pin once a fixed version
+exists.
 
 ## Reporting a vulnerability
 
@@ -83,6 +85,11 @@ Please do not:
   schema-6 revision-3 parser, including acceptance of structurally valid
   fully-zero sections and rejection of `args_count > 65 536`
   (`BadSharedArgumentCount`) or out-of-range indices.
+- Parallel validation (`std` + `parallel`, containers ≥ 2 MiB with ≥ 2
+  sections): any divergence from the sequential path — changed error order or
+  priority (including `ChecksumMismatch` reported before a structural error in
+  the overlapped `Verify::Payload` path), missed check, or panic/data race in
+  the rayon pool path.
 - Checksum bypass: a container accepted with a wrong `payload_sha256`, or a
   release archive accepted with modified contents.
 - Packaging defects that put data files into a `.crate`, or fetch-only IMCCE

@@ -64,7 +64,9 @@ on 8 logical CPUs; they remain the baseline for the revision-3 comparisons in
 those absolute tables were measured on revision-2 containers. Absolute numbers
 from the two frequency regimes are not directly comparable; compare ratios and
 same-run A/B tables. The machine is noisy, so read the ratios rather than
-small absolute differences.
+small absolute differences. The P6 load-time measurements below were recorded on
+2026-12 with the same release/taskset protocol against `HEAD` `6cbbc76`
+(schema-6 revision-3 containers).
 
 Absolute numbers on this laptop are roughly half of what a desktop Zen 2+ gives;
 the ratios are what the design was tuned against. Re-record the data archive
@@ -214,8 +216,10 @@ Revision 2 read the shared argument table zero-copy from the container and was
 planes, and sorts terms by argument index. The benchmark's own
 `Planetary::from_bytes` parse (which uses `Verify::Payload`) was historically
 100.46 ms for VSOP2013 and 11.64 ms for TOP2013; the P2 load-time A/B
-measurements are below. Loading through `File::dataset` adds the payload
-SHA-256 pass in the default `Verify::Payload` mode.
+measurements below are the pre-P6 baseline, and the P6 parallel-validation
+figures are in [Load-time validation and overlap](#load-time-validation-and-overlap-p6-2026-12).
+Loading through `File::dataset` adds the payload SHA-256 pass in the default
+`Verify::Payload` mode.
 
 ### Schema-6 revision 3 (R5, 2026-12-15)
 
@@ -233,7 +237,7 @@ stable sorting of planetary terms by argument index.
 | TOP2013 (all cases) | within noise (±1–2 %) |
 | Term sorting alone, VSOP2013 | ~12–15 % |
 | Interleaved pair plane, batches | +1.7–3.3 % |
-| Load time | unchanged within noise |
+| Load time | unchanged within noise (baseline before P6; see [P6](#load-time-validation-and-overlap-p6-2026-12)) |
 
 Accuracy on the revision-3 containers: the official `.ctl` grid worst
 difference is **5.106×10⁻¹¹** (tolerance 5.198×10⁻¹¹) over 308 records and the
@@ -267,12 +271,14 @@ The public safe primitives used by the blocked path are
 
 ### Load-time verification (P2, 2026-12)
 
-AMD Ryzen 5 3500U, release, pinned with `taskset`, medians, 2026-12-14, current
-tree against `HEAD` `fff53fe`, measured on schema-6 revision-2 containers
-(VSOP2013 57.64 MB). Revision-3 load time is unchanged within noise. The P2
-changes vectorise the finite/index validation in `octant-data` (same
-semantics) and leave the default `Verify::Payload` unchanged; hot `state()` is
-unchanged.
+These P2 figures are the **baseline before P6** (schema-6 revision-2
+containers; the P6 section below measures revision-3 containers against `HEAD`
+`6cbbc76`). AMD Ryzen 5 3500U, release, pinned with `taskset`, medians,
+2026-12-14, current tree against `HEAD` `fff53fe`, measured on schema-6
+revision-2 containers (VSOP2013 57.64 MB). Revision-3 load time was unchanged
+within noise at R5, before P6. The P2 changes vectorise the finite/index
+validation in `octant-data` (same semantics) and leave the default
+`Verify::Payload` unchanged; hot `state()` is unchanged.
 `sha2` already selects SHA-NI at run time on x86/x86-64 (1.02 GB/s versus
 0.15 GB/s with the software fallback); the `asm` feature is not enabled.
 
@@ -292,6 +298,69 @@ payload SHA-256 (structural validation, path confinement and mmap/`stat`
 checks still run), keeps `payload_verified() == false`, and leaves the digest
 to a later `File::verify_payload()`. The default constructors remain
 `Verify::Payload` in all three theory crates.
+
+### Load-time validation and overlap (P6, 2026-12)
+
+`octant-data` gained an opt-in `parallel` feature (`rayon = "=1.12.0"`),
+propagated by `octant`, `octant-vsop87`, `octant-elp2000` and
+`octant-planetary` (the `octant` facade enables it by default; the theory
+crates keep it opt-in). With `std` + `parallel`, a container of at least
+**2 MiB** with at least **2 sections** validates its independent per-section
+checks on the rayon pool; smaller containers, `no_std`, builds without
+`parallel` and parser properties/fuzz inputs keep the allocation-free
+sequential path. For large `Verify::Payload` parses the payload SHA-256 runs
+concurrently with structural validation (`rayon::join`), and structural errors
+still take priority over `ChecksumMismatch`. Error order is identical to the
+sequential path (first section in table order; cross-section checks stay
+sequential). The global pool is sized to physical cores on first use unless
+`RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` is set or the application already
+initialized rayon.
+
+Conditions: AMD Ryzen 5 3500U (Zen+, 4C/8T), release, `taskset`, six
+alternating rounds, medians; baseline `HEAD` `6cbbc76`, schema-6 revision-3
+containers (VSOP2013 52 402 008 B, VSOP87A 1 081 280 B, ELP82B 1 134 976 B).
+`tiny` is a synthetic parser input.
+
+| Scenario | Before ms | After ms | Speed-up |
+|---|---:|---:|---:|
+| `tiny.parse.header` | 0.0019 | 0.0019 | 1.00× |
+| `tiny.parse.payload` | 0.0024 | 0.0020 | 1.20× |
+| `vsop87a.sha256` | 0.6894 | 0.6893 | 1.00× |
+| `vsop87a.container.header` | 0.0970 | 0.0950 | 1.02× |
+| `vsop87a.container.payload` | 0.7873 | 0.7722 | 1.02× |
+| `vsop87a.file.header` | 0.5072 | 0.5082 | 1.00× |
+| `vsop87a.file.payload` | 1.2853 | 1.2663 | 1.02× |
+| `elp82b.sha256` | 0.7209 | 0.7234 | 1.00× |
+| `elp82b.container.header` | 0.0610 | 0.0606 | 1.01× |
+| `elp82b.container.payload` | 0.7773 | 0.7785 | 1.00× |
+| `elp82b.file.header` | 0.3203 | 0.3202 | 1.00× |
+| `elp82b.file.payload` | 1.0899 | 1.0964 | 0.99× |
+| `vsop2013.sha256` | 32.9013 | 32.9248 | 1.00× |
+| `vsop2013.container.header` | 21.8800 | 7.7187 | **2.84×** |
+| `vsop2013.container.payload` | 55.1159 | 34.1923 | **1.61×** |
+| `vsop2013.file.header` | 30.1871 | 14.8106 | **2.04×** |
+| `vsop2013.file.payload` | 85.4578 | 52.0063 | **1.64×** |
+
+The small VSOP87A and ELP82B containers are below the 2 MiB threshold, so they
+stay on the sequential path and remain within noise. Steady-state TOP2013
+(6.75 MB, above the threshold) likewise improved:
+header 2.77 → 1.09 ms, payload 6.88 → 4.47 ms.
+
+Allocations (counting `GlobalAlloc`, after warm-up): tiny, VSOP87 and ELP
+report **0 → 0 bytes**; VSOP2013 `container.header`/`container.payload` go
+from 0 to **1 allocation / 42 624 B** (the per-section result vector, one
+`Result<u64, DataError>` per section for 592 sections). `File`/`dataset` paths
+add 1–2 allocations over the container-only parses. The first parallel
+validation in a fresh process also pays the one-off rayon pool initialization
+(~2–3 ms).
+
+SHA-256 remains `sha2 = "=0.10.9"` with SHA-NI active. `ring 0.17.14` was
+measured at 31.536 ms vs 31.544 ms for `sha2` (no gain); the `sha2`/`asm`
+feature uses the same SHA-NI path and adds a C dependency; a custom
+single-pass hash was not implemented because the overlap already hides most of
+validation (payload ≈ SHA + ~1.3 ms for VSOP2013). The interleaved pair-plane
+finite check also scans the contiguous `2 * count` pair plane once instead of
+two strided views; zero planes are never scanned.
 
 ### Composite system (VSOP2013 + TOP2013 + ELP2000-82B, revision-2 baseline)
 

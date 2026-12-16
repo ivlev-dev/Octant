@@ -27,7 +27,7 @@ simd = ["std", "octant-series/simd"]
 # SIMD code stays compiled and linted; CI uses it to exercise the portable path.
 force-scalar = ["octant-series/force-scalar"]
 # Evaluate `state_batch` dates on a rayon pool.
-parallel = ["std", "dep:rayon"]
+parallel = ["std", "dep:rayon", "octant-data/parallel"]
 # Measurement hooks for benchmarks and cross-kernel tests (not a stable API).
 bench-kernels = []
 

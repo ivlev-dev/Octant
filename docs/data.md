@@ -300,6 +300,29 @@ The archive is **not** embedded in any `.crate`;
   software implementation otherwise; the `asm` feature is not enabled. A
   mapping failure keeps the OS cause in `LoadError::MmapFailed { path, source }`,
   exposed by `std::error::Error::source()`.
+- Validation is **allocation-free on the sequential path** in every `no_std`
+  build, in the default `std` build without `parallel`, and for small
+  containers even when `parallel` is enabled. `octant-data` has an opt-in
+  `parallel` feature (`parallel = ["std", "dep:rayon"]`, pinned
+  `rayon = "=1.12.0"`), propagated by the `parallel` feature of `octant`,
+  `octant-vsop87`, `octant-elp2000` and `octant-planetary` (default on only in
+  the `octant` facade). With `std` + `parallel`, containers of at least
+  **2 MiB** with at least **2 sections** validate their independent
+  per-section checks on the rayon pool, collect the per-section results in
+  table order and run the cross-section checks (term-range overlap,
+  shared-table ownership/equality, key ordering, per-body metadata) sequentially,
+  so the reported error is the first one in table order, identical to the
+  sequential path. `Verify::Payload` on that path overlaps the payload SHA-256
+  with structural validation; a structural error still takes priority over
+  `ChecksumMismatch`. The parallel path allocates a small result vector
+  (`~42 KiB` for VSOP2013's 592 sections) and, on first use in a process, the
+  rayon pool's worker threads; the returned `Container` itself owns no heap
+  storage. In the shipped data the large planetary containers (VSOP2013
+  52.40 MB, VSOP2010 50.77 MB, TOP2013 6.75 MB, TOP2010 5.46 MB) use the
+  parallel path, while VSOP87 (0.81–1.31 MB) and ELP2000-82B (1.13 MB) stay
+  below the 2 MiB threshold on the sequential path. See
+  [`container.md`](container.md#9-validation) and
+  [`benchmarks.md`](benchmarks.md#load-time-validation-and-overlap-p6-2026-12).
 - All three theory loaders (`octant-vsop87`, `octant-elp2000`,
   `octant-planetary`) default to `Verify::Payload`: `File::open*` /
   `File::open_from_env` verify the payload SHA-256 once per handle (cached in a
@@ -439,7 +462,10 @@ The fuzz corpus is generated from the committed schema-6 revision-3 containers
 (five VSOP87 files and `elp82b.octant`); it never uses fetch-only data or legacy
 fixtures. `python3 fuzz/scripts/make-corpus.py` writes 4 845 seeds. Details and
 the cargo-fuzz targets (`container`, `container_v3`, `theories`) are in
-[`../fuzz/README.md`](../fuzz/README.md).
+[`../fuzz/README.md`](../fuzz/README.md). Fuzz inputs and tiny synthetic
+containers are below the 2 MiB parallel-validation threshold, so they always
+exercise the sequential allocation-free parser path even with `parallel`
+enabled.
 
 ## 10. Licensing
 

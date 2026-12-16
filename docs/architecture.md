@@ -2,8 +2,9 @@
 
 Статус: архитектурный документ; отражает текущее рабочее состояние поверх
 `aec3a29` (schema-6 rev3 контейнер, ELP2000-82B, VSOP/TOP fetch-only;
-zero-плоскости, interleaved `S`/`C`, `u16`-индексы — в рабочем дереве).
-Дата: 2026-12-15.
+zero-плоскости, interleaved `S`/`C`, `u16`-индексы и P6 — параллельная
+валидация/overlap SHA для больших контейнеров — в рабочем дереве).
+Дата: 2026-12-16.
 Область: VSOP87 A–E (v0.1), ELP2000-82B (v0.2), VSOP2013/VSOP2010 и
 TOP2013/TOP2010 (v0.3, fetch-only), общие ядра `octant-series` (v0.4).
 Формат данных: единый self-describing контейнер `.octant`
@@ -20,6 +21,7 @@ TOP2013/TOP2010 (v0.3, fetch-only), общие ядра `octant-series` (v0.4).
 - **B8:** отдельный data-архив `tar.zst` + manifest + `SHA256SUMS`; явный путь только внутри `OCTANT_DATA_DIR`; данные не входят в `.crate`.
 - **Roadmap:** v0.1 VSOP87 A–E → v0.2 **ELP2000-82B** → v0.3 **VSOP2013+TOP2013+VSOP2010+TOP2010** (все четыре в одном крейте `octant-planetary`, fetch-only) → v0.4 `octant-series` (общие ядра, **реализовано**) → v0.5 ELP/MPP02 (official-only) → v0.6 JPL DE.
 - **B9:** спецификация `.dat` VSOP2013/TOP2013 — v0.3, VSOP2010/TOP2010 — v0.4; в v0.1 не проектируется.
+- **P6 (load-time, реализовано):** `octant-data` получил опциональную фичу `parallel` (`std` + `rayon = "=1.12.0"`), проброшенную из `parallel` у `octant`, `octant-vsop87`, `octant-elp2000`, `octant-planetary`. При `std` + `parallel` контейнеры ≥ 2 MiB и ≥ 2 секций валидируют независимые per-section проверки на rayon-пуле, результаты собираются в порядке таблицы, cross-section проверки (overlap, shared-table ownership, ключи, metadata) остаются последовательными; порядок ошибок совпадает с последовательным путём. Для `Verify::Payload` на этом пути SHA-256 payload считается параллельно со структурной валидацией (`rayon::join`), структурная ошибка приоритетнее `ChecksumMismatch`. Последовательный путь (включая `no_std`, сборки без `parallel` и маленькие контейнеры) остаётся allocation-free; параллельный путь аллоцирует result-вектор (~42 КБ для VSOP2013) и при первом использовании инициализирует глобальный пул rayon по physical cores (с уважением `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` и чужого пула). Замеры P6 — в [`benchmarks.md`](benchmarks.md#load-time-validation-and-overlap-p6-2026-12).
 
 ---
 
@@ -167,7 +169,7 @@ Octant/
 ```
 octant-core (no_std, без зависимостей)
      ↑
-octant-data (no_std; sha2; std/mmap/copy-fallback опционально)
+octant-data (no_std; sha2; std/mmap/copy-fallback/parallel опционально)
      ↑
 octant-series (no_std без libm; simd требует std; libm опционально)
      ↑
@@ -179,7 +181,7 @@ xtask (std; собственный SHA-256; без сети)
 ```
 
 - `octant-core` — время, координаты, frame, `TimeError`.
-- `octant-data` — unified container, stores, checksum, ошибки, IDs, path security. Не знает теорий.
+- `octant-data` — unified container, stores, checksum, ошибки, IDs, path security, опциональная параллельная валидация больших контейнеров (`parallel`). Не знает теорий.
 - `octant-series` — общие `sin`/`cos`-ядра и SIMD-dispatch; `no_std` работает без `libm` (portable fallback до `LIMIT`).
 - `octant-vsop87` — семантика VSOP87 и вычислитель; `no_std` без `libm` на поставляемых данных.
 - `octant-elp2000` / `octant-planetary` — ELP82B и VSOP/TOP; в `no_std` требуют `libm` для `sqrt`/`atan2` (planetary также `hypot`/`powf`).
@@ -270,7 +272,7 @@ pub enum TimeError { NonFinite }
 
 ## 4. `octant-data`: stores, container, security
 
-`#![no_std]` по умолчанию; `std`/`mmap` — features. `#![deny(unsafe_code)]`; в `octant-data` четыре `#[allow(unsafe_code)]` в двух файлах: один в `mmap.rs` (read-only mmap) и три в `container.rs` (`F64Array`/`I16Array`/`U16Array::as_slice`); ещё один allow — в `octant-series/src/sincos/x86.rs` (итого три файла / пять allow в workspace, см. §9.1 и B10).
+`#![no_std]` по умолчанию; `std`/`mmap`/`copy-fallback`/`parallel` — features (`parallel` требует `std` и добавляет опциональный `rayon = "=1.12.0"`). `#![deny(unsafe_code)]`; в `octant-data` четыре `#[allow(unsafe_code)]` в двух файлах: один в `mmap.rs` (read-only mmap) и три в `container.rs` (`F64Array`/`I16Array`/`U16Array::as_slice`); ещё один allow — в `octant-series/src/sincos/x86.rs` (итого три файла / пять allow в workspace, см. §9.1 и B10).
 
 ### 4.1. `DataStore`, `DataRoot`, `MmapStore`
 
@@ -411,7 +413,7 @@ pub enum LoadError {
 - В контейнере — `payload_sha256: [u8; 32]`; SHA-256 по payload (section table + metadata + terms).
 - `octant-data` использует `sha2 = "=0.10.9"` (`default-features = false`); собственной SHA-256-реализации и CRC32C в библиотеке нет. `xtask` держит отдельную zero-dependency SHA-256 для data pipeline.
 - Внешний `SHA256SUMS` — SHA-256 всего `.octant`/raw/архива; проверяется `xtask check` и installer.
-- Политика: `Container::parse(bytes, Verify::Payload)` проверяет payload SHA-256; `Verify::HeaderOnly` — явный opt-in без checksum, только структурная валидация. Другого `Verify`-варианта нет.
+- Политика: `Container::parse(bytes, Verify::Payload)` проверяет payload SHA-256; `Verify::HeaderOnly` — явный opt-in без checksum, только структурная валидация. Другого `Verify`-варианта нет. Для больших контейнеров на `std` + `parallel` (`bytes.len() >= 2 MiB`, `section_count >= 2`) SHA-256 payload считается одновременно со структурной валидацией через `rayon::join`; сравнение всё равно только после успешной структурной проверки, поэтому структурная ошибка остаётся приоритетнее `ChecksumMismatch`. `sha2` остаётся `=0.10.9` с runtime SHA-NI; `ring`/`asm`/собственный single-pass не дали выигрыша (см. P6 в `benchmarks.md`).
 
 ### 4.4. IDs и metadata enums
 
@@ -647,6 +649,8 @@ Flags (`BANK_FLAGS_KNOWN = 0x1FFF`; биты 13..63 запрещены): bit 0 `
 
 Все арифметики — checked; ошибки — `DataError`, без паник. `Container` не знает теорий; семантические проверки (набор тел, frame/coord для теории) — в теории-крейте.
 
+**Параллельная валидация (P6).** Последовательный путь (все `no_std`-сборки, `std` без фичи `parallel` и контейнеры меньше порога) allocation-free. При `std` + `parallel` для контейнеров `bytes.len() >= 2 MiB` и `section_count >= 2` независимые per-section проверки (`validate_section`: enum/extension, bounds/alignment, флаги и плоскости schema-6 банка, zero-инварианты, `INTERLEAVED_SC`, shared-table структура, `u16` индексы, finite `f64`) выполняются на rayon-пуле; результат-вектор собирается в порядке индексов секций, затем последовательно выполняются cross-section проверки (`validate_section_order`: overlap терм-диапазонов, shared-table ownership/equality, порядок ключей и per-body metadata). Поэтому первая ошибка по порядку таблицы совпадает с последовательным путём. `INTERLEAVED_SC` pair-plane проверяется на finite один раз как contiguous `2·count` `f64` (вместо двух strided-проходов), zero-плоскости не сканируются. На этом пути аллоцируется result-вектор (~42 624 B для VSOP2013) и при первом использовании инициализируется глобальный rayon-пул (physical cores, если не заданы `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` и пул ещё не создан); сам `Container` heap не владеет. `Verify::Payload` на этом пути перекрывает SHA-256 и валидацию через `rayon::join` с сохранением приоритета ошибок.
+
 ### 5.8. ELP2000-82B в контейнере
 
 - `theory_id = 10`, `body_id = Moon (12)`, `frame = GeocentricEclipticJ2000`, `coordinates = LBR`, `units = ArcsecKm`, `time_scale = TDB`; `arg_set=1`, `param_set=1` (DE200/LE200 fixed), `time_unit = 2`.
@@ -801,7 +805,9 @@ pub(crate) fn state_terms4(k: KernelSet, view: &LinearView<'_>, ts: [f64; 4], al
   нулевой вклад без вызова ядра.
 - `T^α` и производная считаются один раз на секцию (`apply_alpha`), ядро отдаёт
   суммы `Σ C cos` и `−Σ C phi1 sin`.
-- Нет allocations, нет паник на валидных данных.
+- Горячий путь вычисления без allocations и паник на валидных данных; загрузка
+  большого контейнера при `std` + `parallel` аллоцирует только per-section
+  result-вектор и пул (см. §5.7).
 
 #### 6.3.1. Ядра и dispatch
 
@@ -894,6 +900,7 @@ default = ["std", "mmap"]
 std = []
 mmap = ["std", "dep:memmap2"]
 copy-fallback = ["std"]
+parallel = ["std", "dep:rayon"]   # параллельная валидация контейнеров >= 2 MiB и >= 2 секций
 ```
 
 `octant-series`:
@@ -918,7 +925,7 @@ copy-fallback = ["std", "octant-data/copy-fallback"]
 libm = ["dep:libm", "octant-series/libm"]
 simd = ["std", "octant-series/simd"]
 force-scalar = ["octant-series/force-scalar"]
-parallel = ["std", "dep:rayon"]
+parallel = ["std", "dep:rayon", "octant-data/parallel"]
 bench-kernels = []          # measurement hooks for benches/tests, not stable API
 vsop87a = []
 vsop87b = []
@@ -928,17 +935,26 @@ vsop87e = []
 ```
 
 `octant-elp2000` и `octant-planetary` имеют те же `std`/`mmap`/`copy-fallback`/
-`simd`/`force-scalar`/`parallel`/`bench-kernels`, а `libm` включает
-`octant-series/libm` и собственные math-shims. `octant` (facade) пробрасывает
-`std`, `mmap`, `copy-fallback`, `libm`, `simd`, `force-scalar`, `parallel`,
+`simd`/`force-scalar`/`parallel`/`bench-kernels` (их `parallel` также включает
+`octant-data/parallel`), а `libm` включает `octant-series/libm` и собственные
+math-shims. `octant` (facade) пробрасывает `std`, `mmap`, `copy-fallback`,
+`libm`, `simd`, `force-scalar`, `parallel` (включая `octant-data/parallel`),
 `bench-kernels`, `vsop87a`…`e`, `elp2000`, `planetary`, `system`; `system`
-включает `std`, `planetary` и `elp2000`.
+включает `std`, `planetary` и `elp2000`. По умолчанию `parallel` включён
+только у фасада `octant`; у `octant-data`, `octant-vsop87`, `octant-elp2000`
+и `octant-planetary` — opt-in.
 
 - `simd` (default) — runtime dispatch: `Strategy::Avx2` first, then `Sse41`, then scalar; `force-scalar` — принудительно портируемое ядро
   (для CI-матрицы и отладки). Оба флага можно включить одновременно: `force-scalar` выигрывает
   в runtime-выборе, поэтому `--all-features` остаётся валидной конфигурацией.
 - `parallel` — `rayon` для `states_for_bodies_into`; результат бит-идентичен
-  однопоточному, т.к. партиционирование идёт по телам.
+  однопоточному, т.к. партиционирование идёт по телам. В `octant-data` фича
+  включает параллельную валидацию больших контейнеров (≥ 2 MiB и ≥ 2 секций)
+  и overlap SHA-256 с структурной проверкой; маленькие контейнеры, fuzz/parser
+  входы и `no_std` остаются на allocation-free последовательном пути. Для
+  больших планетарных контейнеров (`VSOP2013`, `VSOP2010`, `TOP2013`,
+  `TOP2010`) появляется разовая аллокация result-вектора (~42 КБ на VSOP2013)
+  и инициализация пула при первом использовании; `Container` heap не владеет.
 - `mmap` — default loader; `copy-fallback` — opt-in, не default.
 - no_std, `octant-series`: `default-features = false` работает без `libm`; `octant-vsop87`: `default-features = false, features = ["vsop87a"]`. Reference-ядро без `std`/`libm` падает в portable polynomial и точно только до `LIMIT = 1e8` (поставляемые VSOP87-аргументы ≤ ~2.8e6). `libm` добавляет platform-quality `sin`/`cos` за `LIMIT`.
 - no_std, `octant-elp2000`/`octant-planetary`: обязателен `libm` (`sqrt`/`atan2`; planetary также `hypot`/`powf`; иначе shims дают `NaN`, а `lib.rs` содержит `compile_error!`). `octant` без `libm` собирается только с VSOP87-фичами.

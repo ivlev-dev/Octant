@@ -348,7 +348,10 @@ have no table and do not participate in the equality check.
   the whole file.
 
 Reading a bank is allocation-free: the shared table is resolved once at parse
-time and every plane is addressed in place. The typed views are
+time and every plane is addressed in place. The sequential parser path is also
+allocation-free (see §9); with `std` + `parallel`, only the large-container
+validation path allocates (a small per-section result vector and the rayon pool
+on first use). The typed views are
 `octant_data::Schema6Bank` → `Schema6View::Linear` / `Schema6View::MultiArg`;
 `Section::schema6_bank()` returns the bank and `Section::terms_view()` returns
 the same view.
@@ -527,7 +530,34 @@ A reader must validate, in order:
 8. metadata bounds.
 
 All arithmetic must be checked; malformed input must produce a typed error, not
-a panic. The relevant `DataError` variants are `InvalidMagic`,
+a panic.
+
+**Sequential and parallel paths.** Validation is allocation-free and sequential
+in every `no_std` build, in the default `std` build without the `parallel`
+feature, and for containers below the parallel threshold. With `std` and
+`parallel`, a container of at least **2 MiB** (`bytes.len() >= 2 * 1024 * 1024`)
+with at least **2 sections** validates its independent per-section checks
+(`validate_section`: enums/extension fields, term bounds and alignment,
+schema-6 bank flags, plane offsets/ranges, zero-plane invariants,
+`INTERLEAVED_SC` rules, shared-table structure, `u16` index bounds and finite
+`f64` values) on a rayon pool. The per-section results are collected in table
+order; cross-section checks (term-range overlap, shared-table ownership and
+equality, key ordering, per-body metadata consistency) still run sequentially.
+Therefore the reported error is exactly the first one the sequential loop would
+return. Zero planes are not scanned, and the interleaved pair plane is checked
+once as one contiguous `2 * count` `f64` plane rather than via two strided
+views. The parallel path allocates one result vector (`Vec<Result<u64,
+DataError>>`, ~42 KiB for VSOP2013's 592 sections) and, on first use in a
+process, initializes the global rayon pool sized to physical cores (unless
+`RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` is set or the application already
+created a pool); the resulting `Container` owns no heap storage. For large
+`Verify::Payload` parses, the payload SHA-256 runs concurrently with structural
+validation (`rayon::join`); structural errors still take priority over
+`DataError::ChecksumMismatch`, matching the sequential path. The digest is
+merely computed earlier; the comparison still happens only after the
+structural validation result is known.
+
+The relevant `DataError` variants are `InvalidMagic`,
 `UnsupportedVersion`, `UnsupportedEndianness`, `InvalidHeader`,
 `InvalidSection`, `CorruptSection`, `UnsupportedTermSchema`,
 `UnsupportedTermSize`, `UnsupportedBankVersion`, `BadBankFlags`, `BadBankMode`,

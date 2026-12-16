@@ -152,7 +152,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Крейт | Роль | Зависимости |
 |---|---|---|
 | `octant-core` | `JulianDate<Tdb>`, `Cartesian`, `Spherical`, `State`, `Frame`, `AU_KM`, `TimeError`. `no_std`, без зависимостей. | — |
-| `octant-data` | `.octant` контейнер, `Container`/`Section`/`Verify`, `DataStore`, `DataRoot`, `MmapStore`, опциональный `CopyStore`, SHA-256, path allowlist, `DataError`/`LoadError`, `parallel::physical_core_count`/`rayon_thread_limit`. | `octant-core`, `sha2`, `memmap2` (опц.), `libc` (unix) |
+| `octant-data` | `.octant` контейнер, `Container`/`Section`/`Verify`, `DataStore`, `DataRoot`, `MmapStore`, опциональный `CopyStore`, SHA-256, path allowlist, `DataError`/`LoadError`, `parallel::physical_core_count`/`rayon_thread_limit`, параллельная валидация больших контейнеров (`parallel`). | `octant-core`, `sha2`, `memmap2` (опц.), `rayon` (опц., `=1.12.0`), `libc` (unix) |
 | `octant-series` | Общие `sin`/`cos` ядра и runtime dispatch (AVX2 256-bit основное, SSE4.1 fallback, portable scalar, reference). | `libm` (опц.) |
 | `octant-vsop87` | VSOP87 A–E: позиции и аналитические скорости. | `octant-core`, `octant-data`, `octant-series`, `libm`/`rayon` (опц.) |
 | `octant-elp2000` | ELP2000-82B: геоцентрическая Луна. | то же + `alloc` |
@@ -174,7 +174,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Крейт | default | Остальные фичи |
 |---|---|---|
 | `octant-core` | — | — |
-| `octant-data` | `std`, `mmap` | `copy-fallback` |
+| `octant-data` | `std`, `mmap` | `copy-fallback`, `parallel` |
 | `octant-series` | `std`, `simd` | `force-scalar`, `libm` |
 | `octant-vsop87` | `std`, `mmap`, `simd`, `vsop87a`…`vsop87e` | `copy-fallback`, `libm`, `force-scalar`, `parallel`, `bench-kernels` |
 | `octant-elp2000` | `std`, `mmap`, `simd` | `copy-fallback`, `libm`, `force-scalar`, `parallel`, `bench-kernels` |
@@ -188,7 +188,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   `simd = ["std", ...]`). `force-scalar` не отключает компиляцию SIMD, а
   запрещает выбор SIMD в runtime (CI-матрица и отладка; `--all-features`
   остаётся валидной сборкой).
-- `parallel` включает `rayon` и требует `std` (`compile_error!` иначе).
+- `parallel` включает `rayon` и требует `std` (`compile_error!` иначе). В
+  `octant-data` это `parallel = ["std", "dep:rayon"]` (pinned
+  `rayon = "=1.12.0"`) для параллельной валидации больших контейнеров; в
+  `octant-vsop87`/`octant-elp2000`/`octant-planetary` и фасаде `octant` фича
+  `parallel` дополнительно включает `octant-data/parallel`. У фасада
+  `parallel` входит в default, у остальных — opt-in.
 - `mmap` — основной `std`-загрузчик; `copy-fallback` — явный opt-in
   (`CopyStore` читает файл в `Vec<u8>`, без `unsafe`).
 - `bench-kernels` — измерительные хуки для бенчмарков/кросс-ядерных тестов,
@@ -298,6 +303,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   `verify_payload()` сразу после начала первой оценки (например, на рабочем
   потоке) и обработайте ошибку. Для ручного разбора байтов используйте
   `Container::parse(bytes, Verify::Payload)`.
+
+### Параллельная валидация больших контейнеров (P6)
+
+`octant-data` с фичей `parallel` (включена по умолчанию только у фасада
+`octant`; у `octant-data`/теорий — opt-in) ускоряет загрузку больших
+контейнеров:
+
+- Порог: `bytes.len() >= 2 MiB` **и** `section_count >= 2`. Меньшие
+  контейнеры (все поставляемые VSOP87 0.81–1.31 MB и ELP82B 1.13 MB),
+  unit/parser-property/fuzz-входы, `no_std` и сборки без `parallel` идут
+  прежним allocation-free последовательным путём.
+- Независимые per-section проверки (finite, индексы, флаги, диапазоны и
+  разметка банков, extension) выполняются на rayon-пуле; результат-вектор
+  собирается в порядке таблицы, затем последовательно идут cross-section
+  проверки (overlap диапазонов термов, shared-table ownership/equality, порядок
+  ключей, per-body metadata). Первая ошибка по индексу секции совпадает с
+  последовательным путём.
+- В `Verify::Payload` для больших контейнеров payload SHA-256 считается
+  одновременно со структурной валидацией (`rayon::join`); структурная ошибка
+  по-прежнему приоритетнее `DataError::ChecksumMismatch`.
+- Аллокации: tiny/VSOP87/ELP — 0 байт; VSOP2013 `HeaderOnly`/`Payload` — 1
+  аллокация / 42 624 B (result-вектор на 592 секции), `File`/`dataset` пути
+  добавляют 1–2 аллокации. Первая загрузка большого файла в свежем процессе
+  платит разовую инициализацию пула rayon (~2–3 мс). Сам `Container` heap не
+  владеет.
+- Потоки: глобальный пул инициализируется лениво через `Once` и
+  `octant_data::parallel::rayon_thread_limit()` (physical cores; уважает
+  `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` и не пересоздаёт чужой пул).
+- Рекомендации: для планетарных контейнеров (VSOP2013/VSOP2010/TOP2013/TOP2010
+  > 2 MiB) оставляйте `Verify::Payload` и включённый `parallel` — SHA-256 и
+  валидация перекрываются (VSOP2013 `File::dataset` payload 85.5 → 52.0 мс).
+  Для доверенного immutable-каталога, где важна каждая миллисекунда старта,
+  `HeaderOnly` по-прежнему быстрее (валидация без SHA: 14.8 мс против 52.0 мс
+  для `File` VSOP2013) и оставляет digest на `verify_payload()`. Для маленьких
+  VSOP87/ELP фича `parallel` на загрузку не влияет.
+
+```toml
+# Фасад: parallel уже в default
+octant = "0.1"
+
+# Теория или прямой пользователь octant-data: включить явно
+octant-planetary = { version = "0.1", features = ["parallel"] }
+octant-data = { version = "0.1", features = ["parallel"] }
+```
 
 ```rust
 use octant_data::{DataRoot, Verify};
@@ -558,10 +607,12 @@ fn sample(system: &System<'_>, targets: &[Target]) -> Result<(), SystemError> {
 
 ### Rayon-пул и переменные окружения
 
-- `ensure_parallel_pool()` есть только в `octant-planetary` (пути
+- `ensure_parallel_pool()` есть в `octant-planetary` (пути
   `state_batch`, `state_batch_parallel`/`_with`, `states_batch`,
-  `states_for_bodies_batch`) и в `octant::system` (`Dates`/`Targets`/`Both`,
-  длинный параллельный batch-путь). Он выполняется один раз через
+  `states_for_bodies_batch`), в `octant::system` (`Dates`/`Targets`/`Both`,
+  длинный параллельный batch-путь) и в `octant-data` (параллельная валидация
+  контейнеров ≥ 2 MiB и ≥ 2 секций при `std` + `parallel`, включая
+  `rayon::join` SHA-256/валидация). Он выполняется один раз через
   `Once`: вызывает `octant_data::parallel::rayon_thread_limit()`.
   - Если установлен `RAYON_NUM_THREADS` или legacy `RAYON_RS_NUM_CPUS`,
     `rayon_thread_limit()` возвращает `None`; библиотека не вызывает
@@ -579,7 +630,9 @@ fn sample(system: &System<'_>, targets: &[Target]) -> Result<(), SystemError> {
 - `octant-vsop87::states_for_bodies_into` и `octant-elp2000::state_batch`
   используют глобальный пул rayon напрямую, **без** `ensure_parallel_pool`.
   Порог для ELP — `PARALLEL_MIN_DATES = 128`; у VSOP87 порога нет (более
-  одного тела уже раскладывается по пулу).
+  одного тела уже раскладывается по пулу). Все эти пути делят один глобальный
+  пул с параллельной валидацией `octant-data`; первая инициализация пула
+  (кем угодно из них) в свежем процессе стоит ~2–3 мс один раз.
 
 ### `Parallelism` в `octant::system`
 
@@ -674,12 +727,20 @@ VSOP87A Earth `state` ≈ 15 µs, ELP2000 `state` ≈ 143 µs (AVX2, 37 872 те
 Rev3 vs rev2 (R5, Ryzen 5 3500U, release, `taskset`, медианы): VSOP2013
 single −10.5 %, batch4 −12.9 %, batch64 −11.9 %; TOP2013 в пределах шума
 (±1–2 %); эффект сортировки ~12–15 % на VSOP2013; interleaved +1.7–3.3 % на
-batch; load-time без изменений в пределах шума.
+batch; load-time без изменений в пределах шума (R5 — baseline до P6).
 P1 (multi-date blocking) и P2 (load-time `Verify::HeaderOnly`/векторизованная
 валидация `octant-data`) замерены отдельно на той же машине (rev2): Mercury
 `state_batch[4]` 3.12 → 1.49 ms, все тела `states_batch[64]` 411.7 → 210.9 ms;
 `VSOP2013 Container::parse` `Payload` 85.5 → 53.0 ms, `HeaderOnly` 51.0 →
 18.1 ms; горячий `state()` не изменился.
+P6 (параллельная валидация/overlap SHA, `HEAD 6cbbc76`, release, `taskset`,
+6 чередующихся раундов, медианы, schema-6 rev3): VSOP2013
+`container.header` 21.88 → 7.72 ms (2.84×), `container.payload` 55.12 →
+34.19 ms (1.61×), `file.header` 30.19 → 14.81 ms (2.04×), `file.payload`
+85.46 → 52.01 ms (1.64×); steady TOP2013 header 2.77 → 1.09 ms, payload
+6.88 → 4.47 ms; VSOP87A/ELP82B и `sha256` в пределах шума (их контейнеры
+< 2 MiB и остаются на последовательном пути). Аллокации: VSOP2013
+container-путь 0 → 1 аллокация / 42 624 B; tiny/VSOP87/ELP 0 → 0.
 Точность между ядрами не обязана быть бит-идентичной (FMA, порядок
 суммирования, собственные полиномы `sin`/`cos`, 1 ULP); тесты сравнивают с
 допусками, а данные воспроизводятся байт-в-байт.
@@ -828,8 +889,10 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
 
 1. Меняйте `octant-data/src/container.rs` (парсер, константы, валидация,
    возможно новые `Verify`-режимы/варианты `DataError`), `xtask/src/container6.rs`
-   (писатель) и `docs/container.md` синхронно; держите `no_std`/allocation-free
-   парсер и никаких новых `unsafe` вне allowlist.
+   (писатель) и `docs/container.md` синхронно; держите `no_std`-парсер и
+   последовательный путь allocation-free (параллельный путь при `std` +
+   `parallel` может аллоцировать только ограниченный результат по числу секций
+   и инициализировать rayon-пул) и никаких новых `unsafe` вне allowlist.
 2. Сохраните обратную совместимость или явно отклоняйте старые версии
    типизированными ошибками (`UnsupportedVersion`/`UnsupportedTermSchema`/
    `UnsupportedBankVersion`); обновите `scripts/package-data.sh` и

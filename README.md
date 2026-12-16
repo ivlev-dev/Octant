@@ -43,7 +43,7 @@ Developer guide: [`docs/developers.md`](docs/developers.md).
 | Crate | Role |
 |---|---|
 | `octant-core` | Time (`JulianDate<Tdb>`), coordinates, frames, core errors. `no_std`, no dependencies. |
-| `octant-data` | `.octant` container, `DataStore`/`DataRoot`/`MmapStore`, SHA-256, path security. |
+| `octant-data` | `.octant` container, `DataStore`/`DataRoot`/`MmapStore`, SHA-256, path security, optional `parallel` validation/overlap for large containers. |
 | `octant-series` | Shared `sin`/`cos` kernels: AVX2 256-bit (4×`f64`) primary path, SSE4.1/scalar fallback, runtime dispatch. `no_std` works without `libm` via the portable polynomial up to `|x| <= 1e8`; `libm` is optional for platform-quality `sin`/`cos` beyond that. Holds the workspace's only SIMD `unsafe` module (`sincos/x86.rs`). |
 | `octant-vsop87` | VSOP87 semantics and evaluator, per-variant features. |
 | `octant-elp2000` | ELP2000-82B lunar theory evaluator (geocentric J2000). |
@@ -209,8 +209,13 @@ println!(
 ```
 
 By default `File::dataset()` verifies the payload SHA-256 once per handle in
-all three loaders (`octant-vsop87`, `octant-elp2000`, `octant-planetary`). For
-a trusted, immutable data directory the `File::*_with_verify(..., Verify::HeaderOnly)`
+all three loaders (`octant-vsop87`, `octant-elp2000`, `octant-planetary`). With
+the `parallel` feature (default in the `octant` facade) and containers of at
+least 2 MiB with at least 2 sections — the planetary containers — `octant-data`
+validates sections on a rayon pool and overlaps the payload SHA-256 with
+structural validation, keeping the same error order and priority (structural
+errors before `ChecksumMismatch`). For a trusted, immutable data directory the
+`File::*_with_verify(..., Verify::HeaderOnly)`
 constructors are an explicit opt-in fast start-up path: they still run the full
 structural parser, path confinement and mmap/`stat` checks, but **skip the
 payload checksum** (`File::payload_verified()` stays `false`; call
@@ -290,7 +295,17 @@ terms) vs revision 2, measured on the same machine in release mode pinned with
 `taskset`, medians (R5): VSOP2013 single-date **−10.5 %**, batch of 4
 **−12.9 %**, batch of 64 **−11.9 %**; TOP2013 stays within noise (±1–2 %).
 Term sorting alone accounts for about 12–15 % on VSOP2013, and the interleaved
-pair plane adds 1.7–3.3 % on batches; load time is unchanged within noise.
+pair plane adds 1.7–3.3 % on batches; load time was unchanged within noise at
+R5 (baseline before P6).
+
+P6 (parallel validation of large containers and payload SHA overlap in
+`octant-data`, `HEAD 6cbbc76`, same machine, release, `taskset`, six alternating
+rounds, medians) speeds up the planetary load paths: VSOP2013 `File::dataset`
+payload 85.46 → **52.01 ms** (1.64×), header-only 30.19 → **14.81 ms** (2.04×),
+container validation only 21.88 → **7.72 ms** (2.84×). VSOP2010/TOP2013/TOP2010
+also exceed the 2 MiB threshold; the small VSOP87 and ELP82B containers stay on
+the allocation-free sequential path within noise. See
+[`docs/benchmarks.md`](docs/benchmarks.md#load-time-validation-and-overlap-p6-2026-12).
 
 Accuracy on the current build: the official `vsop87.chk` oracle passes all 420
 A–E records, the planetary `.ctl` reference grid has a worst difference of
@@ -315,7 +330,9 @@ full tables, the kernel comparison, the performance gate and the accuracy
 budget.
 
 Features that affect performance: `simd` (default), `force-scalar` (never use
-SIMD, for CI and debugging), `parallel` (`rayon` for `states_for_bodies_into`).
+SIMD, for CI and debugging), `parallel` (`rayon` for `states_for_bodies_into`
+and `octant-data`'s parallel validation/overlap SHA for containers ≥ 2 MiB with
+≥ 2 sections; default in the `octant` facade, opt-in per crate).
 The `sin`/`cos` kernels themselves live in `octant-series`, which is shared by
 VSOP87, ELP2000 and the planetary theories.
 

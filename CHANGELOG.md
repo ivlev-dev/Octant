@@ -83,6 +83,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   interleaved pair plane +1.7–3.3 % on batches; load time unchanged within
   noise.
 
+### Load-time parallel validation (P6)
+
+#### Added
+
+- `octant-data`: opt-in `parallel = ["std", "dep:rayon"]` feature (pinned
+  `rayon = "=1.12.0"`) that validates independent per-section checks of
+  containers with `bytes.len() >= 2 MiB` and `section_count >= 2` on the rayon
+  pool. Results are collected in table order and cross-section checks
+  (term-range overlap, shared-table ownership/equality, key order, per-body
+  metadata) stay sequential, so the reported error matches the sequential path
+  exactly. The sequential path (all `no_std` builds, builds without `parallel`,
+  small containers, unit/fuzz inputs) remains allocation-free.
+- `octant-vsop87`, `octant-elp2000`, `octant-planetary` and the `octant`
+  facade propagate `octant-data/parallel` from their existing `parallel`
+  feature (default on only in the facade).
+- Large `Verify::Payload` parses compute the payload SHA-256 concurrently with
+  structural validation (`rayon::join`); structural errors still take priority
+  over `DataError::ChecksumMismatch`.
+- Lazy global rayon pool initialization on first large validation, sized to
+  physical cores; respects `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` and does not
+  replace an application-created pool. The interleaved `[S_i, C_i]` pair plane
+  is checked for finiteness once as one contiguous `2 * count` plane; zero
+  planes are not scanned.
+
+#### Performance
+
+- P6 load-time (AMD Ryzen 5 3500U, release, `taskset`, six alternating rounds,
+  medians, schema-6 rev3, `HEAD` `6cbbc76`): VSOP2013 `container.header`
+  21.88 → 7.72 ms (2.84×), `container.payload` 55.12 → 34.19 ms (1.61×),
+  `file.header` 30.19 → 14.81 ms (2.04×), `file.payload` 85.46 → 52.01 ms
+  (1.64×); steady TOP2013 header 2.77 → 1.09 ms, payload 6.88 → 4.47 ms.
+  VSOP87A and ELP82B (below 2 MiB) and `sha256` stay within noise.
+- Allocations: tiny/VSOP87/ELP 0 → 0 bytes; VSOP2013 container parses 0 → 1
+  allocation / 42 624 B (per-section result vector); `File`/`dataset` +1/+2
+  allocations; fresh-process pool initialization ~2–3 ms once.
+- SHA-256 remains `sha2 = "=0.10.9"` (SHA-NI active): `ring 0.17.14` measured
+  31.536 vs 31.544 ms (no gain); `sha2/asm` uses the same path and adds a C
+  dependency; no custom single-pass hash was added because the overlap already
+  hides most validation time. Full tables and conditions are in
+  `docs/benchmarks.md`.
+
 > The entries below document earlier unreleased work that predates schema-6
 > revision 3. Where they mention revision 2, the v2 archive, `U32Array` or the
 > `container_v2` fuzz target, the revision-3 section above supersedes them.

@@ -90,6 +90,19 @@ file.verify_payload()?;              // SHA-256, cached per handle
 Both paths report corruption as `DataError::ChecksumMismatch`; the difference is
 only *when* the check happens.
 
+With `std` + `parallel` (default in the `octant` facade, opt-in for the
+`octant-planetary` crate), containers of at least **2 MiB** with at least
+**2 sections** validate their independent per-section checks on the rayon pool
+and overlap the payload SHA-256 with structural validation
+(`rayon::join`). All four planetary containers (VSOP2013 52.40 MB, VSOP2010
+50.77 MB, TOP2013 6.75 MB, TOP2010 5.46 MB) exceed the threshold. Error order
+and priority are unchanged: the first structural error in table order wins over
+`ChecksumMismatch`, and cross-section checks stay sequential. The sequential
+path (no `parallel`, or `no_std`) remains allocation-free; the parallel path
+allocates a small result vector and, on first use in a fresh process, the rayon
+pool's worker threads. See
+[`benchmarks.md`](benchmarks.md#load-time-validation-and-overlap-p6-2026-12).
+
 ## Units, frame and time
 
 * **Time**: `JulianDate<Tdb>`; the internal variable is
@@ -251,8 +264,9 @@ on schema-6 revision-2 containers with AVX2 + FMA. Revision-3 measurements
 VSOP2013 single-date **−10.5 %**, batch of 4 **−12.9 %**, batch of 64
 **−11.9 %**; TOP2013 stays within noise (±1–2 %). Term sorting accounts for
 about 12–15 % on VSOP2013; the interleaved pair plane adds 1.7–3.3 % on
-batches; load time is unchanged within noise. The full VSOP2013/TOP2013 table
-is in [`benchmarks.md`](benchmarks.md).
+batches; load time is unchanged within noise at R5 (baseline before P6; see
+[P6 load-time](benchmarks.md#load-time-validation-and-overlap-p6-2026-12)).
+The full VSOP2013/TOP2013 table is in [`benchmarks.md`](benchmarks.md).
 
 Single-date paths (`state` hot path is unchanged by P1/P2):
 
@@ -284,8 +298,9 @@ revision-3 build has worst `.ctl` difference 5.106×10⁻¹¹ (tolerance
 
 ### Load time and verification (P2)
 
-Release, `taskset`, medians, 2026-12, measured on the revision-2 VSOP2013
-container (57.64 MB); revision-3 load time is unchanged within noise:
+These P2 figures are the **baseline before P6**. Release, `taskset`, medians,
+2026-12, measured on the revision-2 VSOP2013 container (57.64 MB);
+revision-3 load time was unchanged within noise at R5, before P6:
 
 | path | before | after | speed-up |
 |---|---:|---:|---:|
@@ -299,7 +314,24 @@ semantics are unchanged); `sha2` already uses runtime SHA-NI on x86/x86-64
 (1.02 GB/s vs 0.15 GB/s with the software fallback, no `asm` feature enabled).
 `HeaderOnly` skips only the payload SHA-256, as described in
 [Load and verification](#load-and-verification). The hot `state()` path is
-unchanged. Reproduce the load measurement with:
+unchanged.
+
+P6 (parallel validation + SHA overlap, schema-6 revision-3 containers, AMD
+Ryzen 5 3500U, release, `taskset`, 6 alternating rounds, medians against
+`HEAD` `6cbbc76`) measured on VSOP2013:
+
+| scenario | before | after | speed-up |
+|---|---:|---:|---:|
+| `container.header` | 21.88 ms | 7.72 ms | 2.84× |
+| `container.payload` | 55.12 ms | 34.19 ms | 1.61× |
+| `file.header` | 30.19 ms | 14.81 ms | 2.04× |
+| `file.payload` | 85.46 ms | 52.01 ms | 1.64× |
+
+Steady TOP2013 improved from 2.77 → 1.09 ms (header) and 6.88 → 4.47 ms
+(payload); `sha256` alone is unchanged (`sha2 = "=0.10.9"`, SHA-NI). The
+complete table, allocation counts and thread-pool notes are in
+[`benchmarks.md`](benchmarks.md#load-time-validation-and-overlap-p6-2026-12).
+Reproduce the load measurement with:
 
 ```bash
 cargo test -p octant-planetary --release --test file_verify -- --ignored --nocapture
@@ -387,7 +419,7 @@ boundary — which covers every revision-3 container: TOP2010/TOP2013 (5.46 and
 | `copy-fallback` | no | read the file into memory instead of mapping it |
 | `simd` | yes | compile the AVX2 kernel and dispatch at run time |
 | `force-scalar` | no | never select the intrinsic kernel |
-| `parallel` | no | evaluate `state_batch` dates on a rayon pool |
+| `parallel` | no | evaluate `state_batch` dates on a rayon pool; also enables `octant-data/parallel` (parallel validation and SHA overlap for containers ≥ 2 MiB with ≥ 2 sections, which covers all four planetary containers) |
 | `libm` | no | `sqrt`/`atan2`/`hypot`/`powf` (and platform-quality `sin`/`cos` beyond `LIMIT`) for `no_std` builds |
 | `bench-kernels` | no | cross-kernel measurement hooks (not stable) |
 

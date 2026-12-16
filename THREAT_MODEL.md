@@ -200,12 +200,23 @@ arithmetic overflows `usize` on a 32-bit target.
 **Impact.** Panic (availability), out-of-bounds read (memory safety), or an
 infinite loop.
 
-**Mitigation.** The parser/validation path is `no_std`, allocation-free and
-contains no `unsafe`, and validates in the order documented in
-`docs/container.md` §9: magic, version, endianness, header length,
+**Mitigation.** The sequential parser/validation path is `no_std`,
+allocation-free and contains no `unsafe`, and validates in the order documented
+in `docs/container.md` §9: magic, version, endianness, header length,
 `total_len == bytes.len()`, 8-byte alignment, section-table bounds, per-section
 enums and validity, term bounds and non-overlap, section extension fields, key
-ordering, per-body consistency, payload digest, metadata bounds. All size
+ordering, per-body consistency, payload digest, metadata bounds. With `std` and
+the optional `parallel` feature, containers of at least 2 MiB with at least two
+sections run the independent per-section checks on a rayon pool; results are
+collected in table order and cross-section checks remain sequential, so the
+first error in table order is identical to the sequential path. On that path
+the payload SHA-256 is computed concurrently with structural validation, but
+validation is still awaited first, so a structural error wins over
+`ChecksumMismatch`. The parallel path allocates one bounded result vector
+(one entry per section, ~42 KiB for VSOP2013) and may initialize the global
+rayon pool (physical-core sized, respecting `RAYON_NUM_THREADS`/
+`RAYON_RS_NUM_CPUS`); it performs no unchecked arithmetic and adds no `unsafe`.
+All size
 arithmetic is checked (`checked_mul`, `checked_add`, `try_from`); every slice
 access goes through `get(..)`. `term_offset` must not decrease across sections,
 so term ranges are disjoint. Bank planes must be 8-aligned, inside `term_len`,
@@ -260,10 +271,11 @@ if the caller loops on non-finite values.
 
 **Mitigation.** Every stored `f64` is checked with `is_finite` during
 validation: schema-6 bank planes (linear, shared, per-term and multi-argument,
-including the interleaved `[S_i, C_i]` pair plane) and multi-argument
-coefs/calibration/period planes. Logical zero planes (`ZERO_*`) store no bytes
-and are not scanned; accessors yield `0.0` and a calibrated bank with
-`HAS_CAL | ZERO_CAL_B` still applies its stored partials. Validity bounds must be
+including the interleaved `[S_i, C_i]` pair plane, checked once as one
+contiguous `2 * count` plane) and multi-argument coefs/calibration/period
+planes. Logical zero planes (`ZERO_*`) store no bytes and are not scanned;
+accessors yield `0.0` and a calibrated bank with `HAS_CAL | ZERO_CAL_B` still
+applies its stored partials. Validity bounds must be
 finite and ordered in the container parser, and `octant-planetary` re-checks
 them at runtime (`DataError::InvalidValidity { body_id }`) and rejects a stored
 window more than 400 days from the documented theory window
@@ -408,9 +420,12 @@ opening and compared with the mapped length. The cap is a resource limit, not a
 security boundary: it bounds address space and parser work, while integrity is
 enforced by the checksum and the path allowlist. Non-regular files, empty files
 and symlinks are rejected. Term counts are bounded by `term_len`, which is
-bounded by the file, and the parser is linear in input size. There is no
-recursion and no unbounded allocation in `octant-data` (it is `no_std`);
-`copy-fallback` allocates exactly the checked file size.
+bounded by the file, and the parser is linear in input size. The sequential
+`octant-data` parser is `no_std` and allocation-free; with `std` + `parallel`
+the large-container path allocates one result vector bounded by `section_count`
+(one `Result<u64, DataError>` per section, ~42 KiB for VSOP2013) and may
+initialize the global rayon pool, so allocation remains bounded by the input
+size. `copy-fallback` allocates exactly the checked file size.
 
 **Residual.** A 128 MiB container with millions of tiny terms can still take
 noticeable time to validate and evaluate. Extraction of an archive is not

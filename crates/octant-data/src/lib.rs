@@ -13,9 +13,14 @@
 //! * **Parsing and validation** — [`Container`] borrows a byte slice, parses
 //!   the 128-byte [`Header`], the 112-byte section records and the schema-6
 //!   term banks, and validates every structural invariant. It is `no_std` and
-//!   allocation-free. Scalar decoding uses `from_le_bytes` on unaligned slices,
-//!   so arbitrary byte slices are accepted. The only `unsafe` code in the
-//!   parser is the three checked zero-copy helpers [`F64Array::as_slice`],
+//!   allocation-free on the sequential path. With `std` and the `parallel`
+//!   feature, containers of at least 2 MiB with at least two sections validate
+//!   their independent per-section checks on a rayon pool (which allocates a
+//!   small result vector and, on first use, the pool's worker threads);
+//!   cross-section checks stay sequential and the error order is identical.
+//!   Scalar decoding uses `from_le_bytes` on unaligned slices, so arbitrary
+//!   byte slices are accepted. The only `unsafe` code in the parser is the
+//!   three checked zero-copy helpers [`F64Array::as_slice`],
 //!   [`I16Array::as_slice`] and [`U16Array::as_slice`] (see below).
 //! * **Stores** — [`DataStore`] is the common infallible byte-source trait,
 //!   implemented for `&[u8]`, arrays, `&T` and the concrete stores.
@@ -76,13 +81,16 @@
 //! | `std` | yes | enables `DataRoot`, `LoadError`, `DataRoot::open`, `parallel` and the file loaders |
 //! | `mmap` | yes | enables `MmapStore`, `DataRoot::open` and read-only `memmap2` mappings; requires `std` |
 //! | `copy-fallback` | no | enables `CopyStore` and `DataRoot::open_copy`; requires `std` |
+//! | `parallel` | no | validate the independent per-section checks of containers ≥ 2 MiB with ≥ 2 sections on a rayon pool; requires `std` |
 //!
 //! With default features disabled the crate is `#![no_std]` and
 //! allocation-free: [`Container`], [`Header`], [`Section`], the typed array
 //! views (including the three audited zero-copy helpers), the [`ids`] module,
-//! [`sha256`] and [`verify_sha256`] remain available. The `mmap` and
-//! `copy-fallback` features both imply `std`; file loading, `DataRoot` and the
-//! parallel helpers are not available without `std`.
+//! [`sha256`] and [`verify_sha256`] remain available. The `mmap`,
+//! `copy-fallback` and `parallel` features all imply `std`; file loading,
+//! `DataRoot` and the parallel helpers are not available without `std`. Small
+//! containers (< 2 MiB or fewer than two sections) keep the allocation-free
+//! sequential validation path even when `parallel` is enabled.
 //!
 //! # Environment contract
 //!
@@ -186,6 +194,9 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
+
+#[cfg(all(feature = "parallel", not(feature = "std")))]
+compile_error!("the `parallel` feature requires `std`");
 
 mod checksum;
 mod container;

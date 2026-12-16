@@ -1,6 +1,13 @@
 //! Parser and validator for the `.octant` container format.
 //!
-//! The parser is allocation-free and works on an arbitrary byte slice. All
+//! The parser works on an arbitrary byte slice and is allocation-free on the
+//! sequential path (all builds, including `no_std`, and with the `parallel`
+//! feature for containers below the parallel threshold). With the `std` and
+//! `parallel` features, containers of at least 2 MiB with at least two sections
+//! validate their independent per-section checks on a rayon pool; that path
+//! allocates a small result vector (and the rayon pool's worker threads on
+//! first use), while the cross-section ordering/ownership checks and the error
+//! priority stay sequential and deterministic. All
 //! multi-byte fields are little-endian and decoded with `from_le_bytes` on
 //! unaligned slices, so ordinary scalar parsing requires no pointer casts. The
 //! only pointer reinterpretation is in the three checked zero-copy helpers
@@ -144,6 +151,37 @@ pub const MAX_CALIBRATION_PARAMS: usize = 8;
 
 /// Little-endian marker stored in the header.
 pub const ENDIANNESS_MARKER: u32 = 0x0102_0304;
+
+/// Minimum container size for parallel per-section validation (2 MiB).
+///
+/// Containers below this size stay on the allocation-free sequential path even
+/// when the `parallel` feature is enabled, so small files and synthetic parser
+/// inputs never touch the rayon pool.
+#[cfg(all(feature = "std", feature = "parallel"))]
+const PARALLEL_VALIDATION_MIN_BYTES: usize = 2 * 1024 * 1024;
+
+/// Minimum section count for parallel per-section validation.
+#[cfg(all(feature = "std", feature = "parallel"))]
+const PARALLEL_VALIDATION_MIN_SECTIONS: usize = 2;
+
+/// Sizes the global rayon pool to physical cores on the first parallel parse.
+///
+/// Mirrors the theory crates: when the user configured rayon through
+/// `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` (or already initialized a pool),
+/// rayon's own configuration wins and this is a no-op.
+#[cfg(all(feature = "std", feature = "parallel"))]
+fn ensure_parallel_pool() {
+    use std::sync::Once;
+
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        if let Some(threads) = crate::parallel::rayon_thread_limit() {
+            let _ = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build_global();
+        }
+    });
+}
 
 /// Offset of the coordinate index inside a section record.
 ///
@@ -582,9 +620,18 @@ impl ExactSizeIterator for Sections<'_> {}
 /// A validated view over a `.octant` byte slice.
 ///
 /// Constructed only by [`Container::parse`], which validates the header and
-/// every section. The container borrows the input bytes, allocates nothing and
-/// provides O(1) indexed access, binary-search lookup by body or full section
-/// key, and zero-copy term views.
+/// every section. The container borrows the input bytes and provides O(1)
+/// indexed access, binary-search lookup by body or full section key, and
+/// zero-copy term views.
+///
+/// The sequential parser (every `no_std` build, the default `std` build without
+/// `parallel`, and small containers) allocates nothing. With the `std` and
+/// `parallel` features, containers of at least 2 MiB with at least two sections
+/// validate their per-section checks on a rayon pool, which allocates a small
+/// per-section result vector and, on first use, the global pool's worker
+/// threads; the resulting [`Container`] itself owns no heap storage. On that
+/// path [`Verify::Payload`] computes the payload SHA-256 concurrently with
+/// structural validation, without changing error priority.
 ///
 /// # Example
 ///
@@ -612,6 +659,17 @@ impl<'a> Container<'a> {
     /// can be skipped with [`Verify::HeaderOnly`] when the caller verifies the
     /// whole file by other means.
     ///
+    /// Validation is allocation-free and sequential in every `no_std` build,
+    /// in the default build without the `parallel` feature, and for containers
+    /// below the parallel threshold. With `std` and `parallel`, containers of
+    /// at least 2 MiB with at least two sections validate their independent
+    /// per-section checks on a rayon pool; cross-section checks stay sequential
+    /// and errors are reported in table order exactly as in the sequential
+    /// path. On that same path [`Verify::Payload`] overlaps the sequential
+    /// payload SHA-256 with structural validation; structural errors still take
+    /// priority over [`DataError::ChecksumMismatch`], exactly as in the
+    /// sequential path.
+    ///
     /// # Errors
     ///
     /// Returns a [`DataError`] for any structural problem: truncation, bad
@@ -631,6 +689,27 @@ impl<'a> Container<'a> {
     pub fn parse(bytes: &'a [u8], verify: Verify) -> Result<Self, DataError> {
         let header = Header::parse(bytes)?;
         let container = Self { bytes, header };
+
+        // For large payloads the checksum (one sequential SHA-256 stream) is
+        // overlapped with the parallel structural validation on the same rayon
+        // pool. Validation errors still take priority over a checksum mismatch,
+        // matching the sequential order exactly.
+        #[cfg(all(feature = "std", feature = "parallel"))]
+        if verify == Verify::Payload && container.parallel_validation_enabled() {
+            ensure_parallel_pool();
+            let payload = bytes.get(HEADER_LEN..).ok_or(DataError::InvalidHeader)?;
+            let (actual, validation) =
+                rayon::join(|| sha256(payload), || container.validate_sections());
+            validation?;
+            if actual != header.payload_sha256 {
+                return Err(DataError::ChecksumMismatch {
+                    expected: header.payload_sha256,
+                    actual,
+                });
+            }
+            return Ok(container);
+        }
+
         container.validate_sections()?;
 
         if verify == Verify::Payload {
@@ -836,6 +915,38 @@ impl<'a> Container<'a> {
             return Err(DataError::SectionOverlap);
         }
 
+        // Per-section validation is independent, so a large container may run
+        // it on a rayon pool. The results are collected in table order and the
+        // cross-section pass below still runs sequentially, so the reported
+        // error is exactly the first one the sequential loop would hit.
+        #[cfg(all(feature = "std", feature = "parallel"))]
+        if self.parallel_validation_enabled() {
+            ensure_parallel_pool();
+            use rayon::prelude::*;
+            let results: Vec<Result<u64, DataError>> = (0..self.section_count())
+                .into_par_iter()
+                .map(|index| {
+                    let section = self.section(index).ok_or(DataError::InvalidSection)?;
+                    self.validate_section(&section, terms_start, terms_end)
+                })
+                .collect();
+            let mut previous: Option<Section<'a>> = None;
+            let mut previous_term_end = terms_start;
+            let mut shared_table: Option<(u64, usize)> = None;
+            for (index, result) in results.into_iter().enumerate() {
+                let section_term_end = result?;
+                let section = self.section(index).ok_or(DataError::InvalidSection)?;
+                self.validate_section_order(
+                    &section,
+                    section_term_end,
+                    &mut previous,
+                    &mut previous_term_end,
+                    &mut shared_table,
+                )?;
+            }
+            return Ok(());
+        }
+
         let mut previous: Option<Section<'a>> = None;
         let mut previous_term_end = terms_start;
         // Argument table of the current body: `(args_off, argument_count)`.
@@ -846,61 +957,88 @@ impl<'a> Container<'a> {
         for index in 0..self.section_count() {
             let section = self.section(index).ok_or(DataError::InvalidSection)?;
             let section_term_end = self.validate_section(&section, terms_start, terms_end)?;
-
-            if section.term_offset < previous_term_end {
-                return Err(DataError::SectionOverlap);
-            }
-
-            if previous.is_some_and(|previous| previous.body_id != section.body_id) {
-                shared_table = None;
-            }
-
-            if section.term_schema == TermSchema::Schema6.id() {
-                if let Some((offset, count)) = schema6_table_ref(&section)? {
-                    let table_end = schema6_table_end(offset, count)?;
-                    let header_end = section
-                        .term_offset
-                        .checked_add(SCHEMA6_BANK_HEADER_LEN as u64)
-                        .ok_or(DataError::CorruptSection)?;
-                    match shared_table {
-                        None => {
-                            if offset % 8 != 0
-                                || offset < header_end
-                                || table_end > section_term_end
-                            {
-                                return Err(DataError::CorruptSection);
-                            }
-                            shared_table = Some((offset, count));
-                        }
-                        Some(owner) if owner != (offset, count) => {
-                            return Err(DataError::CorruptSection);
-                        }
-                        Some(_) => {}
-                    }
-                }
-            }
-
-            if let Some(previous) = previous {
-                if section.body_id < previous.body_id {
-                    return Err(DataError::InvalidIndex);
-                }
-                if section.body_id == previous.body_id {
-                    if section.key() <= previous.key() {
-                        return Err(DataError::InvalidIndex);
-                    }
-                    if !self.compatible_body_metadata(&section, &previous) {
-                        return Err(DataError::InconsistentValidity {
-                            body_id: section.body_id,
-                        });
-                    }
-                }
-            }
-
-            previous_term_end = section_term_end;
-            previous = Some(section);
+            self.validate_section_order(
+                &section,
+                section_term_end,
+                &mut previous,
+                &mut previous_term_end,
+                &mut shared_table,
+            )?;
         }
 
         Ok(())
+    }
+
+    /// Applies the cross-section checks for one already validated section.
+    ///
+    /// Kept sequential in both validation paths so ordering, shared-table
+    /// ownership and overlap errors keep their exact table-order priority.
+    fn validate_section_order(
+        &self,
+        section: &Section<'a>,
+        section_term_end: u64,
+        previous: &mut Option<Section<'a>>,
+        previous_term_end: &mut u64,
+        shared_table: &mut Option<(u64, usize)>,
+    ) -> Result<(), DataError> {
+        if section.term_offset < *previous_term_end {
+            return Err(DataError::SectionOverlap);
+        }
+
+        if previous
+            .as_ref()
+            .is_some_and(|previous| previous.body_id != section.body_id)
+        {
+            *shared_table = None;
+        }
+
+        if section.term_schema == TermSchema::Schema6.id() {
+            if let Some((offset, count)) = schema6_table_ref(section)? {
+                let table_end = schema6_table_end(offset, count)?;
+                let header_end = section
+                    .term_offset
+                    .checked_add(SCHEMA6_BANK_HEADER_LEN as u64)
+                    .ok_or(DataError::CorruptSection)?;
+                match *shared_table {
+                    None => {
+                        if offset % 8 != 0 || offset < header_end || table_end > section_term_end {
+                            return Err(DataError::CorruptSection);
+                        }
+                        *shared_table = Some((offset, count));
+                    }
+                    Some(owner) if owner != (offset, count) => {
+                        return Err(DataError::CorruptSection);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
+        if let Some(previous) = previous.as_ref() {
+            if section.body_id < previous.body_id {
+                return Err(DataError::InvalidIndex);
+            }
+            if section.body_id == previous.body_id {
+                if section.key() <= previous.key() {
+                    return Err(DataError::InvalidIndex);
+                }
+                if !self.compatible_body_metadata(section, previous) {
+                    return Err(DataError::InconsistentValidity {
+                        body_id: section.body_id,
+                    });
+                }
+            }
+        }
+
+        *previous_term_end = section_term_end;
+        *previous = Some(*section);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "std", feature = "parallel"))]
+    fn parallel_validation_enabled(&self) -> bool {
+        self.bytes.len() >= PARALLEL_VALIDATION_MIN_BYTES
+            && self.section_count() >= PARALLEL_VALIDATION_MIN_SECTIONS
     }
 
     /// Cross-section consistency required of one body.
@@ -2529,12 +2667,21 @@ impl<'a> LinearView<'a> {
     }
 
     fn all_finite(&self) -> bool {
-        let planes = [Some(self.sine), Some(self.cosine), self.phase0, self.phase1];
         let table_finite = self
             .table
             .into_iter()
             .all(|table| f64_plane_all_finite(table.phase0) && f64_plane_all_finite(table.phase1));
-        table_finite && planes.into_iter().flatten().all(f64_plane_all_finite)
+        if !table_finite {
+            return false;
+        }
+        // For interleaved `[S_i, C_i]` planes the two strided views cover
+        // exactly the contiguous pair plane; check it once on the vectorised
+        // slice path instead of walking both strided views element by element.
+        if let Some(pair) = self.pair {
+            return f64_plane_all_finite(pair);
+        }
+        let planes = [Some(self.sine), Some(self.cosine), self.phase0, self.phase1];
+        planes.into_iter().flatten().all(f64_plane_all_finite)
     }
 }
 
@@ -3396,6 +3543,76 @@ mod tests {
         }
     }
 
+    /// Builds a container from pre-built schema-6 banks (one per section) so
+    /// tests can exceed the parallel-validation size threshold without a huge
+    /// static term table.
+    #[cfg(feature = "parallel")]
+    fn build_from_banks(sections: &[(u16, u8, u8, &[u8])], metadata: &[u8]) -> Vec<u8> {
+        let table_len = SECTION_LEN_V2 * sections.len();
+        let mut cursor = HEADER_LEN + table_len;
+        let mut offsets = Vec::with_capacity(sections.len());
+        for (_, _, _, bank) in sections {
+            cursor = align(cursor, 64);
+            offsets.push(cursor);
+            cursor += bank.len();
+        }
+        let terms_end = cursor;
+        let (metadata_offset, metadata_len, total_len) = if metadata.is_empty() {
+            (0, 0, terms_end)
+        } else {
+            let offset = align(terms_end, 8);
+            (offset, metadata.len(), align(offset + metadata.len(), 8))
+        };
+
+        let mut bytes = vec![0_u8; total_len];
+        bytes[..8].copy_from_slice(&MAGIC);
+        write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
+        write_u16(&mut bytes, 10, HEADER_LEN as u16);
+        write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
+        write_u32(&mut bytes, 16, u32::from(!metadata.is_empty()));
+        write_u16(&mut bytes, 20, 1);
+        write_u64(&mut bytes, 24, total_len as u64);
+        write_u64(&mut bytes, 32, HEADER_LEN as u64);
+        write_u64(&mut bytes, 40, table_len as u64);
+        write_u32(&mut bytes, 48, sections.len() as u32);
+
+        for (index, (body, coordinate, alpha, bank)) in sections.iter().enumerate() {
+            let base = HEADER_LEN + index * SECTION_LEN_V2;
+            write_u16(&mut bytes, base, *body);
+            bytes[base + 2] = 1;
+            bytes[base + 3] = 1;
+            write_u16(&mut bytes, base + 4, 1);
+            bytes[base + 6] = 1;
+            bytes[base + 7] = SeriesKind::Sine.id();
+            write_u16(&mut bytes, base + 8, TermSchema::Schema6.id());
+            bytes[base + 10] = *alpha;
+            bytes[base + 11] = *coordinate;
+            write_u16(&mut bytes, base + 12, 0);
+            write_f64(&mut bytes, base + 16, VALID.0);
+            write_f64(&mut bytes, base + 24, VALID.1);
+            write_u64(&mut bytes, base + 32, offsets[index] as u64);
+            write_u64(&mut bytes, base + 40, bank.len() as u64);
+            write_u64(
+                &mut bytes,
+                base + 48,
+                read_u64(bank, 16).expect("term count"),
+            );
+            bytes[base + 99] = TimeUnit::Millennium.id();
+            bytes[base + 100] = BankMode::LinearPerTerm.id();
+            bytes[offsets[index]..offsets[index] + bank.len()].copy_from_slice(bank);
+        }
+
+        if !metadata.is_empty() {
+            write_u64(&mut bytes, 88, metadata_offset as u64);
+            write_u64(&mut bytes, 96, metadata_len as u64);
+            bytes[metadata_offset..metadata_offset + metadata.len()].copy_from_slice(metadata);
+        }
+
+        let digest = sha256(&bytes[HEADER_LEN..]);
+        bytes[56..88].copy_from_slice(&digest);
+        bytes
+    }
+
     #[test]
     fn parses_minimal_container() {
         let bytes = build(1, &[one_section()]);
@@ -3449,6 +3666,90 @@ mod tests {
         let container = Container::parse(&bytes, Verify::Payload).expect("valid container");
         assert!(container.header().has_metadata());
         assert_eq!(container.metadata(), Some(b"hello".as_slice()));
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_validation_parses_large_container_and_keeps_error_priority() {
+        let terms: Vec<(f64, f64, f64, f64)> = (0..40_000)
+            .map(|index| (index as f64 * 0.001, 1.0, 0.5, -0.25))
+            .collect();
+        let bank0 = schema6_bank(&terms);
+        let bank1 = schema6_bank(&terms);
+        let bytes = build_from_banks(
+            &[(1, 1, 0, bank0.as_slice()), (1, 1, 1, bank1.as_slice())],
+            &[],
+        );
+        assert!(bytes.len() >= PARALLEL_VALIDATION_MIN_BYTES);
+
+        let header = Container::parse(&bytes, Verify::HeaderOnly).expect("large header");
+        assert_eq!(header.section_count(), 2);
+        let payload = Container::parse(&bytes, Verify::Payload).expect("large payload");
+        assert_eq!(payload.section_count(), 2);
+        assert!(payload.section(1).expect("section").schema6_bank().is_ok());
+
+        // A structurally valid container with a wrong digest reports only the
+        // checksum mismatch, exactly like the sequential path.
+        let mut bad_digest = bytes.clone();
+        bad_digest[56] ^= 0xff;
+        assert!(Container::parse(&bad_digest, Verify::HeaderOnly).is_ok());
+        assert!(matches!(
+            Container::parse(&bad_digest, Verify::Payload),
+            Err(DataError::ChecksumMismatch { .. })
+        ));
+
+        // A structural error in a later section must win over both the
+        // checksum mismatch and the parallel completion order.
+        let mut bad_bank1 = bank1.clone();
+        let s_offset = read_u64(&bad_bank1, 40).expect("s_off") as usize;
+        bad_bank1[s_offset..s_offset + 8].copy_from_slice(&f64::NAN.to_le_bytes());
+        let mut bad_later = build_from_banks(
+            &[(1, 1, 0, bank0.as_slice()), (1, 1, 1, bad_bank1.as_slice())],
+            &[],
+        );
+        bad_later[56] ^= 0xff;
+        assert!(matches!(
+            Container::parse(&bad_later, Verify::Payload),
+            Err(DataError::NonFiniteTerm {
+                body_id: 1,
+                coordinate: 1,
+                alpha: 1
+            })
+        ));
+
+        // An earlier-section structural error retains priority over a
+        // later-section one regardless of worker completion order.
+        let mut bad_bank0 = bank0.clone();
+        let s0_offset = read_u64(&bad_bank0, 40).expect("s_off") as usize;
+        bad_bank0[s0_offset..s0_offset + 8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+        let bad_earlier = build_from_banks(
+            &[
+                (1, 1, 0, bad_bank0.as_slice()),
+                (1, 1, 1, bad_bank1.as_slice()),
+            ],
+            &[],
+        );
+        assert!(matches!(
+            Container::parse(&bad_earlier, Verify::HeaderOnly),
+            Err(DataError::NonFiniteTerm {
+                body_id: 1,
+                coordinate: 1,
+                alpha: 0
+            })
+        ));
+
+        // Cross-section overlap stays sequential and keeps its error variant.
+        let mut overlapping = bytes.clone();
+        let first_offset = read_u64(&overlapping, HEADER_LEN + 32).expect("first off");
+        write_u64(
+            &mut overlapping,
+            HEADER_LEN + SECTION_LEN_V2 + 32,
+            first_offset,
+        );
+        assert!(matches!(
+            Container::parse(&overlapping, Verify::HeaderOnly),
+            Err(DataError::SectionOverlap)
+        ));
     }
 
     #[test]

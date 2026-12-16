@@ -186,8 +186,10 @@ rayon worker context on the same global pool.
 ### Rayon pool and worker scratch
 
 When the library owns the first initialization of the global rayon pool (the
-`System` paths, and `Planetary::state_batch`/`states_batch` in
-`octant-planetary`), it sizes the pool to the number of **physical** CPU cores.
+`System` paths, `Planetary::state_batch`/`states_batch` in `octant-planetary`,
+and large-container validation in `octant-data`), it sizes the pool to the
+number of **physical** CPU cores. The first parallel validation or batch in a
+fresh process pays a one-off pool initialization (~2–3 ms).
 The deterministic helper lives in `octant-data/src/parallel.rs`:
 `physical_core_count()` counts distinct `(physical_package_id, core_id)` pairs
 from `/sys/devices/system/cpu/cpu*/topology` on Linux, falls back to
@@ -209,6 +211,16 @@ date loops and the long-series sequential path both reuse it. `Planetary::state`
 `state_batch` and `state_batch_parallel` likewise keep their per-thread
 `Workspace` in TLS. After the first call on a worker, dates do not allocate.
 
+Loading the planetary datasets through `File::dataset()` uses the default
+`Verify::Payload`; with the facade's `parallel` feature on (default) the large
+planetary containers (VSOP2013 52.40 MB, VSOP2010 50.77 MB, TOP2013 6.75 MB,
+TOP2010 5.46 MB — all ≥ 2 MiB and ≥ 2 sections) validate their sections on the
+same global pool and overlap payload SHA-256 with validation, while the ELP
+container (1.13 MB) stays on the allocation-free sequential parse. Error order
+is identical to the sequential path (structural errors before
+`ChecksumMismatch`). See
+[`benchmarks.md`](benchmarks.md#load-time-validation-and-overlap-p6-2026-12).
+
 Measured against the previous build on AMD Ryzen 5 3500U (Zen+, 4C/8T),
 release profile, `scaling_governor = performance`, ~2.3–3.4 GHz, loadavg 3–5
 on 8 logical CPUs, 2026-12 (noisy machine — read the ratios, not the absolute
@@ -223,7 +235,7 @@ values). The table is the earlier P1–P3 round that predates the long-series pa
 
 The P4 long-series measurements (five targets, interleaved baseline/current
 rounds, raw data and method in
-[`benchmarks.md`](benchmarks.md#composite-system-multi-date-batch-p4-2026-12))
+[`benchmarks.md`](benchmarks.md#composite-system-multi-date-batch-p4-2026-12-revision-2-baseline))
 show the crossover at `BATCH_MIN_DATES = 4`; 1–3 dates keep the old scalar path
 so their ratios are noise on the shared machine:
 
@@ -283,7 +295,7 @@ with `source()` on the two wrapped variants.
 | feature | default | effect |
 |---|---|---|
 | `system` | yes | the module; enables `std`, `planetary` and `elp2000` |
-| `parallel` | yes | rayon for `Dates` / `Targets` / `Both` below the batch threshold and section/date parallelism in the long-series batch path |
+| `parallel` | yes | rayon for `Dates` / `Targets` / `Both` below the batch threshold, section/date parallelism in the long-series batch path, and (via `octant-data/parallel`) parallel validation plus SHA overlap for large containers (≥ 2 MiB, ≥ 2 sections) |
 
 `--no-default-features --features std` builds without the module, which is what
 the facade's minimal configuration checks.

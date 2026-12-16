@@ -294,6 +294,7 @@ dependencies = [
  "libc",
  "memmap2",
  "octant-core",
+ "rayon",
  "sha2",
 ]
 
