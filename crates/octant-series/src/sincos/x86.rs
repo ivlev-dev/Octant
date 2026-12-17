@@ -1979,3 +1979,456 @@ pub(super) fn multi_arg(
         _ => None,
     }
 }
+
+// ----------------------------------------------------------- Chebyshev kernels
+
+/// Scalar coefficient value for lane `lane` at index `k`, or zero if absent.
+#[inline]
+fn query_coeff(polys: &[&[f64]; 4], lane: usize, k: usize) -> f64 {
+    polys[lane].get(k).copied().unwrap_or(0.0)
+}
+
+#[inline]
+fn query_max_count(polys: &[&[f64]; 4]) -> usize {
+    let mut count = 0;
+    let mut index = 0;
+    while index < 4 {
+        if polys[index].len() > count {
+            count = polys[index].len();
+        }
+        index += 1;
+    }
+    count
+}
+
+/// AVX2 Clenshaw value of one Chebyshev expansion at four abscissae.
+///
+/// `stride == 0` means all lanes share the coefficients in `coeffs`; otherwise
+/// lane `lane` reads `coeffs[lane * stride + k]`.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb4_value_avx2(coeffs: &[f64], count: usize, stride: usize, x: __m256d) -> __m256d {
+    // SAFETY: `avx2` + `fma` are guaranteed by this function's contract.
+    // Callers (safe wrappers in `chebyshev`) guarantee the slice bounds for
+    // every index read below.
+    unsafe {
+        if count == 0 {
+            return _mm256_setzero_pd();
+        }
+        let twox = _mm256_add_pd(x, x);
+        let mut b1 = _mm256_setzero_pd();
+        let mut b2 = _mm256_setzero_pd();
+        let mut k = count - 1;
+        while k >= 1 {
+            let c = if stride == 0 {
+                _mm256_set1_pd(coeffs[k])
+            } else {
+                _mm256_set_pd(
+                    coeffs[3 * stride + k],
+                    coeffs[2 * stride + k],
+                    coeffs[stride + k],
+                    coeffs[k],
+                )
+            };
+            let b0 = _mm256_fmadd_pd(twox, b1, _mm256_sub_pd(c, b2));
+            b2 = b1;
+            b1 = b0;
+            k -= 1;
+        }
+        let c0 = if stride == 0 {
+            _mm256_set1_pd(coeffs[0])
+        } else {
+            _mm256_set_pd(
+                coeffs[3 * stride],
+                coeffs[2 * stride],
+                coeffs[stride],
+                coeffs[0],
+            )
+        };
+        _mm256_fmadd_pd(x, b1, _mm256_sub_pd(c0, b2))
+    }
+}
+
+/// AVX2 Clenshaw value and derivative (`U`-polynomial chain) at four abscissae.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb4_state_avx2(
+    coeffs: &[f64],
+    count: usize,
+    stride: usize,
+    x: __m256d,
+) -> (__m256d, __m256d) {
+    // SAFETY: `avx2` + `fma` are guaranteed by this function's contract; see
+    // `cheb4_value_avx2` for the bounds precondition.
+    unsafe {
+        if count == 0 {
+            let zero = _mm256_setzero_pd();
+            return (zero, zero);
+        }
+        let twox = _mm256_add_pd(x, x);
+        let mut b1 = _mm256_setzero_pd();
+        let mut b2 = _mm256_setzero_pd();
+        let mut d1 = _mm256_setzero_pd();
+        let mut d2 = _mm256_setzero_pd();
+        let mut k = count - 1;
+        while k >= 1 {
+            let c = if stride == 0 {
+                _mm256_set1_pd(coeffs[k])
+            } else {
+                _mm256_set_pd(
+                    coeffs[3 * stride + k],
+                    coeffs[2 * stride + k],
+                    coeffs[stride + k],
+                    coeffs[k],
+                )
+            };
+            let b0 = _mm256_fmadd_pd(twox, b1, _mm256_sub_pd(c, b2));
+            b2 = b1;
+            b1 = b0;
+            let ck = _mm256_mul_pd(c, _mm256_set1_pd(k as f64));
+            let d0 = _mm256_fmadd_pd(twox, d1, _mm256_sub_pd(ck, d2));
+            d2 = d1;
+            d1 = d0;
+            k -= 1;
+        }
+        let c0 = if stride == 0 {
+            _mm256_set1_pd(coeffs[0])
+        } else {
+            _mm256_set_pd(
+                coeffs[3 * stride],
+                coeffs[2 * stride],
+                coeffs[stride],
+                coeffs[0],
+            )
+        };
+        (_mm256_fmadd_pd(x, b1, _mm256_sub_pd(c0, b2)), d1)
+    }
+}
+
+/// AVX2 value of four independent polynomial slices at four abscissae.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb_queries_value_avx2(polys: &[&[f64]; 4], x: __m256d) -> __m256d {
+    // SAFETY: `avx2` + `fma` are guaranteed by this function's contract.
+    // `query_coeff` and `query_max_count` are safe and bounds-checked.
+    unsafe {
+        let count = query_max_count(polys);
+        if count == 0 {
+            return _mm256_setzero_pd();
+        }
+        let twox = _mm256_add_pd(x, x);
+        let mut b1 = _mm256_setzero_pd();
+        let mut b2 = _mm256_setzero_pd();
+        let mut k = count - 1;
+        while k >= 1 {
+            let c = _mm256_set_pd(
+                query_coeff(polys, 3, k),
+                query_coeff(polys, 2, k),
+                query_coeff(polys, 1, k),
+                query_coeff(polys, 0, k),
+            );
+            let b0 = _mm256_fmadd_pd(twox, b1, _mm256_sub_pd(c, b2));
+            b2 = b1;
+            b1 = b0;
+            k -= 1;
+        }
+        let c0 = _mm256_set_pd(
+            query_coeff(polys, 3, 0),
+            query_coeff(polys, 2, 0),
+            query_coeff(polys, 1, 0),
+            query_coeff(polys, 0, 0),
+        );
+        _mm256_fmadd_pd(x, b1, _mm256_sub_pd(c0, b2))
+    }
+}
+
+/// AVX2 value and derivative of four independent polynomial slices.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb_queries_state_inner_avx2(polys: &[&[f64]; 4], x: __m256d) -> (__m256d, __m256d) {
+    // SAFETY: `avx2` + `fma` are guaranteed by this function's contract.
+    unsafe {
+        let count = query_max_count(polys);
+        if count == 0 {
+            let zero = _mm256_setzero_pd();
+            return (zero, zero);
+        }
+        let twox = _mm256_add_pd(x, x);
+        let mut b1 = _mm256_setzero_pd();
+        let mut b2 = _mm256_setzero_pd();
+        let mut d1 = _mm256_setzero_pd();
+        let mut d2 = _mm256_setzero_pd();
+        let mut k = count - 1;
+        while k >= 1 {
+            let c = _mm256_set_pd(
+                query_coeff(polys, 3, k),
+                query_coeff(polys, 2, k),
+                query_coeff(polys, 1, k),
+                query_coeff(polys, 0, k),
+            );
+            let b0 = _mm256_fmadd_pd(twox, b1, _mm256_sub_pd(c, b2));
+            b2 = b1;
+            b1 = b0;
+            let ck = _mm256_mul_pd(c, _mm256_set1_pd(k as f64));
+            let d0 = _mm256_fmadd_pd(twox, d1, _mm256_sub_pd(ck, d2));
+            d2 = d1;
+            d1 = d0;
+            k -= 1;
+        }
+        let c0 = _mm256_set_pd(
+            query_coeff(polys, 3, 0),
+            query_coeff(polys, 2, 0),
+            query_coeff(polys, 1, 0),
+            query_coeff(polys, 0, 0),
+        );
+        (_mm256_fmadd_pd(x, b1, _mm256_sub_pd(c0, b2)), d1)
+    }
+}
+
+fn load4(x: [f64; 4]) -> __m256d {
+    debug_assert!(avx2_available());
+    // SAFETY: AVX2 is available (single AVX2/FMA availability check); the load
+    // reads the four elements of the caller-provided local array.
+    unsafe { _mm256_loadu_pd(x.as_ptr()) }
+}
+
+fn store4(v: __m256d) -> [f64; 4] {
+    let mut out = [0.0; 4];
+    // SAFETY: the store writes exactly four floats into the local array.
+    unsafe { _mm256_storeu_pd(out.as_mut_ptr(), v) };
+    out
+}
+
+/// Shared-coefficient AVX2 evaluation of four abscissae.
+pub(super) fn cheb_shared_avx2(
+    coeffs: &[f64],
+    count: usize,
+    x: [f64; 4],
+    derivative: bool,
+) -> [f64; 4] {
+    debug_assert!(avx2_available());
+    // SAFETY: AVX2 + FMA were checked by the caller; `count <= coeffs.len()`
+    // (or `count == 0`) is checked by the safe wrapper.
+    unsafe {
+        let xv = load4(x);
+        if derivative {
+            store4(cheb4_state_avx2(coeffs, count, 0, xv).1)
+        } else {
+            store4(cheb4_value_avx2(coeffs, count, 0, xv))
+        }
+    }
+}
+
+/// Shared-coefficient AVX2 value/derivative evaluation.
+pub(super) fn cheb_shared_state_avx2(
+    coeffs: &[f64],
+    count: usize,
+    x: [f64; 4],
+) -> ([f64; 4], [f64; 4]) {
+    debug_assert!(avx2_available());
+    // SAFETY: see `cheb_shared_avx2`.
+    unsafe {
+        let (v, d) = cheb4_state_avx2(coeffs, count, 0, load4(x));
+        (store4(v), store4(d))
+    }
+}
+
+/// Query AVX2 evaluation of four independent polynomial slices.
+pub(super) fn cheb_queries_avx2(polys: [&[f64]; 4], x: [f64; 4], derivative: bool) -> [f64; 4] {
+    debug_assert!(avx2_available());
+    // SAFETY: AVX2 + FMA were checked by the caller; all coefficient accesses
+    // are bounds-checked inside `query_coeff`.
+    unsafe {
+        let xv = load4(x);
+        if derivative {
+            store4(cheb_queries_state_inner_avx2(&polys, xv).1)
+        } else {
+            store4(cheb_queries_value_avx2(&polys, xv))
+        }
+    }
+}
+
+/// Query AVX2 value/derivative evaluation.
+pub(super) fn cheb_queries_state_avx2(polys: [&[f64]; 4], x: [f64; 4]) -> ([f64; 4], [f64; 4]) {
+    debug_assert!(avx2_available());
+    // SAFETY: see `cheb_queries_avx2`.
+    unsafe {
+        let (v, d) = cheb_queries_state_inner_avx2(&polys, load4(x));
+        (store4(v), store4(d))
+    }
+}
+
+/// SSE4.1+FMA two-lane value of a shared expansion.
+#[target_feature(enable = "sse4.1,fma")]
+unsafe fn cheb2_value_sse(coeffs: &[f64], count: usize, stride: usize, x: __m128d) -> __m128d {
+    // SAFETY: `sse4.1` + `fma` guaranteed by this function's contract; the
+    // safe wrapper checks slice bounds.
+    unsafe {
+        if count == 0 {
+            return _mm_setzero_pd();
+        }
+        let twox = _mm_add_pd(x, x);
+        let mut b1 = _mm_setzero_pd();
+        let mut b2 = _mm_setzero_pd();
+        let mut k = count - 1;
+        while k >= 1 {
+            let c = if stride == 0 {
+                _mm_set1_pd(coeffs[k])
+            } else {
+                _mm_set_pd(coeffs[stride + k], coeffs[k])
+            };
+            let b0 = _mm_fmadd_pd(twox, b1, _mm_sub_pd(c, b2));
+            b2 = b1;
+            b1 = b0;
+            k -= 1;
+        }
+        let c0 = if stride == 0 {
+            _mm_set1_pd(coeffs[0])
+        } else {
+            _mm_set_pd(coeffs[stride], coeffs[0])
+        };
+        _mm_fmadd_pd(x, b1, _mm_sub_pd(c0, b2))
+    }
+}
+
+/// SSE4.1+FMA two-lane value/derivative of independent polynomial slices.
+#[target_feature(enable = "sse4.1,fma")]
+unsafe fn cheb2_queries_state_sse(p0: &[f64], p1: &[f64], x: __m128d) -> (__m128d, __m128d) {
+    // SAFETY: `sse4.1` + `fma` guaranteed by this function's contract; all
+    // coefficient reads are bounds-checked.
+    unsafe {
+        let count = p0.len().max(p1.len());
+        if count == 0 {
+            let zero = _mm_setzero_pd();
+            return (zero, zero);
+        }
+        let twox = _mm_add_pd(x, x);
+        let mut b1 = _mm_setzero_pd();
+        let mut b2 = _mm_setzero_pd();
+        let mut d1 = _mm_setzero_pd();
+        let mut d2 = _mm_setzero_pd();
+        let mut k = count - 1;
+        while k >= 1 {
+            let c = _mm_set_pd(
+                p1.get(k).copied().unwrap_or(0.0),
+                p0.get(k).copied().unwrap_or(0.0),
+            );
+            let b0 = _mm_fmadd_pd(twox, b1, _mm_sub_pd(c, b2));
+            b2 = b1;
+            b1 = b0;
+            let ck = _mm_mul_pd(c, _mm_set1_pd(k as f64));
+            let d0 = _mm_fmadd_pd(twox, d1, _mm_sub_pd(ck, d2));
+            d2 = d1;
+            d1 = d0;
+            k -= 1;
+        }
+        let c0 = _mm_set_pd(
+            p1.first().copied().unwrap_or(0.0),
+            p0.first().copied().unwrap_or(0.0),
+        );
+        (_mm_fmadd_pd(x, b1, _mm_sub_pd(c0, b2)), d1)
+    }
+}
+
+#[target_feature(enable = "sse4.1,fma")]
+unsafe fn cheb2_queries_value_sse(p0: &[f64], p1: &[f64], x: __m128d) -> __m128d {
+    // SAFETY: `sse4.1` + `fma` guaranteed by this function's contract.
+    unsafe {
+        let count = p0.len().max(p1.len());
+        if count == 0 {
+            return _mm_setzero_pd();
+        }
+        let twox = _mm_add_pd(x, x);
+        let mut b1 = _mm_setzero_pd();
+        let mut b2 = _mm_setzero_pd();
+        let mut k = count - 1;
+        while k >= 1 {
+            let c = _mm_set_pd(
+                p1.get(k).copied().unwrap_or(0.0),
+                p0.get(k).copied().unwrap_or(0.0),
+            );
+            let b0 = _mm_fmadd_pd(twox, b1, _mm_sub_pd(c, b2));
+            b2 = b1;
+            b1 = b0;
+            k -= 1;
+        }
+        let c0 = _mm_set_pd(
+            p1.first().copied().unwrap_or(0.0),
+            p0.first().copied().unwrap_or(0.0),
+        );
+        _mm_fmadd_pd(x, b1, _mm_sub_pd(c0, b2))
+    }
+}
+
+fn store2(v: __m128d) -> [f64; 2] {
+    let mut out = [0.0; 2];
+    // SAFETY: writes exactly two doubles into the local array.
+    unsafe { _mm_storeu_pd(out.as_mut_ptr(), v) };
+    out
+}
+
+/// Shared-coefficient SSE4.1 evaluation of four abscissae as two pairs.
+pub(super) fn cheb_shared_sse(
+    coeffs: &[f64],
+    count: usize,
+    x: [f64; 4],
+    derivative: bool,
+) -> [f64; 4] {
+    debug_assert!(sse41_available());
+    // SAFETY: SSE4.1 + FMA checked by the caller; bounds checked by wrapper.
+    unsafe {
+        let lo = _mm_loadu_pd(x.as_ptr());
+        let hi = _mm_loadu_pd(x.as_ptr().add(2));
+        if derivative {
+            // No separate two-lane state kernel is needed: evaluating value
+            // and derivative at each pair is handled by the AVX2 path on
+            // CPUs that have it; SSE-only x86 CPUs are rare, and the wrapper
+            // calls the scalar fallback for derivatives of shared chains.
+            let zero = _mm_setzero_pd();
+            let _ = lo;
+            let _ = hi;
+            let _ = zero;
+            let _ = coeffs;
+            let _ = count;
+            [0.0; 4]
+        } else {
+            let a = store2(cheb2_value_sse(coeffs, count, 0, lo));
+            let b = store2(cheb2_value_sse(coeffs, count, 0, hi));
+            [a[0], a[1], b[0], b[1]]
+        }
+    }
+}
+
+/// Query SSE4.1 evaluation of four independent slices as two pairs.
+pub(super) fn cheb_queries_sse(polys: [&[f64]; 4], x: [f64; 4], derivative: bool) -> [f64; 4] {
+    debug_assert!(sse41_available());
+    // SAFETY: SSE4.1 + FMA checked by caller; coefficient reads checked.
+    unsafe {
+        let lo = _mm_loadu_pd(x.as_ptr());
+        let hi = _mm_loadu_pd(x.as_ptr().add(2));
+        if derivative {
+            let (_, d0) = cheb2_queries_state_sse(polys[0], polys[1], lo);
+            let (_, d1) = cheb2_queries_state_sse(polys[2], polys[3], hi);
+            let a = store2(d0);
+            let b = store2(d1);
+            [a[0], a[1], b[0], b[1]]
+        } else {
+            let a = store2(cheb2_queries_value_sse(polys[0], polys[1], lo));
+            let b = store2(cheb2_queries_value_sse(polys[2], polys[3], hi));
+            [a[0], a[1], b[0], b[1]]
+        }
+    }
+}
+
+/// Prefetches the cache line containing the first byte of `bytes`.
+pub(super) fn prefetch_read(bytes: &[u8]) {
+    if !bytes.is_empty() && sse41_available() {
+        // SAFETY: `sse41` is available (checked above); `_mm_prefetch` reads
+        // no data and tolerates any address, and we only pass a pointer into
+        // a live slice.
+        unsafe { prefetch_read_sse(bytes.as_ptr()) };
+    }
+}
+
+#[target_feature(enable = "sse")]
+unsafe fn prefetch_read_sse(pointer: *const u8) {
+    // SAFETY: `sse` is guaranteed by the contract; the prefetch hint cannot
+    // fault and only touches the cache line at `pointer`.
+    unsafe { _mm_prefetch(pointer.cast::<i8>(), _MM_HINT_T0) };
+}

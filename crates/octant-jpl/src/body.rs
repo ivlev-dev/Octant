@@ -2,34 +2,33 @@
 
 /// A body whose geometric state can be evaluated from a JPL DE container.
 ///
-/// Planet variants resolve to the planet target (`199`, `399`, `301`, …) when
-/// the kernel carries such a segment (for example Mercury, Venus and Earth)
-/// and otherwise fall back to the planet's barycentre target (`1`, `4`, `5` …),
-/// which is how the giant planets and Pluto are represented in DE kernels.
-/// The explicit `*Barycenter` variants always select the barycentre target.
-/// `Emb` selects the Earth–Moon barycentre (NAIF target `3`).
+/// Planet variants resolve to the planet target (`199`, `299`, `399`, `499`,
+/// …) when the kernel carries a segment for that target; otherwise they use
+/// the planet barycentre target (`1`, `2`, `4`, `5`, …), which is how the
+/// giant planets and Pluto are usually represented in DE kernels. Explicit
+/// `*Barycenter` variants always select the barycentre.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Body {
-    /// Mercury (`199`, falling back to barycentre `1`).
+    /// Mercury (`199`, falling back to barycenter `1`).
     Mercury,
-    /// Venus (`299`, falling back to barycentre `2`).
+    /// Venus (`299`, falling back to barycenter `2`).
     Venus,
     /// Earth (`399` relative to the EMB `3`, plus EMB relative to SSB).
     Earth,
     /// Moon (`301` relative to the EMB `3`, plus EMB relative to SSB).
     Moon,
-    /// Mars (`499`, falling back to barycentre `4`).
+    /// Mars (`499`, falling back to barycenter `4`).
     Mars,
-    /// Jupiter (`599`, falling back to barycentre `5`).
+    /// Jupiter (`599`, falling back to barycenter `5`).
     Jupiter,
-    /// Saturn (`699`, falling back to barycentre `6`).
+    /// Saturn (`699`, falling back to barycenter `6`).
     Saturn,
-    /// Uranus (`799`, falling back to barycentre `7`).
+    /// Uranus (`799`, falling back to barycenter `7`).
     Uranus,
-    /// Neptune (`899`, falling back to barycentre `8`).
+    /// Neptune (`899`, falling back to barycenter `8`).
     Neptune,
-    /// Pluto (`999`, falling back to barycentre `9`).
+    /// Pluto (`999`, falling back to barycenter `9`).
     Pluto,
     /// Sun (NAIF target `10` relative to SSB).
     Sun,
@@ -55,10 +54,6 @@ pub enum Body {
 
 impl Body {
     /// Canonical Octant body identifier stored in the section record.
-    ///
-    /// Barycentre variants share the identifier of their planet (`1`…`8`,
-    /// `11` for Pluto); `Emb` is `9`, `Sun` is `10`, `Earth` is `3` and
-    /// `Moon` is `12`.
     #[must_use]
     pub const fn id(self) -> u16 {
         match self {
@@ -77,8 +72,7 @@ impl Body {
         }
     }
 
-    /// Resolves the canonical Octant body identifier (`1`…`12`); barycentre
-    /// variants cannot be distinguished from planets by this identifier.
+    /// Resolves the canonical Octant body identifier (`1`…`12`).
     #[must_use]
     pub const fn from_id(id: u16) -> Option<Self> {
         match id {

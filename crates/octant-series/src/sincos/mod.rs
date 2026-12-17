@@ -17,6 +17,7 @@
 //! feature matrix and the `unsafe` boundary.
 
 pub mod bank;
+pub mod chebyshev;
 mod coeffs;
 mod portable;
 mod reference;

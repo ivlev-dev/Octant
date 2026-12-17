@@ -11,7 +11,7 @@
 //! Four analytical theories are supported: VSOP2013, VSOP2010, TOP2013 and
 //! TOP2010. Each container stores elliptic elements (`a`, `l`, `k`, `h`, `q`,
 //! `p`) as linear-phase banks; `convert` writes the unified revision-3
-//! `OCTBANK3` bank (`bank_version = 3`); `ELLXYZ` is evaluated by the library.
+//! `OCTBANK4` bank (`bank_version = 4`); `ELLXYZ` is evaluated by the library.
 //!
 //! **Licensing.** The raw files come from IMCCE and their use is restricted.
 //! They are deliberately not vendored: provide `--raw` with a scratch directory
@@ -58,8 +58,8 @@ options:
   --terms <index>         dump all terms of one section (dump only)
   -h, --help              print this help
 
-`convert` writes the only supported layout: the unified schema-6 revision-3
-`OCTBANK3` bank (`bank_version = 3`), a 192-byte header with one shared
+`convert` writes the only supported layout: the unified octant v4
+`OCTBANK4` bank (`bank_version = 4`), a 192-byte header with one shared
 phi0/phi1 table per body, an interleaved S/C pair plane when both are present
 and u16 argument indices. Zero planes are omitted with ZERO_* flags. Terms are
 stably sorted by argument index. Legacy layouts are not written.

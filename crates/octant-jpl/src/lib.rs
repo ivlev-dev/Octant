@@ -1,70 +1,50 @@
-//! JPL DE numerical ephemerides in `.octant` schema-7 Chebyshev containers.
+//! JPL DE numerical ephemerides read from universal v4 containers.
 //!
-//! This crate reads containers produced by `cargo xtask jpl convert` from
-//! NAIF DAF/SPK JPL DE kernels (`de440.bsp`, `de440s.bsp`, `de441_part-*.bsp`,
-//! `de442.bsp`, `de442s.bsp`, older `de4xx` kernels and other type-2/type-3
-//! SPK files). It evaluates Chebyshev polynomials zero-copy on a byte slice,
-//! store or memory map, without allocating and without `unsafe` code.
+//! This crate is a DE-specific facade over [`octant_spk`]: it maps the
+//! [`Body`] enum to NAIF targets and centers, resolves planet/barycentre
+//! chains, and returns AU/AU-day or km/km-s states in the ICRF/J2000
+//! equatorial frame. Containers are produced by `cargo xtask spk convert`
+//! from NAIF DAF/SPK DE kernels (`de440s.bsp`, `de440.bsp`, DE441, …) and hold
+//! one or more numerical `OCTNUM4` banks per `(target, center)` pair.
 //!
-//! # Format and theory
+//! # Bodies, barycentres and chains
 //!
-//! A container has `format_version = 3`, `theory_id = 12` (`JPL_DE`),
-//! `term_schema = 7`, sections with `kind = 4` (Chebyshev), `bank_mode = 4`,
-//! `time_unit = 3` (TDB seconds past J2000), `frame = 5` (ICRF/J2000 mean
-//! equator and equinox), XYZ, `units = 3` (km) and `time_scale = 1` (TDB).
-//! Each section points at one `OCTCHEB1` bank for one `(target, center)` pair;
-//! the bank holds 64-byte record descriptors and 64-byte aligned `f64`
-//! coefficient planes. Multiple SPK inputs (for example both DE441 parts) are
-//! merged into one container by the converter, so a single [`Ephemeris`] is
-//! enough at run time.
+//! Planet variants use the planet target (`199`, `299`, `399`, `499`, …) when
+//! the container has such a segment and otherwise fall back to the barycentre
+//! target (`1`, `2`, `4`, `5`, …). Earth is `399` relative to the EMB `3` plus
+//! the EMB relative to SSB; Moon is `301` relative to the EMB. Explicit
+//! `*Barycenter` variants always select the barycentre. Missing chains return
+//! [`EvalError::MissingSegment`].
 //!
-//! # States, units, frame and time
+//! # Time, units and frame
 //!
-//! * Input time is [`JulianDate<Tdb>`](octant_core::JulianDate); internally
-//!   `et = (JD - 2451545.0) * 86400.0` TDB seconds past J2000.0. For full
-//!   double precision use [`Ephemeris::state_et`] (or the `*_et` variants) and
-//!   pass the TDB seconds directly, avoiding the ~30 µs JD rounding.
-//! * [`Ephemeris::state`] returns the barycentric (SSB-relative) geometric
-//!   state in AU and AU/day; [`Ephemeris::state_km`] returns km and km/s.
-//! * [`Ephemeris::state_helio`] returns `body - Sun`; [`Ephemeris::state_geo`]
-//!   returns `body - Earth` (geocentric Moon, Sun, planets).
-//! * All states are in **ICRF/J2000 equatorial** coordinates, not ecliptic.
-//!   This differs from the analytical VSOP87/ELP2000/planetary theories of
-//!   Octant, which work in ecliptic J2000 (or ecliptic of date). Rotate by the
-//!   J2000 obliquity before comparing them.
-//! * States are geometric: no light-time, aberration, nutation or precession
-//!   is applied. The DE kernels themselves are fitted to TDB; no TT/UTC
-//!   conversion is performed.
+//! Input time is [`JulianDate<Tdb>`](octant_core::JulianDate); the default
+//! `state*` methods take a [`JulianDate<Tdb>`](octant_core::JulianDate), and
+//! `state*_et` take TDB seconds past J2000 directly (avoiding the ~30 µs JD
+//! rounding). [`Ephemeris::state`] returns AU and AU/day; [`Ephemeris::state_km`]
+//! returns km and km/s. All states are geometric in **ICRF/J2000 equatorial**
+//! coordinates (not ecliptic) with no light-time, aberration, nutation or
+//! precession. The time argument is TDB; no UTC/TT conversion is performed.
 //!
-//! # Bodies and derivation
+//! # Bank selection
 //!
-//! [`Body`] covers Mercury…Neptune, Pluto, Earth, Moon, Sun, `Emb` and the
-//! explicit planet barycentres. Planet variants use the planet target (`199`,
-//! `299`, `399`, `499`, …) when present and otherwise the barycentre target
-//! (`1`, `4`, `5` …), so giant planets and Pluto resolve to their DE
-//! barycentre segments. Earth is `EMB + (Earth - EMB)`, Moon is
-//! `EMB + (Moon - EMB)`, and heliocentric/geocentric states subtract the Sun
-//! or Earth barycentric state.
-//!
-//! # Validity and errors
-//!
-//! There is no extrapolation: an epoch outside a required segment's coverage
-//! returns [`EvalError::OutOfRange`] with the requested body and that
-//! segment's bounds. Missing segments return [`EvalError::MissingSegment`].
-//! Container/checksum errors use [`DataError`](octant_data::DataError); the
-//! optional `std` file loader returns [`LoadError`](octant_data::LoadError).
+//! When several banks cover the same `(target, center)` pair and epoch, the
+//! generic reader prefers the section `preferred` flag, then higher `priority`,
+//! then higher `series_id`.
 //!
 //! # Features and `no_std`
 //!
 //! | feature | default | effect |
 //! |---|---|---|
-//! | `std` | yes | [`DataRoot`](octant_data::DataRoot), [`LoadError`](octant_data::LoadError), [`File`] |
-//! | `mmap` | yes | read-only memory mapping through `octant-data` |
-//! | `copy-fallback` | no | copy the file into memory instead of mapping it |
+//! | `std` | yes | `DataRoot`, [`File`], I/O |
+//! | `mmap` | yes | read-only memory mapping |
+//! | `copy-fallback` | no | copy the file into memory |
+//! | `simd` | yes | AVX2/SSE4.1 Chebyshev kernels |
+//! | `force-scalar` | no | pin the portable kernel |
+//! | `libm` | no | `no_std` math and element banks |
+//! | `parallel` | no | parallel structural validation |
 //!
-//! With default features disabled the crate is `#![no_std]` and allocation-free;
-//! parse bytes with [`Ephemeris::from_bytes`] or [`Ephemeris::from_store`] and
-//! evaluate states with no allocator and no `libm` (only arithmetic is used).
+//! Without default features the crate is `no_std` and allocation-free.
 //!
 //! # Example
 //!
@@ -83,11 +63,6 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! # `unsafe`
-//!
-//! This crate is `#![forbid(unsafe_code)]`; zero-copy slices come from the
-//! audited `F64Array::as_slice` helper in `octant-data`.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -101,12 +76,15 @@ mod file;
 
 pub use body::Body;
 pub use ephemeris::{
-    Ephemeris, FILE_ENV, FILE_NAME, FORMAT_VERSION, FRAME, SegmentInfo, Segments, TERM_SCHEMA,
-    THEORY_ID,
+    Ephemeris, FILE_ENV, FILE_NAME, FORMAT_VERSION, FRAME, TERM_SCHEMA, THEORY_ID,
 };
 pub use error::EvalError;
 #[cfg(all(feature = "std", any(feature = "mmap", feature = "copy-fallback")))]
 pub use file::File;
+pub use octant_spk::{Center, Query, QueryEt, SSB, SegmentInfo, Segments, Target, Workspace};
+
+/// Re-export of the generic numerical v4 reader crate.
+pub use octant_spk as spk;
 
 /// State in km and km/s returned by the `*_km` methods.
 pub type KmState = octant_core::State<octant_core::Cartesian>;

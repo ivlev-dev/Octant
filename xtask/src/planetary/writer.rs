@@ -1,14 +1,14 @@
 //! Writer and reader for `.octant` v3 containers with planetary term banks.
 //!
 //! The container machinery (header, section table, schema-6 banks, checksums)
-//! lives in [`crate::container6`]; this module maps the planetary theory data
+//! lives in [`crate::container4`]; this module maps the planetary theory data
 //! onto it.
 
-use crate::container6::{self, BankData, LinearTerm, SectionInput, SectionSpec};
+use crate::container4::{self, BankData, LinearTerm, SectionInput, SectionSpec};
 use crate::planetary::parse::BodyData;
 use crate::planetary::theory::{self, Theory};
 
-pub use crate::container6::{
+pub use crate::container4::{
     BANK_MODE_LINEAR_SHARED, BankLayout, BuiltContainer, ContainerView, HEADER_LEN, SectionView,
     TIME_UNIT_MILLENNIUM,
 };
@@ -210,7 +210,7 @@ pub fn build(
             }
         })
         .collect();
-    container6::build(theory.theory_id, metadata, &inputs)
+    container4::build(theory.theory_id, metadata, &inputs)
 }
 
 /// Bank length for a schema-6 bank, including padding to 64 bytes.
@@ -220,7 +220,7 @@ pub fn build(
 #[cfg(test)]
 #[must_use]
 pub fn bank_len6(count: usize, arguments: Option<usize>) -> usize {
-    container6::bank_len_linear(count, arguments)
+    container4::bank_len_linear(count, arguments)
 }
 
 /// Parses and structurally validates a container.
@@ -228,7 +228,7 @@ pub fn bank_len6(count: usize, arguments: Option<usize>) -> usize {
 /// The checks mirror `octant-data`'s rev3 reader so that a container accepted
 /// here is accepted by the library, plus the planetary constants.
 pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
-    let view = container6::parse(bytes)?;
+    let view = container4::parse(bytes)?;
     for (index, section) in view.sections.iter().enumerate() {
         validate_section(section).map_err(|error| format!("section {index}: {error}"))?;
     }
@@ -254,7 +254,7 @@ fn validate_section(section: &SectionView) -> Result<(), String> {
     if section.kind != theory::container::KIND {
         return Err(format!("unexpected kind {}", section.kind));
     }
-    if section.series_id != theory::container::SERIES_ID {
+    if section.series_id != u32::from(theory::container::SERIES_ID) {
         return Err(format!("unexpected series_id {}", section.series_id));
     }
     Ok(())
@@ -263,7 +263,7 @@ fn validate_section(section: &SectionView) -> Result<(), String> {
 /// Decodes the four planes of a bank as `[phi0, phi1, S, C]`.
 #[must_use]
 pub fn read_planes(bytes: &[u8], section: &SectionView) -> [Vec<f64>; 4] {
-    container6::read_planes(bytes, section)
+    container4::read_planes(bytes, section)
 }
 
 /// Resolves the term layout of an on-disk container.
@@ -272,17 +272,17 @@ pub fn read_planes(bytes: &[u8], section: &SectionView) -> [Vec<f64>; 4] {
 /// instead of guessing which one it is. Only the schema-6 revision-3 layouts
 /// are accepted.
 pub fn detect_layout(bytes: &[u8]) -> Result<BankLayout, String> {
-    container6::detect_layout(bytes)
+    container4::detect_layout(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::container6::{
+    use crate::container4::{
         BANK_FLAG_INTERLEAVED_SC, BANK_FLAG_LINEAR, BANK_FLAG_SHARED_TABLE, BANK_FLAG_ZERO_C,
         BANK_FLAG_ZERO_S, SCHEMA6_BANK_VERSION,
     };
-    use crate::container6::{SCHEMA6_BANK_HEADER_LEN, read_u16, read_u64};
+    use crate::container4::{SCHEMA6_BANK_HEADER_LEN, read_u16, read_u64};
     use crate::planetary::parse::{Series, Term};
     use crate::sha256;
 
@@ -440,9 +440,9 @@ mod tests {
         let section = &view.sections[0];
         assert_eq!(section.time_unit, TIME_UNIT_MILLENNIUM);
         assert_eq!(section.bank_mode, BANK_MODE_LINEAR_SHARED);
-        assert_eq!(read_u16(&built.bytes, 8), Some(3));
+        assert_eq!(read_u16(&built.bytes, 8), Some(4));
         let bank = &built.bytes[section.term_offset as usize..][..section.term_len as usize];
-        assert_eq!(&bank[0..8], b"OCTBANK3");
+        assert_eq!(&bank[0..8], b"OCTBANK4");
         assert_eq!(
             read_u64(bank, 8),
             Some(BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE | BANK_FLAG_INTERLEAVED_SC)
@@ -450,7 +450,7 @@ mod tests {
         assert_eq!(read_u64(bank, 16), Some(section.term_count));
         assert_eq!(read_u64(bank, 136), Some(section.term_len));
         assert_eq!(read_u16(bank, 144), Some(SCHEMA6_BANK_VERSION));
-        assert_eq!(read_u16(bank, 144), Some(3));
+        assert_eq!(read_u16(bank, 144), Some(4));
         for offset in [64_usize, 72, 80, 88, 96, 104, 112, 120, 128] {
             assert_eq!(read_u64(bank, offset), Some(0), "offset {offset}");
         }
@@ -582,7 +582,7 @@ mod tests {
         let built = build(theory, &bodies, "{}").expect("build");
         let view = parse(&built.bytes).expect("parse");
         let section = &view.sections[0];
-        let (table0, table1, indices) = crate::container6::read_shared(&built.bytes, section);
+        let (table0, table1, indices) = crate::container4::read_shared(&built.bytes, section);
         assert_eq!(table0, vec![10.0, 20.0, 30.0]);
         assert_eq!(table1, vec![1.0, 2.0, 3.0]);
         assert_eq!(indices, vec![0, 0, 1, 1, 2]);

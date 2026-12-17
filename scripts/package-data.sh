@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Build the distributable Octant data archive, version 3.
+# Build the distributable Octant data archive, version 4.
 #
 #   ./scripts/package-data.sh [--no-check]
 #
-# Produces dist/octant-data-v3.tar.zst and dist/SHA256SUMS. "v3" is the
-# container format version (`format_version = 3`); every container uses
-# `term_schema = 6` with the schema-6 revision-3 192-byte bank
-# (`bank_version = 3`). The archive contains:
+# Produces dist/octant-data-v4.tar.zst and dist/SHA256SUMS. "v4" is the
+# container format version (`format_version = 4`); every container uses
+# `term_schema = 8` with the analytical 192-byte `OCTBANK4` bank
+# (`bank_version = 4`). The archive contains:
 #
 #   NOTICE                       project and data attribution
 #   PROVENANCE-vsop87.md         VSOP87 provenance, hashes and risk acceptance
@@ -15,13 +15,15 @@
 #   manifest.toml                merged index for the whole archive
 #   manifest-vsop87.toml         generated VSOP87 metadata
 #   manifest-elp82b.toml         generated ELP2000-82B metadata
-#   vsop87a.octant … vsop87e.octant   v3, schema-6 rev3 linear per-term
-#   elp82b.octant                v3, schema-6 rev3 (multi-arg + linear)
+#   vsop87a.octant … vsop87e.octant   v4, OCTBANK4 linear per-term
+#   elp82b.octant                v4, OCTBANK4 (multi-arg + linear)
 #
-# Container sizes are fixed and checked by scripts/verify-data.sh:
-#   VSOP87A..E   1 081 280 + 895 424 + 1 200 448 + 813 376 + 1 305 728
-#                = 5 296 256 B
-#   ELP82B       1 134 976 B
+# Container sizes are fixed and checked by scripts/verify-data.sh. The v4
+# 128-byte section records grow the section table by 16 bytes per section
+# versus v3; the analytical bank payload itself is unchanged:
+#   VSOP87A..E   1 083 712 + 897 536 + 1 202 688 + 815 616 + 1 308 160
+#                = 5 307 712 B
+#   ELP82B       1 135 552 B
 #
 # The planetary series (VSOP2013/VSOP2010/TOP2013/TOP2010) are fetch-only and
 # are deliberately absent: their IMCCE terms forbid redistribution. See
@@ -46,7 +48,7 @@ for argument in "$@"; do
     case "$argument" in
         --no-check) run_check=0 ;;
         -h | --help)
-            echo "Build dist/octant-data-v3.tar.zst (six schema-6 rev3 containers)."
+            echo "Build dist/octant-data-v4.tar.zst (six v4 containers)."
             echo
             echo "usage: $0 [--no-check]"
             echo
@@ -70,17 +72,17 @@ done
 
 vsop_dir="data/vsop87/octant"
 elp_dir="data/elp82b/octant"
-archive_name="octant-data-v3.tar.zst"
+archive_name="octant-data-v4.tar.zst"
 dist_dir="dist"
 
 vsop_containers=(vsop87a.octant vsop87b.octant vsop87c.octant vsop87d.octant vsop87e.octant)
 declare -A expected_sizes=(
-    [vsop87a.octant]=1081280
-    [vsop87b.octant]=895424
-    [vsop87c.octant]=1200448
-    [vsop87d.octant]=813376
-    [vsop87e.octant]=1305728
-    [elp82b.octant]=1134976
+    [vsop87a.octant]=1083712
+    [vsop87b.octant]=897536
+    [vsop87c.octant]=1202688
+    [vsop87d.octant]=815616
+    [vsop87e.octant]=1308160
+    [elp82b.octant]=1135552
 )
 
 for dir in "$vsop_dir" "$elp_dir"; do
@@ -116,20 +118,21 @@ check_manifest_line() {
     done
 }
 
-echo "checking manifest revisions (schema-6 rev3)"
+echo "checking manifest revisions (octant v4)"
 check_manifest_line "$vsop_dir/manifest.toml" \
-    'format_version = 3' \
-    'term_schema = 6' \
-    'bank_version = 3' \
-    'term_layout = "schema6-rev3-linear-per-term"'
+    'format_version = 4' \
+    'container = "v4"' \
+    'term_schema = 8' \
+    'bank_version = 4' \
+    'term_layout = "octant-v4-linear-per-term"'
 check_manifest_line "$elp_dir/manifest.toml" \
-    'format_version = 3' \
-    'container = "v3"' \
-    'term_schema = 6' \
-    'bank_version = 3' \
-    'term_layout = "schema6-rev3"'
+    'format_version = 4' \
+    'container = "v4"' \
+    'term_schema = 8' \
+    'bank_version = 4' \
+    'term_layout = "octant-v4-analytical"'
 
-echo "checking container sizes (schema-6 rev3 layout)"
+echo "checking container sizes (octant v4 layout)"
 for file in "${vsop_containers[@]}"; do
     actual="$(wc -c <"$vsop_dir/$file")"
     expected="${expected_sizes[$file]}"
@@ -155,10 +158,10 @@ echo "verifying source checksums"
 )
 
 if [[ "$run_check" == 1 ]]; then
-    echo "checking VSOP87 schema-6 rev3 reproducibility"
+    echo "checking VSOP87 octant v4 reproducibility"
     cargo run --quiet --manifest-path xtask/Cargo.toml -- \
-        vsop87 check6 --raw data/vsop87 --out data/vsop87/octant
-    echo "checking ELP2000-82B schema-6 rev3 reproducibility"
+        check --raw data/vsop87 --out data/vsop87/octant
+    echo "checking ELP2000-82B octant v4 reproducibility"
     cargo run --quiet --manifest-path xtask/Cargo.toml -- \
         elp82b check --raw data/elp82b --out data/elp82b/octant
 fi
@@ -181,23 +184,23 @@ cp "$elp_dir/elp82b.octant" "$staging/elp82b.octant"
 # deterministic. The two full generated manifests remain authoritative for
 # their theory; this file only indexes the containers and points at them.
 dataset_specs=(
-    "vsop87a.octant|VSOP87A|1|3|manifest-vsop87.toml"
-    "vsop87b.octant|VSOP87B|2|3|manifest-vsop87.toml"
-    "vsop87c.octant|VSOP87C|3|3|manifest-vsop87.toml"
-    "vsop87d.octant|VSOP87D|4|3|manifest-vsop87.toml"
-    "vsop87e.octant|VSOP87E|5|3|manifest-vsop87.toml"
-    "elp82b.octant|ELP2000-82B|10|3|manifest-elp82b.toml"
+    "vsop87a.octant|VSOP87A|1|4|manifest-vsop87.toml"
+    "vsop87b.octant|VSOP87B|2|4|manifest-vsop87.toml"
+    "vsop87c.octant|VSOP87C|3|4|manifest-vsop87.toml"
+    "vsop87d.octant|VSOP87D|4|4|manifest-vsop87.toml"
+    "vsop87e.octant|VSOP87E|5|4|manifest-vsop87.toml"
+    "elp82b.octant|ELP2000-82B|10|4|manifest-elp82b.toml"
 )
 {
     printf '# Generated by `scripts/package-data.sh`; do not edit by hand.\n'
-    printf '# All containers are format_version 3 with term_schema 6 revision 3.\n'
-    printf 'format_version = 3\n'
-    printf 'term_schema = 6\n'
-    printf 'term_layout = "schema6-rev3"\n'
-    printf 'bank_version = 3\n'
+    printf '# All containers are format_version 4 with term_schema 8 and OCTBANK4.\n'
+    printf 'format_version = 4\n'
+    printf 'term_schema = 8\n'
+    printf 'term_layout = "octant-v4"\n'
+    printf 'bank_version = 4\n'
     printf 'archive = "%s"\n' "$archive_name"
     printf 'generator = "xtask"\n'
-    printf 'container_format_versions = [3]\n'
+    printf 'container_format_versions = [4]\n'
     printf 'dataset_count = %d\n' "${#dataset_specs[@]}"
     printf 'manifests = ["manifest-vsop87.toml", "manifest-elp82b.toml"]\n'
     for spec in "${dataset_specs[@]}"; do
@@ -209,8 +212,8 @@ dataset_specs=(
         printf 'theory = "%s"\n' "$theory"
         printf 'theory_id = %s\n' "$theory_id"
         printf 'container_format = %s\n' "$container_format"
-        printf 'term_schema = 6\n'
-        printf 'bank_version = 3\n'
+        printf 'term_schema = 8\n'
+        printf 'bank_version = 4\n'
         printf 'bytes = %s\n' "$size"
         printf 'sha256 = "%s"\n' "$digest"
         printf 'manifest = "%s"\n' "$manifest"

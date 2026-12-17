@@ -115,7 +115,7 @@ fn finish_bank(mut out: Vec<u8>, count: usize, flags: u64) -> Vec<u8> {
         out.push(0);
     }
     let bank_len = out.len() as u64;
-    out[..8].copy_from_slice(b"OCTBANK3");
+    out[..8].copy_from_slice(b"OCTBANK4");
     write_u64(&mut out, 8, flags);
     write_u64(&mut out, 16, count as u64);
     write_u64(&mut out, 136, bank_len);
@@ -358,7 +358,7 @@ struct SectionSpec {
     coordinate_system: u8,
     units: u16,
     coordinate: u8,
-    series_id: u16,
+    series_id: u32,
     alpha: u8,
     kind: u8,
     arg_set: u8,
@@ -415,7 +415,7 @@ impl SectionSpec {
         }
     }
 
-    fn multi_arg(body_id: u16, coordinate: u8, series_id: u16) -> Self {
+    fn multi_arg(body_id: u16, coordinate: u8, series_id: u32) -> Self {
         Self {
             body_id,
             frame: 4,
@@ -462,7 +462,18 @@ impl SectionSpec {
 
 fn build(sections: &[SectionSpec]) -> Vec<u8> {
     let mut sorted = sections.to_vec();
-    sorted.sort_by_key(|s| (s.body_id, s.coordinate, s.series_id, s.alpha));
+    sorted.sort_by_key(|s| {
+        (
+            s.body_id,
+            0_i32,
+            0_i32,
+            0_u8,
+            s.frame as i32,
+            s.coordinate,
+            s.series_id,
+            s.alpha,
+        )
+    });
 
     let table_len = SECTION_LEN_V2 * sorted.len();
     let mut cursor = HEADER_LEN + table_len;
@@ -488,34 +499,34 @@ fn build(sections: &[SectionSpec]) -> Vec<u8> {
     for (index, section) in sorted.iter().enumerate() {
         let base = HEADER_LEN + index * SECTION_LEN_V2;
         write_u16(&mut bytes, base, section.body_id);
-        bytes[base + 2] = section.frame;
+        bytes[base + 2] = 0;
         bytes[base + 3] = section.coordinate_system;
         write_u16(&mut bytes, base + 4, section.units);
         bytes[base + 6] = 1;
         bytes[base + 7] = section.kind;
-        write_u16(&mut bytes, base + 8, TermSchema::Schema6.id());
-        bytes[base + 10] = section.alpha;
+        write_u16(&mut bytes, base + 8, TermSchema::Universal.id());
+        bytes[base + 10] = octant_data::ids::BankKind::Analytical.id();
         bytes[base + 11] = section.coordinate;
-        write_u16(&mut bytes, base + 12, 0);
+        bytes[base + 12..base + 16].copy_from_slice(&(section.frame as i32).to_le_bytes());
         write_f64(&mut bytes, base + 16, VALIDITY.0);
         write_f64(&mut bytes, base + 24, VALIDITY.1);
         write_u64(&mut bytes, base + 32, offsets[index] as u64);
         write_u64(&mut bytes, base + 40, section.payload.len() as u64);
         write_u64(&mut bytes, base + 48, section.term_count);
-
-        bytes[base + 64] = section.arg_count;
-        bytes[base + 65] = section.coef_count;
-        bytes[base + 66] = section.arg_set;
-        bytes[base + 67] = section.param_set;
-        bytes[base + 68..base + 85].copy_from_slice(&section.arg_ids);
-        bytes[base + 85] = section.arg_max_power;
-        bytes[base + 86] = section.cal_kind;
-        bytes[base + 87] = section.cal_count;
-        bytes[base + 88] = u8::from(section.has_period);
-        bytes[base + 89..base + 97].copy_from_slice(&section.cal_param_ids);
-        write_u16(&mut bytes, base + 97, section.series_id);
-        bytes[base + 99] = section.time_unit;
-        bytes[base + 100] = section.bank_mode;
+        write_u32(&mut bytes, base + 64, section.series_id);
+        write_u16(&mut bytes, base + 68, u16::from(section.bank_mode));
+        bytes[base + 70] = section.alpha;
+        bytes[base + 71] = section.time_unit;
+        bytes[base + 80] = section.arg_count;
+        bytes[base + 81] = section.coef_count;
+        bytes[base + 82] = section.arg_set;
+        bytes[base + 83] = section.param_set;
+        bytes[base + 84..base + 101].copy_from_slice(&section.arg_ids);
+        bytes[base + 101] = section.arg_max_power;
+        bytes[base + 102] = section.cal_kind;
+        bytes[base + 103] = section.cal_count;
+        bytes[base + 104] = u8::from(section.has_period);
+        bytes[base + 105..base + 113].copy_from_slice(&section.cal_param_ids);
 
         bytes[offsets[index]..offsets[index] + section.payload.len()]
             .copy_from_slice(&section.payload);
@@ -599,8 +610,11 @@ fn parses_vsop87_like_per_term_bank() {
     let container = parse(&bytes);
     let parsed = container.section(0).expect("section");
 
-    assert_eq!(parsed.term_schema, TermSchema::Schema6.id());
-    assert_eq!(parsed.term_size, 0);
+    assert_eq!(parsed.term_schema, TermSchema::Universal.id());
+    assert_eq!(
+        parsed.bank_kind,
+        octant_data::ids::BankKind::Analytical.id()
+    );
     assert_eq!(parsed.time_unit(), Some(TimeUnit::Millennium));
     assert_eq!(parsed.time_unit_id(), 1);
     assert_eq!(parsed.bank_mode(), Some(BankMode::LinearPerTerm));
@@ -863,7 +877,7 @@ fn revision_three_tail_stays_reserved() {
         SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
             .with_payload(linear_per_term_bank(&VSOP_TERMS)),
     ]);
-    bytes[HEADER_LEN + 101] = 1;
+    bytes[HEADER_LEN + 120] = 1;
     repatch_digest(&mut bytes);
     assert_eq!(
         Container::parse(&bytes, Verify::Payload).unwrap_err(),
@@ -877,7 +891,10 @@ fn revision_three_reserved_fields_stay_zero() {
         SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
             .with_payload(linear_per_term_bank(&VSOP_TERMS)),
     ]);
-    for offset in [14_usize, 15, 56, 57, 58, 59, 60, 61, 62, 63] {
+    for offset in [
+        76_usize, 77, 78, 79, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
+        127,
+    ] {
         let mut bytes = base.clone();
         bytes[HEADER_LEN + offset] = 1;
         repatch_digest(&mut bytes);
@@ -901,7 +918,7 @@ fn patch_bank(bytes: &mut [u8], offset: usize, value: u64) {
 
 #[test]
 fn rejects_old_and_unknown_bank_versions() {
-    for version in [1_u16, 2, 4, 99] {
+    for version in [1_u16, 2, 3, 5, 99] {
         let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
             .with_payload(linear_per_term_bank(&VSOP_TERMS));
         let mut bytes = build(&[section]);

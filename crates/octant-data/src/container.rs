@@ -1,4 +1,4 @@
-//! Parser and validator for the `.octant` container format.
+//! Parser and validator for the `.octant` container format v4.
 //!
 //! The parser works on an arbitrary byte slice and is allocation-free on the
 //! sequential path (all builds, including `no_std`, and with the `parallel`
@@ -7,102 +7,107 @@
 //! validate their independent per-section checks on a rayon pool; that path
 //! allocates a small result vector (and the rayon pool's worker threads on
 //! first use), while the cross-section ordering/ownership checks and the error
-//! priority stay sequential and deterministic. All
-//! multi-byte fields are little-endian and decoded with `from_le_bytes` on
-//! unaligned slices, so ordinary scalar parsing requires no pointer casts. The
-//! only pointer reinterpretation is in the three checked zero-copy helpers
+//! priority stay sequential and deterministic. All multi-byte fields are
+//! little-endian and decoded with `from_le_bytes` on unaligned slices, so
+//! ordinary scalar parsing requires no pointer casts. The only pointer
+//! reinterpretation is in the three checked zero-copy helpers
 //! [`F64Array::as_slice`], [`I16Array::as_slice`] and [`U16Array::as_slice`],
 //! each of which requires native little-endian, a whole number of elements and
 //! the target alignment and otherwise returns `None`.
 //!
-//! Only `format_version = 3` with 112-byte section records is supported:
-//!  * `term_schema = 6`: the 192-byte [`Schema6Bank`] header (`OCTBANK3`,
-//!    `bank_version = 3`) for analytical trigonometric series;
-//!  * `term_schema = 7`: the 192-byte [`ChebyshevBank`] header (`OCTCHEB1`,
-//!    `bank_version = 1`) for JPL DE Chebyshev segments.
+//! Only `format_version = 4` with a 128-byte header, 128-byte sections and
+//! `term_schema = 8` is supported:
+//!  * `bank_kind = 1`: the 192-byte [`Schema6Bank`] header (`OCTBANK4`,
+//!    `bank_version = 4`) for analytical trigonometric series;
+//!  * `bank_kind = 2`: the 256-byte [`NumericBank`] header (`OCTNUM4`,
+//!    `bank_version = 4`) for numerical ephemeris encodings 1..=7.
 //!
-//! Legacy container versions, unknown term schemas and older bank revisions are
-//! rejected. The full byte layout is documented in
+//! Legacy container versions v1..v3, old term schemas and older bank revisions
+//! are rejected. The full byte layout is documented in
 //! [docs/container.md](../../../docs/container.md).
 //!
 //! # Data model
 //!
 //! A validated [`Container`] owns a header, a sorted table of [`Section`]
-//! records and an optional metadata blob. Each section identifies one series
-//! of one body and one coordinate component by `(body_id, coordinate,
-//! series_id, alpha)`. Its [`Section::terms`] slice points at a schema-6 bank
-//! that is either a linear [`LinearView`] (shared or per-term phases) or a
-//! [`MultiArgView`]. All views are zero-copy borrows of the input byte slice;
+//! records, an optional metadata blob and an optional [`ContainerIndex`]. Each
+//! section identifies one series/bank by `(body_id, target, center,
+//! frame_scheme, frame_id, coordinate, series_id, alpha)`. Its
+//! [`Section::terms`] slice points at either an analytical `OCTBANK4` bank
+//! ([`LinearView`] or [`MultiArgView`]) or a numerical `OCTNUM4` bank
+//! ([`NumericBank`]). All views are zero-copy borrows of the input byte slice;
 //! no allocation or data copy happens after parsing.
 //!
 //! Units and scales belong to the container metadata, not to the Rust types:
-//! [`Section`] stores raw identifiers for frame, coordinate system, units, time
-//! scale, series kind, time unit and bank mode (see [`crate::ids`]); validity
-//! endpoints are Julian dates in the section's `time_scale`; phases are in
-//! radians, periods in years, and amplitudes/coefficients are raw stored values
-//! in the section's `units`. The theory crate interprets them.
-//!
-//! A schema-6 section adds `series_id`, `time_unit`, `bank_mode` and the
-//! multi-argument extension (`arg_set`, `arg_count`, `arg_ids`, `coef_count`,
-//! calibration and period metadata). See [`Container::parse`],
-//! [`Section::terms_view`] and [`Section::schema6_bank`] for the full invariant
-//! list.
+//! [`Section`] stores raw identifiers for frame scheme/id, coordinate system,
+//! units, time scale, series kind, time unit and bank mode/encoding (see
+//! [`crate::ids`]); validity endpoints are Julian dates in the section's
+//! `time_scale`; analytical phases are in radians, periods in years, and
+//! amplitudes/coefficients are raw stored values in the section's `units`.
+//! Numerical banks store km/km/s (or encoding-specific scaled units) over TDB
+//! seconds past J2000.
 
 use crate::checksum::sha256;
 use crate::error::DataError;
-use octant_core::JD_J2000;
-
-use crate::ids::{BankMode, CoordinateSystem, SeriesKind, TermSchema, TimeScale, TimeUnit, Units};
+use crate::ids::{
+    BankKind, BankMode, CoordinateSystem, NumericEncoding, SeriesKind, TermSchema, TimeScale,
+    TimeUnit, Units,
+};
+use crate::index::ContainerIndex;
+use crate::numeric::{NumericBank, parse_numeric_bank};
 
 /// Container magic bytes.
 pub const MAGIC: [u8; 8] = *b"OCTANT\0\0";
 
-/// Container format version with schema-6 revision 3 (112-byte section records).
-pub const FORMAT_VERSION_V3: u16 = 3;
+/// Container format version 4 (128-byte header and section records).
+pub const FORMAT_VERSION_V4: u16 = 4;
+
+/// Legacy alias for [`FORMAT_VERSION_V4`] kept for source compatibility.
+pub const FORMAT_VERSION_V3: u16 = FORMAT_VERSION_V4;
 
 /// Newest format version understood by this crate.
-pub const LATEST_FORMAT_VERSION: u16 = FORMAT_VERSION_V3;
+pub const LATEST_FORMAT_VERSION: u16 = FORMAT_VERSION_V4;
 
 /// Size of the fixed header in bytes.
 pub const HEADER_LEN: usize = 128;
 
 /// Size of one section table record in bytes.
-pub const SECTION_LEN_V2: usize = 112;
+pub const SECTION_LEN: usize = 128;
 
-/// Offset of the multi-argument extension inside a section record.
-const SECTION_EXTENSION_OFFSET: usize = 64;
+/// Legacy alias for [`SECTION_LEN`] kept for source compatibility.
+pub const SECTION_LEN_V2: usize = SECTION_LEN;
 
-/// Size of the unified schema-6 bank header in bytes.
+/// Header flag bit 0: an optional metadata blob is present.
+pub const HEADER_FLAG_METADATA: u32 = 1 << 0;
+
+/// Header flag bit 1: an optional container index (`OCTIDX1`) is present.
+pub const HEADER_FLAG_INDEX: u32 = 1 << 1;
+
+/// All header flag bits defined by format v4.
+pub const HEADER_FLAGS_KNOWN: u32 = HEADER_FLAG_METADATA | HEADER_FLAG_INDEX;
+
+/// Section flag bit 0: `body_id` is a canonical alias for `target`.
+pub const SECTION_FLAG_BODY_ID_ALIAS: u32 = 1 << 0;
+
+/// Section flag bit 1: preferred bank when several cover the same pair/time.
+pub const SECTION_FLAG_PREFERRED: u32 = 1 << 1;
+
+/// All section flag bits defined by format v4.
+pub const SECTION_FLAGS_KNOWN: u32 = SECTION_FLAG_BODY_ID_ALIAS | SECTION_FLAG_PREFERRED;
+
+/// Size of the unified analytical bank header in bytes.
 pub const SCHEMA6_BANK_HEADER_LEN: usize = 192;
 
-/// Bank revision stored at offset 144 of a schema-6 bank.
-pub const SCHEMA6_BANK_VERSION: u16 = 3;
+/// Bank revision stored at offset 144 of an analytical bank.
+pub const SCHEMA6_BANK_VERSION: u16 = 4;
 
-/// Magic bytes at the start of a schema-6 bank.
-pub const SHARED_BANK_MAGIC: [u8; 8] = *b"OCTBANK3";
+/// Revision of a v4 analytical bank (`OCTBANK4`).
+pub const ANALYTICAL_BANK_VERSION: u16 = SCHEMA6_BANK_VERSION;
 
-/// Magic bytes at the start of a schema-7 Chebyshev bank.
-pub const CHEBYSHEV_BANK_MAGIC: [u8; 8] = *b"OCTCHEB1";
+/// Magic bytes at the start of a v4 analytical bank.
+pub const ANALYTICAL_BANK_MAGIC: [u8; 8] = *b"OCTBANK4";
 
-/// Revision stored at offset 8 of a schema-7 Chebyshev bank header.
-pub const CHEBYSHEV_BANK_VERSION: u16 = 1;
-
-/// Size in bytes of the schema-7 Chebyshev bank header.
-pub const CHEBYSHEV_BANK_HEADER_LEN: usize = 192;
-
-/// Size in bytes of one schema-7 record descriptor.
-pub const CHEBYSHEV_RECORD_LEN: usize = 64;
-
-/// Maximum number of Chebyshev coefficients per coordinate component.
-pub const MAX_CHEBYSHEV_COEFFICIENTS: usize = 64;
-
-/// Number of TDB seconds in one Julian day.
-const SECONDS_PER_DAY: f64 = 86_400.0;
-
-/// Converts TDB seconds past J2000 to a Julian date.
-fn et_to_jd(seconds: f64) -> f64 {
-    JD_J2000 + seconds / SECONDS_PER_DAY
-}
+/// Alias for [`ANALYTICAL_BANK_MAGIC`] kept for source compatibility.
+pub const SHARED_BANK_MAGIC: [u8; 8] = ANALYTICAL_BANK_MAGIC;
 
 /// Bank flag: linear `S`/`C` planes with `F = phi0 + phi1*T`.
 pub const BANK_FLAG_LINEAR: u64 = 1 << 0;
@@ -147,7 +152,7 @@ pub const BANK_FLAG_ZERO_CAL_B: u64 = 1 << 11;
 /// valid for linear-shared banks with both planes present.
 pub const BANK_FLAG_INTERLEAVED_SC: u64 = 1 << 12;
 
-/// All bank flag bits defined by schema-6 revision 3.
+/// All analytical bank flag bits defined by `OCTBANK4`.
 pub const BANK_FLAGS_KNOWN: u64 = BANK_FLAG_LINEAR
     | BANK_FLAG_MULTI_ARG
     | BANK_FLAG_SHARED_TABLE
@@ -162,10 +167,10 @@ pub const BANK_FLAGS_KNOWN: u64 = BANK_FLAG_LINEAR
     | BANK_FLAG_ZERO_CAL_B
     | BANK_FLAG_INTERLEAVED_SC;
 
-/// Size in bytes of one `(phi0, phi1)` pair of a schema-6 argument table.
+/// Size in bytes of one `(phi0, phi1)` pair of an analytical argument table.
 pub const SHARED_ARGUMENT_LEN: usize = 16;
 
-/// Maximum number of fundamental arguments in a v3 section (`arg_count`).
+/// Maximum number of fundamental arguments in an analytical section (`arg_count`).
 pub const MAX_ARGUMENTS: usize = 17;
 
 /// Maximum number of entries in a shared `(phi0, phi1)` argument table
@@ -220,7 +225,7 @@ pub const COORDINATE_OFFSET: usize = 11;
 /// How thoroughly [`Container::parse`] validates the input.
 ///
 /// Both modes validate the header, section table, extension fields and every
-/// schema-6 bank structurally. They differ only in whether the payload SHA-256
+/// bank structurally. They differ only in whether the payload SHA-256
 /// digest stored in the header is recomputed.
 ///
 /// The enum is `#[non_exhaustive]` to allow stricter verification modes in the
@@ -267,15 +272,15 @@ pub enum Verify {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
-    /// Container format version.
+    /// Container format version (always `4`).
     pub format_version: u16,
-    /// Size of one section record in bytes (112).
+    /// Size of one section record in bytes (128).
     pub section_len: usize,
-    /// Feature flags (bit 0: metadata present).
+    /// Feature flags (bit 0: metadata, bit 1: index).
     pub flags: u32,
-    /// Theory identifier (for example `1` for VSOP87A).
+    /// Informational theory identifier.
     pub theory_id: u16,
-    /// Total file length in bytes.
+    /// Total file length in bytes (multiple of 64).
     pub total_len: u64,
     /// Offset of the section table (always 128).
     pub section_table_offset: u64,
@@ -289,16 +294,23 @@ pub struct Header {
     pub metadata_offset: u64,
     /// Length of optional metadata, or zero.
     pub metadata_len: u64,
+    /// Offset of the optional `OCTIDX1` index blob, or zero.
+    pub index_offset: u64,
+    /// Length of the optional index blob in bytes, or zero.
+    pub index_len: u64,
 }
 
 impl Header {
     /// Returns whether the container carries a metadata blob.
-    ///
-    /// Equivalent to `metadata_len != 0`; the parser enforces that flag bit `0`
-    /// agrees with this condition.
     #[must_use]
     pub const fn has_metadata(&self) -> bool {
         self.metadata_len != 0
+    }
+
+    /// Returns whether the container carries an `OCTIDX1` index blob.
+    #[must_use]
+    pub const fn has_index(&self) -> bool {
+        self.index_len != 0
     }
 }
 
@@ -350,52 +362,62 @@ impl Calibration {
     }
 }
 
-/// A decoded section record with its term bytes.
+/// A decoded v4 section record with its bank bytes.
 ///
-/// A section describes one series of one body and one coordinate component.
-/// All identifier fields are raw container values (see [`crate::ids`]); the
-/// typed accessors [`Section::time_unit`] and [`Section::bank_mode`] decode the
-/// fields that live in the section extension. `validity_start`/`validity_end` are
-/// Julian dates in `time_scale`; `term_offset`/`term_len` are absolute file
-/// offsets/bytes; `coordinate` is 1-based and validated against the coordinate
-/// system's dimension count.
+/// A section describes one series or numerical bank of one body/target/center
+/// and one coordinate component. All identifier fields are raw container values
+/// (see [`crate::ids`]); the typed accessors [`Section::time_unit`],
+/// [`Section::bank_kind`], [`Section::bank_mode`] and
+/// [`Section::numeric_encoding`] decode the raw bytes. `validity_start` and
+/// `validity_end` are Julian dates in `time_scale`; `term_offset`/`term_len`
+/// are absolute file offsets/bytes of the bank; `coordinate` is 1-based and
+/// validated against the coordinate system's dimension count.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Section<'a> {
-    /// Global body identifier.
+    /// Global body identifier (`1..=12` canonical; `0` allowed for a generic
+    /// numeric NAIF target).
     pub body_id: u16,
-    /// Reference frame identifier.
+    /// Legacy Octant frame identifier alias (`frame_id` when `frame_scheme = 0`).
     pub frame: u8,
+    /// Reference frame scheme: `0` = Octant legacy frame id, `1` = NAIF frame.
+    pub frame_scheme: u8,
     /// Coordinate system identifier.
     pub coordinate_system: u8,
     /// Units identifier.
     pub units: u16,
     /// Time scale identifier.
     pub time_scale: u8,
-    /// Series kind identifier.
+    /// Series kind identifier (`1..=3` analytical, `4..=8` numerical).
     pub kind: u8,
-    /// Term schema identifier (always `6`).
+    /// Term schema identifier (always `8` in v4).
     pub term_schema: u16,
-    /// Power of `T` applied to the whole series (`t_power`).
+    /// Bank kind: `1` analytical (`OCTBANK4`), `2` numerical (`OCTNUM4`).
+    pub bank_kind: u8,
+    /// Power of `T` applied to the whole analytical series (`t_power`).
     pub alpha: u8,
     /// Coordinate index inside the coordinate system (1-based).
-    ///
-    /// The section record stores it at offset 11. A value of zero is rejected
-    /// with [`DataError::BadCoordinate`].
     pub coordinate: u8,
-    /// Size of one term record in bytes; zero for the schema-6 bank.
-    pub term_size: u16,
+    /// Frame identifier: legacy Octant id for `frame_scheme = 0`, otherwise a
+    /// NAIF frame id.
+    pub frame_id: i32,
     /// Validity interval start as a Julian date in `time_scale`.
     pub validity_start: f64,
     /// Validity interval end as a Julian date in `time_scale`.
     pub validity_end: f64,
-    /// Absolute offset of the first term (or of the term bank).
+    /// Absolute offset of the bank (64-byte aligned).
     pub term_offset: u64,
-    /// Length of the term block in bytes.
+    /// Length of the bank in bytes (64-byte multiple).
     pub term_len: u64,
-    /// Number of term records.
+    /// Number of terms/records in the bank.
     pub term_count: u64,
-    /// Series index inside one body (`0` for single-series data).
-    pub series_id: u16,
+    /// NAIF target identifier (`0` for analytical sections).
+    pub target: i32,
+    /// NAIF center identifier (`0` for analytical sections).
+    pub center: i32,
+    /// Series index inside one body/pair.
+    pub series_id: u32,
+    /// Raw section flags (`bit0` body_id alias, `bit1` preferred).
+    pub flags: u32,
     /// Catalog of fundamental arguments (`0` = custom, `1..=6` = ELP82B,
     /// ELP/MPP02, VSOP2013/2010 and TOP2013/2010).
     pub arg_set: u8,
@@ -415,183 +437,215 @@ pub struct Section<'a> {
     pub cal: Calibration,
     /// Whether each term stores an optional period in years.
     pub has_period: bool,
-    /// Raw **term bytes** (the complete schema-6 term bank).
+    /// Raw bank bytes (analytical `OCTBANK4` or numerical `OCTNUM4`).
     pub terms: &'a [u8],
-    /// Body-level `(phi0, phi1)` argument table shared by a schema-6 bank.
+    /// Body-level `(phi0, phi1)` argument table shared by analytical banks.
     ///
-    /// Empty for per-term and multi-argument banks. The table is two
-    /// contiguous `f64` planes of `argument_count` entries: `phi0[0..n]` then
-    /// `phi1[0..n]`.
+    /// Empty for per-term/multi-argument and numerical banks.
     pub shared_args: &'a [u8],
-    /// Raw section record bytes (112 bytes).
+    /// Raw section record bytes (128 bytes).
     raw: &'a [u8],
-    /// Raw `time_unit` byte (offset 99).
+    /// Raw `time_unit` byte (offset 71).
     time_unit: u8,
-    /// Raw `bank_mode` byte (offset 100).
-    bank_mode: u8,
-}
-
-/// Decoded section extension (offsets 64..112).
-#[derive(Clone, Copy)]
-struct SectionExtension {
-    series_id: u16,
-    arg_set: u8,
-    param_set: u8,
-    arg_count: u8,
-    arg_max_power: u8,
-    arg_ids: [u8; MAX_ARGUMENTS],
-    coef_count: u8,
-    cal: Calibration,
-    has_period: bool,
-    time_unit: u8,
-    bank_mode: u8,
-}
-
-impl SectionExtension {
-    fn decode(raw: &[u8]) -> Option<Self> {
-        let ext = raw.get(SECTION_EXTENSION_OFFSET..SECTION_LEN_V2)?;
-        let mut arg_ids = [0_u8; MAX_ARGUMENTS];
-        arg_ids.copy_from_slice(ext.get(4..4 + MAX_ARGUMENTS)?);
-        let mut param_ids = [0_u8; MAX_CALIBRATION_PARAMS];
-        param_ids.copy_from_slice(ext.get(25..25 + MAX_CALIBRATION_PARAMS)?);
-        Some(Self {
-            arg_count: *ext.first()?,
-            coef_count: *ext.get(1)?,
-            arg_set: *ext.get(2)?,
-            param_set: *ext.get(3)?,
-            arg_ids,
-            arg_max_power: *ext.get(21)?,
-            cal: Calibration {
-                kind: *ext.get(22)?,
-                count: *ext.get(23)?,
-                param_ids,
-            },
-            has_period: *ext.get(24)? != 0,
-            series_id: read_u16(ext, 33)?,
-            time_unit: *ext.get(35)?,
-            bank_mode: *ext.get(36)?,
-        })
-    }
+    /// Raw `bank_mode` field (offset 68, `u16`).
+    bank_mode: u16,
 }
 
 impl<'a> Section<'a> {
-    fn decode(bytes: &'a [u8], index: usize) -> Option<Self> {
-        let table_offset = index.checked_mul(SECTION_LEN_V2)?.checked_add(HEADER_LEN)?;
-        let raw = bytes.get(table_offset..table_offset.checked_add(SECTION_LEN_V2)?)?;
-        let base = raw.get(..SECTION_LEN_V2)?;
+    pub(crate) fn decode(bytes: &'a [u8], index: usize) -> Option<Self> {
+        let table_offset = index.checked_mul(SECTION_LEN)?.checked_add(HEADER_LEN)?;
+        let raw = bytes.get(table_offset..table_offset.checked_add(SECTION_LEN)?)?;
 
-        let body_id = read_u16(base, 0)?;
-        let alpha = *base.get(10)?;
-        let coordinate = *base.get(COORDINATE_OFFSET)?;
+        let body_id = read_u16(raw, 0)?;
+        let frame_scheme = *raw.get(2)?;
+        let coordinate_system = *raw.get(3)?;
+        let units = read_u16(raw, 4)?;
+        let time_scale = *raw.get(6)?;
+        let kind = *raw.get(7)?;
+        let term_schema = read_u16(raw, 8)?;
+        let bank_kind = *raw.get(10)?;
+        let coordinate = *raw.get(11)?;
+        let frame_id = read_i32(raw, 12)?;
+        let validity_start = read_f64(raw, 16)?;
+        let validity_end = read_f64(raw, 24)?;
+        let term_offset = read_u64(raw, 32)?;
+        let term_len = read_u64(raw, 40)?;
+        let term_count = read_u64(raw, 48)?;
+        let target = read_i32(raw, 56)?;
+        let center = read_i32(raw, 60)?;
+        let series_id = read_u32(raw, 64)?;
+        let bank_mode = read_u16(raw, 68)?;
+        let alpha = *raw.get(70)?;
+        let time_unit = *raw.get(71)?;
+        let flags = read_u32(raw, 72)?;
 
-        let term_offset = read_u64(base, 32)?;
-        let term_len = read_u64(base, 40)?;
-        let term_count = read_u64(base, 48)?;
+        let arg_count = *raw.get(80)?;
+        let coef_count = *raw.get(81)?;
+        let arg_set = *raw.get(82)?;
+        let param_set = *raw.get(83)?;
+        let mut arg_ids = [0_u8; MAX_ARGUMENTS];
+        arg_ids.copy_from_slice(raw.get(84..84 + MAX_ARGUMENTS)?);
+        let arg_max_power = *raw.get(101)?;
+        let cal_kind = *raw.get(102)?;
+        let cal_count = *raw.get(103)?;
+        let has_period = *raw.get(104)? != 0;
+        let mut param_ids = [0_u8; MAX_CALIBRATION_PARAMS];
+        param_ids.copy_from_slice(raw.get(105..105 + MAX_CALIBRATION_PARAMS)?);
+
         let start = usize::try_from(term_offset).ok()?;
         let len = usize::try_from(term_len).ok()?;
         let terms = bytes.get(start..start.checked_add(len)?)?;
 
-        let extension = SectionExtension::decode(raw)?;
-        let term_schema = read_u16(base, 8)?;
-        let shared_args = if term_schema == TermSchema::Schema6.id() {
+        let shared_args = if term_schema == TermSchema::Universal.id()
+            && bank_kind == BankKind::Analytical.id()
+        {
             schema6_shared_table(bytes, terms)
         } else {
             &[]
         };
+        let frame =
+            if frame_scheme == crate::ids::FRAME_SCHEME_OCTANT && (1..=255).contains(&frame_id) {
+                frame_id as u8
+            } else {
+                0
+            };
 
         Some(Self {
             body_id,
-            frame: *base.get(2)?,
-            coordinate_system: *base.get(3)?,
-            units: read_u16(base, 4)?,
-            time_scale: *base.get(6)?,
-            kind: *base.get(7)?,
+            frame,
+            frame_scheme,
+            coordinate_system,
+            units,
+            time_scale,
+            kind,
             term_schema,
+            bank_kind,
             alpha,
             coordinate,
-            term_size: read_u16(base, 12)?,
-            validity_start: read_f64(base, 16)?,
-            validity_end: read_f64(base, 24)?,
+            frame_id,
+            validity_start,
+            validity_end,
             term_offset,
             term_len,
             term_count,
-            series_id: extension.series_id,
-            arg_set: extension.arg_set,
-            param_set: extension.param_set,
-            arg_count: extension.arg_count,
-            arg_max_power: extension.arg_max_power,
-            arg_ids: extension.arg_ids,
-            coef_count: extension.coef_count,
-            cal: extension.cal,
-            has_period: extension.has_period,
+            target,
+            center,
+            series_id,
+            flags,
+            arg_set,
+            param_set,
+            arg_count,
+            arg_max_power,
+            arg_ids,
+            coef_count,
+            cal: Calibration {
+                kind: cal_kind,
+                count: cal_count,
+                param_ids,
+            },
+            has_period,
             terms,
             shared_args,
             raw,
-            time_unit: extension.time_unit,
-            bank_mode: extension.bank_mode,
+            time_unit,
+            bank_mode,
         })
     }
 
-    /// Returns the independent-variable unit of a schema-6 bank.
-    ///
-    /// Returns `None` only for a value that was not parsed by [`Container`];
-    /// validated containers always store `Millennium` or `Century` (the parser
-    /// rejects others with [`DataError::BadTimeUnit`]).
+    pub(crate) fn decode_table(bytes: &'a [u8], index: usize) -> Option<Self> {
+        Self::decode(bytes, index)
+    }
+
+    /// Returns the independent-variable unit of the bank.
     #[must_use]
     pub fn time_unit(&self) -> Option<TimeUnit> {
         TimeUnit::from_id(self.time_unit)
     }
 
-    /// Returns the raw `time_unit` byte (offset 99 of the section record).
+    /// Returns the raw `time_unit` byte (offset 71 of the section record).
     #[must_use]
     pub const fn time_unit_id(&self) -> u8 {
         self.time_unit
     }
 
-    /// Returns the bank layout selector of a schema-6 section.
-    ///
-    /// Returns `None` only for a value that was not parsed by [`Container`];
-    /// validated containers always store a known [`BankMode`] that agrees with
-    /// the bank flags.
+    /// Returns the bank kind of the section.
     #[must_use]
-    pub fn bank_mode(&self) -> Option<BankMode> {
-        BankMode::from_id(self.bank_mode)
+    pub fn bank_kind(&self) -> Option<BankKind> {
+        BankKind::from_id(self.bank_kind)
     }
 
-    /// Returns the raw `bank_mode` byte (offset 100 of the section record).
+    /// Returns the analytical bank layout selector.
+    ///
+    /// Returns `None` for numerical sections and for hand-built values with an
+    /// unknown selector.
     #[must_use]
-    pub const fn bank_mode_id(&self) -> u8 {
+    pub fn bank_mode(&self) -> Option<BankMode> {
+        if self.bank_kind != BankKind::Analytical.id() || self.bank_mode > u16::from(u8::MAX) {
+            return None;
+        }
+        BankMode::from_id(self.bank_mode as u8)
+    }
+
+    /// Returns the raw `bank_mode` field (offset 68, `u16`).
+    #[must_use]
+    pub const fn bank_mode_id(&self) -> u16 {
         self.bank_mode
     }
 
-    /// Returns the sorted key of the section: `(body_id, coordinate,
+    /// Returns the numerical encoding of a numerical section.
+    #[must_use]
+    pub fn numeric_encoding(&self) -> Option<NumericEncoding> {
+        if self.bank_kind != BankKind::Numerical.id() {
+            return None;
+        }
+        NumericEncoding::from_id(self.bank_mode)
+    }
+
+    /// Returns the sorted key of the section:
+    /// `(body_id, target, center, frame_scheme, frame_id, coordinate,
     /// series_id, alpha)`.
     ///
     /// Sections in a validated container are strictly increasing by this key.
     #[must_use]
-    pub const fn key(&self) -> (u16, u8, u16, u8) {
-        (self.body_id, self.coordinate, self.series_id, self.alpha)
+    pub const fn key(&self) -> (u16, i32, i32, u8, i32, u8, u32, u8) {
+        (
+            self.body_id,
+            self.target,
+            self.center,
+            self.frame_scheme,
+            self.frame_id,
+            self.coordinate,
+            self.series_id,
+            self.alpha,
+        )
     }
 
-    /// Returns the decoded term layout for this section.
-    ///
-    /// The container has already validated the section, so this only repeats
-    /// the bounds checks needed to build the zero-copy views.
+    /// Returns the decoded bank view for this section.
     ///
     /// # Errors
     ///
-    /// Returns [`DataError::UnsupportedTermSchema`] for an unknown schema. For
-    /// schema 6 this forwards the errors of [`Section::schema6_bank`]; for
-    /// schema 7 it forwards [`Section::chebyshev_bank`].
+    /// Returns [`DataError::UnsupportedTermSchema`] for an unknown schema,
+    /// [`DataError::UnsupportedBankKind`] for an unknown bank kind and the
+    /// errors of [`Section::schema6_bank`] or [`Section::numeric_bank`].
     pub fn terms_view(&self) -> Result<TermView<'a>, DataError> {
-        match self.term_schema {
-            x if x == TermSchema::Schema6.id() => Ok(TermView::Schema6(self.schema6_bank()?)),
-            x if x == TermSchema::Chebyshev.id() => Ok(TermView::Chebyshev(self.chebyshev_bank()?)),
-            found => Err(DataError::UnsupportedTermSchema { found }),
+        if self.term_schema != TermSchema::Universal.id() {
+            return Err(DataError::UnsupportedTermSchema {
+                found: self.term_schema,
+            });
+        }
+        match BankKind::from_id(self.bank_kind) {
+            Some(BankKind::Analytical) => Ok(TermView::Schema6(self.schema6_bank()?)),
+            Some(BankKind::Numerical) => {
+                let bank = self.numeric_bank().ok_or(DataError::CorruptSection)?;
+                Ok(TermView::Numeric(bank))
+            }
+            None => Err(DataError::UnsupportedBankKind {
+                found: self.bank_kind,
+            }),
         }
     }
 
-    /// Returns the unified schema-6 bank of this section.
+    /// Returns the unified analytical bank (`OCTBANK4`) of this section.
     ///
     /// The bank is exposed as either [`LinearView`] or [`MultiArgView`] via
     /// [`Schema6Bank::view`]. The returned value borrows the same bytes as
@@ -600,42 +654,60 @@ impl<'a> Section<'a> {
     /// # Errors
     ///
     /// Returns [`DataError::UnsupportedTermSchema`] for other schemas,
-    /// [`DataError::UnsupportedBankVersion`] for a revision other than `3`,
+    /// [`DataError::UnsupportedBankKind`] when the section is numerical,
+    /// [`DataError::UnsupportedBankVersion`] for a revision other than `4`,
     /// [`DataError::BadBankFlags`]/[`DataError::BadBankMode`] for inconsistent
     /// flags/mode, [`DataError::BadArgumentCount`] for a bad multi-argument
     /// count and [`DataError::CorruptSection`] (or another specific variant)
     /// when the bank header, magic, planes or padding are inconsistent.
     pub fn schema6_bank(&self) -> Result<Schema6Bank<'a>, DataError> {
-        if self.term_schema != TermSchema::Schema6.id() {
+        if self.term_schema != TermSchema::Universal.id() {
             return Err(DataError::UnsupportedTermSchema {
                 found: self.term_schema,
+            });
+        }
+        if self.bank_kind != BankKind::Analytical.id() {
+            return Err(DataError::UnsupportedBankKind {
+                found: self.bank_kind,
             });
         }
         Schema6Bank::parse(self)
     }
 
-    /// Returns the Chebyshev bank of a schema-7 section.
+    /// Returns the validated numerical bank (`OCTNUM4`) of this section, or
+    /// `None` when the section is analytical or its header cannot be decoded.
     ///
-    /// The returned [`ChebyshevBank`] borrows the section's bank bytes and
-    /// exposes its record descriptors and zero-copy coefficient planes. The
-    /// container parser has already validated the bank (header, 64-byte
-    /// alignment, monotonic non-overlapping records, per-record coefficient
-    /// bounds, finiteness of every coefficient and trailing zero padding), so
-    /// this only decodes the header and descriptor slice and allocates
-    /// nothing.
+    /// Containers produced by [`Container::parse`] have already validated the
+    /// bank, so this is a fast O(1) header decode without rescans.
+    #[must_use]
+    pub fn numeric_bank(&self) -> Option<NumericBank<'a>> {
+        if self.term_schema != TermSchema::Universal.id()
+            || self.bank_kind != BankKind::Numerical.id()
+        {
+            return None;
+        }
+        NumericBank::decode(self).ok()
+    }
+
+    /// Returns the validated numerical bank or a typed error.
     ///
     /// # Errors
     ///
-    /// Returns [`DataError::UnsupportedTermSchema`] when the section is not
-    /// schema 7, or [`DataError::CorruptSection`] if the header or descriptor
-    /// slice is malformed.
-    pub fn chebyshev_bank(&self) -> Result<ChebyshevBank<'a>, DataError> {
-        if self.term_schema != TermSchema::Chebyshev.id() {
+    /// Returns [`DataError::UnsupportedTermSchema`] or
+    /// [`DataError::UnsupportedBankKind`] when the section is not numerical,
+    /// or the header errors of the numeric bank decoder.
+    pub fn try_numeric_bank(&self) -> Result<NumericBank<'a>, DataError> {
+        if self.term_schema != TermSchema::Universal.id() {
             return Err(DataError::UnsupportedTermSchema {
                 found: self.term_schema,
             });
         }
-        ChebyshevBank::decode(self)
+        if self.bank_kind != BankKind::Numerical.id() {
+            return Err(DataError::UnsupportedBankKind {
+                found: self.bank_kind,
+            });
+        }
+        NumericBank::decode(self)
     }
 }
 
@@ -728,7 +800,7 @@ impl<'a> Container<'a> {
     ///
     /// Returns a [`DataError`] for any structural problem: truncation, bad
     /// magic/version/endianness, unaligned or overlapping ranges, unknown
-    /// identifiers, malformed section extensions or schema-6 banks, invalid
+    /// identifiers, malformed section extensions, analytical/numerical banks, invalid
     /// validity windows, unsorted/duplicated sections, inconsistent body
     /// metadata, non-finite terms, or a payload checksum mismatch.
     ///
@@ -752,8 +824,13 @@ impl<'a> Container<'a> {
         if verify == Verify::Payload && container.parallel_validation_enabled() {
             ensure_parallel_pool();
             let payload = bytes.get(HEADER_LEN..).ok_or(DataError::InvalidHeader)?;
-            let (actual, validation) =
-                rayon::join(|| sha256(payload), || container.validate_sections());
+            let (actual, validation) = rayon::join(
+                || sha256(payload),
+                || {
+                    container.validate_sections()?;
+                    container.validate_index()
+                },
+            );
             validation?;
             if actual != header.payload_sha256 {
                 return Err(DataError::ChecksumMismatch {
@@ -765,6 +842,7 @@ impl<'a> Container<'a> {
         }
 
         container.validate_sections()?;
+        container.validate_index()?;
 
         if verify == Verify::Payload {
             let payload = bytes.get(HEADER_LEN..).ok_or(DataError::InvalidHeader)?;
@@ -842,10 +920,8 @@ impl<'a> Container<'a> {
     }
 
     fn raw_body_id(&self, index: usize) -> Option<u16> {
-        let offset = index.checked_mul(SECTION_LEN_V2)?.checked_add(HEADER_LEN)?;
-        let raw = self
-            .bytes
-            .get(offset..offset.checked_add(SECTION_LEN_V2)?)?;
+        let offset = index.checked_mul(SECTION_LEN)?.checked_add(HEADER_LEN)?;
+        let raw = self.bytes.get(offset..offset.checked_add(SECTION_LEN)?)?;
         read_u16(raw, 0)
     }
 
@@ -888,18 +964,30 @@ impl<'a> Container<'a> {
 
     /// Finds a section by body, coordinate index, series and power of `T`.
     ///
-    /// The lookup is a binary search over the sorted section table. Passing
+    /// The lookup scans the contiguous run of sections of `body_id`. Passing
     /// `series_id = 0` addresses single-series data. Returns `None` when the
-    /// key is absent.
+    /// key is absent. For the full v4 key use [`Container::find_key`].
     #[must_use]
     pub fn find_series(
         &self,
         body_id: u16,
         coordinate: u8,
-        series_id: u16,
+        series_id: u32,
         alpha: u8,
     ) -> Option<Section<'a>> {
-        let key = (body_id, coordinate, series_id, alpha);
+        self.sections_for_body(body_id).find(|section| {
+            section.coordinate == coordinate
+                && section.series_id == series_id
+                && section.alpha == alpha
+        })
+    }
+
+    /// Finds a section by its full sorted v4 key.
+    ///
+    /// The key is `(body_id, target, center, frame_scheme, frame_id,
+    /// coordinate, series_id, alpha)`. The lookup is a binary search.
+    #[must_use]
+    pub fn find_key(&self, key: (u16, i32, i32, u8, i32, u8, u32, u8)) -> Option<Section<'a>> {
         let mut low = 0;
         let mut high = self.section_count();
         while low < high {
@@ -914,6 +1002,23 @@ impl<'a> Container<'a> {
         self.section(low).filter(|section| section.key() == key)
     }
 
+    /// Iterates over all sections whose `(target, center)` matches.
+    ///
+    /// The iterator is lazy and allocation-free; it scans the section table
+    /// and yields matching sections in table order.
+    pub fn sections_for_pair(
+        &self,
+        target: i32,
+        center: i32,
+    ) -> impl Iterator<Item = Section<'a>> + 'a {
+        let bytes = self.bytes;
+        let count = self.section_count();
+        (0..count).filter_map(move |index| {
+            let section = Section::decode(bytes, index)?;
+            (section.target == target && section.center == center).then_some(section)
+        })
+    }
+
     /// Returns whether any section belongs to `body_id`.
     #[must_use]
     pub fn has_body(&self, body_id: u16) -> bool {
@@ -923,9 +1028,9 @@ impl<'a> Container<'a> {
     /// Returns the validity interval of `body_id`, if present.
     ///
     /// The endpoints are `(start, end)` Julian dates in the section's
-    /// `time_scale`, inclusive and finite. The parser guarantees that all
-    /// sections of one body agree on the window, so the first section is
-    /// representative.
+    /// `time_scale`, inclusive and finite. For numerical sections of one body
+    /// different targets/pairs may have different windows; the first section is
+    /// returned.
     #[must_use]
     pub fn body_validity(&self, body_id: u16) -> Option<(f64, f64)> {
         self.sections_for_body(body_id)
@@ -948,6 +1053,31 @@ impl<'a> Container<'a> {
         self.bytes.get(start..start.checked_add(len)?)
     }
 
+    /// Returns the raw optional container index bytes (`OCTIDX1`).
+    #[must_use]
+    pub fn index_bytes(&self) -> Option<&'a [u8]> {
+        if self.header.index_len == 0 {
+            return None;
+        }
+        let start = usize::try_from(self.header.index_offset).ok()?;
+        let len = usize::try_from(self.header.index_len).ok()?;
+        self.bytes.get(start..start.checked_add(len)?)
+    }
+
+    /// Returns the decoded optional container index (`OCTIDX1`).
+    #[must_use]
+    pub fn index(&self) -> Option<ContainerIndex<'a>> {
+        let bytes = self.index_bytes()?;
+        ContainerIndex::parse(bytes, self).ok()
+    }
+
+    fn validate_index(&self) -> Result<(), DataError> {
+        if let Some(bytes) = self.index_bytes() {
+            ContainerIndex::parse(bytes, self)?;
+        }
+        Ok(())
+    }
+
     fn validate_sections(&self) -> Result<(), DataError> {
         let terms_start = u64::try_from(
             HEADER_LEN
@@ -959,11 +1089,7 @@ impl<'a> Container<'a> {
         )
         .map_err(|_| DataError::InvalidHeader)?;
 
-        let terms_end = if self.header.metadata_len == 0 {
-            self.header.total_len
-        } else {
-            self.header.metadata_offset
-        };
+        let terms_end = self.header.total_len;
 
         if terms_start > terms_end {
             return Err(DataError::SectionOverlap);
@@ -998,14 +1124,14 @@ impl<'a> Container<'a> {
                     &mut shared_table,
                 )?;
             }
-            return Ok(());
+            return self.check_payload_tail(previous_term_end);
         }
 
         let mut previous: Option<Section<'a>> = None;
         let mut previous_term_end = terms_start;
         // Argument table of the current body: `(args_off, argument_count)`.
-        // Every schema-6 section of one body must reference the same table, and
-        // the first such section must own it (the table lies in its bank).
+        // Every analytical shared-table section of one body must reference the
+        // same table, and the first such section must own it.
         let mut shared_table: Option<(u64, usize)> = None;
 
         for index in 0..self.section_count() {
@@ -1019,7 +1145,43 @@ impl<'a> Container<'a> {
                 &mut shared_table,
             )?;
         }
+        self.check_payload_tail(previous_term_end)
+    }
 
+    fn check_payload_tail(&self, last_term_end: u64) -> Result<(), DataError> {
+        let metadata_end = if self.header.metadata_len == 0 {
+            0
+        } else {
+            self.header
+                .metadata_offset
+                .checked_add(self.header.metadata_len)
+                .ok_or(DataError::InvalidHeader)?
+        };
+        let index_end = if self.header.index_len == 0 {
+            0
+        } else {
+            self.header
+                .index_offset
+                .checked_add(self.header.index_len)
+                .ok_or(DataError::InvalidHeader)?
+        };
+        let end = last_term_end.max(metadata_end).max(index_end);
+        let tail = self
+            .header
+            .total_len
+            .checked_sub(end)
+            .ok_or(DataError::InvalidHeader)?;
+        if tail >= 64 {
+            return Err(DataError::InvalidHeader);
+        }
+        let start = usize::try_from(end).map_err(|_| DataError::InvalidHeader)?;
+        if self
+            .bytes
+            .get(start..)
+            .is_none_or(|bytes| bytes.iter().any(|byte| *byte != 0))
+        {
+            return Err(DataError::InvalidHeader);
+        }
         Ok(())
     }
 
@@ -1046,7 +1208,7 @@ impl<'a> Container<'a> {
             *shared_table = None;
         }
 
-        if section.term_schema == TermSchema::Schema6.id() {
+        if section.bank_kind == BankKind::Analytical.id() {
             if let Some((offset, count)) = schema6_table_ref(section)? {
                 let table_end = schema6_table_end(offset, count)?;
                 let header_end = section
@@ -1069,18 +1231,17 @@ impl<'a> Container<'a> {
         }
 
         if let Some(previous) = previous.as_ref() {
-            if section.body_id < previous.body_id {
+            if section.key() <= previous.key() {
                 return Err(DataError::InvalidIndex);
             }
-            if section.body_id == previous.body_id {
-                if section.key() <= previous.key() {
-                    return Err(DataError::InvalidIndex);
-                }
-                if !self.compatible_body_metadata(section, previous) {
-                    return Err(DataError::InconsistentValidity {
-                        body_id: section.body_id,
-                    });
-                }
+            if section.body_id == previous.body_id
+                && section.bank_kind == BankKind::Analytical.id()
+                && previous.bank_kind == BankKind::Analytical.id()
+                && !self.compatible_body_metadata(section, previous)
+            {
+                return Err(DataError::InconsistentValidity {
+                    body_id: section.body_id,
+                });
             }
         }
 
@@ -1095,18 +1256,33 @@ impl<'a> Container<'a> {
             && self.section_count() >= PARALLEL_VALIDATION_MIN_SECTIONS
     }
 
-    /// Cross-section consistency required of one body.
+    /// Cross-section consistency required of analytical sections of one body.
     ///
-    /// Sections of one body deliberately mix layouts (ELP82B stores the main
-    /// problem, planetary and tidal series separately), so only the observation
-    /// metadata must agree.
+    /// Sections of one body deliberately mix analytical layouts (ELP82B stores
+    /// the main problem, planetary and tidal series separately), so only the
+    /// observation metadata must agree.
     fn compatible_body_metadata(&self, section: &Section<'a>, previous: &Section<'a>) -> bool {
-        section.frame == previous.frame
+        section.frame_scheme == previous.frame_scheme
+            && section.frame_id == previous.frame_id
             && section.coordinate_system == previous.coordinate_system
             && section.units == previous.units
             && section.time_scale == previous.time_scale
             && section.validity_start.to_bits() == previous.validity_start.to_bits()
             && section.validity_end.to_bits() == previous.validity_end.to_bits()
+    }
+
+    fn range_overlaps_special(&self, start: u64, end: u64) -> bool {
+        let overlaps = |special_offset: u64, special_len: u64| -> bool {
+            if special_len == 0 {
+                return false;
+            }
+            let Some(special_end) = special_offset.checked_add(special_len) else {
+                return true;
+            };
+            start < special_end && special_offset < end
+        };
+        overlaps(self.header.metadata_offset, self.header.metadata_len)
+            || overlaps(self.header.index_offset, self.header.index_len)
     }
 
     fn validate_section(
@@ -1115,19 +1291,33 @@ impl<'a> Container<'a> {
         terms_start: u64,
         terms_end: u64,
     ) -> Result<u64, DataError> {
-        if section.body_id == 0 {
+        if section.body_id > 12 {
             return Err(DataError::InvalidSection);
         }
-
         let coordinate_system = CoordinateSystem::from_id(section.coordinate_system).ok_or(
             DataError::UnsupportedCoordinateSystem {
                 found: section.coordinate_system,
             },
         )?;
-        if !crate::ids::frame_id_known(section.frame) {
-            return Err(DataError::UnsupportedFrame {
-                found: section.frame,
-            });
+        match section.frame_scheme {
+            crate::ids::FRAME_SCHEME_OCTANT => {
+                if !crate::ids::frame_id_known(section.frame)
+                    || section.frame_id < 1
+                    || section.frame_id > 5
+                {
+                    return Err(DataError::UnsupportedFrame {
+                        found: section.frame,
+                    });
+                }
+            }
+            crate::ids::FRAME_SCHEME_NAIF => {
+                if section.frame_id == 0 {
+                    return Err(DataError::InvalidSection);
+                }
+            }
+            found => {
+                return Err(DataError::UnsupportedFrameScheme { found });
+            }
         }
         Units::from_id(section.units).ok_or(DataError::UnsupportedUnits {
             found: section.units,
@@ -1138,10 +1328,34 @@ impl<'a> Container<'a> {
         SeriesKind::from_id(section.kind).ok_or(DataError::UnsupportedSeriesKind {
             found: section.kind,
         })?;
-        let schema =
+        let _schema =
             TermSchema::from_id(section.term_schema).ok_or(DataError::UnsupportedTermSchema {
                 found: section.term_schema,
             })?;
+        let bank_kind =
+            BankKind::from_id(section.bank_kind).ok_or(DataError::UnsupportedBankKind {
+                found: section.bank_kind,
+            })?;
+        TimeUnit::from_id(section.time_unit).ok_or(DataError::BadTimeUnit {
+            found: section.time_unit,
+        })?;
+        if section.flags & !SECTION_FLAGS_KNOWN != 0 {
+            return Err(DataError::InvalidSection);
+        }
+        if section.flags & SECTION_FLAG_BODY_ID_ALIAS != 0 && section.body_id == 0 {
+            return Err(DataError::InvalidSection);
+        }
+        if section
+            .raw
+            .get(76..80)
+            .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
+            || section
+                .raw
+                .get(113..SECTION_LEN)
+                .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
+        {
+            return Err(DataError::CorruptSection);
+        }
         if section.alpha > 20 {
             return Err(DataError::InvalidSection);
         }
@@ -1159,7 +1373,7 @@ impl<'a> Container<'a> {
         if section.term_count == 0 || section.term_len == 0 {
             return Err(DataError::InvalidSection);
         }
-        if section.term_offset % 8 != 0 {
+        if section.term_offset % 64 != 0 {
             return Err(DataError::Unaligned);
         }
         if section.term_offset < terms_start {
@@ -1172,16 +1386,46 @@ impl<'a> Container<'a> {
         if section_term_end > terms_end {
             return Err(DataError::InvalidSection);
         }
+        if self.range_overlaps_special(section.term_offset, section_term_end) {
+            return Err(DataError::SectionOverlap);
+        }
+        if section.term_len % 64 != 0 {
+            return Err(DataError::CorruptSection);
+        }
 
-        validate_v2_extension(section)?;
-
-        match schema {
-            TermSchema::Schema6 => {
-                if section.term_size != 0 {
-                    return Err(DataError::UnsupportedTermSize {
-                        found: section.term_size,
+        match bank_kind {
+            BankKind::Analytical => {
+                if section.body_id == 0
+                    || section.target != 0
+                    || section.center != 0
+                    || section.frame_scheme != crate::ids::FRAME_SCHEME_OCTANT
+                {
+                    return Err(DataError::InvalidSection);
+                }
+                if !matches!(
+                    section.time_unit(),
+                    Some(TimeUnit::Millennium | TimeUnit::Century)
+                ) {
+                    return Err(DataError::BadTimeUnit {
+                        found: section.time_unit,
                     });
                 }
+                if section.bank_mode > u16::from(u8::MAX)
+                    || BankMode::from_id(section.bank_mode as u8).is_none()
+                {
+                    return Err(DataError::BadBankMode {
+                        found: section.bank_mode as u8,
+                    });
+                }
+                if !matches!(
+                    SeriesKind::from_id(section.kind),
+                    Some(SeriesKind::Sine | SeriesKind::MultiArgCosine)
+                ) {
+                    return Err(DataError::UnsupportedSeriesKind {
+                        found: section.kind,
+                    });
+                }
+                validate_v2_extension(section)?;
                 let bank = Schema6Bank::parse(section)?;
                 match bank.view() {
                     Schema6View::Linear(_) => {
@@ -1206,64 +1450,47 @@ impl<'a> Container<'a> {
                     return Err(non_finite(section));
                 }
             }
-            TermSchema::Chebyshev => {
-                if section.term_size != 0 {
-                    return Err(DataError::UnsupportedTermSize {
-                        found: section.term_size,
+            BankKind::Numerical => {
+                if coordinate_system != CoordinateSystem::Xyz || section.coordinate != 1 {
+                    return Err(DataError::InvalidSection);
+                }
+                if section.alpha != 0 {
+                    return Err(DataError::InvalidSection);
+                }
+                if section.time_unit != TimeUnit::TdbSecond.id() {
+                    return Err(DataError::BadTimeUnit {
+                        found: section.time_unit,
                     });
                 }
-                if section.term_offset % 64 != 0 {
-                    return Err(DataError::Unaligned);
+                if !matches!(SeriesKind::from_id(section.kind), Some(kind) if kind.id() >= 4) {
+                    return Err(DataError::UnsupportedSeriesKind {
+                        found: section.kind,
+                    });
                 }
-                validate_chebyshev_section(section)?;
-                let _bank = ChebyshevBank::parse(section)?;
+                NumericEncoding::from_id(section.bank_mode).ok_or(
+                    DataError::UnsupportedNumericEncoding {
+                        found: section.bank_mode,
+                    },
+                )?;
+                if section.arg_count != 0
+                    || section.coef_count != 0
+                    || section.arg_set != 0
+                    || section.param_set != 0
+                    || section.arg_max_power != 0
+                    || section.cal.kind != 0
+                    || section.cal.count != 0
+                    || section.has_period
+                    || section.arg_ids.iter().any(|id| *id != 0)
+                    || section.cal.param_ids.iter().any(|id| *id != 0)
+                {
+                    return Err(DataError::CorruptSection);
+                }
+                let _bank = parse_numeric_bank(section)?;
             }
         }
 
         Ok(section_term_end)
     }
-}
-
-/// Validates the section-level contract of a schema-7 Chebyshev section.
-///
-/// A Chebyshev section describes one full XYZ vector segment: `kind =
-/// Chebyshev`, `bank_mode = Chebyshev`, `time_unit = TdbSecond`, `alpha = 0`,
-/// `coordinate = 1` and `term_size = 0`. Fields that only carry meaning for
-/// schema-6 trigonometric banks (`arg_*`, `coef_count`, calibration, period)
-/// must be zero/empty.
-fn validate_chebyshev_section(section: &Section<'_>) -> Result<(), DataError> {
-    if section.kind != SeriesKind::Chebyshev.id() {
-        return Err(DataError::UnsupportedSeriesKind {
-            found: section.kind,
-        });
-    }
-    if section.bank_mode != BankMode::Chebyshev.id() {
-        return Err(DataError::BadBankMode {
-            found: section.bank_mode,
-        });
-    }
-    if section.time_unit != TimeUnit::TdbSecond.id() {
-        return Err(DataError::BadTimeUnit {
-            found: section.time_unit,
-        });
-    }
-    if section.alpha != 0 || section.coordinate != 1 {
-        return Err(DataError::InvalidSection);
-    }
-    if section.arg_count != 0
-        || section.coef_count != 0
-        || section.arg_set != 0
-        || section.param_set != 0
-        || section.arg_max_power != 0
-        || section.cal.kind != 0
-        || section.cal.count != 0
-        || section.has_period
-        || section.arg_ids.iter().any(|id| *id != 0)
-        || section.cal.param_ids.iter().any(|id| *id != 0)
-    {
-        return Err(DataError::CorruptSection);
-    }
-    Ok(())
 }
 
 fn non_finite(section: &Section<'_>) -> DataError {
@@ -1375,34 +1602,20 @@ fn validate_v2_extension(section: &Section<'_>) -> Result<(), DataError> {
         }
     }
 
-    let raw = section.raw;
-    if raw.get(88).is_some_and(|byte| *byte > 1) {
+    if section.raw.get(104).is_some_and(|byte| *byte > 1) {
         return Err(DataError::CorruptSection);
     }
-    // Offsets 14..16 and 56..64 are reserved in the section record (see
-    // docs/container.md §3) and must stay zero.
-    if raw
-        .get(14..16)
-        .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
-        || raw
-            .get(56..64)
-            .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
-    {
-        return Err(DataError::CorruptSection);
-    }
-
     TimeUnit::from_id(section.time_unit).ok_or(DataError::BadTimeUnit {
         found: section.time_unit,
     })?;
-    BankMode::from_id(section.bank_mode).ok_or(DataError::BadBankMode {
-        found: section.bank_mode,
-    })?;
-    if raw
-        .get(101..SECTION_LEN_V2)
-        .is_none_or(|tail| tail.iter().any(|byte| *byte != 0))
-    {
-        return Err(DataError::CorruptSection);
+    if section.bank_mode > u16::from(u8::MAX) {
+        return Err(DataError::BadBankMode {
+            found: section.bank_mode as u8,
+        });
     }
+    BankMode::from_id(section.bank_mode as u8).ok_or(DataError::BadBankMode {
+        found: section.bank_mode as u8,
+    })?;
     Ok(())
 }
 
@@ -1986,7 +2199,7 @@ impl ExactSizeIterator for U16Iter<'_> {}
 /// back to the scalar iterator. Both paths accept exactly
 /// `plane.iter().all(f64::is_finite)`: `NaN` and both infinities are rejected
 /// and trailing partial bytes are ignored.
-fn f64_plane_all_finite(plane: F64Array<'_>) -> bool {
+pub(crate) fn f64_plane_all_finite(plane: F64Array<'_>) -> bool {
     if plane.is_zero() {
         return true;
     }
@@ -2052,15 +2265,17 @@ fn all_indices_below(indices: U16Array<'_>, argument_count: usize) -> bool {
 /// Zero-copy view of the terms of a section.
 ///
 /// The enum is `#[non_exhaustive]` so future term schemas can add variants
-/// without a breaking change. This crate currently accepts only schema 6.
+/// without a breaking change.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum TermView<'a> {
-    /// `term_schema = 6`: linear or multi-argument bank.
+    /// `bank_kind = 1`: analytical linear or multi-argument bank
+    /// (`OCTBANK4`). The variant name is kept for compatibility with the
+    /// previous schema-6 API.
     Schema6(Schema6Bank<'a>),
-    /// `term_schema = 7`: Chebyshev segment bank (`OCTCHEB1`).
-    Chebyshev(ChebyshevBank<'a>),
+    /// `bank_kind = 2`: numerical ephemeris bank (`OCTNUM4`).
+    Numeric(NumericBank<'a>),
 }
 
 /// Resolves one `count`-element plane that must start at or after `min_offset`.
@@ -2123,7 +2338,7 @@ fn optional_f64_plane<'a>(
     }
 }
 
-/// Zero-copy schema-6 bank (`term_schema = 6`, `bank_version = 3`).
+/// Zero-copy analytical bank (`OCTBANK4`, `bank_version = 4`).
 ///
 /// The 192-byte `OCTBANK3` header stores either a linear layout with a shared
 /// body-level argument table or per-term phases, or a multi-argument bank with
@@ -2223,7 +2438,7 @@ impl<'a> Schema6Bank<'a> {
         }
         let bank_len = usize::try_from(read_u64(header, 136).ok_or(DataError::CorruptSection)?)
             .map_err(|_| DataError::CorruptSection)?;
-        if bank_len != bytes.len() || bank_len < SCHEMA6_BANK_HEADER_LEN || bank_len % 8 != 0 {
+        if bank_len != bytes.len() || bank_len < SCHEMA6_BANK_HEADER_LEN || bank_len % 64 != 0 {
             return Err(DataError::CorruptSection);
         }
 
@@ -2234,9 +2449,9 @@ impl<'a> Schema6Bank<'a> {
         } else {
             BankMode::LinearPerTerm
         };
-        if section.bank_mode != expected_mode.id() {
+        if section.bank_mode != u16::from(expected_mode.id()) {
             return Err(DataError::BadBankMode {
-                found: section.bank_mode,
+                found: section.bank_mode as u8,
             });
         }
 
@@ -2272,7 +2487,7 @@ impl<'a> Schema6Bank<'a> {
         Ok(Self { bank_len, kind })
     }
 
-    /// Returns the bank revision (`3`).
+    /// Returns the bank revision (`4`).
     ///
     /// The value is [`SCHEMA6_BANK_VERSION`]; parsing rejects any other
     /// revision with [`DataError::UnsupportedBankVersion`].
@@ -2353,7 +2568,7 @@ impl<'a> Schema6View<'a> {
     }
 }
 
-/// Shared body-level `(phi0, phi1)` table of a linear schema-6 bank.
+/// Shared body-level `(phi0, phi1)` table of a linear analytical bank.
 ///
 /// The table is owned by the first linear-shared bank of a body; later
 /// sections of that body reference the same absolute file offset. It stores two
@@ -2370,7 +2585,7 @@ pub struct SharedTable<'a> {
     phase1: F64Array<'a>,
 }
 
-/// Zero-copy linear schema-6 view (shared or per-term phases).
+/// Zero-copy linear analytical view (shared or per-term phases).
 ///
 /// Planes are addressed in place. With a shared table the term stores a `u16`
 /// index into the body-level table; with per-term phases the `phi0` and `phi1`
@@ -2796,7 +3011,7 @@ impl<'a> LinearView<'a> {
     }
 }
 
-/// One decoded linear schema-6 term.
+/// One decoded linear analytical term.
 ///
 /// The contribution at time `T` is
 /// `(s*sin(phase0 + phase1*T) + c*cos(phase0 + phase1*T)) * T^alpha`.
@@ -2841,13 +3056,13 @@ impl Iterator for LinearIter<'_> {
 
 impl ExactSizeIterator for LinearIter<'_> {}
 
-/// Zero-copy multi-argument schema-6 view.
+/// Zero-copy multi-argument analytical view.
 ///
 /// One `A` (amplitude) and one `B` (phase, radians) value per term, row-major
 /// `m[j*count + i]` `i16` multipliers for argument `j` and term `i`, and
 /// optional `coefs[j*count + i]`, `cal_b[i]`, `partials[k*count + i]` and
 /// `period[i]` (years) planes. The layout matches the legacy schema-3 bank, but
-/// only schema 6 is accepted by this crate. `T^alpha`, the fundamental arguments
+/// `T^alpha`, the fundamental arguments
 /// and the calibration deltas are owned by the theory crate; amplitudes and
 /// coefficients use the section's `units`.
 ///
@@ -3218,7 +3433,7 @@ impl<'a> MultiArgView<'a> {
     }
 }
 
-/// One decoded multi-argument schema-6 term.
+/// One decoded multi-argument analytical term.
 ///
 /// The term contributes
 /// `A*sin_or_cos(phase + Σ_j multipliers[j]*arg_j) * T^alpha`; the sign/cosine
@@ -3274,7 +3489,7 @@ impl Iterator for MultiArgIter<'_> {
 
 impl ExactSizeIterator for MultiArgIter<'_> {}
 
-/// Resolves the argument table of a schema-6 section.
+/// Resolves the argument table of an analytical section.
 ///
 /// Returns `&[]` for a per-term or multi-argument bank and when the declared
 /// table lies outside the mapped bytes; bank validation reports the corrupt
@@ -3303,487 +3518,6 @@ fn schema6_shared_table<'a>(bytes: &'a [u8], terms: &[u8]) -> &'a [u8] {
     };
     bytes.get(offset..end).unwrap_or(&[])
 }
-
-/// Validates one Chebyshev coefficient plane (three contiguous components of
-/// `coefficients` `f64` values each) and returns its bytes and exclusive end.
-///
-/// Planes must be 64-byte aligned, lie after the descriptor table, be laid out
-/// in record order without overlaps, and the gap after the previous plane must
-/// be zero padding.
-fn chebyshev_plane(
-    bytes: &[u8],
-    previous_end: usize,
-    offset: usize,
-    coefficients: usize,
-) -> Result<(&[u8], usize), DataError> {
-    if coefficients == 0 || coefficients > MAX_CHEBYSHEV_COEFFICIENTS || offset % 64 != 0 {
-        return Err(DataError::CorruptSection);
-    }
-    if offset < previous_end {
-        return Err(DataError::CorruptSection);
-    }
-    let size = 3_usize
-        .checked_mul(coefficients)
-        .and_then(|count| count.checked_mul(8))
-        .ok_or(DataError::CorruptSection)?;
-    let end = offset.checked_add(size).ok_or(DataError::CorruptSection)?;
-    let plane = bytes.get(offset..end).ok_or(DataError::CorruptSection)?;
-    if bytes
-        .get(previous_end..offset)
-        .ok_or(DataError::CorruptSection)?
-        .iter()
-        .any(|byte| *byte != 0)
-    {
-        return Err(DataError::CorruptSection);
-    }
-    Ok((plane, end))
-}
-
-/// Zero-copy schema-7 bank (`term_schema = 7`, `bank_version = 1`).
-///
-/// A schema-7 bank stores the Chebyshev position (and optionally velocity)
-/// coefficients of one SPK target relative to one SPK centre over a sequence
-/// of non-overlapping time intervals. The 192-byte `OCTCHEB1` header is
-/// followed by `record_count` 64-byte record descriptors and then, in record
-/// order, 64-byte aligned coefficient planes. All offsets in the header and
-/// descriptors are byte offsets relative to the start of the bank.
-///
-/// For record `i` with midpoint `m_i` and radius `r_i` (TDB seconds past
-/// J2000), the normalised time is `x = (t - m_i) / r_i` in `[-1, 1]`. The
-/// position in each component is `Σ_k c_k T_k(x)` in km, where `c_k` are the
-/// stored coefficients (`T_k` is the Chebyshev polynomial of degree `k`). If
-/// the record carries no stored velocity plane, the velocity is the analytic
-/// derivative `Σ_{k>=1} c_k T_k'(x) / r_i` in km/s. Otherwise the velocity is
-/// the same Chebyshev sum evaluated on the stored velocity coefficients.
-///
-/// The bank never allocates. Construct one through
-/// [`Section::chebyshev_bank`], [`Container::parse`] already having validated
-/// the header, alignment, interval monotonicity, coefficient finiteness and
-/// zero padding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChebyshevBank<'a> {
-    bytes: &'a [u8],
-    count: usize,
-    target: i32,
-    center: i32,
-    records: &'a [u8],
-}
-
-impl<'a> ChebyshevBank<'a> {
-    fn parse(section: &Section<'a>) -> Result<Self, DataError> {
-        let bytes = section.terms;
-        let count = usize::try_from(section.term_count).map_err(|_| DataError::InvalidSection)?;
-        if count == 0 || bytes.len() < CHEBYSHEV_BANK_HEADER_LEN || bytes.len() % 64 != 0 {
-            return Err(DataError::CorruptSection);
-        }
-        let header = bytes
-            .get(..CHEBYSHEV_BANK_HEADER_LEN)
-            .ok_or(DataError::CorruptSection)?;
-        if header.get(..CHEBYSHEV_BANK_MAGIC.len()) != Some(CHEBYSHEV_BANK_MAGIC.as_slice()) {
-            return Err(DataError::CorruptSection);
-        }
-        let version = read_u16(header, 8).ok_or(DataError::CorruptSection)?;
-        if version != CHEBYSHEV_BANK_VERSION {
-            return Err(DataError::UnsupportedBankVersion { found: version });
-        }
-        if read_u16(header, 10) != Some(CHEBYSHEV_BANK_HEADER_LEN as u16)
-            || read_u32(header, 12) != Some(0)
-        {
-            return Err(DataError::CorruptSection);
-        }
-        let target = read_i32(header, 16).ok_or(DataError::CorruptSection)?;
-        let center = read_i32(header, 20).ok_or(DataError::CorruptSection)?;
-        if target <= 0 || center < 0 || target == center {
-            return Err(DataError::CorruptSection);
-        }
-        if read_u64(header, 24) != Some(section.term_count) {
-            return Err(DataError::CorruptSection);
-        }
-        let records_off = usize::try_from(read_u64(header, 32).ok_or(DataError::CorruptSection)?)
-            .map_err(|_| DataError::CorruptSection)?;
-        let records_len = usize::try_from(read_u64(header, 40).ok_or(DataError::CorruptSection)?)
-            .map_err(|_| DataError::CorruptSection)?;
-        if read_u64(header, 48) != Some(bytes.len() as u64)
-            || read_u64(header, 56) != Some(0)
-            || header
-                .get(64..CHEBYSHEV_BANK_HEADER_LEN)
-                .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
-        {
-            return Err(DataError::CorruptSection);
-        }
-        let expected_records_len = count
-            .checked_mul(CHEBYSHEV_RECORD_LEN)
-            .ok_or(DataError::CorruptSection)?;
-        if records_len != expected_records_len
-            || records_off % 64 != 0
-            || records_off < CHEBYSHEV_BANK_HEADER_LEN
-        {
-            return Err(DataError::CorruptSection);
-        }
-        let records_end = records_off
-            .checked_add(records_len)
-            .ok_or(DataError::CorruptSection)?;
-        let records = bytes
-            .get(records_off..records_end)
-            .ok_or(DataError::CorruptSection)?;
-        if bytes
-            .get(CHEBYSHEV_BANK_HEADER_LEN..records_off)
-            .is_none_or(|gap| gap.iter().any(|byte| *byte != 0))
-        {
-            return Err(DataError::CorruptSection);
-        }
-
-        let mut previous_plane_end = records_end;
-        let mut previous_record_end: Option<f64> = None;
-        let mut first_start = 0.0;
-        let mut last_end = 0.0;
-        for index in 0..count {
-            let base = index * CHEBYSHEV_RECORD_LEN;
-            let descriptor = records
-                .get(base..base + CHEBYSHEV_RECORD_LEN)
-                .ok_or(DataError::CorruptSection)?;
-            let midpoint = read_f64(descriptor, 0).ok_or(DataError::CorruptSection)?;
-            let radius = read_f64(descriptor, 8).ok_or(DataError::CorruptSection)?;
-            if !midpoint.is_finite() || !radius.is_finite() || radius <= 0.0 {
-                return Err(DataError::CorruptSection);
-            }
-            let start = midpoint - radius;
-            let end = midpoint + radius;
-            if !start.is_finite() || !end.is_finite() || start >= end {
-                return Err(DataError::CorruptSection);
-            }
-            match previous_record_end {
-                None => first_start = start,
-                Some(previous) if start < previous => return Err(DataError::CorruptSection),
-                Some(_) => {}
-            }
-            previous_record_end = Some(end);
-            last_end = end;
-
-            let pos_count =
-                usize::try_from(read_u32(descriptor, 32).ok_or(DataError::CorruptSection)?)
-                    .map_err(|_| DataError::CorruptSection)?;
-            let vel_count =
-                usize::try_from(read_u32(descriptor, 36).ok_or(DataError::CorruptSection)?)
-                    .map_err(|_| DataError::CorruptSection)?;
-            if pos_count == 0
-                || pos_count > MAX_CHEBYSHEV_COEFFICIENTS
-                || (vel_count != 0 && vel_count != pos_count)
-                || descriptor
-                    .get(40..CHEBYSHEV_RECORD_LEN)
-                    .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
-            {
-                return Err(DataError::CorruptSection);
-            }
-
-            let pos_off =
-                usize::try_from(read_u64(descriptor, 16).ok_or(DataError::CorruptSection)?)
-                    .map_err(|_| DataError::CorruptSection)?;
-            let (pos_plane, pos_end) =
-                chebyshev_plane(bytes, previous_plane_end, pos_off, pos_count)?;
-            previous_plane_end = pos_end;
-            if !f64_plane_all_finite(F64Array::new(pos_plane)) {
-                return Err(non_finite(section));
-            }
-
-            let vel_off = read_u64(descriptor, 24).ok_or(DataError::CorruptSection)?;
-            if vel_count == 0 {
-                if vel_off != 0 {
-                    return Err(DataError::CorruptSection);
-                }
-            } else {
-                let vel_off = usize::try_from(vel_off).map_err(|_| DataError::CorruptSection)?;
-                let (vel_plane, vel_end) =
-                    chebyshev_plane(bytes, previous_plane_end, vel_off, vel_count)?;
-                previous_plane_end = vel_end;
-                if !f64_plane_all_finite(F64Array::new(vel_plane)) {
-                    return Err(non_finite(section));
-                }
-            }
-        }
-
-        if bytes.len().saturating_sub(previous_plane_end) >= 64
-            || bytes
-                .get(previous_plane_end..)
-                .is_none_or(|padding| padding.iter().any(|byte| *byte != 0))
-        {
-            return Err(DataError::CorruptSection);
-        }
-        if et_to_jd(first_start).to_bits() != section.validity_start.to_bits()
-            || et_to_jd(last_end).to_bits() != section.validity_end.to_bits()
-        {
-            return Err(DataError::CorruptSection);
-        }
-        Ok(Self {
-            bytes,
-            count,
-            target,
-            center,
-            records,
-        })
-    }
-
-    fn decode(section: &Section<'a>) -> Result<Self, DataError> {
-        let bytes = section.terms;
-        let count = usize::try_from(section.term_count).map_err(|_| DataError::InvalidSection)?;
-        let header = bytes
-            .get(..CHEBYSHEV_BANK_HEADER_LEN)
-            .ok_or(DataError::CorruptSection)?;
-        if header.get(..CHEBYSHEV_BANK_MAGIC.len()) != Some(CHEBYSHEV_BANK_MAGIC.as_slice())
-            || read_u16(header, 8) != Some(CHEBYSHEV_BANK_VERSION)
-            || read_u16(header, 10) != Some(CHEBYSHEV_BANK_HEADER_LEN as u16)
-            || read_u32(header, 12) != Some(0)
-        {
-            return Err(DataError::CorruptSection);
-        }
-        let target = read_i32(header, 16).ok_or(DataError::CorruptSection)?;
-        let center = read_i32(header, 20).ok_or(DataError::CorruptSection)?;
-        let records_off = usize::try_from(read_u64(header, 32).ok_or(DataError::CorruptSection)?)
-            .map_err(|_| DataError::CorruptSection)?;
-        let records_len = count
-            .checked_mul(CHEBYSHEV_RECORD_LEN)
-            .ok_or(DataError::CorruptSection)?;
-        if read_u64(header, 24) != Some(section.term_count)
-            || read_u64(header, 40) != Some(records_len as u64)
-            || read_u64(header, 48) != Some(bytes.len() as u64)
-        {
-            return Err(DataError::CorruptSection);
-        }
-        let records_end = records_off
-            .checked_add(records_len)
-            .ok_or(DataError::CorruptSection)?;
-        let records = bytes
-            .get(records_off..records_end)
-            .ok_or(DataError::CorruptSection)?;
-        Ok(Self {
-            bytes,
-            count,
-            target,
-            center,
-            records,
-        })
-    }
-
-    /// Returns the bank revision (`1`).
-    #[must_use]
-    pub const fn revision(&self) -> u16 {
-        CHEBYSHEV_BANK_VERSION
-    }
-
-    /// Returns the number of Chebyshev records (time intervals) in the bank.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.count
-    }
-
-    /// Returns whether the bank holds no records.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    /// Returns the total bank size in bytes, including the header, descriptors,
-    /// coefficient planes and trailing zero padding.
-    #[must_use]
-    pub fn bank_len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    /// Returns the NAIF target identifier stored in the bank header.
-    #[must_use]
-    pub const fn target(&self) -> i32 {
-        self.target
-    }
-
-    /// Returns the NAIF centre identifier stored in the bank header.
-    #[must_use]
-    pub const fn center(&self) -> i32 {
-        self.center
-    }
-
-    fn descriptor(&self, index: usize) -> Option<&'a [u8]> {
-        if index >= self.count {
-            return None;
-        }
-        let base = index.checked_mul(CHEBYSHEV_RECORD_LEN)?;
-        self.records
-            .get(base..base.checked_add(CHEBYSHEV_RECORD_LEN)?)
-    }
-
-    /// Returns the record at `index`, or `None` when `index` is out of bounds.
-    ///
-    /// The descriptor fields and coefficient planes were validated when the
-    /// container was parsed; this only decodes their offsets and allocates
-    /// nothing.
-    #[must_use]
-    pub fn record(&self, index: usize) -> Option<ChebyshevRecord<'a>> {
-        let descriptor = self.descriptor(index)?;
-        let midpoint = read_f64(descriptor, 0)?;
-        let radius = read_f64(descriptor, 8)?;
-        let pos_count = usize::try_from(read_u32(descriptor, 32)?).ok()?;
-        let vel_count = usize::try_from(read_u32(descriptor, 36)?).ok()?;
-        let pos_off = usize::try_from(read_u64(descriptor, 16)?).ok()?;
-        let pos_len = 3_usize.checked_mul(pos_count)?.checked_mul(8)?;
-        let pos_end = pos_off.checked_add(pos_len)?;
-        let position = F64Array::new(self.bytes.get(pos_off..pos_end)?);
-        let velocity = if vel_count == 0 {
-            None
-        } else {
-            let vel_off = usize::try_from(read_u64(descriptor, 24)?).ok()?;
-            let vel_len = 3_usize.checked_mul(vel_count)?.checked_mul(8)?;
-            let vel_end = vel_off.checked_add(vel_len)?;
-            Some(F64Array::new(self.bytes.get(vel_off..vel_end)?))
-        };
-        Some(ChebyshevRecord {
-            midpoint,
-            radius,
-            position,
-            velocity,
-            position_coefficients: pos_count,
-            velocity_coefficients: vel_count,
-        })
-    }
-
-    /// Iterates over all records in ascending time order.
-    #[must_use]
-    pub const fn records(&self) -> ChebyshevIter<'a> {
-        ChebyshevIter {
-            bank: *self,
-            index: 0,
-        }
-    }
-
-    /// Finds the record covering `seconds`, the TDB epoch in seconds past
-    /// J2000.0.
-    ///
-    /// The binary search is `O(log n)` and allocation-free. Records are
-    /// validated to be ordered and non-overlapping; at a shared endpoint
-    /// (`end_i == start_{i+1}`) the earlier record is returned. Returns `None`
-    /// for a non-finite epoch or an epoch outside the bank's coverage.
-    #[must_use]
-    pub fn find(&self, seconds: f64) -> Option<ChebyshevRecord<'a>> {
-        if !seconds.is_finite() {
-            return None;
-        }
-        let mut low = 0_usize;
-        let mut high = self.count;
-        while low < high {
-            let middle = low + (high - low) / 2;
-            let descriptor = self.descriptor(middle)?;
-            let midpoint = read_f64(descriptor, 0)?;
-            let radius = read_f64(descriptor, 8)?;
-            if midpoint + radius < seconds {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
-        let record = self.record(low)?;
-        (record.start_seconds() <= seconds && seconds <= record.end_seconds()).then_some(record)
-    }
-}
-
-/// One Chebyshev record borrowed from a [`ChebyshevBank`].
-///
-/// The record covers `[start_seconds(), end_seconds()]` in TDB seconds past
-/// J2000.0. `position` is a contiguous `F64Array` of `3 * position_coefficients`
-/// values laid out as `x[0..k], y[0..k], z[0..k]` in km. When
-/// [`ChebyshevRecord::velocity`] is `Some`, it holds `3 * k` values with the
-/// same layout in km/s; when it is `None`, velocity is the analytic derivative
-/// of the position polynomial divided by [`ChebyshevRecord::radius`] (km/s).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ChebyshevRecord<'a> {
-    midpoint: f64,
-    radius: f64,
-    position: F64Array<'a>,
-    velocity: Option<F64Array<'a>>,
-    position_coefficients: usize,
-    velocity_coefficients: usize,
-}
-
-impl<'a> ChebyshevRecord<'a> {
-    /// Midpoint of the record's time interval in TDB seconds past J2000.0.
-    #[must_use]
-    pub const fn midpoint(&self) -> f64 {
-        self.midpoint
-    }
-
-    /// Half-width of the record's time interval in TDB seconds.
-    #[must_use]
-    pub const fn radius(&self) -> f64 {
-        self.radius
-    }
-
-    /// Start of the record's time interval in TDB seconds past J2000.0.
-    #[must_use]
-    pub fn start_seconds(&self) -> f64 {
-        self.midpoint - self.radius
-    }
-
-    /// End of the record's time interval in TDB seconds past J2000.0.
-    #[must_use]
-    pub fn end_seconds(&self) -> f64 {
-        self.midpoint + self.radius
-    }
-
-    /// Number of position coefficients per coordinate component (`>= 1`).
-    ///
-    /// The polynomial degree is this value minus one.
-    #[must_use]
-    pub const fn position_coefficients(&self) -> usize {
-        self.position_coefficients
-    }
-
-    /// Number of stored velocity coefficients per component, or `0` when the
-    /// velocity is derived analytically from the position coefficients.
-    #[must_use]
-    pub const fn velocity_coefficients(&self) -> usize {
-        self.velocity_coefficients
-    }
-
-    /// Returns whether the record stores an explicit velocity polynomial.
-    #[must_use]
-    pub const fn has_stored_velocity(&self) -> bool {
-        self.velocity.is_some()
-    }
-
-    /// Contiguous position coefficient plane (`3 * k` little-endian `f64`).
-    #[must_use]
-    pub const fn position(&self) -> F64Array<'a> {
-        self.position
-    }
-
-    /// Optional stored velocity coefficient plane (`3 * k` little-endian
-    /// `f64`), or `None` for derivative velocity.
-    #[must_use]
-    pub const fn velocity(&self) -> Option<F64Array<'a>> {
-        self.velocity
-    }
-}
-
-/// Iterator over the records of a [`ChebyshevBank`].
-#[derive(Clone, Copy, Debug)]
-pub struct ChebyshevIter<'a> {
-    bank: ChebyshevBank<'a>,
-    index: usize,
-}
-
-impl<'a> Iterator for ChebyshevIter<'a> {
-    type Item = ChebyshevRecord<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let record = self.bank.record(self.index)?;
-        self.index += 1;
-        Some(record)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.bank.count.saturating_sub(self.index);
-        (remaining, Some(remaining))
-    }
-}
-
-impl ExactSizeIterator for ChebyshevIter<'_> {}
 
 /// Collects the byte ranges of a bank so that overlaps can be rejected.
 struct BankRanges {
@@ -3838,14 +3572,13 @@ impl Header {
         }
 
         let format_version = read_u16(bytes, 8).ok_or(DataError::InvalidHeader)?;
-        if format_version != FORMAT_VERSION_V3 {
+        if format_version != FORMAT_VERSION_V4 {
             return Err(DataError::UnsupportedVersion {
                 found: format_version,
                 supported: LATEST_FORMAT_VERSION,
             });
         }
-        let section_len = SECTION_LEN_V2;
-
+        let section_len = SECTION_LEN;
         if read_u16(bytes, 10) != Some(HEADER_LEN as u16) {
             return Err(DataError::InvalidHeader);
         }
@@ -3854,12 +3587,12 @@ impl Header {
         }
 
         let flags = read_u32(bytes, 16).ok_or(DataError::InvalidHeader)?;
-        if flags & !1 != 0 {
+        if flags & !HEADER_FLAGS_KNOWN != 0 {
             return Err(DataError::InvalidHeader);
         }
-
+        // theory_id is informational in v4; the reserved u16 must be zero.
         let theory_id = read_u16(bytes, 20).ok_or(DataError::InvalidHeader)?;
-        if theory_id == 0 || read_u16(bytes, 22) != Some(0) {
+        if read_u16(bytes, 22) != Some(0) {
             return Err(DataError::InvalidHeader);
         }
 
@@ -3877,7 +3610,7 @@ impl Header {
                 Err(DataError::InvalidHeader)
             };
         }
-        if total_len % 8 != 0 {
+        if total_len % 64 != 0 {
             return Err(DataError::Unaligned);
         }
 
@@ -3885,20 +3618,17 @@ impl Header {
         if section_table_offset != HEADER_LEN as u64 {
             return Err(DataError::InvalidHeader);
         }
-
+        let section_table_len = read_u64(bytes, 40).ok_or(DataError::InvalidHeader)?;
         let section_count = read_u32(bytes, 48).ok_or(DataError::InvalidHeader)?;
         if section_count == 0 || read_u32(bytes, 52) != Some(0) {
             return Err(DataError::InvalidHeader);
         }
-
-        let section_table_len = read_u64(bytes, 40).ok_or(DataError::InvalidHeader)?;
         let expected_table_len = u64::from(section_count)
             .checked_mul(section_len as u64)
             .ok_or(DataError::InvalidHeader)?;
         if section_table_len != expected_table_len {
             return Err(DataError::InvalidHeader);
         }
-
         let table_end = (HEADER_LEN as u64)
             .checked_add(section_table_len)
             .ok_or(DataError::InvalidHeader)?;
@@ -3917,43 +3647,40 @@ impl Header {
 
         let metadata_offset = read_u64(bytes, 88).ok_or(DataError::InvalidHeader)?;
         let metadata_len = read_u64(bytes, 96).ok_or(DataError::InvalidHeader)?;
-        if read_u64(bytes, 104) != Some(0)
-            || read_u64(bytes, 112) != Some(0)
-            || read_u64(bytes, 120) != Some(0)
+        let index_offset = read_u64(bytes, 104).ok_or(DataError::InvalidHeader)?;
+        let index_len = read_u64(bytes, 112).ok_or(DataError::InvalidHeader)?;
+        if read_u64(bytes, 120) != Some(0) {
+            return Err(DataError::InvalidHeader);
+        }
+        if (metadata_offset == 0) != (metadata_len == 0)
+            || (flags & HEADER_FLAG_METADATA != 0) != (metadata_len != 0)
+            || (index_offset == 0) != (index_len == 0)
+            || (flags & HEADER_FLAG_INDEX != 0) != (index_len != 0)
         {
             return Err(DataError::InvalidHeader);
         }
-        if (metadata_offset == 0) != (metadata_len == 0) {
-            return Err(DataError::InvalidHeader);
-        }
-        if (flags & 1 == 1) != (metadata_len != 0) {
-            return Err(DataError::InvalidHeader);
-        }
-        if metadata_len != 0 {
-            if metadata_offset % 8 != 0 {
-                return Err(DataError::Unaligned);
-            }
-            if metadata_offset < table_end {
-                return Err(DataError::SectionOverlap);
-            }
-            let metadata_end = metadata_offset
-                .checked_add(metadata_len)
-                .ok_or(DataError::InvalidHeader)?;
-            if metadata_end > total_len {
-                return Err(DataError::InvalidHeader);
-            }
-            let padding = total_len - metadata_end;
-            if padding >= 8 {
-                return Err(DataError::InvalidHeader);
-            }
-            if bytes
-                .get(metadata_end as usize..)
-                .ok_or(DataError::InvalidHeader)?
-                .iter()
-                .any(|byte| *byte != 0)
-            {
-                return Err(DataError::InvalidHeader);
-            }
+        let metadata_end = validate_special_region(
+            bytes,
+            table_end,
+            total_len,
+            metadata_offset,
+            metadata_len,
+            "metadata",
+        )?;
+        let index_end = validate_special_region(
+            bytes,
+            table_end,
+            total_len,
+            index_offset,
+            index_len,
+            "index",
+        )?;
+        if metadata_len != 0
+            && index_len != 0
+            && metadata_offset < index_end
+            && index_offset < metadata_end
+        {
+            return Err(DataError::SectionOverlap);
         }
 
         Ok(Self {
@@ -3968,31 +3695,60 @@ impl Header {
             payload_sha256,
             metadata_offset,
             metadata_len,
+            index_offset,
+            index_len,
         })
     }
 }
 
-fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+fn validate_special_region(
+    bytes: &[u8],
+    table_end: u64,
+    total_len: u64,
+    offset: u64,
+    len: u64,
+    _name: &str,
+) -> Result<u64, DataError> {
+    if len == 0 {
+        return Ok(0);
+    }
+    if offset % 8 != 0 {
+        return Err(DataError::Unaligned);
+    }
+    if offset < table_end {
+        return Err(DataError::SectionOverlap);
+    }
+    let end = offset.checked_add(len).ok_or(DataError::InvalidHeader)?;
+    if end > total_len {
+        return Err(DataError::InvalidHeader);
+    }
+    if bytes.get(..HEADER_LEN).is_none() {
+        return Err(DataError::InvalidHeader);
+    }
+    Ok(end)
+}
+
+pub(crate) fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
     let raw: [u8; 2] = bytes.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
     Some(u16::from_le_bytes(raw))
 }
 
-fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+pub(crate) fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     let raw: [u8; 4] = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
     Some(u32::from_le_bytes(raw))
 }
 
-fn read_i32(bytes: &[u8], offset: usize) -> Option<i32> {
+pub(crate) fn read_i32(bytes: &[u8], offset: usize) -> Option<i32> {
     let raw: [u8; 4] = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
     Some(i32::from_le_bytes(raw))
 }
 
-fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+pub(crate) fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
     let raw: [u8; 8] = bytes.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
     Some(u64::from_le_bytes(raw))
 }
 
-fn read_f64(bytes: &[u8], offset: usize) -> Option<f64> {
+pub(crate) fn read_f64(bytes: &[u8], offset: usize) -> Option<f64> {
     let raw: [u8; 8] = bytes.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
     Some(f64::from_le_bytes(raw))
 }
@@ -4062,8 +3818,41 @@ mod tests {
         bytes
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn write_analytical_section_header(
+        bytes: &mut [u8],
+        base: usize,
+        body: u16,
+        coordinate: u8,
+        alpha: u8,
+        validity: (f64, f64),
+        term_offset: u64,
+        term_len: u64,
+        term_count: u64,
+    ) {
+        write_u16(bytes, base, body);
+        bytes[base + 2] = crate::ids::FRAME_SCHEME_OCTANT;
+        bytes[base + 3] = CoordinateSystem::Xyz.id();
+        write_u16(bytes, base + 4, Units::AuRad.id());
+        bytes[base + 6] = TimeScale::Tdb.id();
+        bytes[base + 7] = SeriesKind::Sine.id();
+        write_u16(bytes, base + 8, TermSchema::Universal.id());
+        bytes[base + 10] = BankKind::Analytical.id();
+        bytes[base + 11] = coordinate;
+        write_u32(bytes, base + 12, 1);
+        write_f64(bytes, base + 16, validity.0);
+        write_f64(bytes, base + 24, validity.1);
+        write_u64(bytes, base + 32, term_offset);
+        write_u64(bytes, base + 40, term_len);
+        write_u64(bytes, base + 48, term_count);
+        write_u64(bytes, base + 64, 0);
+        write_u16(bytes, base + 68, u16::from(BankMode::LinearPerTerm.id()));
+        bytes[base + 70] = alpha;
+        bytes[base + 71] = TimeUnit::Millennium.id();
+    }
+
     fn build_with(theory: u16, sections: &[TestSection], metadata: &[u8]) -> Vec<u8> {
-        let table_len = SECTION_LEN_V2 * sections.len();
+        let table_len = SECTION_LEN * sections.len();
         let mut cursor = HEADER_LEN + table_len;
         let mut offsets = Vec::with_capacity(sections.len());
         for section in sections {
@@ -4073,15 +3862,15 @@ mod tests {
         }
         let terms_end = cursor;
         let (metadata_offset, metadata_len, total_len) = if metadata.is_empty() {
-            (0, 0, terms_end)
+            (0, 0, align(terms_end, 64))
         } else {
             let offset = align(terms_end, 8);
-            (offset, metadata.len(), align(offset + metadata.len(), 8))
+            (offset, metadata.len(), align(offset + metadata.len(), 64))
         };
 
         let mut bytes = vec![0_u8; total_len];
         bytes[..8].copy_from_slice(&MAGIC);
-        write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
+        write_u16(&mut bytes, 8, FORMAT_VERSION_V4);
         write_u16(&mut bytes, 10, HEADER_LEN as u16);
         write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
         write_u32(&mut bytes, 16, u32::from(!metadata.is_empty()));
@@ -4093,25 +3882,18 @@ mod tests {
 
         for (index, section) in sections.iter().enumerate() {
             let bank = schema6_bank(section.terms);
-            let base = HEADER_LEN + index * SECTION_LEN_V2;
-            write_u16(&mut bytes, base, section.body);
-            bytes[base + 2] = 1;
-            bytes[base + 3] = 1;
-            write_u16(&mut bytes, base + 4, 1);
-            bytes[base + 6] = 1;
-            bytes[base + 7] = SeriesKind::Sine.id();
-            write_u16(&mut bytes, base + 8, TermSchema::Schema6.id());
-            bytes[base + 10] = section.alpha;
-            bytes[base + 11] = section.coordinate;
-            write_u16(&mut bytes, base + 12, 0);
-            write_f64(&mut bytes, base + 16, section.validity.0);
-            write_f64(&mut bytes, base + 24, section.validity.1);
-            write_u64(&mut bytes, base + 32, offsets[index] as u64);
-            write_u64(&mut bytes, base + 40, bank.len() as u64);
-            write_u64(&mut bytes, base + 48, section.terms.len() as u64);
-            write_u16(&mut bytes, base + 97, 0);
-            bytes[base + 99] = TimeUnit::Millennium.id();
-            bytes[base + 100] = BankMode::LinearPerTerm.id();
+            let base = HEADER_LEN + index * SECTION_LEN;
+            write_analytical_section_header(
+                &mut bytes,
+                base,
+                section.body,
+                section.coordinate,
+                section.alpha,
+                section.validity,
+                offsets[index] as u64,
+                bank.len() as u64,
+                section.terms.len() as u64,
+            );
             bytes[offsets[index]..offsets[index] + bank.len()].copy_from_slice(&bank);
         }
 
@@ -4140,12 +3922,9 @@ mod tests {
         }
     }
 
-    /// Builds a container from pre-built schema-6 banks (one per section) so
-    /// tests can exceed the parallel-validation size threshold without a huge
-    /// static term table.
     #[cfg(feature = "parallel")]
     fn build_from_banks(sections: &[(u16, u8, u8, &[u8])], metadata: &[u8]) -> Vec<u8> {
-        let table_len = SECTION_LEN_V2 * sections.len();
+        let table_len = SECTION_LEN * sections.len();
         let mut cursor = HEADER_LEN + table_len;
         let mut offsets = Vec::with_capacity(sections.len());
         for (_, _, _, bank) in sections {
@@ -4155,15 +3934,15 @@ mod tests {
         }
         let terms_end = cursor;
         let (metadata_offset, metadata_len, total_len) = if metadata.is_empty() {
-            (0, 0, terms_end)
+            (0, 0, align(terms_end, 64))
         } else {
             let offset = align(terms_end, 8);
-            (offset, metadata.len(), align(offset + metadata.len(), 8))
+            (offset, metadata.len(), align(offset + metadata.len(), 64))
         };
 
         let mut bytes = vec![0_u8; total_len];
         bytes[..8].copy_from_slice(&MAGIC);
-        write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
+        write_u16(&mut bytes, 8, FORMAT_VERSION_V4);
         write_u16(&mut bytes, 10, HEADER_LEN as u16);
         write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
         write_u32(&mut bytes, 16, u32::from(!metadata.is_empty()));
@@ -4174,28 +3953,18 @@ mod tests {
         write_u32(&mut bytes, 48, sections.len() as u32);
 
         for (index, (body, coordinate, alpha, bank)) in sections.iter().enumerate() {
-            let base = HEADER_LEN + index * SECTION_LEN_V2;
-            write_u16(&mut bytes, base, *body);
-            bytes[base + 2] = 1;
-            bytes[base + 3] = 1;
-            write_u16(&mut bytes, base + 4, 1);
-            bytes[base + 6] = 1;
-            bytes[base + 7] = SeriesKind::Sine.id();
-            write_u16(&mut bytes, base + 8, TermSchema::Schema6.id());
-            bytes[base + 10] = *alpha;
-            bytes[base + 11] = *coordinate;
-            write_u16(&mut bytes, base + 12, 0);
-            write_f64(&mut bytes, base + 16, VALID.0);
-            write_f64(&mut bytes, base + 24, VALID.1);
-            write_u64(&mut bytes, base + 32, offsets[index] as u64);
-            write_u64(&mut bytes, base + 40, bank.len() as u64);
-            write_u64(
+            let base = HEADER_LEN + index * SECTION_LEN;
+            write_analytical_section_header(
                 &mut bytes,
-                base + 48,
+                base,
+                *body,
+                *coordinate,
+                *alpha,
+                VALID,
+                offsets[index] as u64,
+                bank.len() as u64,
                 read_u64(bank, 16).expect("term count"),
             );
-            bytes[base + 99] = TimeUnit::Millennium.id();
-            bytes[base + 100] = BankMode::LinearPerTerm.id();
             bytes[offsets[index]..offsets[index] + bank.len()].copy_from_slice(bank);
         }
 
@@ -4214,7 +3983,7 @@ mod tests {
     fn parses_minimal_container() {
         let bytes = build(1, &[one_section()]);
         let container = Container::parse(&bytes, Verify::Payload).expect("valid container");
-        assert_eq!(container.header().format_version, FORMAT_VERSION_V3);
+        assert_eq!(container.header().format_version, FORMAT_VERSION_V4);
         assert_eq!(container.header().theory_id, 1);
         assert_eq!(container.section_count(), 1);
 
@@ -4236,7 +4005,7 @@ mod tests {
     }
 
     #[test]
-    fn exposes_schema6_extension_defaults() {
+    fn exposes_section_defaults() {
         let bytes = build(1, &[one_section()]);
         let container = Container::parse(&bytes, Verify::HeaderOnly).expect("valid");
         let section = container.section(0).expect("section");
@@ -4248,9 +4017,13 @@ mod tests {
         assert_eq!(section.arg_max_power, 0);
         assert!(section.cal.is_empty());
         assert!(!section.has_period);
-        assert_eq!(section.key(), (1, 1, 0, 0));
+        assert_eq!(section.target, 0);
+        assert_eq!(section.center, 0);
+        assert_eq!(section.key(), (1, 0, 0, 0, 1, 1, 0, 0));
         assert_eq!(section.time_unit(), Some(TimeUnit::Millennium));
         assert_eq!(section.bank_mode(), Some(BankMode::LinearPerTerm));
+        assert_eq!(section.bank_kind(), Some(BankKind::Analytical));
+        assert!(section.numeric_bank().is_none());
         assert!(matches!(
             section.terms_view().expect("view"),
             TermView::Schema6(_)
@@ -4285,8 +4058,6 @@ mod tests {
         assert_eq!(payload.section_count(), 2);
         assert!(payload.section(1).expect("section").schema6_bank().is_ok());
 
-        // A structurally valid container with a wrong digest reports only the
-        // checksum mismatch, exactly like the sequential path.
         let mut bad_digest = bytes.clone();
         bad_digest[56] ^= 0xff;
         assert!(Container::parse(&bad_digest, Verify::HeaderOnly).is_ok());
@@ -4295,8 +4066,6 @@ mod tests {
             Err(DataError::ChecksumMismatch { .. })
         ));
 
-        // A structural error in a later section must win over both the
-        // checksum mismatch and the parallel completion order.
         let mut bad_bank1 = bank1.clone();
         let s_offset = read_u64(&bad_bank1, 40).expect("s_off") as usize;
         bad_bank1[s_offset..s_offset + 8].copy_from_slice(&f64::NAN.to_le_bytes());
@@ -4314,8 +4083,6 @@ mod tests {
             })
         ));
 
-        // An earlier-section structural error retains priority over a
-        // later-section one regardless of worker completion order.
         let mut bad_bank0 = bank0.clone();
         let s0_offset = read_u64(&bad_bank0, 40).expect("s_off") as usize;
         bad_bank0[s0_offset..s0_offset + 8].copy_from_slice(&f64::INFINITY.to_le_bytes());
@@ -4335,12 +4102,11 @@ mod tests {
             })
         ));
 
-        // Cross-section overlap stays sequential and keeps its error variant.
         let mut overlapping = bytes.clone();
         let first_offset = read_u64(&overlapping, HEADER_LEN + 32).expect("first off");
         write_u64(
             &mut overlapping,
-            HEADER_LEN + SECTION_LEN_V2 + 32,
+            HEADER_LEN + SECTION_LEN + 32,
             first_offset,
         );
         assert!(matches!(
@@ -4360,10 +4126,6 @@ mod tests {
     #[test]
     fn detects_checksum_mismatch() {
         let mut bytes = build(1, &[one_section()]);
-        // Flip the least significant bit of the first `S` value. The result is
-        // still a finite term, so structural validation passes and only the
-        // payload digest can catch the change. (Flipping trailing padding
-        // would now be rejected structurally.)
         let term_offset = Container::parse(&bytes, Verify::HeaderOnly)
             .expect("valid fixture")
             .section(0)
@@ -4390,7 +4152,7 @@ mod tests {
             Err(DataError::InvalidMagic)
         ));
 
-        for version in [1_u16, 99] {
+        for version in [1_u16, 3, 99] {
             let mut bytes = build(1, &[one_section()]);
             write_u16(&mut bytes, 8, version);
             assert!(matches!(
@@ -4417,7 +4179,7 @@ mod tests {
         ));
 
         let mut bytes = build(1, &[one_section()]);
-        write_u64(&mut bytes, 40, SECTION_LEN_V2 as u64 + 1);
+        write_u64(&mut bytes, 40, SECTION_LEN as u64 + 1);
         assert!(matches!(
             Container::parse(&bytes, Verify::HeaderOnly),
             Err(DataError::InvalidHeader)
@@ -4434,7 +4196,7 @@ mod tests {
     #[test]
     fn detects_total_length_mismatch() {
         let mut bytes = build(1, &[one_section()]);
-        let extended = bytes.len() as u64 + 16;
+        let extended = bytes.len() as u64 + 64;
         write_u64(&mut bytes, 24, extended);
         assert!(matches!(
             Container::parse(&bytes, Verify::HeaderOnly),
@@ -4442,7 +4204,7 @@ mod tests {
         ));
 
         let mut bytes = build(1, &[one_section()]);
-        let shortened = bytes.len() as u64 - 8;
+        let shortened = bytes.len() as u64 - 64;
         write_u64(&mut bytes, 24, shortened);
         assert!(matches!(
             Container::parse(&bytes, Verify::HeaderOnly),
@@ -4460,7 +4222,7 @@ mod tests {
         let mut bytes = build(1, &[one_section()]);
         write_u16(&mut bytes, HEADER_LEN + 4, 99);
         assert!(Container::parse(&bytes, Verify::HeaderOnly).is_err());
-        for schema in [1_u16, 2, 3, 5] {
+        for schema in [1_u16, 2, 3, 5, 6, 7] {
             let mut bytes = build(1, &[one_section()]);
             write_u16(&mut bytes, HEADER_LEN + 8, schema);
             assert!(matches!(
@@ -4469,19 +4231,19 @@ mod tests {
             ));
         }
         let mut bytes = build(1, &[one_section()]);
-        write_u16(&mut bytes, HEADER_LEN + 12, 32);
+        bytes[HEADER_LEN + 10] = 9;
         assert!(matches!(
             Container::parse(&bytes, Verify::HeaderOnly),
-            Err(DataError::UnsupportedTermSize { .. })
+            Err(DataError::UnsupportedBankKind { found: 9 })
         ));
     }
 
     #[test]
-    fn rejects_revision_one_markers() {
-        for (time_unit, bank_mode) in [(0_u8, 2_u8), (1, 0), (0, 0)] {
+    fn rejects_bad_time_unit_and_bank_mode() {
+        for (time_unit, bank_mode) in [(0_u8, 2_u16), (1, 0), (0, 0), (1, 9)] {
             let mut bytes = build(1, &[one_section()]);
-            bytes[HEADER_LEN + 99] = time_unit;
-            bytes[HEADER_LEN + 100] = bank_mode;
+            bytes[HEADER_LEN + 71] = time_unit;
+            write_u16(&mut bytes, HEADER_LEN + 68, bank_mode);
             assert!(matches!(
                 Container::parse(&bytes, Verify::HeaderOnly),
                 Err(DataError::BadTimeUnit { .. }) | Err(DataError::BadBankMode { .. })
@@ -4492,7 +4254,7 @@ mod tests {
     #[test]
     fn detects_bad_alpha_and_coordinate() {
         let mut bytes = build(1, &[one_section()]);
-        bytes[HEADER_LEN + 10] = 21;
+        bytes[HEADER_LEN + 70] = 21;
         assert!(matches!(
             Container::parse(&bytes, Verify::HeaderOnly),
             Err(DataError::InvalidSection)
@@ -4527,7 +4289,7 @@ mod tests {
         }
         let mut bytes = build(1, &sections);
         for index in 0..sections.len() {
-            bytes[HEADER_LEN + index * SECTION_LEN_V2 + 11] = 0;
+            bytes[HEADER_LEN + index * SECTION_LEN + 11] = 0;
         }
         assert!(matches!(
             Container::parse(&bytes, Verify::HeaderOnly),
@@ -4558,7 +4320,7 @@ mod tests {
     fn detects_term_length_mismatch() {
         let mut bytes = build(1, &[one_section()]);
         let term_len = read_u64(&bytes, HEADER_LEN + 40).expect("term_len");
-        write_u64(&mut bytes, HEADER_LEN + 40, term_len + 8);
+        write_u64(&mut bytes, HEADER_LEN + 40, term_len + 64);
         assert!(matches!(
             Container::parse(&bytes, Verify::HeaderOnly),
             Err(DataError::CorruptSection) | Err(DataError::InvalidSection)
@@ -4576,7 +4338,7 @@ mod tests {
             terms: one_section().terms,
         };
         let mut bytes = build(1, &[first, second]);
-        let terms_start = HEADER_LEN + 2 * SECTION_LEN_V2;
+        let terms_start = HEADER_LEN + 2 * SECTION_LEN;
         let unaligned = (terms_start + 1) as u64;
         write_u64(&mut bytes, HEADER_LEN + 32, unaligned);
         assert!(matches!(
@@ -4615,7 +4377,7 @@ mod tests {
         ));
 
         let mut bytes = build(1, &[first, second]);
-        let second_offset = HEADER_LEN + SECTION_LEN_V2 + 32;
+        let second_offset = HEADER_LEN + SECTION_LEN + 32;
         let first_term_offset = read_u64(&bytes, HEADER_LEN + 32).expect("offset");
         write_u64(&mut bytes, second_offset, first_term_offset);
         assert!(matches!(
@@ -5011,7 +4773,7 @@ mod tests {
 
     #[test]
     fn rejects_old_format_versions() {
-        for version in [1_u16, 2, 4, 99] {
+        for version in [1_u16, 2, 3, 5, 99] {
             let mut bytes = build(1, &[one_section()]);
             write_u16(&mut bytes, 8, version);
             assert!(matches!(

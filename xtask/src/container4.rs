@@ -1,43 +1,45 @@
-//! Shared `.octant` v3 container machinery for `term_schema = 6`.
+//! Shared `.octant` v4 container machinery (analytical `OCTBANK4`, numeric `OCTNUM4`).
 //!
-//! The module owns the wire format of schema-6 containers so that every
-//! converter (VSOP87, VSOP/TOP and ELP) writes the same header, section
-//! records, `OCTBANK3` banks and checksums. The layout is specified in
-//! `docs/container.md`:
+//! The module owns the wire format of universal `.octant` v4 containers so that
+//! every converter (VSOP87, VSOP/TOP, ELP and SPK) writes the same header,
+//! 128-byte section records, `OCTBANK4` analytical banks / `OCTNUM4` numeric
+//! banks and checksums. The layout is specified in `docs/container.md`:
 //!
 //! ```text
-//! header        128 B, format_version = 3
-//! section table 112 B * N
-//! banks         64-byte aligned; 192-byte header with `bank_version = 3`,
-//!               optional per-body shared phi0/phi1 table,
-//!               S, C, optional phi0/phi1 or u32 index planes, or the
-//!               multi-argument A/B/i16-m planes with optional coefs/cal/period
+//! header        128 B, format_version = 4, term_schema = 8 (Universal)
+//! section table 128 B * N
+//! banks         64-byte aligned:
+//!               - OCTBANK4 (bank_version = 4): analytical linear/multi-arg
+//!                 banks, same plane layout as schema-6 rev3;
+//!               - OCTNUM4 (bank_version = 4): numeric Chebyshev / tabular /
+//!                 MDA / Kepler / Elements banks with 256-byte headers
+//! index         optional OCTIDX1 binary pair/edge index, 64-byte aligned
 //! metadata      optional UTF-8 JSON, 8-byte aligned, last
 //! ```
 //!
-//! Only `bank_version = 3` is written and accepted. The writer is
-//! deterministic: the same inputs always produce the same bytes.
+//! Only `format_version = 4` / `term_schema = 8` is written and accepted. The
+//! writer is deterministic: the same inputs always produce the same bytes.
 
 use crate::sha256;
 
 /// Container magic.
 pub const MAGIC: [u8; 8] = *b"OCTANT\0\0";
 /// Container format version written by this module.
-pub const FORMAT_VERSION: u16 = 3;
+pub const FORMAT_VERSION: u16 = 4;
 /// Header length.
 pub const HEADER_LEN: usize = 128;
 /// Section record length.
-pub const SECTION_LEN: usize = 112;
+pub const SECTION_LEN: usize = 128;
 /// Endianness marker.
 pub const ENDIANNESS_MARKER: u32 = 0x0102_0304;
-/// Schema-6 section `term_schema`.
-pub const TERM_SCHEMA: u16 = 6;
+/// v4 section `term_schema`.
+pub const TERM_SCHEMA: u16 = 8;
 /// Schema-6 bank magic.
-pub const SHARED_BANK_MAGIC: [u8; 8] = *b"OCTBANK3";
+pub const SHARED_BANK_MAGIC: [u8; 8] = *b"OCTBANK4";
 /// Schema-6 bank header length.
 pub const SCHEMA6_BANK_HEADER_LEN: usize = 192;
 /// Schema-6 `bank_version`.
-pub const SCHEMA6_BANK_VERSION: u16 = 3;
+pub const SCHEMA6_BANK_VERSION: u16 = 4;
 /// Bank flag: linear `S`/`C` terms.
 pub const BANK_FLAG_LINEAR: u64 = 1 << 0;
 /// Bank flag: multi-argument `A`/`B`/`m` terms.
@@ -98,6 +100,8 @@ pub enum BankLayout {
     LinearPerTerm,
     /// Multi-argument terms.
     MultiArg,
+    /// Numeric `OCTNUM4` bank.
+    Numeric,
 }
 
 impl BankLayout {
@@ -111,16 +115,20 @@ impl BankLayout {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::LinearShared => "schema6 rev3 linear-shared",
-            Self::LinearPerTerm => "schema6 rev3 linear-per-term",
-            Self::MultiArg => "schema6 rev3 multi-argument",
+            Self::LinearShared => "v4 linear-shared",
+            Self::LinearPerTerm => "v4 linear-per-term",
+            Self::MultiArg => "v4 multi-argument",
+            Self::Numeric => "v4 numeric OCTNUM4",
         }
     }
 
     /// Bank header length in bytes.
     #[must_use]
     pub const fn header_len(self) -> usize {
-        SCHEMA6_BANK_HEADER_LEN
+        match self {
+            Self::Numeric => 256,
+            _ => SCHEMA6_BANK_HEADER_LEN,
+        }
     }
 
     /// True for a per-term phase bank.
@@ -388,7 +396,9 @@ pub struct BodySummary {
     pub validity_end: f64,
 }
 
-/// Builds a schema-6 container from already ordered sections.
+type SectionKey = (u16, i32, i32, u8, i32, u8, u32, u8);
+
+/// Builds a v4 container from already ordered sections.
 ///
 /// The caller owns ordering and the per-body shared-table plan: every section
 /// must appear in strictly increasing `(body_id, coordinate, series_id, alpha)`
@@ -403,7 +413,7 @@ pub fn build(
     }
 
     let mut plans: Vec<BankPlan> = Vec::with_capacity(sections.len());
-    let mut previous_key: Option<(u16, u8, u16, u8)> = None;
+    let mut previous_key: Option<SectionKey> = None;
     let mut body_window: Option<(u16, u8, u8, u16, u8, u64, u64)> = None;
     let mut body_args: Option<(u16, u64, usize)> = None;
     let table_len = sections
@@ -421,8 +431,12 @@ pub fn build(
         }
         let key = (
             input.spec.body_id,
+            0_i32,
+            0_i32,
+            0_u8,
+            i32::from(input.spec.frame),
             input.spec.coordinate,
-            input.spec.series_id,
+            u32::from(input.spec.series_id),
             input.spec.alpha,
         );
         if let Some(previous) = previous_key {
@@ -564,17 +578,17 @@ pub fn build(
     }
 
     let (metadata_offset, metadata_len, total_len) = if metadata.is_empty() {
-        (0, 0, cursor)
+        (0, 0, align(cursor, 64))
     } else {
         let offset = align(cursor, 8);
-        let length = align(metadata.len(), 8);
-        let total = offset
+        let length = metadata.len();
+        let end = offset
             .checked_add(length)
             .ok_or_else(|| "container length overflow".to_string())?;
-        (offset, length, total)
+        (offset, length, align(end, 64))
     };
-    if total_len % 8 != 0 {
-        return Err(format!("container length {total_len} is not 8-aligned"));
+    if total_len % 64 != 0 {
+        return Err(format!("container length {total_len} is not 64-aligned"));
     }
 
     let mut bytes = vec![0_u8; total_len];
@@ -647,6 +661,21 @@ pub fn build(
 fn validate_spec(spec: &SectionSpec) -> Result<(), String> {
     if spec.body_id == 0 {
         return Err("section body_id is zero".to_string());
+    }
+    if !(1..=4).contains(&spec.frame) {
+        return Err(format!("unexpected frame {}", spec.frame));
+    }
+    if !(1..=3).contains(&spec.coordinate_system) {
+        return Err(format!(
+            "unexpected coordinate_system {}",
+            spec.coordinate_system
+        ));
+    }
+    if !(1..=4).contains(&spec.units) {
+        return Err(format!("unexpected units {}", spec.units));
+    }
+    if !(1..=3).contains(&spec.time_scale) {
+        return Err(format!("unexpected time_scale {}", spec.time_scale));
     }
     if spec.coordinate == 0 || spec.coordinate > 6 {
         return Err(format!("coordinate {} is outside 1..=6", spec.coordinate));
@@ -910,6 +939,183 @@ fn multi_arg_geometry(bank: &MultiArgBank<'_>) -> BankGeometry {
     geometry.finish()
 }
 
+/// Generic v4 section header fields for numeric and analytical sections.
+#[derive(Clone, Copy, Debug)]
+pub struct SectionHeaderV4 {
+    /// Global body id (0 generic NAIF target).
+    pub body_id: u16,
+    /// Frame scheme (0 legacy, 1 NAIF).
+    pub frame_scheme: u8,
+    /// Coordinate system id.
+    pub coordinate_system: u8,
+    /// Units id.
+    pub units: u16,
+    /// Time scale id.
+    pub time_scale: u8,
+    /// Kind id.
+    pub kind: u8,
+    /// Bank kind (1 analytical, 2 numeric).
+    pub bank_kind: u8,
+    /// Coordinate component.
+    pub coordinate: u8,
+    /// Frame id.
+    pub frame_id: i32,
+    /// Validity start JD.
+    pub validity_start: f64,
+    /// Validity end JD.
+    pub validity_end: f64,
+    /// Absolute bank offset.
+    pub term_offset: u64,
+    /// Bank length.
+    pub term_len: u64,
+    /// Term/record count.
+    pub term_count: u64,
+    /// NAIF target.
+    pub target: i32,
+    /// NAIF center.
+    pub center: i32,
+    /// Series id.
+    pub series_id: u32,
+    /// Bank mode / encoding.
+    pub bank_mode: u16,
+    /// Time power.
+    pub alpha: u8,
+    /// Time unit.
+    pub time_unit: u8,
+    /// Section flags.
+    pub flags: u32,
+    /// Analytical extension fields.
+    pub arg_count: u8,
+    /// Analytical coefficient count.
+    pub coef_count: u8,
+    /// Analytical argument set.
+    pub arg_set: u8,
+    /// Analytical parameter set.
+    pub param_set: u8,
+    /// Analytical argument ids.
+    pub arg_ids: [u8; 17],
+    /// Analytical max power.
+    pub arg_max_power: u8,
+    /// Analytical calibration kind.
+    pub cal_kind: u8,
+    /// Analytical calibration count.
+    pub cal_count: u8,
+    /// Analytical period flag.
+    pub has_period: u8,
+    /// Analytical calibration parameter ids.
+    pub cal_param_ids: [u8; 8],
+}
+
+impl Default for SectionHeaderV4 {
+    fn default() -> Self {
+        Self {
+            body_id: 0,
+            frame_scheme: 0,
+            coordinate_system: 1,
+            units: 3,
+            time_scale: 1,
+            kind: 0,
+            bank_kind: 2,
+            coordinate: 1,
+            frame_id: 5,
+            validity_start: 0.0,
+            validity_end: 0.0,
+            term_offset: 0,
+            term_len: 0,
+            term_count: 0,
+            target: 0,
+            center: 0,
+            series_id: 0,
+            bank_mode: 0,
+            alpha: 0,
+            time_unit: 3,
+            flags: 0,
+            arg_count: 0,
+            coef_count: 0,
+            arg_set: 0,
+            param_set: 0,
+            arg_ids: [0; 17],
+            arg_max_power: 0,
+            cal_kind: 0,
+            cal_count: 0,
+            has_period: 0,
+            cal_param_ids: [0; 8],
+        }
+    }
+}
+
+/// Encodes a 128-byte v4 section record.
+#[must_use]
+pub fn encode_section_v4(section: &SectionHeaderV4) -> [u8; SECTION_LEN] {
+    let mut out = [0_u8; SECTION_LEN];
+    write_u16(&mut out, 0, section.body_id);
+    out[2] = section.frame_scheme;
+    out[3] = section.coordinate_system;
+    write_u16(&mut out, 4, section.units);
+    out[6] = section.time_scale;
+    out[7] = section.kind;
+    write_u16(&mut out, 8, TERM_SCHEMA);
+    out[10] = section.bank_kind;
+    out[11] = section.coordinate;
+    write_u32(&mut out, 12, section.frame_id as u32);
+    write_f64(&mut out, 16, section.validity_start);
+    write_f64(&mut out, 24, section.validity_end);
+    write_u64(&mut out, 32, section.term_offset);
+    write_u64(&mut out, 40, section.term_len);
+    write_u64(&mut out, 48, section.term_count);
+    write_u32(&mut out, 56, section.target as u32);
+    write_u32(&mut out, 60, section.center as u32);
+    write_u32(&mut out, 64, section.series_id);
+    write_u16(&mut out, 68, section.bank_mode);
+    out[70] = section.alpha;
+    out[71] = section.time_unit;
+    write_u32(&mut out, 72, section.flags);
+    out[80] = section.arg_count;
+    out[81] = section.coef_count;
+    out[82] = section.arg_set;
+    out[83] = section.param_set;
+    out[84..101].copy_from_slice(&section.arg_ids);
+    out[101] = section.arg_max_power;
+    out[102] = section.cal_kind;
+    out[103] = section.cal_count;
+    out[104] = section.has_period;
+    out[105..113].copy_from_slice(&section.cal_param_ids);
+    out
+}
+
+/// Encodes a 128-byte v4 container header.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn encode_header_v4(
+    theory_id: u16,
+    section_count: u32,
+    total_len: u64,
+    metadata_offset: u64,
+    metadata_len: u64,
+    index_offset: u64,
+    index_len: u64,
+    payload_sha256: [u8; 32],
+) -> [u8; HEADER_LEN] {
+    let mut out = [0_u8; HEADER_LEN];
+    out[0..8].copy_from_slice(&MAGIC);
+    write_u16(&mut out, 8, FORMAT_VERSION);
+    write_u16(&mut out, 10, HEADER_LEN as u16);
+    write_u32(&mut out, 12, ENDIANNESS_MARKER);
+    let flags = u32::from(metadata_len != 0) | (u32::from(index_len != 0) << 1);
+    write_u32(&mut out, 16, flags);
+    write_u16(&mut out, 20, theory_id);
+    write_u64(&mut out, 24, total_len);
+    write_u64(&mut out, 32, HEADER_LEN as u64);
+    write_u64(&mut out, 40, u64::from(section_count) * SECTION_LEN as u64);
+    write_u32(&mut out, 48, section_count);
+    out[56..88].copy_from_slice(&payload_sha256);
+    write_u64(&mut out, 88, metadata_offset);
+    write_u64(&mut out, 96, metadata_len);
+    write_u64(&mut out, 104, index_offset);
+    write_u64(&mut out, 112, index_len);
+    out
+}
+
 fn write_section(
     bytes: &mut [u8],
     table: usize,
@@ -918,17 +1124,15 @@ fn write_section(
     term_count: usize,
 ) -> Result<(), String> {
     write_u16(bytes, table, spec.body_id);
-    bytes[table + 2] = spec.frame;
+    bytes[table + 2] = 0; // frame_scheme: Octant legacy frame id
     bytes[table + 3] = spec.coordinate_system;
     write_u16(bytes, table + 4, spec.units);
     bytes[table + 6] = spec.time_scale;
     bytes[table + 7] = spec.kind;
     write_u16(bytes, table + 8, TERM_SCHEMA);
-    bytes[table + 10] = spec.alpha;
+    bytes[table + 10] = 1; // bank_kind: analytical
     bytes[table + 11] = spec.coordinate;
-    write_u16(bytes, table + 12, 0);
-    bytes[table + 14] = 0;
-    bytes[table + 15] = 0;
+    write_u32(bytes, table + 12, u32::from(spec.frame));
     write_f64(bytes, table + 16, spec.validity_start);
     write_f64(bytes, table + 24, spec.validity_end);
     write_u64(
@@ -946,22 +1150,23 @@ fn write_section(
         table + 48,
         u64::try_from(term_count).map_err(|_| "term count overflow")?,
     );
-
-    let extension = table + 64;
-    bytes[extension] = spec.arg_count;
-    bytes[extension + 1] = spec.coef_count;
-    bytes[extension + 2] = spec.arg_set;
-    bytes[extension + 3] = spec.param_set;
-    bytes[extension + 4..extension + 21].copy_from_slice(&spec.arg_ids);
-    bytes[extension + 21] = spec.arg_max_power;
-    bytes[extension + 22] = spec.cal_kind;
-    bytes[extension + 23] = spec.cal_count;
-    bytes[extension + 24] = u8::from(spec.has_period);
-    bytes[extension + 25..extension + 33].copy_from_slice(&spec.cal_param_ids);
-    write_u16(bytes, table + 97, spec.series_id);
-    bytes[table + 99] = spec.time_unit;
-    bytes[table + 100] = spec.bank_mode;
-    // Bytes 101..112 stay zero.
+    // 56 target=0, 60 center=0 (analytical sections)
+    write_u32(bytes, table + 64, u32::from(spec.series_id));
+    write_u16(bytes, table + 68, u16::from(spec.bank_mode));
+    bytes[table + 70] = spec.alpha;
+    bytes[table + 71] = spec.time_unit;
+    // flags at 72..76 = 0, reserved 76..80 = 0
+    bytes[table + 80] = spec.arg_count;
+    bytes[table + 81] = spec.coef_count;
+    bytes[table + 82] = spec.arg_set;
+    bytes[table + 83] = spec.param_set;
+    bytes[table + 84..table + 101].copy_from_slice(&spec.arg_ids);
+    bytes[table + 101] = spec.arg_max_power;
+    bytes[table + 102] = spec.cal_kind;
+    bytes[table + 103] = spec.cal_count;
+    bytes[table + 104] = u8::from(spec.has_period);
+    bytes[table + 105..table + 113].copy_from_slice(&spec.cal_param_ids);
+    // 113..128 reserved zero
     Ok(())
 }
 
@@ -984,6 +1189,7 @@ fn write_header(
     write_u32(bytes, 12, ENDIANNESS_MARKER);
     write_u32(bytes, 16, if metadata_len == 0 { 0 } else { 1 });
     write_u16(bytes, 20, theory_id);
+    // 22..24 reserved zero
     write_u64(
         bytes,
         24,
@@ -1014,6 +1220,7 @@ fn write_header(
         96,
         u64::try_from(metadata_len).map_err(|_| "metadata length overflow")?,
     );
+    // 104..112 index_offset, 112..120 index_len, 120..128 reserved: zero.
     Ok(())
 }
 
@@ -1394,6 +1601,902 @@ fn write_bank_header(
     }
 }
 
+/// Numeric bank magic.
+pub const NUM_MAGIC: [u8; 8] = *b"OCTNUM4\0";
+/// Numeric bank header length.
+pub const NUM_HEADER_LEN: usize = 256;
+/// Numeric `bank_version`.
+pub const NUM_BANK_VERSION: u16 = 4;
+/// Numeric bank flag: uniform grid.
+pub const NUM_FLAG_UNIFORM_GRID: u32 = 1 << 0;
+/// Numeric bank flag: stored velocity.
+pub const NUM_FLAG_STORED_VELOCITY: u32 = 1 << 1;
+/// Numeric bank flag: derived velocity.
+pub const NUM_FLAG_DERIVED_VELOCITY: u32 = 1 << 2;
+/// Numeric bank flag: Lagrange interpolation.
+pub const NUM_FLAG_LAGRANGE: u32 = 1 << 3;
+/// Numeric bank flag: SPKR18/SPKR19 boundary-truncated window (Lagrange
+/// type 18/19 subtype 1, plain Hermite type 19 subtype 2).
+pub const NUM_FLAG_LAGRANGE18: u32 = 1 << 8;
+/// Numeric bank flag: split/second-order Hermite interpolation.
+pub const NUM_FLAG_SPLIT_HERMITE: u32 = 1 << 4;
+/// Numeric bank flag: velocity-only Chebyshev.
+pub const NUM_FLAG_VELOCITY_ONLY: u32 = 1 << 5;
+/// Numeric bank flag: optional block index present.
+pub const NUM_FLAG_HAS_BLOCK_INDEX: u32 = 1 << 6;
+/// Numeric bank flag: data stored in normalized km units.
+pub const NUM_FLAG_NORMALIZED_KM: u32 = 1 << 7;
+/// All defined numeric bank flags.
+pub const NUM_FLAGS_KNOWN: u32 = NUM_FLAG_UNIFORM_GRID
+    | NUM_FLAG_STORED_VELOCITY
+    | NUM_FLAG_DERIVED_VELOCITY
+    | NUM_FLAG_LAGRANGE
+    | NUM_FLAG_SPLIT_HERMITE
+    | NUM_FLAG_VELOCITY_ONLY
+    | NUM_FLAG_HAS_BLOCK_INDEX
+    | NUM_FLAG_NORMALIZED_KM
+    | NUM_FLAG_LAGRANGE18;
+
+/// Encoding ids of `OCTNUM4`.
+pub const NUM_ENCODING_CHEB_UNIFORM_FIXED: u8 = 1;
+/// Chebyshev table (variable intervals).
+pub const NUM_ENCODING_CHEB_TABLE: u8 = 2;
+/// Chebyshev velocity-only.
+pub const NUM_ENCODING_CHEB_VELOCITY: u8 = 3;
+/// Tabular states.
+pub const NUM_ENCODING_TABULAR: u8 = 4;
+/// Modified difference arrays.
+pub const NUM_ENCODING_MDA: u8 = 5;
+/// Two-body Kepler states.
+pub const NUM_ENCODING_KEPLER: u8 = 6;
+/// Analytic orbital elements.
+pub const NUM_ENCODING_ELEMENTS: u8 = 7;
+
+/// Header of a numeric `OCTNUM4` bank.
+#[derive(Clone, Copy, Debug)]
+pub struct NumericBankHeader {
+    /// Encoding 1..=7.
+    pub encoding: u16,
+    /// Numeric bank flags.
+    pub flags: u32,
+    /// NAIF target.
+    pub target: i32,
+    /// NAIF center.
+    pub center: i32,
+    /// Priority.
+    pub priority: u32,
+    /// Bank length in bytes.
+    pub bank_len: u64,
+    /// Record count.
+    pub record_count: u64,
+    /// Data offset.
+    pub data_off: u64,
+    /// Data length.
+    pub data_len: u64,
+    /// Uniform grid initial epoch.
+    pub grid_init_sec: f64,
+    /// Uniform grid step.
+    pub grid_step_sec: f64,
+    /// Reciprocal grid step.
+    pub grid_inv_step_sec: f64,
+    /// Position coefficient count.
+    pub pos_coeffs: u16,
+    /// Velocity coefficient count.
+    pub vel_coeffs: u16,
+    /// Component count.
+    pub component_count: u16,
+    /// Degree or window.
+    pub degree_or_window: u16,
+    /// Fixed record stride.
+    pub record_stride: u32,
+    /// Descriptor stride.
+    pub descriptor_stride: u32,
+    /// Descriptor offset.
+    pub descriptor_off: u64,
+    /// Time-tag offset.
+    pub time_tags_off: u64,
+    /// Optional block-index offset.
+    pub index_off: u64,
+    /// Optional block-index length.
+    pub index_len: u64,
+    /// Auxiliary parameter offset.
+    pub aux_off: u64,
+    /// Kepler GM.
+    pub gm_km3_s2: f64,
+    /// Distance scale.
+    pub dscale: f64,
+    /// Time scale.
+    pub tscale: f64,
+}
+
+impl Default for NumericBankHeader {
+    fn default() -> Self {
+        Self {
+            encoding: 0,
+            flags: 0,
+            target: 0,
+            center: 0,
+            priority: 0,
+            bank_len: 0,
+            record_count: 0,
+            data_off: 0,
+            data_len: 0,
+            grid_init_sec: 0.0,
+            grid_step_sec: 0.0,
+            grid_inv_step_sec: 0.0,
+            pos_coeffs: 0,
+            vel_coeffs: 0,
+            component_count: 0,
+            degree_or_window: 0,
+            record_stride: 0,
+            descriptor_stride: 0,
+            descriptor_off: 0,
+            time_tags_off: 0,
+            index_off: 0,
+            index_len: 0,
+            aux_off: 0,
+            gm_km3_s2: 0.0,
+            dscale: 0.0,
+            tscale: 0.0,
+        }
+    }
+}
+
+impl NumericBankHeader {
+    /// Encodes the 256-byte `OCTNUM4` header.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when validation of non-finite floats, alignment or
+    /// basic field consistency fails.
+    pub fn encode(&self) -> Result<[u8; NUM_HEADER_LEN], String> {
+        if self.encoding == 0 || self.encoding > 7 {
+            return Err(format!("invalid numeric encoding {}", self.encoding));
+        }
+        if self.target == self.center {
+            return Err("numeric target equals center".to_string());
+        }
+        if self.bank_len % 64 != 0 {
+            return Err(format!("bank_len {} is not 64-aligned", self.bank_len));
+        }
+        for (value, name) in [
+            (self.grid_init_sec, "grid_init_sec"),
+            (self.grid_step_sec, "grid_step_sec"),
+            (self.grid_inv_step_sec, "grid_inv_step_sec"),
+            (self.gm_km3_s2, "gm_km3_s2"),
+            (self.dscale, "dscale"),
+            (self.tscale, "tscale"),
+        ] {
+            if !value.is_finite() {
+                return Err(format!("numeric header {name} is non-finite"));
+            }
+        }
+        if self.flags & !NUM_FLAGS_KNOWN != 0 {
+            return Err(format!("unknown numeric flags {:#x}", self.flags));
+        }
+        let mut out = [0_u8; NUM_HEADER_LEN];
+        out[0..8].copy_from_slice(&NUM_MAGIC);
+        write_u16(&mut out, 8, NUM_BANK_VERSION);
+        write_u16(&mut out, 10, NUM_HEADER_LEN as u16);
+        write_u16(&mut out, 12, 2);
+        write_u16(&mut out, 14, self.encoding);
+        write_u32(&mut out, 16, self.flags);
+        out[20..24].copy_from_slice(&self.target.to_le_bytes());
+        out[24..28].copy_from_slice(&self.center.to_le_bytes());
+        write_u32(&mut out, 28, self.priority);
+        write_u64(&mut out, 32, self.bank_len);
+        write_u64(&mut out, 40, self.record_count);
+        write_u64(&mut out, 48, self.data_off);
+        write_u64(&mut out, 56, self.data_len);
+        write_f64(&mut out, 64, self.grid_init_sec);
+        write_f64(&mut out, 72, self.grid_step_sec);
+        write_f64(&mut out, 80, self.grid_inv_step_sec);
+        write_u16(&mut out, 88, self.pos_coeffs);
+        write_u16(&mut out, 90, self.vel_coeffs);
+        write_u16(&mut out, 92, self.component_count);
+        write_u16(&mut out, 94, self.degree_or_window);
+        write_u32(&mut out, 96, self.record_stride);
+        write_u32(&mut out, 100, self.descriptor_stride);
+        write_u64(&mut out, 104, self.descriptor_off);
+        write_u64(&mut out, 112, self.time_tags_off);
+        write_u64(&mut out, 120, self.index_off);
+        write_u64(&mut out, 128, self.index_len);
+        write_u64(&mut out, 136, self.aux_off);
+        write_f64(&mut out, 144, self.gm_km3_s2);
+        write_f64(&mut out, 152, self.dscale);
+        write_f64(&mut out, 160, self.tscale);
+        // 168..256 reserved zero
+        Ok(out)
+    }
+}
+
+fn check_finite_region(bank: &[u8], offset: usize, len: usize, label: &str) -> Result<(), String> {
+    let end = offset.checked_add(len).ok_or("numeric region overflow")?;
+    let slice = bank
+        .get(offset..end)
+        .ok_or_else(|| format!("numeric {label} is out of bounds"))?;
+    for chunk in slice.chunks_exact(8) {
+        let value = f64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
+        if !value.is_finite() {
+            return Err(format!("numeric {label} contains a non-finite value"));
+        }
+    }
+    Ok(())
+}
+
+fn check_zero_region(bank: &[u8], offset: usize, end: usize, label: &str) -> Result<(), String> {
+    if bank
+        .get(offset..end)
+        .is_none_or(|slice| slice.iter().any(|&byte| byte != 0))
+    {
+        return Err(format!("numeric {label} padding is not zero"));
+    }
+    Ok(())
+}
+
+fn validate_uniform_grid(step: f64, inv: f64) -> Result<(), String> {
+    if step <= 0.0 || inv <= 0.0 {
+        return Err("numeric uniform grid has a non-positive step".to_string());
+    }
+    let product = step * inv;
+    if !product.is_finite() || (product - 1.0).abs() > 1e-6 * product.abs().max(1.0) {
+        return Err("numeric uniform grid step/inv_step are inconsistent".to_string());
+    }
+    Ok(())
+}
+
+fn parse_numeric_bank(bank: &[u8], section: &SectionView) -> Result<NumericBankView, String> {
+    if bank.len() < NUM_HEADER_LEN {
+        return Err("numeric bank is shorter than its header".to_string());
+    }
+    if bank.len() % 64 != 0 {
+        return Err("numeric bank length is not 64-aligned".to_string());
+    }
+    if bank[0..8] != NUM_MAGIC {
+        return Err("bad OCTNUM4 bank magic".to_string());
+    }
+    if read_u16(bank, 8) != Some(NUM_BANK_VERSION) {
+        return Err(format!(
+            "unsupported numeric bank_version {:?} (expected {NUM_BANK_VERSION})",
+            read_u16(bank, 8)
+        ));
+    }
+    if read_u16(bank, 10) != Some(NUM_HEADER_LEN as u16) {
+        return Err("numeric header_len is not 256".to_string());
+    }
+    if read_u16(bank, 12) != Some(2) {
+        return Err("numeric bank_kind is not 2".to_string());
+    }
+    let encoding = read_u16(bank, 14).ok_or("truncated numeric header")?;
+    if encoding != u16::from(section.bank_mode) {
+        return Err(format!(
+            "numeric encoding {encoding} disagrees with section bank_mode {}",
+            section.bank_mode
+        ));
+    }
+    let flags = read_u32(bank, 16).ok_or("truncated numeric header")?;
+    if flags & !NUM_FLAGS_KNOWN != 0 {
+        return Err(format!("unknown numeric bank flags {flags:#x}"));
+    }
+    let target = read_u32(bank, 20).ok_or("truncated numeric header")? as i32;
+    let center = read_u32(bank, 24).ok_or("truncated numeric header")? as i32;
+    if target != section.target || center != section.center {
+        return Err(format!(
+            "numeric target/center {target}/{center} disagree with section {}/{}",
+            section.target, section.center
+        ));
+    }
+    if target == center {
+        return Err("numeric bank has target == center".to_string());
+    }
+    let priority = read_u32(bank, 28).ok_or("truncated numeric header")?;
+    let bank_len = read_u64(bank, 32).ok_or("truncated numeric header")?;
+    if bank_len != bank.len() as u64 || bank_len != section.term_len {
+        return Err("numeric bank_len does not match the section".to_string());
+    }
+    let record_count = read_u64(bank, 40).ok_or("truncated numeric header")?;
+    if record_count == 0 || record_count != section.term_count {
+        return Err("numeric record_count does not match the section".to_string());
+    }
+    let data_off = read_u64(bank, 48).ok_or("truncated numeric header")?;
+    let data_len = read_u64(bank, 56).ok_or("truncated numeric header")?;
+    let grid_init_sec = read_f64(bank, 64).ok_or("truncated numeric header")?;
+    let grid_step_sec = read_f64(bank, 72).ok_or("truncated numeric header")?;
+    let grid_inv_step_sec = read_f64(bank, 80).ok_or("truncated numeric header")?;
+    let pos_coeffs = read_u16(bank, 88).ok_or("truncated numeric header")?;
+    let vel_coeffs = read_u16(bank, 90).ok_or("truncated numeric header")?;
+    let component_count = read_u16(bank, 92).ok_or("truncated numeric header")?;
+    let degree_or_window = read_u16(bank, 94).ok_or("truncated numeric header")?;
+    let record_stride = read_u32(bank, 96).ok_or("truncated numeric header")?;
+    let descriptor_stride = read_u32(bank, 100).ok_or("truncated numeric header")?;
+    let descriptor_off = read_u64(bank, 104).ok_or("truncated numeric header")?;
+    let time_tags_off = read_u64(bank, 112).ok_or("truncated numeric header")?;
+    let index_off = read_u64(bank, 120).ok_or("truncated numeric header")?;
+    let index_len = read_u64(bank, 128).ok_or("truncated numeric header")?;
+    let aux_off = read_u64(bank, 136).ok_or("truncated numeric header")?;
+    let gm_km3_s2 = read_f64(bank, 144).ok_or("truncated numeric header")?;
+    let dscale = read_f64(bank, 152).ok_or("truncated numeric header")?;
+    let tscale = read_f64(bank, 160).ok_or("truncated numeric header")?;
+    if bank[168..NUM_HEADER_LEN].iter().any(|&byte| byte != 0) {
+        return Err("reserved numeric header bytes are not zero".to_string());
+    }
+    for (value, name) in [
+        (grid_init_sec, "grid_init_sec"),
+        (grid_step_sec, "grid_step_sec"),
+        (grid_inv_step_sec, "grid_inv_step_sec"),
+        (gm_km3_s2, "gm_km3_s2"),
+        (dscale, "dscale"),
+        (tscale, "tscale"),
+    ] {
+        if !value.is_finite() {
+            return Err(format!("numeric header {name} is non-finite"));
+        }
+    }
+    if (flags & NUM_FLAG_HAS_BLOCK_INDEX != 0) != (index_len != 0) {
+        return Err("numeric block-index flag disagrees with index_len".to_string());
+    }
+    if (index_off == 0) != (index_len == 0) || index_len % 8 != 0 {
+        return Err("numeric index offset/length mismatch".to_string());
+    }
+    for (offset, name, alignment) in [
+        (data_off, "data_off", 64_u64),
+        (descriptor_off, "descriptor_off", 64),
+        (time_tags_off, "time_tags_off", 64),
+        (index_off, "index_off", 8),
+        (aux_off, "aux_off", 8),
+    ] {
+        if offset != 0 && offset % alignment != 0 {
+            return Err(format!("numeric {name} is not {alignment}-aligned"));
+        }
+    }
+    if descriptor_stride != 0 && descriptor_stride != 32 {
+        return Err(format!(
+            "numeric descriptor_stride {descriptor_stride} is invalid"
+        ));
+    }
+    if index_off != 0 {
+        let end = index_off
+            .checked_add(index_len)
+            .ok_or("numeric index range overflow")?;
+        if index_off < NUM_HEADER_LEN as u64 || end > bank_len {
+            return Err("numeric block index lies outside the bank".to_string());
+        }
+    }
+    let require_zero = |values: &[u64], label: &str| -> Result<(), String> {
+        if values.iter().any(|&value| value != 0) {
+            return Err(format!("numeric bank has unexpected {label}"));
+        }
+        Ok(())
+    };
+    let check_block_absent = || -> Result<(), String> {
+        if flags & NUM_FLAG_HAS_BLOCK_INDEX != 0 || index_off != 0 || index_len != 0 {
+            return Err("numeric bank has an unexpected block index".to_string());
+        }
+        Ok(())
+    };
+    let region = |offset: u64, len: u64, label: &str| -> Result<(usize, usize), String> {
+        let start = usize::try_from(offset).map_err(|_| format!("numeric {label} too large"))?;
+        let len = usize::try_from(len).map_err(|_| format!("numeric {label} too large"))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| format!("numeric {label} overflow"))?;
+        if start < NUM_HEADER_LEN || end > bank.len() {
+            return Err(format!("numeric {label} lies outside the bank"));
+        }
+        Ok((start, end))
+    };
+    let validate_times = || -> Result<(), String> {
+        if flags & NUM_FLAG_UNIFORM_GRID != 0 {
+            validate_uniform_grid(grid_step_sec, grid_inv_step_sec)?;
+            if time_tags_off != 0 {
+                return Err("numeric uniform bank has time tags".to_string());
+            }
+        } else {
+            validate_time_tags(bank, time_tags_off, record_count)?;
+        }
+        Ok(())
+    };
+    match encoding {
+        1 => {
+            let allowed =
+                NUM_FLAG_UNIFORM_GRID | NUM_FLAG_STORED_VELOCITY | NUM_FLAG_DERIVED_VELOCITY;
+            if flags & !allowed != 0 || flags & NUM_FLAG_UNIFORM_GRID == 0 {
+                return Err("numeric ChebUniformFixed has invalid flags".to_string());
+            }
+            let stored = flags & NUM_FLAG_STORED_VELOCITY != 0;
+            let derived = flags & NUM_FLAG_DERIVED_VELOCITY != 0;
+            if stored == derived {
+                return Err(
+                    "numeric ChebUniformFixed must set exactly one velocity flag".to_string(),
+                );
+            }
+            let kp = usize::from(pos_coeffs);
+            if kp == 0 || kp > 64 || component_count != 3 {
+                return Err("numeric ChebUniformFixed coefficient counts are invalid".to_string());
+            }
+            if (stored && vel_coeffs != pos_coeffs) || (!stored && vel_coeffs != 0) {
+                return Err("numeric vel_coeffs disagrees with velocity flag".to_string());
+            }
+            validate_uniform_grid(grid_step_sec, grid_inv_step_sec)?;
+            require_zero(
+                &[descriptor_off, time_tags_off, index_off, index_len, aux_off],
+                "offsets",
+            )?;
+            if descriptor_stride != 0 {
+                return Err("numeric ChebUniformFixed has descriptor stride".to_string());
+            }
+            let payload = if stored { 6 * kp * 8 } else { 3 * kp * 8 };
+            let expected_stride = align(payload, 64);
+            if record_stride as usize != expected_stride || data_off == 0 || data_len == 0 {
+                return Err("numeric ChebUniformFixed record layout is invalid".to_string());
+            }
+            let expected_data = record_count
+                .checked_mul(expected_stride as u64)
+                .ok_or("numeric data length overflow")?;
+            if data_len != expected_data {
+                return Err("numeric ChebUniformFixed data_len mismatch".to_string());
+            }
+            let (start, end) = region(data_off, data_len, "data")?;
+            for index in 0..record_count {
+                let record_start = start
+                    + usize::try_from(index).map_err(|_| "record index too large")?
+                        * expected_stride;
+                check_finite_region(bank, record_start, payload, "Chebyshev record")?;
+                check_zero_region(
+                    bank,
+                    record_start + payload,
+                    record_start + expected_stride,
+                    "Chebyshev record tail",
+                )?;
+            }
+            let _ = end;
+        }
+        2 => {
+            if flags & !NUM_FLAG_HAS_BLOCK_INDEX != 0 {
+                return Err("numeric ChebTable has invalid flags".to_string());
+            }
+            if descriptor_stride != 32
+                || descriptor_off == 0
+                || record_stride != 0
+                || descriptor_off < NUM_HEADER_LEN as u64
+            {
+                return Err("numeric ChebTable needs 32-byte descriptors".to_string());
+            }
+            require_zero(
+                &[data_off, data_len, time_tags_off, aux_off],
+                "ChebTable fields",
+            )?;
+            let desc_end = descriptor_off
+                .checked_add(
+                    record_count
+                        .checked_mul(32)
+                        .ok_or("numeric descriptor table overflow")?,
+                )
+                .ok_or("numeric descriptor table overflow")?;
+            let (desc_start, desc_end_usize) =
+                region(descriptor_off, desc_end - descriptor_off, "descriptors")?;
+            let mut previous_end = f64::NEG_INFINITY;
+            let mut previous_coeff_end = desc_end;
+            let mut first_coeff: Option<usize> = None;
+            let mut last_coeff_end = desc_end;
+            for index in 0..record_count {
+                let off = desc_start
+                    + usize::try_from(index).map_err(|_| "descriptor index too large")? * 32;
+                let mid = read_f64(bank, off).ok_or("truncated descriptor")?;
+                let radius = read_f64(bank, off + 8).ok_or("truncated descriptor")?;
+                let coeff_off = read_u64(bank, off + 16).ok_or("truncated descriptor")?;
+                let pos_count = read_u16(bank, off + 24).ok_or("truncated descriptor")?;
+                let vel_count = read_u16(bank, off + 26).ok_or("truncated descriptor")?;
+                let dflags = bank[off + 28];
+                if bank[off + 29..off + 32].iter().any(|&b| b != 0) {
+                    return Err(
+                        "numeric ChebTable descriptor reserved bytes are not zero".to_string()
+                    );
+                }
+                if !mid.is_finite() || !radius.is_finite() || radius <= 0.0 {
+                    return Err(
+                        "numeric ChebTable descriptor has invalid midpoint/radius".to_string()
+                    );
+                }
+                let record_start = mid - radius;
+                let record_end = mid + radius;
+                if !record_start.is_finite()
+                    || !record_end.is_finite()
+                    || record_start >= record_end
+                {
+                    return Err("numeric ChebTable descriptor has invalid interval".to_string());
+                }
+                if record_start < previous_end {
+                    return Err(
+                        "numeric ChebTable descriptors overlap or are not sorted".to_string()
+                    );
+                }
+                previous_end = record_end;
+                if dflags & !1 != 0 {
+                    return Err("numeric ChebTable descriptor has unknown flags".to_string());
+                }
+                let stored = dflags & 1 != 0;
+                if stored {
+                    if vel_count != pos_count {
+                        return Err(
+                            "numeric ChebTable descriptor velocity count mismatch".to_string()
+                        );
+                    }
+                } else if vel_count != 0 {
+                    return Err("numeric ChebTable descriptor velocity flag mismatch".to_string());
+                }
+                if pos_count == 0 || pos_count > 64 {
+                    return Err(
+                        "numeric ChebTable descriptor coefficient count is invalid".to_string()
+                    );
+                }
+                if coeff_off % 64 != 0 || coeff_off < previous_coeff_end {
+                    return Err("numeric ChebTable coeff_off is invalid".to_string());
+                }
+                let bytes_needed = 3 * (usize::from(pos_count) + usize::from(vel_count)) * 8;
+                let coeff_end = coeff_off
+                    .checked_add(bytes_needed as u64)
+                    .ok_or("numeric coefficient range overflow")?;
+                if coeff_end > bank.len() as u64 {
+                    return Err(
+                        "numeric ChebTable coefficient record lies outside the bank".to_string()
+                    );
+                }
+                let gap_start = usize::try_from(previous_coeff_end)
+                    .map_err(|_| "coefficient offset too large")?;
+                let gap_end =
+                    usize::try_from(coeff_off).map_err(|_| "coefficient offset too large")?;
+                check_zero_region(bank, gap_start, gap_end, "ChebTable gap")?;
+                let coeff_start =
+                    usize::try_from(coeff_off).map_err(|_| "coefficient offset too large")?;
+                check_finite_region(bank, coeff_start, bytes_needed, "ChebTable coefficient")?;
+                first_coeff.get_or_insert(coeff_start);
+                last_coeff_end = coeff_end;
+                previous_coeff_end = coeff_end;
+            }
+            let _ = (desc_end_usize, first_coeff, last_coeff_end);
+            if flags & NUM_FLAG_HAS_BLOCK_INDEX != 0 {
+                validate_block_index_presence(bank, index_off, index_len, record_count)?;
+            } else {
+                check_block_absent()?;
+            }
+        }
+        3 => {
+            let allowed = NUM_FLAG_UNIFORM_GRID | NUM_FLAG_VELOCITY_ONLY | NUM_FLAG_NORMALIZED_KM;
+            if flags & !allowed != 0
+                || flags & NUM_FLAG_UNIFORM_GRID == 0
+                || flags & NUM_FLAG_VELOCITY_ONLY == 0
+            {
+                return Err("numeric ChebVelocity has invalid flags".to_string());
+            }
+            let k = usize::from(pos_coeffs);
+            if k == 0 || k > 64 || vel_coeffs != 0 || component_count != 3 {
+                return Err("numeric ChebVelocity coefficient counts are invalid".to_string());
+            }
+            validate_uniform_grid(grid_step_sec, grid_inv_step_sec)?;
+            if flags & NUM_FLAG_NORMALIZED_KM == 0 && (dscale <= 0.0 || tscale <= 0.0) {
+                return Err("numeric ChebVelocity scales must be positive".to_string());
+            }
+            require_zero(
+                &[descriptor_off, time_tags_off, index_off, index_len, aux_off],
+                "offsets",
+            )?;
+            if descriptor_stride != 0 {
+                return Err("numeric ChebVelocity has descriptor stride".to_string());
+            }
+            let payload = 3 * (k + 1) * 8;
+            let expected_stride = align(payload, 64);
+            if record_stride as usize != expected_stride || data_off == 0 || data_len == 0 {
+                return Err("numeric ChebVelocity record layout is invalid".to_string());
+            }
+            let expected_data = record_count
+                .checked_mul(expected_stride as u64)
+                .ok_or("numeric data length overflow")?;
+            if data_len != expected_data {
+                return Err("numeric ChebVelocity data_len mismatch".to_string());
+            }
+            let (start, _) = region(data_off, data_len, "data")?;
+            for index in 0..record_count {
+                let record_start = start
+                    + usize::try_from(index).map_err(|_| "record index too large")?
+                        * expected_stride;
+                check_finite_region(bank, record_start, payload, "velocity record")?;
+                check_zero_region(
+                    bank,
+                    record_start + payload,
+                    record_start + expected_stride,
+                    "velocity record tail",
+                )?;
+            }
+        }
+        4 => {
+            let allowed = NUM_FLAG_LAGRANGE
+                | NUM_FLAG_LAGRANGE18
+                | NUM_FLAG_SPLIT_HERMITE
+                | NUM_FLAG_STORED_VELOCITY
+                | NUM_FLAG_UNIFORM_GRID
+                | NUM_FLAG_HAS_BLOCK_INDEX;
+            if flags & !allowed != 0 {
+                return Err("numeric Tabular has invalid flags".to_string());
+            }
+            let lagrange = flags & NUM_FLAG_LAGRANGE != 0;
+            let lagrange18 = flags & NUM_FLAG_LAGRANGE18 != 0;
+            if lagrange && flags & NUM_FLAG_SPLIT_HERMITE != 0 {
+                return Err("numeric Tabular mixes Lagrange and split Hermite".to_string());
+            }
+            if lagrange18
+                && (flags & NUM_FLAG_UNIFORM_GRID != 0 || flags & NUM_FLAG_SPLIT_HERMITE != 0)
+            {
+                return Err("numeric Tabular Lagrange18 flags are invalid".to_string());
+            }
+            if component_count != 6 && component_count != 12 {
+                return Err(format!(
+                    "numeric Tabular component_count {component_count} is invalid"
+                ));
+            }
+            if flags & NUM_FLAG_SPLIT_HERMITE != 0 && component_count != 12 {
+                return Err("numeric Tabular split Hermite needs 12 components".to_string());
+            }
+            if lagrange18 && component_count != 6 {
+                return Err("numeric Tabular Lagrange18 needs 6 components".to_string());
+            }
+            let window = if lagrange {
+                let degree = usize::from(degree_or_window);
+                if degree == 0 || degree > 64 {
+                    return Err("numeric Tabular Lagrange degree is invalid".to_string());
+                }
+                degree + 1
+            } else {
+                let window = usize::from(degree_or_window);
+                if !(2..=128).contains(&window) {
+                    return Err("numeric Tabular Hermite window is invalid".to_string());
+                }
+                window
+            };
+            if record_count < window as u64 {
+                return Err("numeric Tabular has fewer records than the window".to_string());
+            }
+            require_zero(&[descriptor_off, aux_off], "Tabular offsets")?;
+            if descriptor_stride != 0 || record_stride != 0 {
+                return Err("numeric Tabular has a descriptor/record stride".to_string());
+            }
+            validate_times()?;
+            let plane_size = align(
+                usize::try_from(record_count).map_err(|_| "record count too large")? * 8,
+                64,
+            ) as u64;
+            let expected_data = u64::from(component_count)
+                .checked_mul(plane_size)
+                .ok_or("numeric Tabular data length overflow")?;
+            if data_off == 0 || data_len != expected_data {
+                return Err("numeric Tabular data_len mismatch".to_string());
+            }
+            let (start, _) = region(data_off, data_len, "tabular data")?;
+            let plane_size = plane_size as usize;
+            let payload = usize::try_from(record_count).map_err(|_| "record count too large")? * 8;
+            for component in 0..usize::from(component_count) {
+                let plane_start = start + component * plane_size;
+                check_finite_region(bank, plane_start, payload, "tabular plane")?;
+                check_zero_region(
+                    bank,
+                    plane_start + payload,
+                    plane_start + plane_size,
+                    "tabular plane padding",
+                )?;
+            }
+            if flags & NUM_FLAG_HAS_BLOCK_INDEX != 0 {
+                validate_block_index_presence(bank, index_off, index_len, record_count)?;
+            } else {
+                check_block_absent()?;
+            }
+        }
+        5 => {
+            if flags != 0 {
+                return Err("numeric MDA has invalid flags".to_string());
+            }
+            let dlsize = usize::from(degree_or_window);
+            if dlsize == 0 || dlsize > 4096 {
+                return Err("numeric MDA DLSIZE is invalid".to_string());
+            }
+            let payload = dlsize * 8;
+            let expected_stride = align(payload, 64);
+            if record_stride as usize != expected_stride
+                || descriptor_off != 0
+                || descriptor_stride != 0
+                || aux_off != 0
+            {
+                return Err("numeric MDA layout is invalid".to_string());
+            }
+            if data_off == 0 || time_tags_off == 0 || record_stride == 0 {
+                return Err("numeric MDA is missing data or time tags".to_string());
+            }
+            validate_time_tags(bank, time_tags_off, record_count)?;
+            let expected_data = record_count
+                .checked_mul(expected_stride as u64)
+                .ok_or("numeric MDA data length overflow")?;
+            if data_len != expected_data {
+                return Err("numeric MDA data_len mismatch".to_string());
+            }
+            let (start, _) = region(data_off, data_len, "MDA data")?;
+            for index in 0..record_count {
+                let record_start = start
+                    + usize::try_from(index).map_err(|_| "record index too large")?
+                        * expected_stride;
+                check_finite_region(bank, record_start, payload, "MDA record")?;
+                check_zero_region(
+                    bank,
+                    record_start + payload,
+                    record_start + expected_stride,
+                    "MDA record tail",
+                )?;
+            }
+            check_block_absent()?;
+        }
+        6 => {
+            let allowed = NUM_FLAG_UNIFORM_GRID | NUM_FLAG_HAS_BLOCK_INDEX;
+            if flags & !allowed != 0 {
+                return Err("numeric Kepler has invalid flags".to_string());
+            }
+            if component_count != 6 || gm_km3_s2 <= 0.0 {
+                return Err("numeric Kepler header is invalid".to_string());
+            }
+            require_zero(&[descriptor_off, aux_off], "Kepler offsets")?;
+            if descriptor_stride != 0 || record_stride != 0 {
+                return Err("numeric Kepler has a descriptor/record stride".to_string());
+            }
+            validate_times()?;
+            let plane_size = align(
+                usize::try_from(record_count).map_err(|_| "record count too large")? * 8,
+                64,
+            ) as u64;
+            let expected_data = 6 * plane_size;
+            if data_off == 0 || data_len != expected_data {
+                return Err("numeric Kepler data_len mismatch".to_string());
+            }
+            let (start, _) = region(data_off, data_len, "Kepler data")?;
+            let plane_size = plane_size as usize;
+            let payload = usize::try_from(record_count).map_err(|_| "record count too large")? * 8;
+            for component in 0..6 {
+                let plane_start = start + component * plane_size;
+                check_finite_region(bank, plane_start, payload, "Kepler plane")?;
+                check_zero_region(
+                    bank,
+                    plane_start + payload,
+                    plane_start + plane_size,
+                    "Kepler plane padding",
+                )?;
+            }
+            if flags & NUM_FLAG_HAS_BLOCK_INDEX != 0 {
+                validate_block_index_presence(bank, index_off, index_len, record_count)?;
+            } else {
+                check_block_absent()?;
+            }
+        }
+        7 => {
+            if flags != 0 {
+                return Err("numeric Elements has invalid flags".to_string());
+            }
+            if component_count != 12 && component_count != 17 {
+                return Err("numeric Elements parameter count is invalid".to_string());
+            }
+            if record_count != 1
+                || pos_coeffs != 0
+                || vel_coeffs != 0
+                || degree_or_window != 0
+                || record_stride != 0
+                || descriptor_stride != 0
+            {
+                return Err("numeric Elements header fields are invalid".to_string());
+            }
+            require_zero(
+                &[
+                    data_off,
+                    data_len,
+                    descriptor_off,
+                    time_tags_off,
+                    index_off,
+                    index_len,
+                ],
+                "Elements fields",
+            )?;
+            if aux_off == 0 {
+                return Err("numeric Elements bank has no aux parameters".to_string());
+            }
+            let aux_len = u64::from(component_count) * 8;
+            let (start, _) = region(aux_off, aux_len, "Elements aux")?;
+            check_finite_region(
+                bank,
+                start,
+                usize::try_from(aux_len).map_err(|_| "aux length too large")?,
+                "Elements parameters",
+            )?;
+        }
+        other => return Err(format!("unknown numeric encoding {other}")),
+    }
+    let _ = (priority, gm_km3_s2, dscale, tscale);
+    Ok(NumericBankView {
+        encoding,
+        flags,
+        target,
+        center,
+        priority,
+        bank_len,
+        record_count,
+        data_off,
+        data_len,
+        grid_init_sec,
+        grid_step_sec,
+        grid_inv_step_sec,
+        pos_coeffs,
+        vel_coeffs,
+        component_count,
+        degree_or_window,
+        record_stride,
+        descriptor_stride,
+        descriptor_off,
+        time_tags_off,
+        index_off,
+        index_len,
+        aux_off,
+        gm_km3_s2,
+        dscale,
+        tscale,
+    })
+}
+
+fn validate_block_index_presence(
+    bank: &[u8],
+    offset: u64,
+    len: u64,
+    record_count: u64,
+) -> Result<(), String> {
+    let blocks = record_count.div_ceil(64);
+    if len != blocks * 8 || offset == 0 || offset % 8 != 0 {
+        return Err("numeric block index is invalid".to_string());
+    }
+    let start = usize::try_from(offset).map_err(|_| "index offset too large")?;
+    let end = start
+        .checked_add(usize::try_from(len).map_err(|_| "index length too large")?)
+        .ok_or("numeric block index overflow")?;
+    if start < NUM_HEADER_LEN || end > bank.len() {
+        return Err("numeric block index lies outside the bank".to_string());
+    }
+    Ok(())
+}
+
+fn validate_time_tags(bank: &[u8], offset: u64, count: u64) -> Result<(), String> {
+    if offset == 0 || offset < NUM_HEADER_LEN as u64 || offset % 64 != 0 {
+        return Err("numeric time_tags_off is missing or misaligned".to_string());
+    }
+    let bytes = count.checked_mul(8).ok_or("numeric time tags overflow")?;
+    let end = offset
+        .checked_add(bytes)
+        .ok_or("numeric time tags overflow")?;
+    if end > bank.len() as u64 {
+        return Err("numeric time tags lie outside the bank".to_string());
+    }
+    let start = usize::try_from(offset).map_err(|_| "time tag offset too large")?;
+    let count = usize::try_from(count).map_err(|_| "time tag count too large")?;
+    let mut previous = f64::NEG_INFINITY;
+    for index in 0..count {
+        let value = read_f64(bank, start + index * 8).ok_or("truncated time tag")?;
+        if !value.is_finite() {
+            return Err("numeric time tag is non-finite".to_string());
+        }
+        if index > 0 && value <= previous {
+            return Err("numeric time tags are not strictly increasing".to_string());
+        }
+        if index == 0 || index + 1 == count {
+            // endpoints checked above
+        }
+        if value < previous {
+            return Err("numeric time tags are not ascending".to_string());
+        }
+        previous = value;
+    }
+    Ok(())
+}
+
 fn align(value: usize, alignment: usize) -> usize {
     value.div_ceil(alignment) * alignment
 }
@@ -1440,11 +2543,13 @@ pub(crate) fn read_f64(bytes: &[u8], offset: usize) -> Option<f64> {
     Some(f64::from_le_bytes(slice.try_into().ok()?))
 }
 
-/// Parsed header of a v2 container.
+/// Parsed header of a v4 container.
 #[derive(Clone, Debug)]
 pub struct HeaderView {
     /// `format_version`.
     pub format_version: u16,
+    /// `flags` (bit0 metadata, bit1 index).
+    pub flags: u32,
     /// `theory_id`.
     pub theory_id: u16,
     /// Total length.
@@ -1457,6 +2562,10 @@ pub struct HeaderView {
     pub metadata_offset: u64,
     /// Metadata length.
     pub metadata_len: u64,
+    /// Index offset (0 when absent).
+    pub index_offset: u64,
+    /// Index length.
+    pub index_len: u64,
 }
 
 /// Parsed bank.
@@ -1496,13 +2605,82 @@ pub struct BankView {
     pub arg_table_count: u64,
 }
 
+/// Parsed numeric `OCTNUM4` bank header.
+#[derive(Clone, Copy, Debug)]
+pub struct NumericBankView {
+    /// Encoding 1..=7.
+    pub encoding: u16,
+    /// Numeric bank flags.
+    pub flags: u32,
+    /// NAIF target.
+    pub target: i32,
+    /// NAIF center.
+    pub center: i32,
+    /// Priority.
+    pub priority: u32,
+    /// Bank length in bytes.
+    pub bank_len: u64,
+    /// Number of records/states.
+    pub record_count: u64,
+    /// Data region offset (bank-relative).
+    pub data_off: u64,
+    /// Data region length.
+    pub data_len: u64,
+    /// Uniform grid initial epoch (seconds past J2000).
+    pub grid_init_sec: f64,
+    /// Uniform grid step (seconds).
+    pub grid_step_sec: f64,
+    /// Reciprocal grid step.
+    pub grid_inv_step_sec: f64,
+    /// Position/velocity Chebyshev coefficient count.
+    pub pos_coeffs: u16,
+    /// Velocity coefficient count.
+    pub vel_coeffs: u16,
+    /// Component count (3, 6 or 12).
+    pub component_count: u16,
+    /// Degree or window size.
+    pub degree_or_window: u16,
+    /// Fixed record stride.
+    pub record_stride: u32,
+    /// Descriptor stride (0 or 32).
+    pub descriptor_stride: u32,
+    /// Descriptor table offset.
+    pub descriptor_off: u64,
+    /// Time-tag array offset.
+    pub time_tags_off: u64,
+    /// Optional block-index offset.
+    pub index_off: u64,
+    /// Optional block-index length.
+    pub index_len: u64,
+    /// Auxiliary parameter array offset.
+    pub aux_off: u64,
+    /// Kepler GM (km^3/s^2).
+    pub gm_km3_s2: f64,
+    /// Distance scale.
+    pub dscale: f64,
+    /// Time scale.
+    pub tscale: f64,
+}
+
 /// Parsed section.
 #[derive(Clone, Debug)]
 pub struct SectionView {
     /// Body id.
     pub body_id: u16,
-    /// Frame id.
+    /// Frame id (legacy Octant id for analytical sections).
     pub frame: u8,
+    /// Frame scheme (0 Octant legacy, 1 NAIF).
+    pub frame_scheme: u8,
+    /// Full frame id.
+    pub frame_id: i32,
+    /// NAIF target (numeric sections; 0 for analytical).
+    pub target: i32,
+    /// NAIF center (numeric sections; 0 for analytical).
+    pub center: i32,
+    /// Bank kind (1 analytical, 2 numeric).
+    pub bank_kind: u8,
+    /// Section flags.
+    pub flags: u32,
     /// Coordinate system id.
     pub coordinate_system: u8,
     /// Coordinate component.
@@ -1518,6 +2696,7 @@ pub struct SectionView {
     /// Time power.
     pub alpha: u8,
     /// Term record size (zero for banks).
+    #[allow(dead_code)]
     pub term_size: u16,
     /// Validity start.
     pub validity_start: f64,
@@ -1550,15 +2729,17 @@ pub struct SectionView {
     /// Period flag.
     pub has_period: u8,
     /// Series id.
-    pub series_id: u16,
+    pub series_id: u32,
     /// Independent-variable unit.
     pub time_unit: u8,
-    /// Schema-6 bank mode.
+    /// Bank mode (analytical 1..=3; numeric encoding 1..=7).
     pub bank_mode: u8,
     /// Resolved bank layout.
     pub layout: BankLayout,
-    /// Parsed bank.
+    /// Parsed analytical bank (zeroed for numeric sections).
     pub bank: BankView,
+    /// Parsed numeric bank header (`Some` for numeric sections).
+    pub numeric: Option<NumericBankView>,
 }
 
 /// Parsed container.
@@ -1570,7 +2751,7 @@ pub struct ContainerView {
     pub sections: Vec<SectionView>,
 }
 
-/// Parses and structurally validates a v2 schema-6 container.
+/// Parses and structurally validates a v4 container.
 pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
     if bytes.len() < HEADER_LEN {
         return Err("file is shorter than the header".to_string());
@@ -1581,8 +2762,7 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
     let format_version = read_u16(bytes, 8).ok_or("truncated header")?;
     if format_version != FORMAT_VERSION {
         return Err(format!(
-            "unsupported format_version {format_version} (expected {FORMAT_VERSION}; \
-             schema-6 revision 2 and older formats are rejected)"
+            "unsupported format_version {format_version}: UnsupportedVersion {{ found: {format_version}, supported: {FORMAT_VERSION} }}"
         ));
     }
     let header_len = read_u16(bytes, 10).ok_or("truncated header")?;
@@ -1592,16 +2772,29 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
     if read_u32(bytes, 12) != Some(ENDIANNESS_MARKER) {
         return Err("bad endianness marker".to_string());
     }
+    let flags = read_u32(bytes, 16).ok_or("truncated header")?;
+    if flags & !0x3 != 0 {
+        return Err(format!("unexpected header flags {flags:#x}"));
+    }
+    if bytes[22..24].iter().any(|&byte| byte != 0) {
+        return Err("header reserved bytes are not zero".to_string());
+    }
     let theory_id = read_u16(bytes, 20).ok_or("truncated header")?;
     let total_len = read_u64(bytes, 24).ok_or("truncated header")?;
     if usize::try_from(total_len).ok() != Some(bytes.len()) {
         return Err(format!("total_len {total_len} does not match the file"));
+    }
+    if total_len % 64 != 0 {
+        return Err(format!("total_len {total_len} is not 64-aligned"));
     }
     if read_u64(bytes, 32) != Some(HEADER_LEN as u64) {
         return Err("section_table_offset is not 128".to_string());
     }
     let table_len = read_u64(bytes, 40).ok_or("truncated header")?;
     let section_count = read_u32(bytes, 48).ok_or("truncated header")?;
+    if read_u32(bytes, 52) != Some(0) {
+        return Err("header reserved word at 52 is not zero".to_string());
+    }
     if section_count == 0 {
         return Err("container has no sections".to_string());
     }
@@ -1612,6 +2805,9 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
         return Err(format!(
             "section_table_len {table_len} does not match {section_count} sections"
         ));
+    }
+    if read_u64(bytes, 120) != Some(0) {
+        return Err("header reserved word at 120 is not zero".to_string());
     }
     let mut payload_sha256 = [0_u8; 32];
     payload_sha256.copy_from_slice(&bytes[56..88]);
@@ -1625,34 +2821,63 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
     }
     let metadata_offset = read_u64(bytes, 88).ok_or("truncated header")?;
     let metadata_len = read_u64(bytes, 96).ok_or("truncated header")?;
+    let index_offset = read_u64(bytes, 104).ok_or("truncated header")?;
+    let index_len = read_u64(bytes, 112).ok_or("truncated header")?;
+    if (flags & 0x1 != 0) != (metadata_len != 0) {
+        return Err("header metadata flag disagrees with metadata_len".to_string());
+    }
+    if (flags & 0x2 != 0) != (index_len != 0) {
+        return Err("header index flag disagrees with index_len".to_string());
+    }
+    if (metadata_offset == 0) != (metadata_len == 0) {
+        return Err("metadata offset/length mismatch".to_string());
+    }
+    if (index_offset == 0) != (index_len == 0) {
+        return Err("index offset/length mismatch".to_string());
+    }
 
     let terms_start = HEADER_LEN + usize::try_from(table_len).map_err(|_| "table too large")?;
-    let terms_end = if metadata_offset == 0 {
-        bytes.len()
-    } else {
-        usize::try_from(metadata_offset).map_err(|_| "metadata offset too large")?
-    };
-    if terms_end > bytes.len() {
-        return Err("metadata offset is beyond the file".to_string());
-    }
+    let mut terms_end = bytes.len();
+    let mut metadata_range: Option<(usize, usize)> = None;
     if metadata_offset != 0 {
         if metadata_offset % 8 != 0 {
             return Err("metadata offset is not 8-aligned".to_string());
         }
-        let end = usize::try_from(metadata_offset + metadata_len)
-            .map_err(|_| "metadata length overflow")?;
-        if end != bytes.len() {
-            return Err("metadata does not end at the end of the file".to_string());
+        let start = usize::try_from(metadata_offset).map_err(|_| "metadata offset too large")?;
+        let end = start
+            .checked_add(usize::try_from(metadata_len).map_err(|_| "metadata length too large")?)
+            .ok_or("metadata length overflow")?;
+        if start < terms_start || end > bytes.len() {
+            return Err("metadata lies outside the payload".to_string());
         }
-    } else if metadata_len != 0 {
-        return Err("metadata length set without a metadata offset".to_string());
+        metadata_range = Some((start, end));
+        terms_end = terms_end.min(start);
+    }
+    let mut index_range: Option<(usize, usize)> = None;
+    if index_offset != 0 {
+        if index_offset % 64 != 0 {
+            return Err("index offset is not 64-aligned".to_string());
+        }
+        let start = usize::try_from(index_offset).map_err(|_| "index offset too large")?;
+        let end = start
+            .checked_add(usize::try_from(index_len).map_err(|_| "index length too large")?)
+            .ok_or("index length overflow")?;
+        if start < terms_start || end > bytes.len() {
+            return Err("index lies outside the payload".to_string());
+        }
+        index_range = Some((start, end));
+        terms_end = terms_end.min(start);
+    }
+    if let (Some((ms, me)), Some((is, ie))) = (metadata_range, index_range) {
+        if ms < ie && is < me {
+            return Err("metadata and index overlap".to_string());
+        }
     }
 
     let mut sections = Vec::with_capacity(section_count as usize);
-    let mut previous_key: Option<(u16, u8, u16, u8)> = None;
+    let mut previous_key: Option<SectionKey> = None;
     let mut previous_window: Option<SectionWindow> = None;
     let mut previous_end = terms_start;
-    // Shared argument table of the current body: `(args_offset, args_count)`.
     let mut shared_table: Option<(u64, u64)> = None;
     let mut current_body: Option<u16> = None;
     for index in 0..section_count as usize {
@@ -1660,44 +2885,79 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
         let raw = bytes
             .get(offset..offset + SECTION_LEN)
             .ok_or("section table is truncated")?;
-        let coordinate = match raw[11] {
-            0 => raw[15],
-            value => value,
-        };
+        let term_schema = read_u16(raw, 8).ok_or("truncated section")?;
+        if term_schema != TERM_SCHEMA {
+            return Err(format!(
+                "section {index}: UnsupportedTermSchema {{ found: {term_schema}, supported: {TERM_SCHEMA} }}"
+            ));
+        }
+        let bank_kind = raw[10];
+        let frame_scheme = raw[2];
+        let frame_id = read_u32(raw, 12).ok_or("truncated section")? as i32;
+        let target = read_u32(raw, 56).ok_or("truncated section")? as i32;
+        let center = read_u32(raw, 60).ok_or("truncated section")? as i32;
+        let series_id = read_u32(raw, 64).ok_or("truncated section")?;
+        let bank_mode_u16 = read_u16(raw, 68).ok_or("truncated section")?;
+        if bank_mode_u16 > u16::from(u8::MAX) {
+            return Err(format!(
+                "section {index}: bank_mode {bank_mode_u16} is invalid"
+            ));
+        }
+        let bank_mode = bank_mode_u16 as u8;
+        let alpha = raw[70];
+        let time_unit = raw[71];
+        let flags = read_u32(raw, 72).ok_or("truncated section")?;
         let mut arg_ids = [0_u8; 17];
-        arg_ids.copy_from_slice(&raw[68..85]);
+        arg_ids.copy_from_slice(&raw[84..101]);
         let mut cal_param_ids = [0_u8; 8];
-        cal_param_ids.copy_from_slice(&raw[89..97]);
+        cal_param_ids.copy_from_slice(&raw[105..113]);
+        let layout = match bank_kind {
+            1 => resolve_layout(time_unit, bank_mode, raw[7])?,
+            2 => BankLayout::Numeric,
+            other => {
+                return Err(format!("section {index}: unsupported bank_kind {other}"));
+            }
+        };
         let mut section = SectionView {
             body_id: read_u16(raw, 0).ok_or("truncated section")?,
-            frame: raw[2],
+            frame: if frame_scheme == 0 && (0..=255).contains(&frame_id) {
+                frame_id as u8
+            } else {
+                0
+            },
+            frame_scheme,
+            frame_id,
+            target,
+            center,
+            bank_kind,
+            flags,
             coordinate_system: raw[3],
+            coordinate: raw[11],
             units: read_u16(raw, 4).ok_or("truncated section")?,
             time_scale: raw[6],
             kind: raw[7],
-            term_schema: read_u16(raw, 8).ok_or("truncated section")?,
-            alpha: raw[10],
-            coordinate,
-            term_size: read_u16(raw, 12).ok_or("truncated section")?,
+            term_schema,
+            alpha,
+            term_size: 0,
             validity_start: read_f64(raw, 16).ok_or("truncated section")?,
             validity_end: read_f64(raw, 24).ok_or("truncated section")?,
             term_offset: read_u64(raw, 32).ok_or("truncated section")?,
             term_len: read_u64(raw, 40).ok_or("truncated section")?,
             term_count: read_u64(raw, 48).ok_or("truncated section")?,
-            arg_count: raw[64],
-            coef_count: raw[65],
-            arg_set: raw[66],
-            param_set: raw[67],
+            arg_count: raw[80],
+            coef_count: raw[81],
+            arg_set: raw[82],
+            param_set: raw[83],
             arg_ids,
-            arg_max_power: raw[85],
-            cal_kind: raw[86],
-            cal_count: raw[87],
+            arg_max_power: raw[101],
+            cal_kind: raw[102],
+            cal_count: raw[103],
             cal_param_ids,
-            has_period: raw[88],
-            series_id: read_u16(raw, 97).ok_or("truncated section")?,
-            time_unit: raw[99],
-            bank_mode: raw[100],
-            layout: BankLayout::LinearShared,
+            has_period: raw[104],
+            series_id,
+            time_unit,
+            bank_mode,
+            layout,
             bank: BankView {
                 count: 0,
                 s: 0,
@@ -1716,101 +2976,117 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
                 args_offset: 0,
                 arg_table_count: 0,
             },
+            numeric: None,
         };
-        section.layout = resolve_layout(section.time_unit, section.bank_mode, section.kind)?;
-        validate_section(&section)?;
-        if raw[101..].iter().any(|&byte| byte != 0) {
+        if raw[113..].iter().any(|&byte| byte != 0) || raw[76..80].iter().any(|&byte| byte != 0) {
             return Err(format!("section {index}: reserved bytes are not zero"));
         }
+        validate_section(&section)?;
 
-        let window = SectionWindow {
-            body_id: section.body_id,
-            frame: section.frame,
-            coordinate_system: section.coordinate_system,
-            units: section.units,
-            time_scale: section.time_scale,
-            validity_start: section.validity_start.to_bits(),
-            validity_end: section.validity_end.to_bits(),
-        };
-        if let Some(previous) = previous_window {
-            if previous.body_id == window.body_id {
-                if previous != window {
-                    return Err(format!(
-                        "section {index}: metadata differs from the previous section of body {}",
-                        window.body_id
-                    ));
-                }
-            } else if window.body_id < previous.body_id {
-                return Err(format!("section {index}: body ids are not increasing"));
-            }
-        }
-        previous_window = Some(window);
-
-        let start = usize::try_from(section.term_offset).map_err(|_| "bank offset too large")?;
-        let length = usize::try_from(section.term_len).map_err(|_| "bank length too large")?;
-        if start < previous_end {
-            return Err(format!("section {index} overlaps the previous one"));
-        }
-        if start + length > terms_end {
-            return Err(format!("section {index} extends past the term region"));
-        }
         let key = (
             section.body_id,
+            section.target,
+            section.center,
+            section.frame_scheme,
+            section.frame_id,
             section.coordinate,
             section.series_id,
             section.alpha,
         );
         if let Some(previous) = previous_key {
             if key <= previous {
-                return Err(format!("section key {key:?} is not increasing"));
+                return Err(format!(
+                    "section {index}: section key {key:?} is not increasing"
+                ));
             }
         }
         previous_key = Some(key);
-        previous_end = start + length;
+
+        if section.bank_kind == 1 {
+            let window = SectionWindow {
+                body_id: section.body_id,
+                frame: section.frame_scheme,
+                coordinate_system: section.coordinate_system,
+                units: section.units,
+                time_scale: section.time_scale,
+                validity_start: section.validity_start.to_bits(),
+                validity_end: section.validity_end.to_bits(),
+            };
+            if let Some(previous) = previous_window {
+                if previous.body_id == window.body_id {
+                    if previous != window {
+                        return Err(format!(
+                            "section {index}: metadata differs from the previous section of body {}",
+                            window.body_id
+                        ));
+                    }
+                } else if window.body_id < previous.body_id {
+                    return Err(format!("section {index}: body ids are not increasing"));
+                }
+            }
+            previous_window = Some(window);
+        }
+
+        let start = usize::try_from(section.term_offset).map_err(|_| "bank offset too large")?;
+        let length = usize::try_from(section.term_len).map_err(|_| "bank length too large")?;
+        if start < previous_end {
+            return Err(format!("section {index} overlaps the previous one"));
+        }
+        let end = start
+            .checked_add(length)
+            .ok_or_else(|| format!("section {index} overflows"))?;
+        if end > terms_end {
+            return Err(format!("section {index} extends past the term region"));
+        }
+        previous_end = end;
 
         if current_body != Some(section.body_id) {
             current_body = Some(section.body_id);
             shared_table = None;
         }
 
-        let bank = &bytes[start..start + length];
-        let bank_view = parse_bank6(bank, &section)?;
-        section.bank = bank_view;
-        match section.layout {
-            BankLayout::LinearShared => {
-                let entry = (bank_view.args_offset, bank_view.arg_table_count);
-                match shared_table {
-                    None => {
-                        let args_start = usize::try_from(entry.0)
-                            .map_err(|_| "argument table offset too large".to_string())?;
-                        let table_len = usize::try_from(entry.1)
-                            .map_err(|_| "argument count too large".to_string())?
-                            .checked_mul(16)
-                            .ok_or_else(|| "argument table length overflow".to_string())?;
-                        let header_end = section.term_offset as usize + section.layout.header_len();
-                        let table_end = args_start
-                            .checked_add(table_len)
-                            .ok_or_else(|| "argument table end overflow".to_string())?;
-                        if args_start % 8 != 0
-                            || args_start < header_end
-                            || table_end > start + length
-                        {
+        let bank = &bytes[start..end];
+        if section.bank_kind == 1 {
+            let bank_view = parse_analytical_bank(bank, &section)?;
+            section.bank = bank_view;
+            match section.layout {
+                BankLayout::LinearShared => {
+                    let entry = (bank_view.args_offset, bank_view.arg_table_count);
+                    match shared_table {
+                        None => {
+                            let args_start = usize::try_from(entry.0)
+                                .map_err(|_| "argument table offset too large".to_string())?;
+                            let table_len = usize::try_from(entry.1)
+                                .map_err(|_| "argument count too large".to_string())?
+                                .checked_mul(16)
+                                .ok_or_else(|| "argument table length overflow".to_string())?;
+                            let header_end = start + section.layout.header_len();
+                            let table_end = args_start
+                                .checked_add(table_len)
+                                .ok_or_else(|| "argument table end overflow".to_string())?;
+                            if args_start % 8 != 0
+                                || args_start < header_end
+                                || table_end > start + length
+                            {
+                                return Err(format!(
+                                    "section {index}: argument table is outside its bank"
+                                ));
+                            }
+                            shared_table = Some(entry);
+                        }
+                        Some(owner) if owner != entry => {
                             return Err(format!(
-                                "section {index}: argument table is outside its bank"
+                                "section {index}: argument table differs from the body's first bank"
                             ));
                         }
-                        shared_table = Some(entry);
+                        Some(_) => {}
                     }
-                    Some(owner) if owner != entry => {
-                        return Err(format!(
-                            "section {index}: argument table differs from the body's first bank"
-                        ));
-                    }
-                    Some(_) => {}
                 }
+                BankLayout::LinearPerTerm | BankLayout::MultiArg | BankLayout::Numeric => {}
             }
-            BankLayout::LinearPerTerm => {}
-            BankLayout::MultiArg => {}
+        } else {
+            let numeric = parse_numeric_bank(bank, &section)?;
+            section.numeric = Some(numeric);
         }
         sections.push(section);
     }
@@ -1818,12 +3094,15 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
     Ok(ContainerView {
         header: HeaderView {
             format_version,
+            flags,
             theory_id,
             total_len,
             section_count,
             payload_sha256,
             metadata_offset,
             metadata_len,
+            index_offset,
+            index_len,
         },
         sections,
     })
@@ -1850,18 +3129,33 @@ fn resolve_layout(time_unit: u8, bank_mode: u8, kind: u8) -> Result<BankLayout, 
         }
         (TIME_UNIT_MILLENNIUM | TIME_UNIT_CENTURY, BANK_MODE_MULTI_ARG) => Ok(BankLayout::MultiArg),
         (time_unit, bank_mode) => Err(format!(
-            "unsupported schema-6 time_unit {time_unit}/bank_mode {bank_mode} (kind {kind}); \
-             revision 1 and other layouts are rejected"
+            "unsupported time_unit {time_unit}/bank_mode {bank_mode} (kind {kind}); \
+             legacy layouts are rejected"
         )),
     }
 }
 
 fn validate_section(section: &SectionView) -> Result<(), String> {
+    if section.bank_kind == 2 {
+        return validate_numeric_section(section);
+    }
+    if section.bank_kind != 1 {
+        return Err(format!("unexpected bank_kind {}", section.bank_kind));
+    }
     if section.body_id == 0 {
         return Err("section has body_id 0".to_string());
     }
-    if !(1..=4).contains(&section.frame) {
-        return Err(format!("unexpected frame {}", section.frame));
+    if section.target != 0 || section.center != 0 {
+        return Err("analytical section must have target=0 and center=0".to_string());
+    }
+    if section.frame_scheme != 0 {
+        return Err("analytical section must use the Octant legacy frame scheme".to_string());
+    }
+    if !(1..=4).contains(&section.frame_id) {
+        return Err(format!("unexpected frame {}", section.frame_id));
+    }
+    if section.flags & !0x3 != 0 {
+        return Err(format!("unexpected section flags {:#x}", section.flags));
     }
     if !(1..=3).contains(&section.coordinate_system) {
         return Err(format!(
@@ -1875,12 +3169,6 @@ fn validate_section(section: &SectionView) -> Result<(), String> {
     if !(1..=3).contains(&section.time_scale) {
         return Err(format!("unexpected time_scale {}", section.time_scale));
     }
-    if section.term_schema != TERM_SCHEMA {
-        return Err(format!("unexpected term_schema {}", section.term_schema));
-    }
-    if section.term_size != 0 {
-        return Err("term_size must be zero for a term bank".to_string());
-    }
     if !matches!(section.kind, 1..=3) {
         return Err(format!("unexpected kind {}", section.kind));
     }
@@ -1889,7 +3177,7 @@ fn validate_section(section: &SectionView) -> Result<(), String> {
             return Err("a multi-argument bank requires kind 2 or 3".to_string());
         }
     } else if section.kind != 2 {
-        return Err("a linear schema-6 bank requires kind 2".to_string());
+        return Err("a linear bank requires kind 2".to_string());
     }
     if section.coordinate == 0 || section.coordinate > 6 {
         return Err(format!("coordinate {} is out of 1..=6", section.coordinate));
@@ -1906,8 +3194,11 @@ fn validate_section(section: &SectionView) -> Result<(), String> {
     if section.term_count == 0 || section.term_len == 0 {
         return Err("empty section".to_string());
     }
-    if section.term_offset % 8 != 0 {
-        return Err("bank offset is not 8-aligned".to_string());
+    if section.term_offset % 64 != 0 {
+        return Err("bank offset is not 64-aligned".to_string());
+    }
+    if section.term_len % 64 != 0 {
+        return Err("bank length is not 64-aligned".to_string());
     }
     if section.coef_count > 6 {
         return Err(format!("coef_count {} exceeds 6", section.coef_count));
@@ -1940,9 +3231,7 @@ fn validate_section(section: &SectionView) -> Result<(), String> {
         || section.cal_count != 0
         || section.has_period != 0
     {
-        return Err(
-            "linear schema-6 section carries coefficients, calibration or a period".to_string(),
-        );
+        return Err("linear section carries coefficients, calibration or a period".to_string());
     }
     if section.arg_count as usize > 17 {
         return Err(format!("arg_count {}", section.arg_count));
@@ -1972,41 +3261,132 @@ fn validate_section(section: &SectionView) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
+fn validate_numeric_section(section: &SectionView) -> Result<(), String> {
+    if section.body_id > 12 {
+        return Err(format!(
+            "numeric section body_id {} is unknown",
+            section.body_id
+        ));
+    }
+    if !(0..=1).contains(&section.frame_scheme) {
+        return Err(format!("unexpected frame_scheme {}", section.frame_scheme));
+    }
+    if section.coordinate_system != 1 {
+        return Err(format!(
+            "numeric section coordinate_system {} must be XYZ (1)",
+            section.coordinate_system
+        ));
+    }
+    if section.units == 0 || section.units > 4 {
+        return Err(format!("unexpected units {}", section.units));
+    }
+    if section.time_scale != 1 {
+        return Err(format!(
+            "numeric section time_scale {} must be TDB (1)",
+            section.time_scale
+        ));
+    }
+    if section.time_unit != 3 {
+        return Err(format!(
+            "numeric section time_unit {} must be TDB seconds (3)",
+            section.time_unit
+        ));
+    }
+    if section.kind != numeric_kind_for_encoding(section.bank_mode)? {
+        return Err(format!(
+            "numeric section kind {} disagrees with encoding {}",
+            section.kind, section.bank_mode
+        ));
+    }
+    if section.alpha != 0 || section.coordinate != 1 {
+        return Err("numeric section must have alpha=0 and coordinate=1".to_string());
+    }
+    if section.flags & !0x3 != 0 {
+        return Err(format!("unexpected section flags {:#x}", section.flags));
+    }
+    if section.target == section.center {
+        return Err(format!(
+            "numeric section has target == center ({})",
+            section.target
+        ));
+    }
+    if section.arg_count != 0
+        || section.coef_count != 0
+        || section.arg_set != 0
+        || section.param_set != 0
+        || section.arg_ids.iter().any(|&value| value != 0)
+        || section.arg_max_power != 0
+        || section.cal_kind != 0
+        || section.cal_count != 0
+        || section.has_period != 0
+        || section.cal_param_ids.iter().any(|&value| value != 0)
+    {
+        return Err("numeric section carries analytical extension fields".to_string());
+    }
+    if !section.validity_start.is_finite()
+        || !section.validity_end.is_finite()
+        || section.validity_start > section.validity_end
+    {
+        return Err("invalid validity window".to_string());
+    }
+    if section.term_count == 0 || section.term_len == 0 {
+        return Err("empty numeric section".to_string());
+    }
+    if section.term_offset % 64 != 0 {
+        return Err("bank offset is not 64-aligned".to_string());
+    }
+    if section.term_len % 64 != 0 {
+        return Err("bank length is not 64-aligned".to_string());
+    }
+    Ok(())
+}
+
+/// Maps an `OCTNUM4` encoding to the section `kind`.
+pub fn numeric_kind_for_encoding(encoding: u8) -> Result<u8, String> {
+    match encoding {
+        1..=3 => Ok(4),
+        4 => Ok(5),
+        5 => Ok(6),
+        6 => Ok(7),
+        7 => Ok(8),
+        other => Err(format!("unknown numeric encoding {other}")),
+    }
+}
+
+fn parse_analytical_bank(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
     let header_len = section.layout.header_len();
     if bank.len() < header_len {
-        return Err("schema 6 bank is shorter than its header".to_string());
+        return Err("analytical bank is shorter than its header".to_string());
     }
     if bank[0..8] != SHARED_BANK_MAGIC {
-        return Err("bad schema 6 bank magic".to_string());
+        return Err("bad OCTBANK4 bank magic".to_string());
     }
     if bank.len() % 64 != 0 {
-        return Err("schema 6 bank length is not 64-aligned".to_string());
+        return Err("analytical bank length is not 64-aligned".to_string());
     }
     let count = usize::try_from(section.term_count).map_err(|_| "term count too large")?;
 
     let bank_version = read_u16(bank, 144).ok_or("truncated bank")?;
     if bank_version != SCHEMA6_BANK_VERSION {
         return Err(format!(
-            "unsupported schema 6 bank_version {bank_version} (expected {SCHEMA6_BANK_VERSION}; \
-             revision 2 is no longer accepted)"
+            "unsupported analytical bank_version {bank_version} (expected {SCHEMA6_BANK_VERSION})"
         ));
     }
     if bank[146..header_len].iter().any(|&byte| byte != 0) {
-        return Err("reserved schema 6 bank header bytes are not zero".to_string());
+        return Err("reserved analytical bank header bytes are not zero".to_string());
     }
     if read_u64(bank, 16) != Some(section.term_count) {
-        return Err("schema 6 bank count does not match the section".to_string());
+        return Err("analytical bank count does not match the section".to_string());
     }
     let flags = read_u64(bank, 8).ok_or("truncated bank")?;
     if flags & !BANK_FLAGS_KNOWN != 0 {
-        return Err(format!("unexpected schema 6 bank flags {flags:#x}"));
+        return Err(format!("unexpected analytical bank flags {flags:#x}"));
     }
     let linear = flags & BANK_FLAG_LINEAR != 0;
     let multi = flags & BANK_FLAG_MULTI_ARG != 0;
     if linear == multi {
         return Err(format!(
-            "schema 6 bank must set exactly one of LINEAR/MULTI_ARG, flags {flags:#x}"
+            "analytical bank must set exactly one of LINEAR/MULTI_ARG, flags {flags:#x}"
         ));
     }
     if multi != section.layout.is_multi_arg() {
@@ -2014,7 +3394,7 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
     }
     let len = read_u64(bank, 136).ok_or("truncated bank")?;
     if usize::try_from(len).ok() != Some(bank.len()) {
-        return Err("schema 6 bank length does not match the section".to_string());
+        return Err("analytical bank length does not match the section".to_string());
     }
 
     if multi {
@@ -2023,7 +3403,7 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
 
     for offset in [80_usize, 88, 96, 104, 112, 120, 128] {
         if read_u64(bank, offset) != Some(0) {
-            return Err("linear schema 6 bank carries multi-argument planes".to_string());
+            return Err("linear analytical bank carries multi-argument planes".to_string());
         }
     }
     let linear_extra_flags = BANK_FLAG_HAS_COEFS
@@ -2033,7 +3413,7 @@ fn parse_bank6(bank: &[u8], section: &SectionView) -> Result<BankView, String> {
         | BANK_FLAG_ZERO_B
         | BANK_FLAG_ZERO_CAL_B;
     if flags & linear_extra_flags != 0 {
-        return Err("linear schema 6 bank carries multi-argument flags".to_string());
+        return Err("linear analytical bank carries multi-argument flags".to_string());
     }
     let s = read_u64(bank, 40).ok_or("truncated bank")?;
     let c = read_u64(bank, 48).ok_or("truncated bank")?;
@@ -2567,8 +3947,7 @@ pub fn detect_layout(bytes: &[u8]) -> Result<BankLayout, String> {
     let format_version = read_u16(bytes, 8).ok_or("truncated header")?;
     if format_version != FORMAT_VERSION {
         return Err(format!(
-            "unsupported format_version {format_version} (expected {FORMAT_VERSION}; \
-             schema-6 revision 2 is no longer accepted)"
+            "unsupported format_version {format_version}: UnsupportedVersion {{ found: {format_version}, supported: {FORMAT_VERSION} }}"
         ));
     }
     let section_count = read_u32(bytes, 48).ok_or("truncated header")?;
@@ -2578,23 +3957,19 @@ pub fn detect_layout(bytes: &[u8]) -> Result<BankLayout, String> {
     let mut layout: Option<BankLayout> = None;
     for index in 0..section_count as usize {
         let table = HEADER_LEN + index * SECTION_LEN;
-        let schema = read_u16(bytes, table + 8).ok_or("truncated section")?;
+        let raw = bytes
+            .get(table..table + SECTION_LEN)
+            .ok_or("truncated section")?;
+        let schema = read_u16(raw, 8).ok_or("truncated section")?;
         if schema != TERM_SCHEMA {
-            return Err(format!("section {index}: unsupported term_schema {schema}"));
+            return Err(format!("section {index}: UnsupportedTermSchema {schema}"));
         }
-        let kind = *bytes
-            .get(table + 7)
-            .ok_or_else(|| "truncated section".to_string())?;
-        let found = resolve_layout(
-            *bytes
-                .get(table + 99)
-                .ok_or_else(|| "truncated section".to_string())?,
-            *bytes
-                .get(table + 100)
-                .ok_or_else(|| "truncated section".to_string())?,
-            kind,
-        )
-        .map_err(|error| format!("section {index}: {error}"))?;
+        let found = if raw[10] == 2 {
+            BankLayout::Numeric
+        } else {
+            resolve_layout(raw[71], read_u16(raw, 68).unwrap_or(0) as u8, raw[7])
+                .map_err(|error| format!("section {index}: {error}"))?
+        };
         match layout {
             None => layout = Some(found),
             Some(previous) if previous != found => {
@@ -3094,30 +4469,31 @@ mod tests {
             bank: BankData::LinearPerTerm { terms: &terms },
         };
         let built = build(7, "", &[input]).expect("build");
-        assert_eq!(read_u16(&built.bytes, 8), Some(3));
+        assert_eq!(read_u16(&built.bytes, 8), Some(4));
         let view = parse(&built.bytes).expect("parse");
         let offset = view.sections[0].term_offset as usize;
-        assert_eq!(read_u16(&built.bytes, offset + 144), Some(3));
+        assert_eq!(read_u16(&built.bytes, offset + 144), Some(4));
 
         let mut old_header = built.bytes.clone();
-        write_u16(&mut old_header, 8, 2);
+        write_u16(&mut old_header, 8, 3);
         reseal(&mut old_header);
-        let error = parse(&old_header).expect_err("rev2 header");
-        assert!(error.contains("format_version 2"), "{error}");
+        let error = parse(&old_header).expect_err("old header");
+        assert!(error.contains("UnsupportedVersion"), "{error}");
+        assert!(error.contains("format_version 3"), "{error}");
 
         let mut old_bank = built.bytes.clone();
-        write_u16(&mut old_bank, offset + 144, 2);
+        write_u16(&mut old_bank, offset + 144, 3);
         reseal(&mut old_bank);
-        let error = parse(&old_bank).expect_err("rev2 bank");
-        assert!(error.contains("bank_version 2"), "{error}");
+        let error = parse(&old_bank).expect_err("old bank");
+        assert!(error.contains("bank_version 3"), "{error}");
         assert!(
             detect_layout(&old_bank).is_ok(),
             "layout ignores bank version"
         );
         let mut old_layout = built.bytes.clone();
-        write_u16(&mut old_layout, 8, 2);
-        let error = detect_layout(&old_layout).expect_err("rev2 detect_layout");
-        assert!(error.contains("format_version 2"), "{error}");
+        write_u16(&mut old_layout, 8, 3);
+        let error = detect_layout(&old_layout).expect_err("old detect_layout");
+        assert!(error.contains("format_version 3"), "{error}");
     }
 
     #[test]
@@ -3520,7 +4896,7 @@ mod tests {
         let bank = &built.bytes[bank_base..bank_base + section.term_len as usize];
         assert_eq!(section.term_offset % 64, 0);
         assert_eq!(section.term_len % 64, 0);
-        assert_eq!(read_u16(bank, 144), Some(3));
+        assert_eq!(read_u16(bank, 144), Some(4));
         assert!(bank[146..192].iter().all(|&byte| byte == 0));
         let count = section.term_count as usize;
         let last_end = [

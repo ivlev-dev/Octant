@@ -81,7 +81,9 @@
 //!
 //! # Container layout
 //!
-//! Every variant is a schema-6 revision-3 container (`format_version = 3`).
+//! Every variant is a format-version-4 container (`format_version = 4`,
+//! `term_schema = 8`) whose sections use the universal analytical `OCTBANK4`
+//! bank (`bank_version = 4`, the schema-6 revision-3 payload layout).
 //! Each section is a linear per-term bank with `S = 0` (normally a `ZERO_S`
 //! plane with no bytes; a `ZERO_C` bank likewise omits a logically zero cosine
 //! plane), `C = A`, `phi0 = B`, `phi1 = C`, `time_unit = millennium` and
@@ -89,8 +91,9 @@
 //! The evaluator decodes the little-endian planes into fixed-size stack
 //! buffers (chunks of 16 terms) and calls
 //! [`octant_series::KernelSet::linear_phase`], so it neither allocates nor
-//! requires aligned container bytes. The deprecated v1 AoS layout
-//! (`term_schema = 1`) and other non-schema-6 layouts are rejected with
+//! requires aligned container bytes. Legacy format versions v1..v3, old term
+//! schemas (including `term_schema = 1`) and older bank revisions are rejected
+//! with [`DataError::UnsupportedVersion`](octant_data::DataError),
 //! [`DataError::UnsupportedTermSchema`](octant_data::DataError) or
 //! [`DataError::UnsupportedBankVersion`](octant_data::DataError).
 //!

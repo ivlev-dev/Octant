@@ -1,13 +1,15 @@
 # `octant-planetary`: VSOP2013, VSOP2010, TOP2013, TOP2010
 
 The crate evaluates the official IMCCE analytical planetary theories of
-Mercury..Pluto from a schema-6 revision-3 `.octant` container and converts the
+Mercury..Pluto from a universal v4 `.octant` container (`format_version = 4`,
+`term_schema = 8`, analytical `OCTBANK4`, `bank_version = 4`) and converts the
 elliptic elements to heliocentric states with the reference `ELLXYZ` algorithm.
 
-Schema-6 revision 3 is the only layout `octant-planetary` loads.
-`cargo xtask planetary convert` writes it; schema 5, schema-6 revision 1 and
-schema-6 revision 2 (container `format_version = 2` / `bank_version = 2`) are
-legacy layouts and are rejected when the dataset is built.
+The universal v4 analytical layout is the only layout `octant-planetary` loads.
+`cargo xtask planetary convert` writes it; legacy containers (earlier format
+versions, term schemas or bank revisions) are rejected when the dataset is
+built with `DataError::UnsupportedVersion { found, supported: 4 }`,
+`DataError::UnsupportedTermSchema` or `DataError::UnsupportedBankVersion`.
 
 | theory | fitted to | bodies | container |
 |---|---|---|---|
@@ -116,7 +118,7 @@ pool's worker threads. See
 
 ## Series, strategies and kernels
 
-A schema-6 revision-3 section stores each term as
+A v4 analytical section stores each term as
 
 ```
 S·sin(φ0 + φ1·t) + C·cos(φ0 + φ1·t)
@@ -128,34 +130,36 @@ and **12.36×** for TOP2010.
 
 The `(φ0, φ1)` pairs are deduplicated in the file: one table per body
 (bounded to `1..=65 536` entries) plus a `u16` index per term. The bank is the
-192-byte `OCTBANK3` header (`bank_version = 3`, `time_unit = 1` for Julian
+192-byte `OCTBANK4` header (`bank_version = 4`, `time_unit = 1` for Julian
 millennia, `bank_mode = 1` linear-shared). Terms are stably sorted by argument
 index; the table and section order do not change. The 27 all-zero-sine sections
 set `ZERO_S` (cosine plane + `u16` index, 10 B/term); the remaining 1 910
 sections use `INTERLEAVED_SC` with `[S_i, C_i]` pairs (`s_off`, `c_off = 0`) plus
 a `u16` index, 18 B/term. The loader reads the table and `U16Array` indices
-zero-copy instead of rebuilding them; `tests/schema6.rs` covers the
-revision-3 layout, zero/interleaved planes, `u16` indices, the shared-table
-bookkeeping and the bit-identical `Shared`/`Dense` strategies.
+zero-copy instead of rebuilding them; `tests/schema6.rs` (file name kept)
+covers the universal v4 analytical layout, zero/interleaved planes, `u16`
+indices, the shared-table bookkeeping and the bit-identical `Shared`/`Dense`
+strategies.
 
-Schema 5, schema-6 revision 1 and schema-6 revision 2 are legacy layouts and
-`octant-planetary` does not load them: `Planetary::from_bytes`/`File::dataset`
-fail with `DataError::UnsupportedVersion` (format version 1/2),
+Older layouts are rejected and `octant-planetary` does not load them:
+`Planetary::from_bytes`/`File::dataset` fail with
+`DataError::UnsupportedVersion` (format version other than 4),
 `DataError::UnsupportedTermSchema` or `DataError::UnsupportedBankVersion`.
 A shared argument table above 65 536 entries is rejected by the parser with
-`DataError::BadSharedArgumentCount { found }`. `convert` only writes revision 3,
-so a legacy container must be rebuilt before it can be used.
+`DataError::BadSharedArgumentCount { found }`. `convert` only writes universal
+v4 containers, so a legacy container must be rebuilt before it can be used.
 
-| theory | terms | shared args | schema 5 | schema-6 rev 3 |
-|---|---:|---:|---:|---:|
-| `vsop2013` | 2 607 947 | 327 677 | 83.67 MB | 52.40 MB (52 402 008 B) |
-| `vsop2010` | 2 525 121 | 318 609 | 81.02 MB | 50.77 MB (50 767 768 B) |
-| `top2013` | 336 428 | 34 538 | 10.90 MB | 6.75 MB (6 746 248 B) |
-| `top2010` | 275 738 | 22 303 | 8.96 MB | 5.46 MB (5 455 432 B) |
-| **total** | 5 745 234 | | 184.54 MB (176.0 MiB) | 115.37 MB (110.03 MiB) |
+| theory | terms | shared args | v4 `OCTBANK4` |
+|---|---:|---:|---:|
+| `vsop2013` | 2 607 947 | 327 677 | 52.41 MB (52 411 520 B) |
+| `vsop2010` | 2 525 121 | 318 609 | 50.78 MB (50 777 280 B) |
+| `top2013` | 336 428 | 34 538 | 6.75 MB (6 752 320 B) |
+| `top2010` | 275 738 | 22 303 | 5.46 MB (5 461 440 B) |
+| **total** | 5 745 234 | | 115.40 MB (115 402 560 B) |
 
-Sizes are decimal MB except where MiB is stated. Revision 3 is about 37%
-smaller than schema 5 and about 9% smaller than revision 2.
+Sizes are decimal MB. The v4 containers are 31 104 B larger than the previous
+layout for these four files because the section record grew from 112 to
+128 bytes; the analytical bank payload and term layout are unchanged.
 
 * `Strategy::Shared` (default) evaluates `sin`/`cos` once per distinct argument
   and gathers the value for every term.
@@ -251,8 +255,8 @@ pull-request CI. It runs in the weekly/manual `planetary-reference` workflow;
 see [Data](#data-fetch-only-do-not-redistribute).
 
 The pull-request gate is data-free: `tests/structural.rs` covers the container
-parser, the revision-3 bank and rejection of legacy layouts, and
-`tests/reference_synthetic.rs` evaluates a schema-6 revision-3 container with
+parser, the v4 analytical bank and rejection of legacy layouts, and
+`tests/reference_synthetic.rs` evaluates a universal v4 analytical container with
 fixed coefficients (four shared arguments over 18 terms, all six elements and
 two time powers) against a hand-summed element table and an independent
 classical Kepler solution.
@@ -262,13 +266,13 @@ classical Kepler solution.
 The absolute tables below were measured on 2026-12-14 on AMD Ryzen 5 3500U
 (Zen+, 4C/8T), release profile, `scaling_governor = performance`,
 ~2.3–3.4 GHz, loadavg 3–5 on 8 logical CPUs (noisy machine — read the ratios)
-on schema-6 revision-2 containers with AVX2 + FMA. Revision-3 measurements
-(R5, same machine, release, `taskset`, medians) relative to revision 2:
-VSOP2013 single-date **−10.5 %**, batch of 4 **−12.9 %**, batch of 64
-**−11.9 %**; TOP2013 stays within noise (±1–2 %). Term sorting accounts for
-about 12–15 % on VSOP2013; the interleaved pair plane adds 1.7–3.3 % on
-batches; load time is unchanged within noise at R5 (baseline before P6; see
-[P6 load-time](benchmarks.md#load-time-validation-and-overlap-p6-2026-12)).
+on earlier-layout containers with AVX2 + FMA. Previous-layout measurements
+(same machine, release, `taskset`, medians) relative to the older baseline: VSOP2013
+single-date **−10.5 %**, batch of 4 **−12.9 %**, batch of 64 **−11.9 %**;
+TOP2013 stays within noise (±1–2 %). Term sorting accounts for about 12–15 %
+on VSOP2013; the interleaved pair plane adds 1.7–3.3 % on batches; v4 keeps the
+same bank payload and is within noise of the previous analytical layout
+(load-time and sizes grew only from 128-byte section records); see [P6 load-time](benchmarks.md).
 The full VSOP2013/TOP2013 table is in [`benchmarks.md`](benchmarks.md).
 
 Single-date paths (`state` hot path is unchanged by P1/P2):
@@ -283,7 +287,7 @@ Single-date paths (`state` hot path is unchanged by P1/P2):
 
 ### Multi-date blocking (P1)
 
-VSOP2013 schema-6 revision-2 baseline, release, thin LTO, Ryzen 5 3500U,
+VSOP2013 historical revision-2 baseline, release, thin LTO, Ryzen 5 3500U,
 2026-12-14; before/after adding four-date blocking:
 
 | case | before | after | speed-up |
@@ -295,15 +299,15 @@ VSOP2013 schema-6 revision-2 baseline, release, thin LTO, Ryzen 5 3500U,
 | `parallel` Mercury `state_batch[512]` | 194.0 ms | 116.3 ms | 1.67× |
 | `parallel` all bodies `states_batch[512]` | 2.243 s | 1.060 s | 2.12× |
 
-Results remain bit-identical to per-date calls. The current schema-6
-revision-3 build has worst `.ctl` difference 5.106×10⁻¹¹ (tolerance
+Results remain bit-identical to per-date calls. The current universal v4
+build has worst `.ctl` difference 5.106×10⁻¹¹ (tolerance
 5.198×10⁻¹¹) and long-range Chebyshev worst 4.814×10⁻⁹ au (tolerance 10⁻⁸ au).
 
 ### Load time and verification (P2)
 
 These P2 figures are the **baseline before P6**. Release, `taskset`, medians,
-2026-12, measured on the revision-2 VSOP2013 container (57.64 MB);
-revision-3 load time was unchanged within noise at R5, before P6:
+2026-12, measured on the historical revision-2 VSOP2013 container (57.64 MB);
+v4 load time is unchanged within noise, before P6:
 
 | path | before | after | speed-up |
 |---|---:|---:|---:|
@@ -319,7 +323,7 @@ semantics are unchanged); `sha2` already uses runtime SHA-NI on x86/x86-64
 [Load and verification](#load-and-verification). The hot `state()` path is
 unchanged.
 
-P6 (parallel validation + SHA overlap, schema-6 revision-3 containers, AMD
+P6 (parallel validation + SHA overlap, v4-era containers, AMD
 Ryzen 5 3500U, release, `taskset`, 6 alternating rounds, medians against
 `HEAD` `6cbbc76`) measured on VSOP2013:
 
@@ -360,8 +364,8 @@ export OCTANT_DATA_DIR=/tmp/octant-planetary-out
 # export OCTANT_PLANETARY_FILE=/tmp/octant-planetary-out/vsop2013.octant
 ```
 
-`convert` writes schema-6 revision-3 containers; there is no flag to write a
-legacy layout. `scripts/fetch-planetary-data.sh` pins every URL and
+`convert` writes universal v4 `OCTBANK4` containers; there is no flag to write
+a legacy layout. `scripts/fetch-planetary-data.sh` pins every URL and
 SHA-256 and prints the conditions; `cargo xtask planetary convert` refuses to
 write inside a repository. See `NOTICE` for the attribution.
 
@@ -373,15 +377,15 @@ directory you converted if you used a different `--out`.
 
 Pull-request CI never downloads the series. It runs `tests/structural.rs`,
 `tests/schema6.rs` and `tests/reference_synthetic.rs`: the last builds a
-schema-6 revision-3 container with known coefficients (four shared arguments
+universal v4 container with known coefficients (four shared arguments
 over 18 terms, all six elements and both time powers), checks the elements
 against a hand sum and the state against an independent Kepler solution.
 `tests/reference.rs` compiles but is a no-op when the data are absent.
 
 The official `.ctl` comparison runs in
 `.github/workflows/planetary-reference.yml`, scheduled weekly and available via
-*Run workflow*. It fetches the raw series and converts them into schema-6
-revision-3 containers under `/tmp`, then runs `tests/reference` against the
+*Run workflow*. It fetches the raw series and converts them into universal v4
+containers under `/tmp`, then runs `tests/reference` against the
 `.ctl` grids and the long-range Chebyshev vectors. Nothing is committed, cached
 or uploaded, because the IMCCE conditions forbid redistribution.
 
@@ -409,8 +413,8 @@ whenever the explicit variable is set (otherwise the loader returns
 (including absolute/`..` escapes) or symlinks are rejected with
 `LoadError::PathNotAllowed` / `LoadError::SymlinkNotAllowed`.
 `DataRoot::new` allows up to 128 MiB per file — a resource limit, not a security
-boundary — which covers every revision-3 container: TOP2010/TOP2013 (5.46 and
-6.75 MB), VSOP2010 (50.77 MB) and VSOP2013 (52.40 MB). Use
+boundary — which covers every v4 planetary container: TOP2010/TOP2013 (5.46 and
+6.75 MB), VSOP2010 (50.78 MB) and VSOP2013 (52.41 MB). Use
 `DataRoot::with_max_file_size` only if you want a tighter bound.
 
 ## Features

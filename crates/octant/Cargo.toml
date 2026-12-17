@@ -14,6 +14,7 @@ octant-data = { path = "../octant-data", version = "0.1.0", default-features = f
 octant-vsop87 = { path = "../octant-vsop87", version = "0.1.0", default-features = false }
 octant-elp2000 = { path = "../octant-elp2000", version = "0.1.0", default-features = false, optional = true }
 octant-planetary = { path = "../octant-planetary", version = "0.1.0", default-features = false, optional = true }
+octant-spk = { workspace = true, optional = true }
 octant-jpl = { path = "../octant-jpl", version = "0.1.0", default-features = false, optional = true }
 rayon = { version = "=1.12.0", optional = true }
 
@@ -32,17 +33,19 @@ default = [
     "system",
     "parallel",
 ]
-std = ["octant-data/std", "octant-vsop87/std", "octant-elp2000?/std", "octant-planetary?/std", "octant-jpl?/std"]
-mmap = ["std", "octant-vsop87/mmap", "octant-elp2000?/mmap", "octant-planetary?/mmap", "octant-jpl?/mmap"]
-copy-fallback = ["std", "octant-vsop87/copy-fallback", "octant-elp2000?/copy-fallback", "octant-planetary?/copy-fallback", "octant-jpl?/copy-fallback"]
-libm = ["octant-vsop87/libm", "octant-elp2000?/libm", "octant-planetary?/libm"]
-simd = ["std", "octant-vsop87/simd", "octant-elp2000?/simd", "octant-planetary?/simd"]
-force-scalar = ["octant-vsop87/force-scalar", "octant-elp2000?/force-scalar", "octant-planetary?/force-scalar"]
-parallel = ["std", "dep:rayon", "octant-data/parallel", "octant-vsop87/parallel", "octant-elp2000?/parallel", "octant-planetary?/parallel"]
+std = ["octant-data/std", "octant-vsop87/std", "octant-elp2000?/std", "octant-planetary?/std", "octant-spk?/std", "octant-jpl?/std"]
+mmap = ["std", "octant-vsop87/mmap", "octant-elp2000?/mmap", "octant-planetary?/mmap", "octant-spk?/mmap", "octant-jpl?/mmap"]
+copy-fallback = ["std", "octant-vsop87/copy-fallback", "octant-elp2000?/copy-fallback", "octant-planetary?/copy-fallback", "octant-spk?/copy-fallback", "octant-jpl?/copy-fallback"]
+libm = ["octant-vsop87/libm", "octant-elp2000?/libm", "octant-planetary?/libm", "octant-spk?/libm", "octant-jpl?/libm"]
+simd = ["std", "octant-vsop87/simd", "octant-elp2000?/simd", "octant-planetary?/simd", "octant-spk?/simd", "octant-jpl?/simd"]
+force-scalar = ["octant-vsop87/force-scalar", "octant-elp2000?/force-scalar", "octant-planetary?/force-scalar", "octant-spk?/force-scalar", "octant-jpl?/force-scalar"]
+parallel = ["std", "dep:rayon", "octant-data/parallel", "octant-vsop87/parallel", "octant-elp2000?/parallel", "octant-planetary?/parallel", "octant-spk?/parallel", "octant-jpl?/parallel"]
 bench-kernels = ["octant-vsop87/bench-kernels", "octant-elp2000?/bench-kernels", "octant-planetary?/bench-kernels"]
 elp2000 = ["dep:octant-elp2000"]
 planetary = ["dep:octant-planetary"]
-# Numerical JPL DE ephemerides (schema-7 Chebyshev containers); optional.
+# Generic numerical v4 SPK-style reader (OCTNUM4 banks); optional, off by default.
+spk = ["dep:octant-spk"]
+# Numerical JPL DE ephemerides (universal v4 containers via octant-spk); optional.
 jpl = ["dep:octant-jpl"]
 # Mixed-theory systems: planets plus the Moon in one call.
 system = ["std", "planetary", "elp2000"]

@@ -1,6 +1,7 @@
 //! The validated planetary dataset and its evaluation API.
 //!
-//! A container is a v3 file with one `term_schema = 6` revision-3 section per
+//! A container is a format-version-4 file with one `term_schema = 8`
+//! universal analytical (`OCTBANK4`, `bank_version = 4`) section per
 //! `(body, coordinate, alpha)`: `theory_id` 6..9, `frame = 1` (heliocentric
 //! ecliptic J2000), `coordinate_system = 3` (elliptic elements),
 //! `units = 2` (au, rad, dimensionless), `time_scale = 1` (TDB),
@@ -23,7 +24,7 @@ use octant_data::ids::{
     BankMode, CoordinateSystem, TermSchema, TimeScale, TimeUnit, Units, arg_set, param_set,
 };
 use octant_data::{
-    Container, DataError, DataStore, F64Array, FORMAT_VERSION_V3, MAX_SHARED_ARGUMENTS,
+    Container, DataError, DataStore, F64Array, FORMAT_VERSION_V4, MAX_SHARED_ARGUMENTS,
     SCHEMA6_BANK_VERSION, Schema6View, Verify,
 };
 use octant_series::{FourDateTrig, KernelSet};
@@ -240,7 +241,7 @@ std::thread_local! {
 ///
 /// Construction parses and checks the container (including the checksum for
 /// [`Planetary::from_bytes`]), validates every section against the theory
-/// schema-6 revision-3 layout, checks that each body's stored validity window
+/// universal v4 analytical layout, checks that each body's stored validity window
 /// agrees with [`Theory::validity_jd`] within 400 days, and selects the
 /// `sin`/`cos` kernel once. The dataset is immutable after construction, so a
 /// shared reference can be evaluated from multiple threads; per-call scratch
@@ -299,7 +300,7 @@ impl<'a> Planetary<'a> {
     ///   ([`DataError::UnsupportedTheory`]);
     /// * a section whose frame, coordinate system, units, time scale, time
     ///   unit, term schema, bank mode, argument set or parameter set does not
-    ///   match the theory schema-6 revision-3 linear-shared layout;
+    ///   match the theory universal v4 linear-shared layout;
     /// * a missing or unknown body ([`DataError::UnsupportedBody`]), a body
     ///   absent from a TOP container, or inconsistent/duplicated sections;
     /// * a stored validity window that is outside the 400-day tolerance of the
@@ -351,10 +352,10 @@ impl<'a> Planetary<'a> {
 
     fn build(container: Container<'a>) -> Result<Self, DataError> {
         let format_version = container.header().format_version;
-        if format_version != FORMAT_VERSION_V3 {
+        if format_version != FORMAT_VERSION_V4 {
             return Err(DataError::UnsupportedVersion {
                 found: format_version,
-                supported: FORMAT_VERSION_V3,
+                supported: FORMAT_VERSION_V4,
             });
         }
         let theory =
@@ -424,7 +425,7 @@ impl<'a> Planetary<'a> {
             };
             if !view.has_shared_table() {
                 return Err(DataError::BadBankMode {
-                    found: section.bank_mode_id(),
+                    found: u8::try_from(section.bank_mode_id()).unwrap_or(u8::MAX),
                 });
             }
             let phase0 = view.phase0_plane();
@@ -1954,7 +1955,7 @@ fn fill_trig_4dates_parallel(
         });
 }
 
-/// Rejects sections that do not belong to a planetary schema-6 revision-3
+/// Rejects sections that do not belong to a planetary universal v4 analytical
 /// container.
 fn validate_section(section: &octant_data::Section<'_>, theory: Theory) -> Result<(), DataError> {
     if section.frame != octant_data::ids::frame_id(octant_core::Frame::HeliocentricEclipticJ2000) {
@@ -1977,7 +1978,7 @@ fn validate_section(section: &octant_data::Section<'_>, theory: Theory) -> Resul
             found: section.units,
         });
     }
-    if section.term_schema != TermSchema::Schema6.id() {
+    if section.term_schema != TermSchema::Universal.id() {
         return Err(DataError::UnsupportedTermSchema {
             found: section.term_schema,
         });
@@ -1989,7 +1990,7 @@ fn validate_section(section: &octant_data::Section<'_>, theory: Theory) -> Resul
     }
     if section.bank_mode() != Some(BankMode::LinearShared) {
         return Err(DataError::BadBankMode {
-            found: section.bank_mode_id(),
+            found: u8::try_from(section.bank_mode_id()).unwrap_or(u8::MAX),
         });
     }
     if section.arg_set != expected_arg_set(theory) {

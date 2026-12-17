@@ -90,8 +90,8 @@ macro_rules! define_vsop87_variant {
             /// documentation): coordinates are AU and radians, velocities
             /// AU/day and radians/day, time is [`JulianDate<Tdb>`]. Construction
             /// validates the container against this variant (theory id, frame,
-            /// coordinate system, units, schema-6 revision-3 linear per-term
-            /// banks (including `ZERO_S`/`ZERO_C` logical zero planes), body
+            /// coordinate system, units, universal v4 linear per-term banks
+            /// (including `ZERO_S`/`ZERO_C` logical zero planes), body
             /// set) and selects the `sin`/`cos` kernel once. A
             /// dataset is immutable and `Copy`, can be shared across threads,
             /// and evaluation allocates nothing and uses no mutable scratch.
@@ -1352,9 +1352,9 @@ macro_rules! define_vsop87_variant {
                     let cases: [(&str, usize, u8); 5] = [
                         ("kind", base + 7, 1),
                         ("schema-low", base + 8, 1),
-                        ("time-unit", base + 99, 2),
-                        ("bank-mode", base + 100, 1),
-                        ("alpha", base + 10, 6),
+                        ("time-unit", base + 71, 2),
+                        ("bank-mode", base + 68, 1),
+                        ("alpha", base + 70, 6),
                     ];
                     for (name, offset, value) in cases {
                         let mut bytes = basic_bytes();

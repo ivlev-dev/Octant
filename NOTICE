@@ -128,17 +128,35 @@ Risk acceptance:
 
 `data/vsop87/octant/*.octant` and `data/elp82b/octant/elp82b.octant` are
 byte-for-byte reproducible conversions of the raw VSOP87 and ELP2000-82B series
-produced by `xtask`. They contain the same numerical coefficients as the source
+produced by `xtask`. They use the universal container v4 (`format_version = 4`,
+`term_schema = 8`) and contain the same numerical coefficients as the source
 data (see `docs/container.md`) and are covered by the same attribution and
 public-domain risk statement above. They are not relicensed under
 MIT/Apache-2.0.
 
-The release archive `octant-data-v3.tar.zst` contains those six containers, both
+The release archive `octant-data-v4.tar.zst` contains those six containers, both
 theory manifests, the merged `manifest.toml` index, both `PROVENANCE` files,
 `SHA256SUMS` and this NOTICE. It does **not** contain
-VSOP2013/VSOP2010/TOP2013/TOP2010 data, the fetch-only IMCCE series, any Fortran
-reference code or any executable. See `docs/data.md` for the exact file list and
-`docs/licenses.md` for the redistribution checklist.
+VSOP2013/VSOP2010/TOP2013/TOP2010 data, the fetch-only IMCCE series, any
+JPL/NAIF SPK kernel or converted DE container, any Fortran reference code or any
+executable. See `docs/data.md` for the exact file list and `docs/licenses.md`
+for the redistribution checklist.
+
+## JPL/NAIF SPK kernels and converted numerical containers (fetch-only)
+
+JPL Development Ephemeris SPK kernels (for example `de440s.bsp`, `de440.bsp`,
+`de441_part-1/2.bsp`, `de442s.bsp`, `de442.bsp`), satellite/asteroid/comet and
+spacecraft SPK kernels, and any `.octant` numerical containers converted from
+them are **not** part of this repository, any published crate or any release
+archive. They are downloaded at the user's request from NAIF/JPL
+(<https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/>) by
+`scripts/fetch-jpl-ephemeris.sh` and converted locally by `cargo xtask spk
+convert`. The kernels are works of NASA/JPL-Caltech/NAIF; their use and
+redistribution are governed by the upstream terms. The project's MIT/Apache-2.0
+licenses apply to the software only and do not relicense the kernels or their
+derived containers. Users are responsible for their own legal assessment; this
+NOTICE is not legal advice and no ownership or license is asserted over the
+kernels.
 
 ## Generated numerical constants
 

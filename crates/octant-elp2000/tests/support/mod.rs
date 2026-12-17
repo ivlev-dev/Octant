@@ -1,6 +1,6 @@
 //! Shared helpers for the ELP2000 integration tests.
 //!
-//! Provides the rev3 synthetic container builder used by the kernel-selection
+//! Provides the v4 synthetic container builder used by the kernel-selection
 //! and zero-plane tests, plus the data-path resolver that honours
 //! `OCTANT_ELP82B_FILE` and `OCTANT_DATA_DIR`.
 
@@ -13,11 +13,10 @@ use octant_data::ids::{
     calibration_param_id, param_set, theory_id,
 };
 use octant_data::{
-    BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS, BANK_FLAG_LINEAR, BANK_FLAG_MULTI_ARG,
-    BANK_FLAG_PER_TERM_PHI, BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B, BANK_FLAG_ZERO_C,
-    BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S, ENDIANNESS_MARKER, FORMAT_VERSION_V3, HEADER_LEN,
-    MAGIC, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2, SHARED_BANK_MAGIC,
-    sha256,
+    ANALYTICAL_BANK_MAGIC, BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS, BANK_FLAG_LINEAR,
+    BANK_FLAG_MULTI_ARG, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B,
+    BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S, ENDIANNESS_MARKER, FORMAT_VERSION_V4,
+    HEADER_LEN, MAGIC, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN, sha256,
 };
 use octant_elp2000::FRAME;
 
@@ -44,6 +43,10 @@ fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {
 
 fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 fn write_f64(bytes: &mut [u8], offset: usize, value: f64) {
@@ -75,7 +78,7 @@ fn push_i16(out: &mut Vec<u8>, values: &[i16]) -> u64 {
 fn finish_bank(mut out: Vec<u8>, count: u64, flags: u64) -> Vec<u8> {
     let bank_len = align64(out.len());
     out.resize(bank_len, 0);
-    out[..8].copy_from_slice(&SHARED_BANK_MAGIC);
+    out[..8].copy_from_slice(&ANALYTICAL_BANK_MAGIC);
     write_u64(&mut out, 8, flags);
     write_u64(&mut out, 16, count);
     write_u64(&mut out, 136, bank_len as u64);
@@ -86,7 +89,7 @@ fn finish_bank(mut out: Vec<u8>, count: u64, flags: u64) -> Vec<u8> {
 /// One-term linear per-term bank: `S*sin(phi0 + phi1*t) + C*cos(...)`.
 ///
 /// All-zero `S`/`C` columns are emitted as `ZERO_S`/`ZERO_C` with a zero
-/// offset, matching the rev3 converter.
+/// offset, matching the converter's payload layout.
 pub fn linear_bank(phi0: f64, phi1: f64, s: f64, c: f64) -> Vec<u8> {
     let mut out = vec![0_u8; SCHEMA6_BANK_HEADER_LEN];
     let mut flags = BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI;
@@ -113,7 +116,7 @@ pub fn linear_bank(phi0: f64, phi1: f64, s: f64, c: f64) -> Vec<u8> {
 
 /// One-term multi-argument bank with the ELP82B coefficient/calibration planes.
 ///
-/// All-zero `A`, `B` and `cal.b` columns are emitted with their rev3 zero
+/// All-zero `A`, `B` and `cal.b` columns are emitted with their zero
 /// flags and zero offsets.
 pub fn multi_arg_bank(
     amplitude: f64,
@@ -241,11 +244,11 @@ pub fn linear_section(
     }
 }
 
-/// Serialises a rev3 ELP container from the given sections.
+/// Serialises a v4 ELP container from the given sections.
 pub fn build(mut sections: Vec<SectionSpec>, validity: (f64, f64)) -> Vec<u8> {
     sections.sort_by_key(|section| (body_id::MOON, section.coordinate, section.series_id, 0_u8));
 
-    let table_len = SECTION_LEN_V2 * sections.len();
+    let table_len = SECTION_LEN * sections.len();
     let mut cursor = HEADER_LEN + table_len;
     let mut offsets = Vec::with_capacity(sections.len());
     for section in &sections {
@@ -257,7 +260,7 @@ pub fn build(mut sections: Vec<SectionSpec>, validity: (f64, f64)) -> Vec<u8> {
     let mut bytes = vec![0_u8; total_len];
 
     bytes[..8].copy_from_slice(&MAGIC);
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V4);
     write_u16(&mut bytes, 10, HEADER_LEN as u16);
     bytes[12..16].copy_from_slice(&ENDIANNESS_MARKER.to_le_bytes());
     write_u16(&mut bytes, 20, theory_id::ELP2000_82B);
@@ -267,36 +270,35 @@ pub fn build(mut sections: Vec<SectionSpec>, validity: (f64, f64)) -> Vec<u8> {
     bytes[48..52].copy_from_slice(&(sections.len() as u32).to_le_bytes());
 
     for (index, section) in sections.iter().enumerate() {
-        let base = HEADER_LEN + index * SECTION_LEN_V2;
+        let base = HEADER_LEN + index * SECTION_LEN;
         write_u16(&mut bytes, base, body_id::MOON);
-        bytes[base + 2] = FRAME.id();
+        bytes[base + 2] = 0; // frame_scheme: Octant legacy frame id
         bytes[base + 3] = 2; // LBR
         write_u16(&mut bytes, base + 4, 4); // arcsec + km
         bytes[base + 6] = 1; // TDB
         bytes[base + 7] = section.kind;
-        write_u16(&mut bytes, base + 8, TermSchema::Schema6.id());
-        bytes[base + 10] = 0;
+        write_u16(&mut bytes, base + 8, TermSchema::Universal.id());
+        bytes[base + 10] = octant_data::ids::BankKind::Analytical.id();
         bytes[base + 11] = section.coordinate;
-        write_u16(&mut bytes, base + 12, 0);
+        write_u32(&mut bytes, base + 12, u32::from(FRAME.id()));
         write_f64(&mut bytes, base + 16, validity.0);
         write_f64(&mut bytes, base + 24, validity.1);
         write_u64(&mut bytes, base + 32, offsets[index] as u64);
         write_u64(&mut bytes, base + 40, section.payload.len() as u64);
         write_u64(&mut bytes, base + 48, 1);
-
-        bytes[base + 64] = section.arg_count;
-        bytes[base + 65] = section.coef_count;
-        bytes[base + 66] = arg_set::ELP2000_82B;
-        bytes[base + 67] = param_set::ELP82B_DE200;
-        bytes[base + 68..base + 85].copy_from_slice(&section.arg_ids);
-        bytes[base + 85] = section.arg_max_power;
-        bytes[base + 86] = section.cal_kind;
-        bytes[base + 87] = section.cal_count;
-        bytes[base + 88] = u8::from(section.has_period);
-        bytes[base + 89..base + 97].copy_from_slice(&section.cal_param_ids);
-        write_u16(&mut bytes, base + 97, section.series_id);
-        bytes[base + 99] = TimeUnit::Century.id();
-        bytes[base + 100] = section.bank_mode;
+        write_u32(&mut bytes, base + 64, u32::from(section.series_id));
+        write_u16(&mut bytes, base + 68, u16::from(section.bank_mode));
+        bytes[base + 71] = TimeUnit::Century.id();
+        bytes[base + 80] = section.arg_count;
+        bytes[base + 81] = section.coef_count;
+        bytes[base + 82] = arg_set::ELP2000_82B;
+        bytes[base + 83] = param_set::ELP82B_DE200;
+        bytes[base + 84..base + 101].copy_from_slice(&section.arg_ids);
+        bytes[base + 101] = section.arg_max_power;
+        bytes[base + 102] = section.cal_kind;
+        bytes[base + 103] = section.cal_count;
+        bytes[base + 104] = u8::from(section.has_period);
+        bytes[base + 105..base + 113].copy_from_slice(&section.cal_param_ids);
 
         bytes[offsets[index]..offsets[index] + section.payload.len()]
             .copy_from_slice(&section.payload);

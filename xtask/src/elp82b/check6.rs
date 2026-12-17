@@ -4,7 +4,7 @@
 //!
 //! 1. raw SHA-256 verification (`inputs::verify_raw_inputs`);
 //! 2. an independent rebuild and a byte-for-byte comparison with `--out`;
-//! 3. structural parsing through `container6::parse`;
+//! 3. structural parsing through `container4::parse`;
 //! 4. per-section layout/flag/extension checks;
 //! 5. term parity against the raw parser, bit-for-bit, plus the audit-only
 //!    period cross-check for the linear perturbation banks;
@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use crate::container6::{
+use crate::container4::{
     self, BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS, BANK_FLAG_LINEAR, BANK_FLAG_MULTI_ARG,
     BANK_FLAG_PER_TERM_PHI, BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B, BANK_FLAG_ZERO_C,
     BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S, BANK_MODE_LINEAR_PER_TERM, BANK_MODE_MULTI_ARG,
@@ -41,7 +41,7 @@ pub fn run(config: &crate::elp82b::Config) -> Result<String, String> {
     let output = convert6::build_outputs(&config.raw_dir)?;
     let rebuilt = convert6::build_outputs(&config.raw_dir)?;
     if rebuilt.built.bytes != output.built.bytes {
-        return Err("schema-6 conversion is not deterministic".to_string());
+        return Err("v4 conversion is not deterministic".to_string());
     }
 
     verify_output_directory(
@@ -59,7 +59,7 @@ pub fn run(config: &crate::elp82b::Config) -> Result<String, String> {
             path.display()
         )
     })?;
-    container6::parse(&committed)
+    container4::parse(&committed)
         .map_err(|error| format!("{}: invalid container: {error}", path.display()))?;
     compare_bytes(&path, &output.built.bytes, &committed)?;
 
@@ -105,7 +105,10 @@ pub fn run(config: &crate::elp82b::Config) -> Result<String, String> {
     let mut multi_sections = 0_usize;
     let mut linear_sections = 0_usize;
     for section in &view.sections {
-        let series = series_for(&output.dataset, section.series_id)?;
+        let series = series_for(
+            &output.dataset,
+            u16::try_from(section.series_id).map_err(|_| "series id out of range")?,
+        )?;
         if matches!(series.spec.group, Group::Main) {
             main_terms += section.term_count;
             multi_sections += 1;
@@ -195,7 +198,10 @@ fn check_sections(output: &Output) -> Result<(f64, f64, usize), String> {
     let mut audited_periods = 0_usize;
     let mut seen = BTreeSet::new();
     for section in &output.view.sections {
-        let series = series_for(&output.dataset, section.series_id)?;
+        let series = series_for(
+            &output.dataset,
+            u16::try_from(section.series_id).map_err(|_| "series id out of range")?,
+        )?;
         if !seen.insert(section.series_id) {
             return Err(format!(
                 "{CONTAINER_FILE}: duplicate series_id {}",
@@ -240,7 +246,7 @@ fn check_section_shape(section: &SectionView, series: &SeriesData) -> Result<(),
         || section.coordinate != file.coord
         || section.alpha != file.t_power
         || section.kind != file.trig.kind_id()
-        || section.series_id != u16::from(file.number)
+        || section.series_id != u32::from(u16::from(file.number))
     {
         return Err(format!(
             "{name}: section header does not match the raw spec"
@@ -311,7 +317,7 @@ fn check_section_shape(section: &SectionView, series: &SeriesData) -> Result<(),
         ];
         for (label, offset, present) in planes {
             if present {
-                if offset < container6::SCHEMA6_BANK_HEADER_LEN as u64 || offset % 64 != 0 {
+                if offset < container4::SCHEMA6_BANK_HEADER_LEN as u64 || offset % 64 != 0 {
                     return Err(format!(
                         "{name}: multi-argument {label} plane offset {offset} is invalid"
                     ));
@@ -367,7 +373,7 @@ fn check_section_shape(section: &SectionView, series: &SeriesData) -> Result<(),
                     section.bank.s
                 ));
             }
-        } else if section.bank.s < container6::SCHEMA6_BANK_HEADER_LEN as u64
+        } else if section.bank.s < container4::SCHEMA6_BANK_HEADER_LEN as u64
             || section.bank.s % 64 != 0
         {
             return Err(format!(
@@ -376,7 +382,7 @@ fn check_section_shape(section: &SectionView, series: &SeriesData) -> Result<(),
             ));
         }
         for (label, offset) in [("phi0", section.bank.phi0), ("phi1", section.bank.phi1)] {
-            if offset < container6::SCHEMA6_BANK_HEADER_LEN as u64 || offset % 64 != 0 {
+            if offset < container4::SCHEMA6_BANK_HEADER_LEN as u64 || offset % 64 != 0 {
                 return Err(format!(
                     "{name}: per-term {label} plane offset {offset} is invalid"
                 ));
@@ -409,7 +415,7 @@ fn check_multi_parity(
     let arg_count = usize::from(section.arg_count);
     let coef_count = usize::from(section.coef_count);
     let cal_count = usize::from(section.cal_count);
-    let planes = container6::read_multi_arg(&output.built.bytes, section);
+    let planes = container4::read_multi_arg(&output.built.bytes, section);
     if planes.amplitudes.len() != count
         || planes.phases.len() != count
         || planes.multipliers.len() != arg_count * count
@@ -472,7 +478,7 @@ fn check_linear_parity(
 ) -> Result<(f64, f64, usize), String> {
     let name = series.spec.name;
     let count = series.terms.len();
-    let [phi0, phi1, s, c] = container6::read_planes(&output.built.bytes, section);
+    let [phi0, phi1, s, c] = container4::read_planes(&output.built.bytes, section);
     if phi0.len() != count || phi1.len() != count || s.len() != count || c.len() != count {
         return Err(format!(
             "{name}: linear plane sizes do not match the raw terms"

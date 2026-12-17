@@ -12,3 +12,4 @@ description = "Build automation for the Octant data containers"
 [workspace]
 
 [dependencies]
+memmap2 = "=0.9.12"

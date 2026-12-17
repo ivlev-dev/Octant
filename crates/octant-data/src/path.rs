@@ -7,7 +7,7 @@ use crate::LoadError;
 /// Container file names accepted by [`crate::DataRoot::open`].
 ///
 /// VSOP87A–E and ELP2000-82B are bundled with the data archive; the four
-/// planetary containers and `jpl_de.octant` (JPL DE schema 7) are fetch-only
+/// planetary containers and `jpl_de.octant` (JPL DE numerical v4) are fetch-only
 /// (see `NOTICE`/`docs/jpl.md`) but are legitimate container names of this
 /// workspace, so a data directory populated by `cargo xtask planetary convert`
 /// or `cargo xtask jpl convert` resolves them through the same allowlist.

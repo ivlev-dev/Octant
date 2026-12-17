@@ -1,0 +1,32 @@
+[package]
+name = "octant-spk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Generic reader and evaluator for numerical OCTNUM4 SPK-style banks in Octant v4 containers"
+keywords = ["astronomy", "ephemeris", "spk", "simd", "no-std"]
+categories = ["science", "no-std"]
+
+[dependencies]
+octant-core = { path = "../octant-core", version = "0.1.0", default-features = false }
+octant-data = { path = "../octant-data", version = "0.1.0", default-features = false }
+octant-series = { workspace = true, default-features = false }
+libm = { version = "=0.2.16", optional = true }
+
+[features]
+default = ["std", "mmap", "simd"]
+std = ["octant-data/std", "octant-series/std"]
+mmap = ["std", "octant-data/mmap"]
+copy-fallback = ["std", "octant-data/copy-fallback"]
+# `sin`/`cos`/`sqrt`/`exp`/`log` and element propagation for `no_std` builds.
+libm = ["dep:libm", "octant-series/libm"]
+# Runtime SIMD dispatch from `octant-series`.
+simd = ["std", "octant-series/simd"]
+# Never select SIMD kernels; only changes runtime selection.
+force-scalar = ["octant-series/force-scalar"]
+# Parallel structural validation of large containers inside octant-data.
+parallel = ["std", "octant-data/parallel"]
+
+[lints]
+workspace = true

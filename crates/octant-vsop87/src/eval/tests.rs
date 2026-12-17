@@ -1,7 +1,7 @@
 //! Unit tests for the VSOP87 term loop and the `T^alpha` bookkeeping.
 //!
 //! The kernels themselves are tested in `octant-series`; here we check that the
-//! schema-6 bank decode, the section loops, the derivative and the
+//! v4 bank decode, the section loops, the derivative and the
 //! argument-range guard are right for every strategy the machine can run.
 
 use super::*;
@@ -48,7 +48,7 @@ fn container_bytes(terms: Vec<(f64, f64, f64)>, alpha: u8) -> Vec<u8> {
 fn view_of(bytes: &[u8]) -> LinearView<'_> {
     let container = Container::parse(bytes, Verify::HeaderOnly).expect("fixture container");
     let section = container.section(0).expect("one section");
-    linear_view(&section).expect("linear schema-6 bank")
+    linear_view(&section).expect("linear analytical bank")
 }
 
 /// The portable kernel: deterministic and independent of the CPU.

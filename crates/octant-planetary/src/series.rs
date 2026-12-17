@@ -1,6 +1,6 @@
 //! Per-body series storage and the two accumulation strategies.
 //!
-//! A section of a schema-6 revision-3 container holds one coordinate (`a`,
+//! A section of a universal v4 container holds one coordinate (`a`,
 //! `l`, `k`, `h`, `q`, `p`) for one time power. Its contribution is
 //!
 //! ```text
@@ -99,7 +99,7 @@ pub(crate) struct SectionData<'a> {
 }
 
 impl<'a> SectionData<'a> {
-    /// Creates a section from a schema-6 revision-3 bank.
+    /// Creates a section from a universal v4 linear-shared bank.
     ///
     /// Rejects mismatched plane lengths (including a pair plane that is not
     /// `2 * count` elements or an interleaved view with a zero component).

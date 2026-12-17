@@ -4,7 +4,8 @@
 //! sums the six `T^alpha` series of every coordinate. Variant modules wrap it
 //! with typed `Body` enums and coordinate types.
 //!
-//! A VSOP87 section is a schema-6 revision-3 linear per-term bank: the
+//! A VSOP87 section is a universal analytical linear per-term bank
+//! (`term_schema = 8`, `OCTBANK4`, `bank_version = 4`): the
 //! container stores one `(phi0, phi1)` pair and one cosine amplitude `C` per
 //! term. The sine amplitude plane `S` is logically zero and omitted through
 //! `BANK_FLAG_ZERO_S`; the cosine plane may likewise be omitted through
@@ -15,7 +16,7 @@
 use octant_core::{JulianDate, Tdb};
 use octant_data::ids::{BankMode, SeriesKind, TermSchema, TimeUnit};
 use octant_data::{
-    Container, DataError, DataStore, FORMAT_VERSION_V3, SCHEMA6_BANK_VERSION, Schema6View, Verify,
+    Container, DataError, DataStore, FORMAT_VERSION_V4, SCHEMA6_BANK_VERSION, Schema6View, Verify,
 };
 use octant_series::KernelSet;
 
@@ -69,10 +70,10 @@ where
 
 fn validate(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataError> {
     let header = container.header();
-    if header.format_version != FORMAT_VERSION_V3 {
+    if header.format_version != FORMAT_VERSION_V4 {
         return Err(DataError::UnsupportedVersion {
             found: header.format_version,
-            supported: FORMAT_VERSION_V3,
+            supported: FORMAT_VERSION_V4,
         });
     }
     if header.theory_id != spec.theory_id {
@@ -108,14 +109,9 @@ fn validate(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataErro
                 found: section.kind,
             });
         }
-        if section.term_schema != TermSchema::Schema6.id() {
+        if section.term_schema != TermSchema::Universal.id() {
             return Err(DataError::UnsupportedTermSchema {
                 found: section.term_schema,
-            });
-        }
-        if section.term_size != 0 {
-            return Err(DataError::UnsupportedTermSize {
-                found: section.term_size,
             });
         }
         if section.series_id != 0 {
@@ -128,7 +124,7 @@ fn validate(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataErro
         }
         if section.bank_mode() != Some(BankMode::LinearPerTerm) {
             return Err(DataError::BadBankMode {
-                found: section.bank_mode_id(),
+                found: u8::try_from(section.bank_mode_id()).unwrap_or(u8::MAX),
             });
         }
         if section.alpha > ALPHA_MAX {
@@ -379,16 +375,17 @@ pub(crate) fn time_argument(time: JulianDate<Tdb>) -> f64 {
 
 /// Test fixture builder shared by the variant modules.
 ///
-/// The builder writes the same schema-6 revision-3 linear per-term layout as
+/// The builder writes the same v4 universal linear per-term layout as
 /// `xtask vsop87 convert6`: one bank per section with `S = 0` (normally a
 /// `ZERO_S` plane), `C = A` (or `ZERO_C` for a zero-cosine section),
 /// `phi0 = B`, `phi1 = C`, `time_unit = millennium` and `bank_mode = 2`.
 #[cfg(all(test, feature = "std"))]
 pub(crate) mod fixture {
+    use octant_data::ids::TermSchema;
     use octant_data::{
-        BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_S,
-        ENDIANNESS_MARKER, FORMAT_VERSION_V3, HEADER_LEN, MAGIC, SCHEMA6_BANK_HEADER_LEN,
-        SCHEMA6_BANK_VERSION, SECTION_LEN_V2, sha256,
+        ANALYTICAL_BANK_MAGIC, BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_ZERO_C,
+        BANK_FLAG_ZERO_S, ENDIANNESS_MARKER, FORMAT_VERSION_V4, HEADER_LEN, MAGIC,
+        SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN, sha256,
     };
 
     /// One synthetic section.
@@ -404,7 +401,7 @@ pub(crate) mod fixture {
         pub(crate) time_scale: u8,
         /// `(phi0, phi1, C)` per term; `S` is always zero.
         pub(crate) terms: Vec<(f64, f64, f64)>,
-        /// Omit the zero sine plane and set `BANK_FLAG_ZERO_S` (the rev3
+        /// Omit the zero sine plane and set `BANK_FLAG_ZERO_S` (the
         /// shipped layout). Set to `false` to emit an explicit zero `S` plane.
         pub(crate) zero_sine: bool,
         /// Omit the cosine plane and set `BANK_FLAG_ZERO_C`.
@@ -491,7 +488,7 @@ pub(crate) mod fixture {
         offset as u64
     }
 
-    /// Serialises one revision-3 linear per-term bank.
+    /// Serialises one revision-4 (`OCTBANK4`) linear per-term bank.
     fn bank(terms: &[(f64, f64, f64)], zero_sine: bool, zero_cosine: bool) -> Vec<u8> {
         let mut out = vec![0_u8; SCHEMA6_BANK_HEADER_LEN];
         let mut flags = BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI;
@@ -522,7 +519,7 @@ pub(crate) mod fixture {
             out.push(0);
         }
         let bank_len = out.len() as u64;
-        out[..8].copy_from_slice(b"OCTBANK3");
+        out[..8].copy_from_slice(&ANALYTICAL_BANK_MAGIC);
         write_u64(&mut out, 8, flags);
         write_u64(&mut out, 16, terms.len() as u64);
         write_u64(&mut out, 40, sine);
@@ -547,7 +544,7 @@ pub(crate) mod fixture {
             section.coordinate_system = coordinate_system;
         }
 
-        let table_len = SECTION_LEN_V2 * sections.len();
+        let table_len = SECTION_LEN * sections.len();
         let mut cursor = HEADER_LEN + table_len;
         let mut banks = Vec::with_capacity(sections.len());
         let mut offsets = Vec::with_capacity(sections.len());
@@ -562,7 +559,7 @@ pub(crate) mod fixture {
         let mut bytes = vec![0_u8; total_len];
 
         bytes[..8].copy_from_slice(&MAGIC);
-        write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
+        write_u16(&mut bytes, 8, FORMAT_VERSION_V4);
         write_u16(&mut bytes, 10, HEADER_LEN as u16);
         write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
         write_u16(&mut bytes, 20, theory_id);
@@ -572,24 +569,25 @@ pub(crate) mod fixture {
         write_u32(&mut bytes, 48, sections.len() as u32);
 
         for (index, section) in sections.iter().enumerate() {
-            let base = HEADER_LEN + index * SECTION_LEN_V2;
+            let base = HEADER_LEN + index * SECTION_LEN;
             write_u16(&mut bytes, base, section.body_id);
-            bytes[base + 2] = section.frame;
+            bytes[base + 2] = 0; // frame_scheme: Octant legacy frame id.
             bytes[base + 3] = section.coordinate_system;
             write_u16(&mut bytes, base + 4, section.units);
             bytes[base + 6] = section.time_scale;
-            bytes[base + 7] = 2; // SeriesKind::Sine for a schema-6 linear bank.
-            write_u16(&mut bytes, base + 8, 6); // TermSchema::Schema6.
-            bytes[base + 10] = section.alpha;
+            bytes[base + 7] = 2; // SeriesKind::Sine for a linear bank.
+            write_u16(&mut bytes, base + 8, TermSchema::Universal.id());
+            bytes[base + 10] = octant_data::ids::BankKind::Analytical.id();
             bytes[base + 11] = section.coordinate;
-            write_u16(&mut bytes, base + 12, 0); // term_size: bank layout.
+            write_u32(&mut bytes, base + 12, u32::from(section.frame));
             write_f64(&mut bytes, base + 16, section.validity.0);
             write_f64(&mut bytes, base + 24, section.validity.1);
             write_u64(&mut bytes, base + 32, offsets[index] as u64);
             write_u64(&mut bytes, base + 40, banks[index].len() as u64);
             write_u64(&mut bytes, base + 48, section.terms.len() as u64);
-            bytes[base + 99] = 1; // TimeUnit::Millennium.
-            bytes[base + 100] = 2; // BankMode::LinearPerTerm.
+            write_u16(&mut bytes, base + 68, 2); // BankMode::LinearPerTerm.
+            bytes[base + 70] = section.alpha;
+            bytes[base + 71] = 1; // TimeUnit::Millennium.
         }
 
         for (index, payload) in banks.iter().enumerate() {

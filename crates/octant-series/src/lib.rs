@@ -163,6 +163,11 @@ const _: fn(f64) -> f64 = libm::sin;
 pub mod sincos;
 
 pub use sincos::bank::MultiArgBank;
+pub use sincos::chebyshev::{
+    chebyshev_eval_4dates, chebyshev_eval_4dates_state, chebyshev_eval_4dates_state_with,
+    chebyshev_eval_4dates_with, chebyshev_eval_4queries, chebyshev_eval_4queries_state,
+    chebyshev_eval_4queries_state_with, chebyshev_eval_4queries_with, prefetch,
+};
 pub use sincos::{
     FourDateTrig, KernelSet, LIMIT, Strategy, reference_sin_cos, sin_cos, sin_cos2, sin_cos4,
 };

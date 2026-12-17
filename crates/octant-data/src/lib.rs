@@ -1,4 +1,4 @@
-//! Unified `.octant` container format and read-only data loaders.
+//! Unified `.octant` container format (v4) and read-only data loaders.
 //!
 //! `octant-data` owns the on-disk wire format described in
 //! [docs/container.md](../../../docs/container.md) and the platform layer used
@@ -11,18 +11,18 @@
 //! The crate is split into three layers:
 //!
 //! * **Parsing and validation** — [`Container`] borrows a byte slice, parses
-//!   the 128-byte [`Header`], the 112-byte section records, schema-6 term
-//!   banks and schema-7 Chebyshev banks, and validates every structural
-//!   invariant. It is `no_std` and
-//!   allocation-free on the sequential path. With `std` and the `parallel`
-//!   feature, containers of at least 2 MiB with at least two sections validate
-//!   their independent per-section checks on a rayon pool (which allocates a
-//!   small result vector and, on first use, the pool's worker threads);
-//!   cross-section checks stay sequential and the error order is identical.
-//!   Scalar decoding uses `from_le_bytes` on unaligned slices, so arbitrary
-//!   byte slices are accepted. The only `unsafe` code in the parser is the
-//!   three checked zero-copy helpers [`F64Array::as_slice`],
-//!   [`I16Array::as_slice`] and [`U16Array::as_slice`] (see below).
+//!   the 128-byte [`Header`], the 128-byte [`Section`] records, analytical
+//!   `OCTBANK4` banks and numerical `OCTNUM4` banks, an optional `OCTIDX1`
+//!   [`ContainerIndex`] and validates every structural invariant. It is
+//!   `no_std` and allocation-free on the sequential path. With `std` and the
+//!   `parallel` feature, containers of at least 2 MiB with at least two
+//!   sections validate their independent per-section checks on a rayon pool
+//!   (which allocates a small result vector and, on first use, the pool's
+//!   worker threads); cross-section checks stay sequential and the error order
+//!   is identical. Scalar decoding uses `from_le_bytes` on unaligned slices, so
+//!   arbitrary byte slices are accepted. The only `unsafe` code in the parser
+//!   is the three checked zero-copy helpers [`F64Array::as_slice`],
+//!   [`I16Array::as_slice`] and [`U16Array::as_slice`].
 //! * **Stores** — [`DataStore`] is the common infallible byte-source trait,
 //!   implemented for `&[u8]`, arrays, `&T` and the concrete stores.
 //!   `MmapStore` (feature `mmap`, default) maps a file read-only with
@@ -34,41 +34,42 @@
 //!   symlinks, non-regular files and oversized files before opening a file
 //!   read-only.
 //!
-//! The data model mirrors the container format: one container is one theory
-//! variant; a container contains a sorted table of [`Section`] records
-//! identified by `(body_id, coordinate, series_id, alpha)`; each section points
-//! at a zero-copy [`Schema6Bank`], which is either a [`LinearView`] (terms
-//! `S*sin(F) + C*cos(F)`) or a [`MultiArgView`] (terms
-//! `A*sin_or_cos(B + Σ m_j*arg_j)`). Planes are little-endian `f64`, `i16` or
-//! `u16` columns; optional zero planes carry no bytes and interleaved `S`/`C`
-//! planes share one pair plane. [`Section::terms_view`] and
-//! [`Section::schema6_bank`] expose them without allocating.
+//! The data model mirrors the container format. Sections are sorted by the v4
+//! key `(body_id, target, center, frame_scheme, frame_id, coordinate,
+//! series_id, alpha)` and either point at an analytical bank (`bank_kind = 1`,
+//! [`Schema6Bank`] with [`LinearView`] or [`MultiArgView`]) or at a numerical
+//! bank (`bank_kind = 2`, [`NumericBank`]) in km and TDB seconds past J2000.
+//! All views are zero-copy borrows of the input byte slice.
 //!
 //! # Container invariants
 //!
 //! [`Container::parse`] rejects, with a [`DataError`]:
 //!
-//! * wrong magic, format version, endianness marker or header length;
-//! * truncated input, unaligned offsets or overlapping section/term ranges;
-//! * unknown frame, coordinate system, units, time scale, series kind, term
-//!   schema, term size, time unit, bank mode or bank revision identifiers;
-//! * malformed section extensions (argument count, ids, powers, coefficients,
-//!   calibration metadata, reserved bytes);
-//! * unsorted or duplicated sections, sections of one body that disagree on
-//!   frame, units, time scale or validity window;
-//! * invalid validity windows, non-finite term values, malformed schema-6 bank
-//!   flags/planes/padding, malformed schema-7 `OCTCHEB1` headers/descriptors/
-//!   coefficient planes/record ordering, or a missing coordinate component
-//!   (`0` or out-of-range is reported as [`DataError::BadCoordinate`], never
-//!   guessed);
-//! * a payload SHA-256 mismatch when [`Verify::Payload`] is requested.
+//! * wrong magic, any format version other than `4`, endianness marker or
+//!   header length;
+//! * truncated input, offsets/lengths not aligned to their required boundary
+//!   (64 bytes for banks/planes, 8 bytes for metadata/index), overlapping
+//!   section/metadata/index ranges or non-multiple-of-64 total length;
+//! * unknown theory-independent identifiers (frame scheme, frame, coordinate
+//!   system, units, time scale, series kind, term schema, bank kind, numerical
+//!   encoding, time unit, bank mode or bank revision);
+//! * malformed sections, analytical extensions and `OCTBANK4` bank headers,
+//!   flags, planes or padding;
+//! * malformed `OCTNUM4` headers, flags, descriptor tables, time tags, block
+//!   indexes, auxiliary parameters, SoA planes, record strides/padding,
+//!   finiteness and encoding-specific invariants;
+//! * unsorted or duplicated sections, analytical sections of one body that
+//!   disagree on frame, units, time scale or validity window;
+//! * invalid validity windows, non-finite analytical terms, non-finite
+//!   numerical data, `target == center` or a missing coordinate component;
+//! * a malformed optional `OCTIDX1` index (bounds, ordering, references,
+//!   padding) or a payload SHA-256 mismatch when [`Verify::Payload`] is
+//!   requested.
 //!
-//! Only `format_version = 3` is accepted, with either `term_schema = 6` and
-//! the 192-byte [`Schema6Bank`] header (`OCTBANK3`, `bank_version = 3`) or
-//! `term_schema = 7` and the 192-byte [`ChebyshevBank`] header (`OCTCHEB1`,
-//! `bank_version = 1`). See [`Container::parse`], [`Section::terms_view`],
-//! [`Section::schema6_bank`] and [`Section::chebyshev_bank`] for the detailed
-//! contracts.
+//! Only `format_version = 4` with 128-byte header and sections and
+//! `term_schema = 8` is accepted. Legacy v1..v3 containers are rejected with
+//! [`DataError::UnsupportedVersion`] (`supported: 4`); old term schemas are
+//! rejected with [`DataError::UnsupportedTermSchema`].
 //!
 //! # Errors
 //!
@@ -99,12 +100,16 @@
 //!
 //! # Environment contract
 //!
-//! The crate performs no network access and no implicit data search. The only
-//! environment variable read by this crate is `OCTANT_DATA_DIR`, in
+//! The crate performs no network access and no implicit data search. The
+//! environment variables read by this crate are `OCTANT_DATA_DIR` and the
+//! optional size override `OCTANT_MAX_FILE_SIZE` (bytes), in
 //! `DataRoot::from_env`:
 //!
 //! * `OCTANT_DATA_DIR` names the canonical data root; if it is unset,
 //!   `DataRoot::from_env` returns [`LoadError::DataDirNotSet`].
+//! * `OCTANT_MAX_FILE_SIZE` optionally overrides the file-size resource limit;
+//!   [`DataRoot::new_numeric`] provides the larger 16 GiB default for
+//!   multi-GB numerical DE files while keeping the same path/TOCTOU policy.
 //! * Explicit file variables such as `OCTANT_VSOP87A_FILE` and
 //!   `OCTANT_PLANETARY_FILE` are resolved by the theory crates, not by
 //!   `octant-data`. They must point inside the canonical `OCTANT_DATA_DIR` root;
@@ -207,6 +212,8 @@ mod checksum;
 mod container;
 mod error;
 pub mod ids;
+mod index;
+mod numeric;
 
 #[cfg(all(feature = "std", feature = "mmap"))]
 mod mmap;
@@ -219,20 +226,32 @@ mod store;
 
 pub use checksum::{sha256, verify_sha256};
 pub use container::{
-    BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS, BANK_FLAG_HAS_PERIOD, BANK_FLAG_INTERLEAVED_SC,
-    BANK_FLAG_LINEAR, BANK_FLAG_MULTI_ARG, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE,
-    BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B, BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S,
-    BANK_FLAGS_KNOWN, CHEBYSHEV_BANK_HEADER_LEN, CHEBYSHEV_BANK_MAGIC, CHEBYSHEV_BANK_VERSION,
-    CHEBYSHEV_RECORD_LEN, COORDINATE_OFFSET, Calibration, ChebyshevBank, ChebyshevIter,
-    ChebyshevRecord, Container, ENDIANNESS_MARKER, F64Array, F64Iter, FORMAT_VERSION_V3,
-    HEADER_LEN, Header, I16Array, I16Iter, LATEST_FORMAT_VERSION, LinearIter, LinearTerm,
-    LinearView, MAGIC, MAX_ARGUMENTS, MAX_CALIBRATION_PARAMS, MAX_CHEBYSHEV_COEFFICIENTS,
-    MAX_COEFFICIENTS, MAX_SHARED_ARGUMENTS, MultiArgIter, MultiArgTerm, MultiArgView,
-    SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2, SHARED_ARGUMENT_LEN,
-    SHARED_BANK_MAGIC, Schema6Bank, Schema6View, Section, Sections, SharedTable, TermView,
-    U16Array, U16Iter, Verify,
+    ANALYTICAL_BANK_MAGIC, ANALYTICAL_BANK_VERSION, BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS,
+    BANK_FLAG_HAS_PERIOD, BANK_FLAG_INTERLEAVED_SC, BANK_FLAG_LINEAR, BANK_FLAG_MULTI_ARG,
+    BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE, BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B,
+    BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S, BANK_FLAGS_KNOWN, COORDINATE_OFFSET,
+    Calibration, Container, ENDIANNESS_MARKER, F64Array, F64Iter, FORMAT_VERSION_V3,
+    FORMAT_VERSION_V4, HEADER_FLAG_INDEX, HEADER_FLAG_METADATA, HEADER_FLAGS_KNOWN, HEADER_LEN,
+    Header, I16Array, I16Iter, LATEST_FORMAT_VERSION, LinearIter, LinearTerm, LinearView, MAGIC,
+    MAX_ARGUMENTS, MAX_CALIBRATION_PARAMS, MAX_COEFFICIENTS, MAX_SHARED_ARGUMENTS, MultiArgIter,
+    MultiArgTerm, MultiArgView, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION,
+    SECTION_FLAG_BODY_ID_ALIAS, SECTION_FLAG_PREFERRED, SECTION_FLAGS_KNOWN, SECTION_LEN,
+    SECTION_LEN_V2, SHARED_ARGUMENT_LEN, SHARED_BANK_MAGIC, Schema6Bank, Schema6View, Section,
+    Sections, SharedTable, TermView, U16Array, U16Iter, Verify,
 };
 pub use error::DataError;
+pub use index::{
+    ContainerIndex, INDEX_EDGE_LEN, INDEX_HEADER_LEN, INDEX_MAGIC, INDEX_PAIR_LEN, INDEX_VERSION,
+    IndexEdge, IndexPair, IndexSections,
+};
+pub use numeric::{
+    ChebTableRecord, MAX_NUMERIC_COEFFICIENTS, NUMERIC_BANK_HEADER_LEN, NUMERIC_BANK_MAGIC,
+    NUMERIC_BANK_VERSION, NUMERIC_DESCRIPTOR_LEN, NUMERIC_FLAG_DERIVED_VELOCITY,
+    NUMERIC_FLAG_HAS_BLOCK_INDEX, NUMERIC_FLAG_LAGRANGE, NUMERIC_FLAG_LAGRANGE18,
+    NUMERIC_FLAG_NORMALIZED_KM, NUMERIC_FLAG_SPLIT_HERMITE, NUMERIC_FLAG_STORED_VELOCITY,
+    NUMERIC_FLAG_UNIFORM_GRID, NUMERIC_FLAG_VELOCITY_ONLY, NUMERIC_FLAG_WINDOW18,
+    NUMERIC_FLAGS_KNOWN, NumericBank, StatePlanes, UniformRecord,
+};
 
 #[cfg(feature = "std")]
 pub use error::LoadError;
@@ -243,7 +262,9 @@ pub use store::MmapStore;
 #[cfg(all(feature = "std", any(feature = "mmap", feature = "copy-fallback")))]
 pub use store::Store;
 #[cfg(feature = "std")]
-pub use store::{DEFAULT_MAX_FILE_SIZE, DataRoot};
+pub use store::{
+    DEFAULT_MAX_FILE_SIZE, DEFAULT_MAX_FILE_SIZE_NUMERIC, DataRoot, MAX_FILE_SIZE_ENV,
+};
 
 /// A read-only source of container bytes.
 ///

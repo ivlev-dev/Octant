@@ -1,7 +1,7 @@
 //! Structural checks against the shipped `elp82b.octant`.
 //!
 //! These tests document the data contract the evaluator relies on: 36
-//! schema-6 revision-3 sections, 37 872 terms, one section per ELP file,
+//! v4 sections (128-byte header, `term_schema = 8`), 37 872 terms, one section per ELP file,
 //! `arg_ids` in the canonical basis, the published validity window and the std
 //! file loader.
 
@@ -64,9 +64,9 @@ fn every_section_is_schema6_revision3() {
     let container = dataset.container();
     assert_eq!(container.section_count(), 36);
     for section in container.sections() {
-        assert_eq!(section.term_schema, 6, "ELP{}", section.series_id);
+        assert_eq!(section.term_schema, 8, "ELP{}", section.series_id);
         let bank = section.schema6_bank().expect("schema-6 bank");
-        assert_eq!(bank.revision(), 3, "ELP{}", section.series_id);
+        assert_eq!(bank.revision(), 4, "ELP{}", section.series_id);
         if section.series_id <= 3 {
             assert!(bank.is_multi_arg(), "ELP{}", section.series_id);
         } else {

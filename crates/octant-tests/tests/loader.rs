@@ -1,7 +1,7 @@
 //! Loader robustness: truncated, empty, huge, misaligned and otherwise
 //! corrupted containers must produce typed errors, never panics.
 //!
-//! The in-memory checks mutate a real VSOP87A schema-6 revision-3 container.
+//! The in-memory checks mutate a real VSOP87A format-version-4 container.
 //! Mutations that touch the payload (section table or banks) recompute the
 //! payload SHA-256 so that the intended structural error is the one that fires.
 //! Mutations in the 128-byte header do not need a recomputation: the header is
@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use octant_data::{
-    Container, DataError, DataRoot, HEADER_LEN, LoadError, SECTION_LEN_V2, Verify, sha256,
+    Container, DataError, DataRoot, FORMAT_VERSION_V4, HEADER_LEN, LoadError, SECTION_LEN, Verify,
+    sha256,
 };
 use octant_tests::{Variant, a, data_root as bundled_root, load_bytes};
 
@@ -41,7 +42,7 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
 }
 
 fn section_offset(index: usize) -> usize {
-    HEADER_LEN + index * SECTION_LEN_V2
+    HEADER_LEN + index * SECTION_LEN
 }
 
 fn first_bank_offset(bytes: &[u8]) -> usize {
@@ -83,7 +84,7 @@ fn empty_and_truncated_containers_are_rejected() {
         HEADER_LEN - 1,
         HEADER_LEN,
         HEADER_LEN + 1,
-        HEADER_LEN + SECTION_LEN_V2 - 1,
+        HEADER_LEN + SECTION_LEN - 1,
         valid.len() / 2,
         valid.len() - 1,
         valid.len() - 8,
@@ -111,15 +112,15 @@ fn bad_header_fields_are_rejected() {
     bytes[..8].copy_from_slice(b"BADMAGIC");
     assert!(matches!(expect_error(&bytes), DataError::InvalidMagic));
 
-    // Older revisions (v1, v2) are rejected up front.
-    for found in [1_u16, 2] {
+    // Older revisions (v1..v3) are rejected up front.
+    for found in [1_u16, 2, 3] {
         let mut bytes = valid.clone();
         set_u16(&mut bytes, 8, found);
         assert!(matches!(
             expect_error(&bytes),
             DataError::UnsupportedVersion {
                 found: f,
-                supported: 3
+                supported: FORMAT_VERSION_V4
             } if f == found
         ));
     }
@@ -186,8 +187,11 @@ fn payload_and_section_corruption_are_rejected() {
     );
 
     // Invalid enums and schema values, with a refreshed digest.
-    fn set_frame(bytes: &mut [u8], base: usize) {
+    fn set_frame_scheme(bytes: &mut [u8], base: usize) {
         bytes[base + 2] = 99;
+    }
+    fn set_frame_id(bytes: &mut [u8], base: usize) {
+        bytes[base + 12] = 99;
     }
     fn set_coordinate_system(bytes: &mut [u8], base: usize) {
         bytes[base + 3] = 99;
@@ -204,30 +208,31 @@ fn payload_and_section_corruption_are_rejected() {
     fn set_schema(bytes: &mut [u8], base: usize) {
         set_u16(bytes, base + 8, 1);
     }
-    fn set_size(bytes: &mut [u8], base: usize) {
-        set_u16(bytes, base + 12, 16);
+    fn set_bank_kind(bytes: &mut [u8], base: usize) {
+        bytes[base + 10] = 99;
     }
     fn set_alpha(bytes: &mut [u8], base: usize) {
-        bytes[base + 10] = 21;
+        bytes[base + 70] = 21;
     }
     fn set_time_unit(bytes: &mut [u8], base: usize) {
-        bytes[base + 99] = 2;
+        bytes[base + 71] = 2;
     }
     fn set_bank_mode(bytes: &mut [u8], base: usize) {
-        bytes[base + 100] = 1;
+        set_u16(bytes, base + 68, 1);
     }
     fn set_series(bytes: &mut [u8], base: usize) {
-        set_u16(bytes, base + 97, 7);
+        set_u32(bytes, base + 64, 7);
     }
     type Mutation = (&'static str, fn(&mut [u8], usize));
-    let mutations: [Mutation; 11] = [
-        ("frame", set_frame),
+    let mutations: [Mutation; 12] = [
+        ("frame_scheme", set_frame_scheme),
+        ("frame_id", set_frame_id),
         ("coordinate_system", set_coordinate_system),
         ("units", set_units),
         ("time_scale", set_time_scale),
         ("kind", set_kind),
         ("term_schema", set_schema),
-        ("term_size", set_size),
+        ("bank_kind", set_bank_kind),
         ("alpha", set_alpha),
         ("time_unit", set_time_unit),
         ("bank_mode", set_bank_mode),
@@ -242,6 +247,8 @@ fn payload_and_section_corruption_are_rejected() {
             matches!(
                 error,
                 DataError::UnsupportedFrame { .. }
+                    | DataError::UnsupportedFrameScheme { .. }
+                    | DataError::UnsupportedBankKind { .. }
                     | DataError::UnsupportedCoordinateSystem { .. }
                     | DataError::UnsupportedUnits { .. }
                     | DataError::UnsupportedTimeScale { .. }
@@ -318,7 +325,7 @@ fn payload_and_section_corruption_are_rejected() {
     );
 
     // Non-finite values in each present linear plane (field 40 is the absent
-    // S-plane in rev3, encoded as offset 0 with the ZERO_S flag).
+    // S-plane, encoded as offset 0 with the ZERO_S flag).
     for field in [48_usize, 64, 72] {
         let mut bytes = valid.clone();
         let plane = first_plane_offset(&bytes, field);
@@ -548,11 +555,12 @@ fn data_root_rejects_symlinks_and_fifos() {
 #[test]
 fn schema6_bank_header_matches_the_format() {
     assert_eq!(octant_data::SCHEMA6_BANK_HEADER_LEN, 192);
-    assert_eq!(octant_data::SCHEMA6_BANK_VERSION, 3);
+    assert_eq!(octant_data::SCHEMA6_BANK_VERSION, 4);
+    assert_eq!(octant_data::ANALYTICAL_BANK_MAGIC, *b"OCTBANK4");
     let valid = load_bytes(Variant::A);
     let container = Container::parse(&valid, Verify::HeaderOnly).expect("valid");
     let section = container.section(0).expect("section");
     let bank = section.schema6_bank().expect("schema-6 bank");
-    assert_eq!(bank.revision(), 3);
+    assert_eq!(bank.revision(), 4);
     assert!(bank.len() > 1000);
 }

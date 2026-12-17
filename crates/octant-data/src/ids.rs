@@ -47,9 +47,9 @@ pub mod theory_id {
     pub const TOP2010: u16 = 8;
     /// TOP2013 (future).
     pub const TOP2013: u16 = 9;
-    /// ELP2000-82B lunar theory (future, schema-6 containers).
+    /// ELP2000-82B lunar theory (future, v4 containers).
     pub const ELP2000_82B: u16 = 10;
-    /// ELP/MPP02 lunar theory (future, schema-6 containers).
+    /// ELP/MPP02 lunar theory (future, v4 containers).
     pub const ELP_MPP02: u16 = 11;
     /// JPL DE kernels (future).
     pub const JPL_DE: u16 = 12;
@@ -211,12 +211,11 @@ impl TimeScale {
 
 /// Kind of series stored in a section.
 ///
-/// The meaning of a kind is schema-relative. Kind `2` is a linear
-/// `S*sin(F) + C*cos(F)` series in schema 6 (and a multi-argument sine in the
-/// legacy schema 3); kind `3` is a multi-argument cosine. The enum is
+/// The meaning of a kind depends on the section's bank kind. Analytical
+/// sections use kinds `1..=3`; numerical sections use `4..=8`. The enum is
 /// `#[non_exhaustive]`.
 ///
-/// For schema 6, `LinearView` sections must use `Sine` (`2`), and
+/// For analytical banks, `LinearView` sections must use `Sine` (`2`), and
 /// `MultiArgView` sections accept either `Sine` (`2`, sine terms) or
 /// `MultiArgCosine` (`3`, cosine terms); the parser rejects other
 /// combinations with [`crate::DataError::UnsupportedSeriesKind`].
@@ -224,14 +223,22 @@ impl TimeScale {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SeriesKind {
-    /// Cosine series `A * cos(B + C*T) * T^alpha` (v1 layout).
+    /// Cosine series `A * cos(B + C*T) * T^alpha`.
     Cosine = 1,
-    /// Linear `S*sin(F) + C*cos(F)` for schema 6, or multi-argument sine.
+    /// Linear `S*sin(F) + C*cos(F)` or multi-argument sine.
     Sine = 2,
     /// Multi-argument cosine series `A * cos(B + Σ m_j*arg_j) * T^alpha`.
     MultiArgCosine = 3,
-    /// Chebyshev polynomial segments (`term_schema = 7`, `OCTCHEB1` bank).
+    /// Chebyshev polynomial segments (numeric encodings 1..=3).
     Chebyshev = 4,
+    /// Tabular state history interpolation (numeric encoding 4).
+    Tabular = 5,
+    /// Modified divided differences (numeric encoding 5).
+    Mda = 6,
+    /// Two-body Kepler propagation (numeric encoding 6).
+    Kepler = 7,
+    /// Precessing conic or equinoctial elements (numeric encoding 7).
+    Elements = 8,
 }
 
 impl SeriesKind {
@@ -249,6 +256,10 @@ impl SeriesKind {
             2 => Some(Self::Sine),
             3 => Some(Self::MultiArgCosine),
             4 => Some(Self::Chebyshev),
+            5 => Some(Self::Tabular),
+            6 => Some(Self::Mda),
+            7 => Some(Self::Kepler),
+            8 => Some(Self::Elements),
             _ => None,
         }
     }
@@ -256,19 +267,16 @@ impl SeriesKind {
 
 /// Term record schema.
 ///
-/// Schema `6` is the unified `OCTBANK3` revision-3 bank for trigonometric
-/// series; schema `7` is the `OCTCHEB1` Chebyshev bank used by numerical JPL
-/// DE ephemerides. The enum is `#[non_exhaustive]` to allow future schemas.
+/// Format v4 uses the universal schema `8`: analytical banks use `OCTBANK4`
+/// (`bank_version = 4`) and numerical banks use `OCTNUM4`
+/// (`bank_version = 4`). The enum is `#[non_exhaustive]` to allow future
+/// schemas.
 #[repr(u16)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TermSchema {
-    /// Unified schema-6 bank (`OCTBANK3`, `bank_version = 3`) with linear
-    /// shared, linear per-term and multi-argument layouts.
-    Schema6 = 6,
-    /// Chebyshev segment bank (`OCTCHEB1`, `bank_version = 1`) for a target
-    /// relative to a centre, in km and TDB seconds past J2000.
-    Chebyshev = 7,
+    /// Universal v4 bank schema (`OCTBANK4` or `OCTNUM4`).
+    Universal = 8,
 }
 
 impl TermSchema {
@@ -282,17 +290,103 @@ impl TermSchema {
     #[must_use]
     pub const fn from_id(id: u16) -> Option<Self> {
         match id {
-            6 => Some(Self::Schema6),
-            7 => Some(Self::Chebyshev),
+            8 => Some(Self::Universal),
             _ => None,
         }
     }
 }
 
-/// Independent variable `T` of a schema-6 term bank.
+/// Kind of bank referenced by a section (`bank_kind` in the section record).
+#[repr(u8)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BankKind {
+    /// Analytical trigonometric bank (`OCTBANK4`).
+    Analytical = 1,
+    /// Numerical ephemeris bank (`OCTNUM4`).
+    Numerical = 2,
+}
+
+impl BankKind {
+    /// Returns the numeric container identifier.
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        self as u8
+    }
+
+    /// Converts a numeric identifier, returning `None` when unknown.
+    #[must_use]
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(Self::Analytical),
+            2 => Some(Self::Numerical),
+            _ => None,
+        }
+    }
+}
+
+/// Encoding of a numerical bank (`OCTNUM4` header offset 14).
+#[repr(u16)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NumericEncoding {
+    /// Uniform-grid fixed-order Chebyshev records (SPK types 2/3).
+    ChebUniformFixed = 1,
+    /// Descriptor-selected Chebyshev records (SPK type 14).
+    ChebTable = 2,
+    /// Uniform-grid velocity Chebyshev records (SPK type 20).
+    ChebVelocity = 3,
+    /// Tabular Lagrange/Hermite state history (SPK types 8/9/12/13/18).
+    Tabular = 4,
+    /// Modified divided differences (SPK types 1/21).
+    Mda = 5,
+    /// Two-body Kepler propagation (SPK type 5).
+    Kepler = 6,
+    /// Precessing conic or equinoctial elements (SPK types 15/17).
+    Elements = 7,
+}
+
+impl NumericEncoding {
+    /// Returns the numeric container identifier.
+    #[must_use]
+    pub const fn id(self) -> u16 {
+        self as u16
+    }
+
+    /// Converts a numeric identifier, returning `None` when unknown.
+    #[must_use]
+    pub const fn from_id(id: u16) -> Option<Self> {
+        match id {
+            1 => Some(Self::ChebUniformFixed),
+            2 => Some(Self::ChebTable),
+            3 => Some(Self::ChebVelocity),
+            4 => Some(Self::Tabular),
+            5 => Some(Self::Mda),
+            6 => Some(Self::Kepler),
+            7 => Some(Self::Elements),
+            _ => None,
+        }
+    }
+
+    /// Returns the expected section series kind for this encoding.
+    #[must_use]
+    pub const fn series_kind(self) -> SeriesKind {
+        match self {
+            Self::ChebUniformFixed | Self::ChebTable | Self::ChebVelocity => SeriesKind::Chebyshev,
+            Self::Tabular => SeriesKind::Tabular,
+            Self::Mda => SeriesKind::Mda,
+            Self::Kepler => SeriesKind::Kepler,
+            Self::Elements => SeriesKind::Elements,
+        }
+    }
+}
+
+/// Independent variable `T` of an analytical term bank or the time base of a
+/// numerical bank.
 ///
 /// The container never guesses the time base: the section stores it and the
-/// theory crate computes `T` before evaluating the bank. The enum is
+/// theory crate computes `T` before evaluating an analytical bank, while
+/// numerical banks store epochs as TDB seconds past J2000. The enum is
 /// `#[non_exhaustive]`.
 #[repr(u8)]
 #[non_exhaustive]
@@ -302,8 +396,7 @@ pub enum TimeUnit {
     Millennium = 1,
     /// Julian century, `T = (JD - 2451545.0) / 36525` (ELP2000-82B).
     Century = 2,
-    /// TDB seconds past J2000.0; schema-7 records normalise the offset from
-    /// their midpoint by their radius to `[-1, 1]`.
+    /// TDB seconds past J2000.0, used by numerical banks.
     TdbSecond = 3,
 }
 
@@ -326,11 +419,12 @@ impl TimeUnit {
     }
 }
 
-/// Layout selector of a schema-6 term bank (`bank_mode` in the section).
+/// Layout selector of an analytical term bank (`bank_mode` in the section).
 ///
-/// The enum is `#[non_exhaustive]`. The parser checks that `bank_mode` agrees
-/// with the bank flags; disagreement is reported as
-/// [`crate::DataError::BadBankMode`].
+/// Analytical sections use values `1..=3`; numerical sections store a
+/// [`NumericEncoding`] identifier in the same field. The enum is
+/// `#[non_exhaustive]`. The parser checks that `bank_mode` agrees with the bank
+/// flags; disagreement is reported as [`crate::DataError::BadBankMode`].
 #[repr(u8)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -341,8 +435,6 @@ pub enum BankMode {
     LinearPerTerm = 2,
     /// Multi-argument terms with `A`, `B`, `m` and optional coefs/cal/period.
     MultiArg = 3,
-    /// Chebyshev segments (`term_schema = 7`, `OCTCHEB1` bank).
-    Chebyshev = 4,
 }
 
 impl BankMode {
@@ -359,13 +451,12 @@ impl BankMode {
             1 => Some(Self::LinearShared),
             2 => Some(Self::LinearPerTerm),
             3 => Some(Self::MultiArg),
-            4 => Some(Self::Chebyshev),
             _ => None,
         }
     }
 }
 
-/// Fundamental argument identifiers used by schema-6 sections.
+/// Fundamental argument identifiers used by analytical sections.
 ///
 /// The identifiers are global and stable across theories; a section lists the
 /// ones it uses in `arg_ids` and stores multipliers in that order. The count of
@@ -413,7 +504,7 @@ pub mod argument_id {
     pub const COUNT: usize = 19;
 }
 
-/// Calibration parameter identifiers used by schema-6 sections.
+/// Calibration parameter identifiers used by analytical sections.
 ///
 /// The identifiers index the `cal_param_ids` array of a section and the
 /// `partials` plane of a multi-argument bank.
@@ -493,8 +584,13 @@ pub const fn frame_from_id(id: u8) -> Option<octant_core::Frame> {
 pub const FRAME_GEOCENTRIC_ECLIPTIC_J2000: u8 = octant_core::Frame::GeocentricEclipticJ2000.id();
 
 /// Container frame identifier for ICRF/J2000 equatorial coordinates (JPL DE
-/// numerical ephemerides, `term_schema = 7`).
+/// numerical ephemerides).
 pub const FRAME_ICRF_EQUATORIAL_J2000: u8 = octant_core::Frame::IcrfEquatorialJ2000.id();
+
+/// Section `frame_scheme`: Octant legacy frame identifier.
+pub const FRAME_SCHEME_OCTANT: u8 = 0;
+/// Section `frame_scheme`: NAIF frame identifier.
+pub const FRAME_SCHEME_NAIF: u8 = 1;
 
 /// Returns whether `id` is a frame identifier known to the container format.
 ///
@@ -529,14 +625,17 @@ mod tests {
                 assert_eq!(kind.id(), id);
             }
         }
-        assert_eq!(SeriesKind::from_id(4), Some(SeriesKind::Chebyshev));
+        for id in 4..=8 {
+            let kind = SeriesKind::from_id(id).expect("known series kind");
+            assert_eq!(kind.id(), id);
+        }
         for id in 1..=4 {
             let units = Units::from_id(id).expect("known units");
             assert_eq!(units.id(), id);
         }
-        let schema = TermSchema::from_id(6).expect("known term schema");
-        assert_eq!(schema.id(), 6);
-        assert_eq!(TermSchema::from_id(7), Some(TermSchema::Chebyshev));
+        let schema = TermSchema::from_id(8).expect("known term schema");
+        assert_eq!(schema, TermSchema::Universal);
+        assert_eq!(schema.id(), 8);
         for id in 1_u8..=3 {
             let unit = TimeUnit::from_id(id).expect("known time unit");
             assert_eq!(unit.id(), id);
@@ -549,14 +648,27 @@ mod tests {
                 }
             );
         }
-        for id in 1_u8..=4 {
+        for id in 1_u8..=3 {
             let mode = BankMode::from_id(id).expect("known bank mode");
             assert_eq!(mode.id(), id);
         }
+        for id in 1_u8..=2 {
+            let kind = BankKind::from_id(id).expect("known bank kind");
+            assert_eq!(kind.id(), id);
+        }
+        for id in 1_u16..=7 {
+            let encoding = NumericEncoding::from_id(id).expect("known encoding");
+            assert_eq!(encoding.id(), id);
+            assert!(SeriesKind::from_id(encoding.series_kind().id()).is_some());
+        }
         assert_eq!(TimeUnit::from_id(0), None);
         assert_eq!(BankMode::from_id(0), None);
+        assert_eq!(BankMode::from_id(4), None);
         assert_eq!(BankMode::from_id(5), None);
-        assert_eq!(TermSchema::Schema6.id(), 6);
+        assert_eq!(BankKind::from_id(0), None);
+        assert_eq!(BankKind::from_id(3), None);
+        assert_eq!(NumericEncoding::from_id(0), None);
+        assert_eq!(NumericEncoding::from_id(8), None);
         assert_eq!(Units::from_id(4), Some(Units::ArcsecKm));
         assert_eq!(theory_id::ELP2000_82B, 10);
         assert_eq!(theory_id::ELP_MPP02, 11);
@@ -566,12 +678,12 @@ mod tests {
         assert_eq!(Units::from_id(0), None);
         assert_eq!(TimeScale::from_id(0), None);
         assert_eq!(SeriesKind::from_id(0), None);
-        assert_eq!(SeriesKind::from_id(5), None);
+        assert_eq!(SeriesKind::from_id(9), None);
         assert_eq!(TermSchema::from_id(0), None);
         assert_eq!(TermSchema::from_id(2), None);
         assert_eq!(TermSchema::from_id(4), None);
-        assert_eq!(TermSchema::from_id(5), None);
-        assert_eq!(TermSchema::from_id(8), None);
+        assert_eq!(TermSchema::from_id(6), None);
+        assert_eq!(TermSchema::from_id(7), None);
         assert_eq!(argument_id::COUNT, 19);
         assert_eq!(argument_id::MU as usize, argument_id::COUNT - 1);
         assert_eq!(calibration_param_id::COUNT, 5);

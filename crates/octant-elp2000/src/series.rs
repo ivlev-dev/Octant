@@ -1,6 +1,6 @@
 //! Decoded series and the public audit view.
 //!
-//! The schema-6 revision-3 container stores the theory in two shapes:
+//! The universal v4 container stores the theory in two shapes:
 //!
 //! * the main problem (ELP1–3) as one multi-argument bank per section: raw `A`,
 //!   phase `B`, `i16` multipliers, the six source coefficients `B1..B6`,
@@ -369,7 +369,7 @@ pub(crate) enum SeriesRef<'a> {
 /// The main problem exposes the raw and calibrated amplitude, the phase, the
 /// multipliers and the source coefficients. A linear perturbation series
 /// exposes `S`, `C`, `phi0` and `phi1`; the multiplier, coefficient and period
-/// columns do not exist in a schema-6 linear bank, so the corresponding
+/// columns do not exist in a linear analytical bank, so the corresponding
 /// accessors are `None`/empty.
 ///
 /// Obtained from [`Elp82b::series`](crate::Elp82b::series); the reference is
@@ -565,7 +565,7 @@ impl SeriesAudit<'_> {
 
     /// Optional period of the term, years.
     ///
-    /// Always `None`: the schema-6 revision-3 banks cannot store the
+    /// Always `None`: the analytical banks cannot store the
     /// audit-only period column. `check` cross-checks `phi1` against the
     /// published period during conversion.
     #[must_use]

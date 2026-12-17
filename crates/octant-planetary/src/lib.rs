@@ -87,7 +87,8 @@
 //!
 //! # Strategies and kernels
 //!
-//! A schema-6 revision-3 bank stores each term as
+//! A universal v4 analytical (`OCTBANK4`, `bank_version = 4`) bank stores each
+//! term as
 //! `S·sin(φ0 + φ1·t) + C·cos(φ0 + φ1·t)`. The same `(φ0, φ1)` appears in up to
 //! six coordinates and several time powers: measured reuse is 7.96x for
 //! VSOP2013 and 12.36x for TOP2010. The bank keeps that deduplicated table and

@@ -1,52 +1,75 @@
-# JPL DE numerical ephemerides (`octant-jpl`)
+# JPL numerical ephemerides (`octant-spk` + `octant-jpl`)
 
-`octant-jpl` reads **numerical** JPL Development Ephemeris (DE) kernels that
-have been converted from NAIF DAF/SPK files into Octant's own `.octant`
-container format. The converted container uses a new schema (`term_schema = 7`)
-of Chebyshev polynomial segments; existing analytical schema-6 containers
-(VSOP87, ELP2000-82B, VSOP2013/2010, TOP2013/2010) are untouched.
+Octant provides two crates for numerical JPL DE / SPK ephemerides in the
+universal v4 `.octant` container:
 
-The kernels are **not bundled** with the crate or release archive. The helper
-script downloads them from NAIF into a scratch directory, and `xtask` converts
-them locally.
+- **`octant-spk`** — a generic, `#![no_std]`-capable reader and evaluator for
+  numerical `OCTNUM4` banks: arbitrary `Target(i32)`/`Center(i32)` graph
+  resolution (forward and reverse edges, priorities, intervals), all seven
+  numeric encodings, batch evaluation and SIMD Chebyshev kernels. It does not
+  know about DE bodies or AU units.
+- **`octant-jpl`** — the DE-specific facade over `octant-spk`: the `Body` enum
+  (Mercury…Pluto, Earth, Moon, Sun, EMB and explicit `*Barycenter` variants),
+  AU/AU-day and km/km-s states, heliocentric/geocentric helpers, coverage,
+  segments and the `File` loader. The `octant` facade re-exports both crates as
+  optional features `spk` and `jpl` (both off by default:
+  `features = ["jpl"]` pulls in `octant-spk`).
+
+The kernels are **not bundled** with any crate or release archive. Download
+them from NAIF into a scratch directory and convert locally to a v4 container;
+the converted containers are also not committed. Nothing in this document
+changes the redistribution terms of the kernels; see [`licenses.md`](licenses.md)
+and `NOTICE`.
 
 ## 1. Supported kernels and SPK types
 
-| Kernel (NAIF `…/spk/planets/`) | Size | Coverage (TDB) | Notes |
+The streaming converter `cargo xtask spk convert` (alias `cargo xtask jpl
+convert`) supports little- and big-endian DAF/SPK files (`DAF/SPK`, `ND=2`,
+`NI=6`), mixed types in one kernel, and these segment types:
+
+| SPK type | Meaning | Container encoding (`octant-data`) |
+|---:|---|---|
+| 1, 21 | modified divided differences (MDA) | 5 `MDA` |
+| 2, 3 | Chebyshev position (type 2) / position+velocity (type 3) | 1 `ChebUniformFixed` |
+| 5 | two-body Kepler propagation | 6 `Kepler` |
+| 8, 9, 12, 13 | Lagrange / Hermite tabular histories | 4 `Tabular` |
+| 14 | descriptor-selected Chebyshev records | 2 `ChebTable` |
+| 15 | precessing conic elements | 7 `Elements` (17 parameters) |
+| 17 | equinoctial elements | 7 `Elements` (12 parameters) |
+| 18 | subtype 0: split Hermite; subtype 1: Lagrange SPKR18 window | 4 `Tabular` |
+| 19 | expanded into separate banks: subtype 0 split Hermite; subtype 1 Lagrange, subtype 2 Hermite with SPKR19 window | 4 `Tabular` |
+| 20 | velocity-only Chebyshev | 3 `ChebVelocity` |
+
+Types **4, 6, 7, 10 (TLE/SGP4), 16 and unknown** are rejected with a typed
+`UnsupportedSpkType` error (`spk_type`, target, center). Type 19 segments are
+expanded by the converter into separate sections/banks. `octant-spk` decodes
+every container encoding 1..7; encoding 7 (elements) needs `sin`/`cos`/`sqrt`/
+`cbrt`, available with `std` or the `libm` feature (otherwise
+`EvalError::UnsupportedEncoding { encoding: 7 }`); encodings 1..6 evaluate
+without `libm`.
+
+Typical NAIF `spk/planets/` kernels (all SPK type 2 unless noted):
+
+| Kernel | SPK bytes | Coverage (TDB) | Notes |
 |---|---:|---|---|
-| `de440s.bsp` | 32 726 016 B | 1550–2650 | compact recommended, type 2 |
-| `de440.bsp` | 119 799 808 B | 1550–2650 | full precision recommended, type 2 |
-| `de441_part-1.bsp` + `de441_part-2.bsp` | 1 651 119 104 + 1 656 830 976 B | −13200…+17191 | long span, no lunar damping; parts overlap by 32 days at the boundary and are merged during conversion |
-| `de442s.bsp` | 32 701 440 B | 1550–2650 | DE440s with updated Uranus |
-| `de442.bsp` | 119 771 136 B | 1550–2650 | DE440 with updated Uranus |
-| `de430.bsp` | 119 741 440 B | 1550–2650 | older |
-| `de432s.bsp` | 10 895 360 B | 1550–2650 | earlier compact kernel |
-| `de435.bsp`, `de438.bsp`, `de431_part-1/2.bsp` | — | — | older/intermediate kernels supported by the converter; not exercised by the fetch-script defaults |
-| `a_old_versions/de405.bsp`, `de406s`, `de410`, `de414`, `de418`, `de421`, `de423`, `…s` | — | — | older kernels, same SPK type 2/3 format |
+| `de440s.bsp` | 32 726 016 | 1550–2650 | compact recommended |
+| `de440.bsp` | 119 799 808 | 1550–2650 | full precision |
+| `de441_part-1.bsp` + `de441_part-2.bsp` | 1 651 119 104 + 1 656 830 976 | −13200…+17191 | long span, parts overlap by 32 days and are merged |
+| `de442s.bsp` / `de442.bsp` | 32 701 440 / 119 771 136 | 1550–2650 | DE440 with updated Uranus |
+| `de430.bsp` | 119 741 440 | 1550–2650 | older |
+| `de432s.bsp` | 10 895 360 | 1550–2650 | earlier compact |
+| `de435`, `de438`, `de431_part-1/2`, `a_old_versions/de405…de423` | — | — | supported by the converter; not fetched by default |
 
-The script supports `--de440s`, `--de440`, `--de441`, `--de442s`, `--de442`,
-`--de430`, `--de432s`, `--de435`, `--de438`, `--de431`, old
-`a_old_versions` kernels, and `--all` (DE440s, DE440, DE441, DE442s, DE442).
-`de440t` was not present at the NAIF `spk/planets/` URL when checked (HTTP 404);
-any future SPK type-2/type-3 kernel in frame 1 can still be passed to the
-converter directly.
-
-The converter reads binary DAF/SPK files (`DAF/SPK`) with `ND = 2`, `NI = 6`,
-in **little-endian or big-endian** byte order:
-
-* **SPK type 2** — Chebyshev position coefficients per record (per SPICE
-  terminology “Chebyshev (position only)”); velocity is obtained by
-  differentiating the position polynomial. All DE kernels above are type 2.
-* **SPK type 3** — Chebyshev position **and** stored velocity coefficients per
-  record. Both are preserved as `f64`; the stored velocity is evaluated
-  verbatim.
-
-Only reference frame `1` (J2000/ICRF, equatorial) is accepted. Unknown data
-types (not 2/3), other frames, malformed directories, non-finite coefficients,
-overlapping or out-of-directory records and truncated files are rejected by
-the converter without panicking. Satellite/asteroid/spacecraft targets are not
-part of the `Body` API; the converter rejects target IDs outside the DE
-planet/barycentre/Moon/Sun set.
+`de440t` was not present at the NAIF `spk/planets/` URL when checked (HTTP 404).
+The fetch script supports `--de440s`, `--de440`, `--de441`, `--de442s`,
+`--de442`, `--de430`, `--de432s`, `--de435`, `--de438`, `--de431`, older
+`a_old_versions` kernels (`de405`, `de405s`, `de406s`, `de410`, `de410s`,
+`de414`, `de418`, `de421`, `de423`), category groups `--satellites`
+(`sat393_daphnis`, `sat480`, `mar099s`, `jup349`), `--asteroids`
+(`codes_300ast_20100725`), `--comets` (`siding_spring_s46`,
+`c2013a1_s105_merged`, `ison`), `--spacecraft` (`juno_pred_orbit`),
+individual `--kernel NAME`, and `--all` (DE440s/DE440/DE441/DE442s/DE442 plus
+the representative satellite/asteroid/comet/spacecraft kernels).
 
 ## 2. Fetching and converting
 
@@ -54,271 +77,352 @@ planet/barycentre/Moon/Sun set.
 # Download into a scratch directory (default /tmp/octant-jpl-ephemeris).
 scripts/fetch-jpl-ephemeris.sh --dest /tmp/jpl-kernels --de440s
 
-# Convert one kernel.
-cargo xtask jpl convert --raw /tmp/jpl-kernels/de440s.bsp --out /tmp/jpl-out/de440s.octant
+# Convert one or more SPK files/directories.
+cargo xtask spk convert --raw /tmp/jpl-kernels/de440s.bsp --out /tmp/jpl-out/de440s.octant
 
-# DE441: pass both parts to one output; records are merged per (target, center).
-scripts/fetch-jpl-ephemeris.sh --dest /tmp/jpl-kernels --de441
-cargo xtask jpl convert \
+# DE441: pass both parts to one conversion (merged into one container).
+cargo xtask spk convert \
   --raw /tmp/jpl-kernels/de441_part-1.bsp /tmp/jpl-kernels/de441_part-2.bsp \
   --out /tmp/jpl-out/de441.octant
+
+# Full download + conversion helper (defaults ~/.cache/jpl-kernels and ~/.cache/jpl-converted):
+scripts/convert-jpl-ephemeris.sh --de440s --de440 --de441
+
+# Inspect SPK inputs or a converted container:
+cargo xtask spk inspect /tmp/jpl-kernels/de440s.bsp
+cargo xtask spk dump /tmp/jpl-out/de440s.octant
 ```
 
 `--raw` accepts one or more SPK files **or directories** (all `*.bsp` files in
-sorted order); it may be repeated. `--out` is the single output container.
-
-### Multi-part and multi-input merging
-
-The converter groups all segments by `(target, center)`. Inputs are processed
-in command-line order and, like SPICE kernel precedence, a **later** input
-supersedes any earlier record whose interval overlaps it (including an
-identical interval); adjacent records (`old.end == new.start`) are both kept.
-Segments within one SPK file keep SPICE segment order, so the latest segment
-wins. Records left after merging are sorted by start epoch and must be
-non-overlapping; otherwise conversion fails. The merged group becomes one
-`OCTCHEB1` bank with one record list, so DE441 part-1 + part-2 is a single
-self-contained `.octant` and the runtime needs only one file. The 32-day
-overlap of the official DE441 parts lies on the common 4-day record grid, so
-trimming earlier records leaves a continuous non-overlapping series. The
-converter's synthetic tests cover later-wins and adjacency; the official
-DE441 headers were inspected for both parts, but the full 3.3 GB conversion
-was not run as part of the repository tests.
-
-The converter is deterministic for the same input bytes and argument order.
-It writes one summary section per merged `(target, center)` pair. Source file
-names, byte counts and SHA-256 digests, plus per-section target/center/record
-counts, are stored in the container metadata JSON (not required to read the
-ephemeris, but available through `Container::metadata()`).
+sorted order) and is repeatable. `--out` is the single output container.
+`--fixed-frame SPEC` defines user fixed frames (repeatable); the syntax is
+`ID:identity`, `ID:rotx:ARCSEC`, `ID:roty:ARCSEC` or `ID:rotz:ARCSEC`.
+`--skip-unsupported-frames` skips dynamic/unknown-frame segments instead of
+failing; skipped segments are recorded in metadata.
 
 ### Fetch script checks
 
-NAIF publishes the kernels without per-file SHA-256 values alongside them, so
+NAIF publishes no per-file checksum table next to the kernels, so
 `scripts/fetch-jpl-ephemeris.sh`:
 
 1. queries the server `Content-Length` and requires the downloaded byte count
-   to match it exactly;
-2. computes SHA-256 locally and stores `<file>.sha256` plus
+   to match exactly;
+2. resumes interrupted downloads with `curl -C -` using `<file>.part`;
+3. computes SHA-256 locally and writes `<file>.sha256` and
    `<dest>/SHA256SUMS.jpl`;
-3. reuses a cached file only if its size and saved digest still match.
+4. reuses a cached file only when its size matches and its saved digest still
+   matches; complete cached files without a digest get one recorded.
 
 Nothing is written into the repository and no large binary is committed.
 
-## 3. Container format (`format_version = 3`, `term_schema = 7`)
+### Streaming converter
 
-A JPL container keeps the existing 128-byte header and 112-byte section record
-with `format_version = 3`, `theory_id = 12` (`JPL_DE`). Each section points to
-one `OCTCHEB1` bank for one `(target, center)` pair. The complete byte-level
-specification is in [`container.md`](container.md#8-term-schema-7--chebyshev-bank).
+`xtask spk convert` is a streaming converter, not a whole-file in-memory
+loader:
 
-Section fields used by schema 7:
+- Pass 1 mmaps each input read-only and reads the DAF summary directory to plan
+  segments; pass 2 reads the forced coefficients/records from the same mapping.
+- Banks are merged by `(target, center)` (compatible layouts/uniform grids) in a
+  `BTreeMap` (O(n log n)); later inputs have higher priority on overlaps and
+  segment order within a kernel is respected. Half-open record intervals are
+  used; adjacent boundaries are kept. DE441 part-1 + part-2's 32-day overlap is
+  cut cleanly on the 4-day grid.
+- Output is written sequentially to a temporary file with incremental SHA-256
+  and atomically renamed. RAM is O(banks + small buffers), independent of the
+  input size. DE441 (3.37 GB two-part container, 16 sections) converts in
+  ~40.3 s; `MaxRSS` ~3.23 GB includes the mapped input pages.
+- Each output section gets `series_id = 0, 1, …` per `(body_id, target, center)`
+  (this is how e.g. a comet with 36 149 SPK segments becomes 3 banks).
+- Source names, byte counts, SHA-256 digests, `skipped` segments, original
+  SPK types and frames, counts and offsets are stored in the container metadata
+  JSON (§3 of [`container.md`](container.md#6-metadata-and-converter-provenance)).
 
-| Field | Value |
+### Frames and rotations
+
+The runtime numerical frame is the canonical **ICRF/J2000 equatorial**
+(`frame_scheme = 0`, `frame_id = 5`). The converter accepts inertial/fixed
+input frames and rotates coefficients/states at conversion time:
+
+| NAIF frame | Handling |
 |---|---|
-| `body_id` | canonical Octant body id of the target (1…12; see below) |
-| `frame` | `5` = ICRF/J2000 equatorial (`Frame::IcrfEquatorialJ2000`) |
-| `coordinate_system` | `1` = XYZ (one section stores the full 3-vector) |
-| `units` | `3` = km + rad (`Units::KmRad`; angles unused) |
-| `time_scale` | `1` = TDB |
-| `kind` | `4` = Chebyshev (`SeriesKind::Chebyshev`) |
-| `term_schema` | `7` = Chebyshev bank |
-| `alpha`, `coordinate` | `0`, `1` |
-| `term_size` | `0` |
-| `term_count` | number of Chebyshev records in the bank |
-| `term_offset` / `term_len` | 64-byte-aligned bank offset / length |
-| `time_unit` | `3` = TDB seconds past J2000 (`TimeUnit::TdbSecond`) |
-| `bank_mode` | `4` = Chebyshev (`BankMode::Chebyshev`) |
-| `series_id` | 0,1,… per body (one bank per target/center after merging) |
-| extension `arg_*`, `coef_*`, calibration, period | all zero/empty |
+| `1` (J2000/ICRF) | identity |
+| `17` (ECLIPJ2000) | rotation about X by `84 381.448″` (J2000 obliquity) |
+| `1 900 017` (ECLIPJ2000_DE405) | rotation about X by `84 381.412″` |
+| user `--fixed-frame ID:…` | identity or X/Y/Z rotation in arcseconds |
+| dynamic/body-fixed (`10014`, `10081`, `-76000`, …) | typed `UnsupportedDynamicFrame { target, center, frame_id }`; skip with `--skip-unsupported-frames` |
+| MDA (types 1/21) with non-identity rotation | `UnsupportedFrameRotation` |
+| type 17 elements with non-identity rotation | pole RA/Dec vector is rotated and re-encoded |
 
-Bank (`OCTCHEB1`, `bank_version = 1`) layout:
+The original frame is preserved in metadata (`original_frame`/`original_frames`).
+The converter does not silently relabel an unsupported frame.
 
-* fixed 192-byte header: magic, revision, `target`/`center` NAIF IDs (i32),
-  record count, 64-aligned offset/length of the 64-byte descriptor table,
-  bank length; reserved bytes zero;
-* descriptor `i` (64 bytes): `midpoint_sec`, `radius_sec` (`f64`, TDB seconds
-  past J2000), bank-relative 64-aligned offsets of the position and optional
-  stored velocity coefficient planes, coefficient counts per component, and
-  zero reserved tail;
-* coefficient planes in record order, each 64-byte aligned: position
-  `x[0..k], y[0..k], z[0..k]` in km; optional stored velocity has the same
-  layout in km/s. When no velocity plane is present, velocity is the analytic
-  derivative of the position polynomial divided by `radius_sec`;
-* zero padding to 64 bytes; no gaps other than such zero padding.
+## 3. Container layout for numerical data
 
-Validation of untrusted bytes rejects wrong magic/revision/header flags,
-misaligned bank/descriptor/plane offsets, out-of-bounds or overlapping planes,
-non-zero reserved fields or padding, non-positive radius, non-finite midpoints
-or coefficients, unsorted/overlapping records, inconsistent coefficient counts
-and a section validity window that disagrees with the first/last record bounds.
-All arithmetic is checked; the parser uses no new `unsafe` code (coefficient
-planes use the existing audited `F64Array::as_slice` helper with scalar
-fallback).
+See [`container.md`](container.md#4-numerical-bank-octnum4-bank_kind--2) for the
+byte-level `OCTNUM4` specification. Summary:
 
-Record intervals are `[midpoint - radius, midpoint + radius]` in TDB seconds
-past J2000; records are sorted and non-overlapping. At a shared endpoint the
-earlier record is selected. The evaluation variable for record `i` is
-`x = (et - midpoint_i) / radius_i` and positions/velocities use Clenshaw
-recurrences for `T_k(x)` and `U_{k-1}(x)`.
+- `format_version = 4`, `term_schema = 8`, `theory_id = 12`, 128-byte sections,
+  `bank_kind = 2`, `kind` 4..8 depending on the encoding, `coordinate_system = 1`
+  (XYZ), `coordinate = 1` (full state vector), `units = 3` (km + rad),
+  `time_scale = 1` (TDB), `time_unit = 3` (TDB seconds past J2000), `alpha = 0`,
+  `bank_mode = encoding` (1..7), optional extension fields all zero.
+- A section key includes `body_id`, `target: i32`, `center: i32`,
+  `frame_scheme`, `frame_id`, `coordinate`, `series_id: u32`, `alpha`.
+  `body_id` is canonical `1..=12` when known, or `0` for a generic NAIF target
+  (satellites, asteroids, comets, spacecraft); the `body_id` alias flag is set
+  only for canonical bodies.
+- Multiple banks may share a `(target, center)` pair (different `series_id`,
+  priorities or partly overlapping windows). Bank selection prefers the section
+  `preferred` flag, then higher numeric-bank `priority`, then higher
+  `series_id`. The optional `OCTIDX1` container index (`header flags` bit 1)
+  provides interval lookup for pairs with many banks (e.g. tens of thousands of
+  small banks); without it the reader falls back to scanning/searches.
+- The banks are zero-copy over the container bytes (slice, `DataStore` or mmap);
+  optional `copy-fallback` copies the file instead.
 
-## 4. Public API (`octant-jpl`, re-exported as `octant::jpl`)
+## 4. Public API (`octant-spk`, `octant-jpl`, `octant::spk`/`octant::jpl`)
+
+### Generic numerical reader (`octant-spk`)
+
+```rust
+use octant_core::{JulianDate, Tdb};
+use octant_spk::{Center, Ephemeris, Query, Target, Workspace};
+
+let bytes = std::fs::read("de440s.octant")?;
+let ephem = Ephemeris::from_bytes(&bytes)?; // validates + verifies payload
+let earth = ephem.state_au(Target(399), Center(0), JulianDate::<Tdb>::J2000)?;
+let km = ephem.state_km_et(Target(399), Center(0), 0.0)?;
+
+let mut out = [km; 4];
+let ets = [0.0, 86_400.0, 2.0 * 86_400.0, 3.0 * 86_400.0];
+ephem.state_km_et_batch(Target(399), Center(0), &ets, &mut out)?;
+
+let queries = [Query::new(Target(399), Center(0), JulianDate::<Tdb>::J2000)];
+let mut many = [km; 1];
+ephem.states_many(&queries, &mut many)?;
+```
+
+Main items:
+
+| item | meaning |
+|---|---|
+| `Target(i32)`, `Center(i32)`, `SSB` | NAIF target/center newtypes; `SSB = Center(0)` |
+| `Ephemeris::{from_bytes, from_bytes_with_verify, from_store, from_store_with_verify, from_verified_bytes}` | parse/validate (payload verification on `from_bytes`/`from_store`) |
+| `state_km`, `state_km_et`, `state_au`, `state_au_et` (+ `_with` Workspace variants) | geometric state in km/km-s or AU/AU-day at `JulianDate<Tdb>` or TDB seconds past J2000 (`et`) |
+| `state_batch`, `state_et_batch`, `state_km_batch`, `state_km_et_batch` (+ `_with`) | batch into caller slice; all lengths, times and paths validated before writing |
+| `states_many`, `states_many_et`, `states_many_km`, `states_many_km_et` | arbitrary `Query`/`QueryEt` batches (vectorized over groups of four equal pairs) |
+| `coverage(target, center)`, `validity()`, `segments()`, `segment_count()` | coverage of one pair, overall hull, `SegmentInfo` iterator |
+| `path`, `path_et`, `paths` (only `std`) | resolved graph path (`PathStep`: edges, reversed flag, `section_index`, priority, series) and all distinct edges |
+| `Workspace` | caller-owned scratch caching last tabular bracket and graph topology; `Copy` and allocation-free |
+| `EvalError` | `Container(DataError)`, `MissingSegment { target, center }`, `OutOfRange { target, center, start_jd, end_jd, jd }`, `UnsupportedFrame { frame_scheme, frame_id }`, `NonFiniteTime`, `LengthMismatch { expected, found }`, `UnsupportedEncoding { encoding }`, `InvalidRecord` |
+
+Graph resolution is generic and arbitrary-depth: banks are directed edges
+`(target, center)` and the resolver walks them in either direction (reverse
+traversal subtracts the state), supports negative ids, detects cycles, prefers
+the `preferred` flag, then priority, then `series_id`, and returns
+`MissingSegment` when no chain connects the requested pair. A `(target, center)`
+pair with a direct bank still resolves in one step. Coverage windows come from
+section validity; there is **no extrapolation** — outside coverage or a
+required bank's window the result is `OutOfRange`.
+
+`octant-spk` has `#![forbid(unsafe_code)]`; its SIMD Chebyshev kernels live in
+`octant-series` (audited `sincos/x86.rs` + the new `sincos/chebyshev.rs`, which
+has no `unsafe` blocks).
+
+### JPL DE facade (`octant-jpl`)
 
 ```rust
 use octant_core::{JulianDate, Tdb};
 use octant_jpl::{Body, Ephemeris, File};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let file = File::open_from_env()?;        // OCTANT_JPL_FILE or OCTANT_DATA_DIR/jpl_de.octant
-    let ephem = file.ephemeris()?;
+let file = File::open_from_env()?; // OCTANT_SPK_FILE, then OCTANT_JPL_FILE, then OCTANT_DATA_DIR/jpl_de.octant
+let ephem = file.ephemeris()?;
 
-    // Geometric barycentric (SSB-relative) state, ICRF/J2000 equatorial.
-    let earth = ephem.state(Body::Earth, JulianDate::<Tdb>::J2000)?; // AU, AU/day
-    let moon_geo = ephem.state_geo(Body::Moon, JulianDate::<Tdb>::J2000)?; // Moon - Earth
-    let mars_helio = ephem.state_helio(Body::Mars, JulianDate::<Tdb>::J2000)?; // Mars - Sun
+let earth = ephem.state(Body::Earth, JulianDate::<Tdb>::J2000)?;      // AU, AU/day
+let moon_geo = ephem.state_geo(Body::Moon, JulianDate::<Tdb>::J2000)?; // Moon - Earth
+let mars_helio = ephem.state_helio(Body::Mars, JulianDate::<Tdb>::J2000)?; // Mars - Sun
+let mercury_km = ephem.state_km_et(Body::Mercury, 0.0)?;              // km, km/s
 
-    // Full precision TDB seconds past J2000; km and km/s variants.
-    let et = 0.0;
-    let mercury_km = ephem.state_km_et(Body::Mercury, et)?;
-
-    // Batch output into a caller-provided slice (validated before writing).
-    let dates = [JulianDate::<Tdb>::J2000];
-    let mut out = [mercury_km; 1];
-    ephem.state_batch(Body::Mercury, &dates, &mut out)?;
-    let _ = (earth, moon_geo, mars_helio);
-    Ok(())
-}
+let dates = [JulianDate::<Tdb>::J2000];
+let mut out = [mercury_km; 1];
+ephem.state_batch(Body::Mercury, &dates, &mut out)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-To use another converted container (for example DE440 instead of DE441), set
-`OCTANT_DATA_DIR` to its directory and either name it `jpl_de.octant` or set
-`OCTANT_JPL_FILE` to a path **inside** that root. An explicit
-`OCTANT_JPL_FILE` without `OCTANT_DATA_DIR` returns
-`LoadError::DataDirRequiredForExplicitPath`; escapes/symlinks follow the same
-security contract as the other loaders. For parsing bytes directly without
-`std`, use `Ephemeris::from_bytes(&[u8])` or `Ephemeris::from_store`.
+`octant-jpl::Ephemeris` API: `state`, `state_et`, `state_km`, `state_km_et`,
+`state_helio`, `state_helio_et`, `state_helio_km`, `state_helio_km_et`,
+`state_geo`, `state_geo_et`, `state_geo_km`, `state_geo_km_et`, batch forms
+`state_batch`, `states_into` (alias), `state_helio_batch`, `state_geo_batch`,
+`states_many`, `states_many_et`; metadata `coverage(body)`, `validity()`,
+`segments()`, `segment_count()`, `container()`, `spk()`,
+`payload_verified()`, `verify_payload()`. `Body` variants:
+`Mercury`, `Venus`, `Earth`, `Moon`, `Mars`, `Jupiter`, `Saturn`, `Uranus`,
+`Neptune`, `Pluto`, `Sun`, `Emb`, and explicit `MercuryBarycenter` …
+`PlutoBarycenter`. `EvalError` is non-exhaustive: `Container(DataError)`,
+`UnsupportedBody { body_id }`, `MissingSegment { target, center, body_id }`,
+`OutOfRange { body_id, start_jd, end_jd, jd }`, `UnsupportedFrame { frame_scheme,
+frame_id }`, `UnsupportedEncoding { encoding }`, `NonFiniteTime`,
+`LengthMismatch { expected, found }`, `InvalidRecord`.
 
-### Bodies
-
-`Body` has planets `Mercury`, `Venus`, `Earth`, `Moon`, `Mars`, `Jupiter`,
-`Saturn`, `Uranus`, `Neptune`, `Pluto`, `Sun`, `Emb`, and explicit
-`*Barycenter` variants for Mercury…Pluto.
+### Bodies and derivation
 
 | Body variant | Derivation (barycentric state) |
 |---|---|
-| `MercuryBarycenter` … `PlutoBarycenter` | direct segment `1`…`9` relative to SSB (`center = 0`) |
-| `Mercury`, `Venus`, `Mars` | planet segment `199`/`299`/`499` relative to its barycentre `1`/`2`/`4`, plus the barycentric segment; if the planet segment is absent, the barycentre is used |
-| `Jupiter`, `Saturn`, `Uranus`, `Neptune`, `Pluto` | planet segment `599`…`999` relative to its barycentre when present, otherwise the barycentre segment (DE440s has only the barycentres) |
+| `*Barycenter` (`MercuryBarycenter`…`PlutoBarycenter`) | direct segment `1`…`9` relative to SSB (`center = 0`) |
+| `Mercury`, `Venus`, `Mars` | planet segment `199`/`299`/`499` relative to its barycentre `1`/`2`/`4` when present, plus the barycentric segment; otherwise the barycentre |
+| `Jupiter`, `Saturn`, `Uranus`, `Neptune`, `Pluto` | planet segment `599`…`999` relative to its barycentre when present, otherwise the barycentre (DE kernels usually store only barycentres) |
 | `Emb` | direct segment `3` relative to SSB |
 | `Earth` | `399` relative to `3` (Earth − EMB) + EMB relative to SSB |
 | `Moon` | `301` relative to `3` (Moon − EMB) + EMB relative to SSB |
 | `Sun` | direct segment `10` relative to SSB |
 
 `state_helio(body)` is `barycentric(body) - barycentric(Sun)`;
-`state_geo(body)` is `barycentric(body) - barycentric(Earth)` (`Earth` and
-`Sun` give exactly zero in their own frame). Missing required segments return
-`EvalError::MissingSegment { target, center, body_id }`.
-
-**Important:** DE kernels represent the giant planets and Pluto by their
-**barycentres**; the WGS/planet-centre offset can be tens to thousands of km
-(observed vs Horizons planet-centre states at J2000: Jupiter ~44 km, Saturn
-~234 km, Uranus ~261 km, Neptune ~95 km, Pluto ~1754 km from Charon). Use
-`Body::Jupiter` etc. knowing it resolves to the stored barycentre when no
-planet segment exists; compare against Horizons barycentre targets `5`…`9`,
-not planet targets `599`…`999`. Mercury, Venus, Mars and Earth have dedicated
-planet-relative segments in DE440s (`199`, `299`, `399`; `499` is not in
-DE440s, so Mars also falls back to its barycentre).
+`state_geo(body)` is `barycentric(body) - barycentric(Earth)` (`Sun` and `Earth`
+return exactly zero in their own frame). Missing required segments return
+`EvalError::MissingSegment`. Giant planets and Pluto are represented by
+**barycentres** in DE kernels: the planet-centre offset can reach tens to
+thousands of km (JPL Horizons planet-centre differences at J2000: Jupiter
+~44 km, Saturn ~234 km, Uranus ~261 km, Neptune ~95 km, Pluto ~1754 km from
+Charon). Use `Body::Jupiter` etc. knowing this, or select the explicit
+barycentre variants; compare against Horizons barycentre targets `5`…`9` when
+no planet segment exists. `Body::Mars` in DE440s falls back to barycentre `4`
+because `499` is absent there; Earth `399`/Moon `301`/Mercury `199`/Venus `299`
+have dedicated segments.
 
 ### Units, frame, time, validity
 
-* Input is `JulianDate<Tdb>`; conversion is
-  `et = (JD - 2451545.0) * 86_400` TDB seconds. That expression loses about
-  30 µs at JD ~2.45e6 (≈1 m at 30 km/s). `state_et`, `state_km_et`,
-  `state_helio_et`, `state_geo_et` accept TDB seconds past J2000 directly for
-  full precision.
-* `state*` returns AU and AU/day; `*_km*` returns km and km/s. Constants:
+- Input time is `JulianDate<Tdb>` or TDB seconds past J2000 (`et`); conversion
+  is `et = (JD - 2451545.0) * 86_400`, which loses about 30 µs at JD ~2.45e6
+  (~1 m at 30 km/s). Use the `_et` variants for full precision.
+- `state*` returns AU and AU/day; `*_km*` returns km and km/s. Constants:
   `1 au = 149 597 870.7 km`, `1 day = 86 400 s` (`octant_core::AU_KM`).
-* All states are **geometric, ICRF/J2000 equatorial** (`Frame::IcrfEquatorialJ2000`).
-  There is no light-time, aberration, nutation, precession or TT/UTC conversion.
-  The analytical Octant theories (VSOP87, ELP2000, planetary) use ecliptic
-  axes; rotate by the J2000 obliquity before comparing them.
-* `validity()` returns the union hull of all bank coverages in JD; `coverage(body)`
-  returns the intersection of the required segments for one body (barycentric
-  coverage); `segments()` iterates `SegmentInfo` (body, series, target, center,
-  records, start/end JD).
-* There is **no extrapolation**: outside coverage the result is
-  `EvalError::OutOfRange { body_id, start_jd, end_jd, jd }`. Batch methods
-  (`state_batch`, `states_into`, `state_helio_batch`, `state_geo_batch`)
-  validate output length and every epoch before writing the first slot.
-* The batch output is written in place; evaluation uses no allocation and no
-  `libm` (only `+ - * /` arithmetic), so `octant-jpl` builds and evaluates on
-  `no_std` targets with default features disabled.
+- All states are **geometric, ICRF/J2000 equatorial** (`Frame::IcrfEquatorialJ2000`).
+  No light-time, aberration, nutation, precession or TT/UTC conversion. The
+  analytical theories use ecliptic axes; rotate by the J2000 obliquity before
+  comparing.
+- `validity()` is the union hull of all bank windows in JD; `coverage(body)` is
+  the intersection of the required segments for that body (or the planet pair +
+  barycentre when a planet segment exists); `segments()` iterates `SegmentInfo`
+  (section index, body id, target, center, encoding, priority, series, records,
+  start/end JD, preferred flag).
+- There is **no extrapolation**: outside coverage returns
+  `EvalError::OutOfRange`. Batch methods validate output length and every epoch
+  before writing the first slot (atomic failure).
 
-## 5. Accuracy and verification
+### Loaders and environment
 
-The Chebyshev evaluation is the exact SPICE Type-2/3 algorithm applied to the
-stored `f64` coefficients; conversion copies every coefficient bit-for-bit
-(no fitting, rounding, or truncation). Remaining differences against SPICE are
-only the time conversion (10 ns-level in `*_et`) and floating-point operation
-order.
+`octant_spk::File` / `octant_jpl::File`:
 
-A real `de440s.bsp` was downloaded from NAIF, converted to a 40 340 736-byte
-container (14 sections, 109 602 records, SHA-256
-`8a77b3b9f0e44dc0bb8af4e83c2f5dcf04784f0d213e2ecae212f8ef9730162e` for the
-locally produced file) and compared with JPL Horizons geometric ICRF states
-(Horizons currently serves DE441; positions in AU, velocities in AU/day):
+- `OCTANT_SPK_FILE` (checked first), then `OCTANT_JPL_FILE`, then
+  `OCTANT_DATA_DIR/jpl_de.octant`. `OCTANT_JPL_FILE` remains a compatibility
+  alias.
+- Explicit paths are confined to the canonical `OCTANT_DATA_DIR` root; without
+  `OCTANT_DATA_DIR` an explicit variable returns
+  `LoadError::DataDirRequiredForExplicitPath`; escapes/symlinks return
+  `PathNotAllowed`/`SymlinkNotAllowed`.
+- The numerical loader uses `DataRoot::new_numeric`, whose default size limit is
+  **16 GiB** (`DEFAULT_MAX_FILE_SIZE_NUMERIC`; the analytical loaders keep the
+  128 MiB `DEFAULT_MAX_FILE_SIZE`). `OCTANT_MAX_FILE_SIZE` (bytes) overrides
+  the limit for both.
+- Default `open*`/`open_from_env` verify the payload SHA-256
+  (`Verify::Payload`); `*_with_verify(Verify::HeaderOnly)` skips only the digest
+  (structural validation, path confinement and mmap/stat checks remain) and
+  leaves `verify_payload()` for a later check. `File::open` with `mmap` maps
+  read-only; `copy-fallback` copies into memory.
 
-* J2000 and 2025-01-01 00:00 TDB, 12 bodies (`Mercury`…`Pluto` barycentres,
-  Earth, Moon, Sun, EMB);
-* observed worst position difference: **0.454 m at J2000** and **2.00 m at
-  2025** (Moon; other bodies ≤0.2 m at 2025 and ≤0.006 m at J2000); worst
-  velocity difference ≤0.005 mm/s. This is dominated by DE440s vs DE441
-  fit/model differences, not evaluator error.
-* Geocentric Moon distance at J2000 ≈0.00257 au and heliocentric Earth
-  distance ≈1 au sanity checks pass; scalar and batch evaluations are
-  bit-identical.
+### Features
 
-The optional test is `crates/octant-jpl/tests/real_de440s.rs`:
+`octant-spk` / `octant-jpl` features: default `std`, `mmap`, `simd`;
+additional opt-in `copy-fallback`, `libm`, `force-scalar`, `parallel`
+(`force-scalar` pins the portable path; `parallel` enables parallel structural
+validation of large containers in `octant-data`). `simd` selects AVX2+FMA
+four-date/four-query Chebyshev kernels from `octant-series` (with SSE4.1/scalar
+fallbacks). The facade `octant` exposes `spk` and `jpl` features, off by
+default.
 
-```bash
-OCTANT_JPL_DE440S=/tmp/jpl-out/de440s.octant \
-  cargo test -p octant-jpl --test real_de440s --locked -- --nocapture
-```
+## 5. Validation and security
 
-Without `OCTANT_JPL_DE440S` it prints a skip and passes, so CI needs no
-fetch-only data. All other tests use synthetic SPK/container fixtures.
+`octant-data` validates both `OCTBANK4` and `OCTNUM4` banks before any
+evaluation: header/length/version/flags, offsets and alignment, record strides,
+descriptor tables, time tags, block indexes, auxiliary parameters, SoA planes,
+finiteness of every `f64`, zero gaps/padding, section ordering and index blob
+structure. Numerical sections additionally require canonical frame, XYZ,
+km/km-s, TDB seconds, `bank_mode = encoding`, `target != center` and zero
+analytical extension fields. Parallel validation (`std` + `parallel`) applies
+to containers ≥ 2 MiB with ≥ 2 sections, including numerical banks. No new
+`unsafe` sites were added: the crate inventory remains three files / five
+`#[allow(unsafe_code)]` attributes (`octant-data/src/mmap.rs`,
+`octant-data/src/container.rs`, `octant-series/src/sincos/x86.rs`); `xtask`
+has one separate audited allow in `xtask/src/spk/mmap.rs` for mapping inputs.
+See [`../THREAT_MODEL.md`](../THREAT_MODEL.md).
 
-## 6. Feature flags (`octant-jpl` / facade)
+## 6. Converted data and verification
 
-`octant-jpl` features: `std` (default), `mmap` (default), `copy-fallback`
-(off). The facade `octant` exposes optional feature `jpl` (off by default),
-which re-exports `pub use octant_jpl as jpl;`; `octant`'s `std`, `mmap`,
-`copy-fallback` propagate to `octant-jpl?/…`.
+Converted JPL containers are kept in `~/.cache/jpl-converted/` (not committed:
+15 files, 6 278 667 328 bytes). The raw-kernel cache `~/.cache/jpl-kernels/`
+carries `SHA256SUMS.jpl` (17 lines: one comment plus 16 SHA-256 entries).
+Representative sizes:
 
-```toml
-octant = { version = "0.1", default-features = false, features = ["jpl"] }
-# with std + mmap:
-octant = { version = "0.1", features = ["jpl"] }
-```
+| Container | Bytes | Notes |
+|---|---:|---|
+| `de440s.octant` | 33 328 640 | SPK 32 726 016; 14 sections, type 2; former Chebyshev layout was ~40.3 MB |
+| `de440.octant` | 122 155 008 | SPK 119 799 808 |
+| `de441.octant` | 3 374 421 632 | two-part SPK (~3.3 GB), 16 sections; 40.3 s conversion |
+| `sat393_daphnis.octant` | 3 008 | small satellite kernel |
+| `sat480.octant` | 12 399 744 | satellite |
+| `siding_spring_s46.octant` | 37 959 488 | comet |
+| `c2013a1_s105_merged.octant` | 9 738 880 | 36 149 segments expanded into 3 banks |
+| `ison.octant` | 63 360 | comet |
+| `mar099s.octant` | 64 331 904 | satellite |
+| `jup349.octant` | 101 767 936 | Jovian satellite |
+| `codes_300ast_20100725.octant` | 61 630 208 | 300 sections, frame 1900017 → ICRF |
+| `juno_pred_orbit.octant` | 34 256 128 | spacecraft |
+| `sat415.octant` | 612 641 792 | satellite |
+| `sat441.octant` | 658 084 096 | satellite |
+| `jup365.octant` | 1 155 885 504 | Jovian satellite |
 
-## 7. Limitations and decisions
+Total: 15 files, 6 278 667 328 bytes (in the local cache; none shipped).
+Accuracy checks against JPL Horizons and official reference grids:
 
-* **No runtime multi-file API.** DE441 parts are merged by the converter into
-  one bank per `(target, center)`, so `Ephemeris` opens one container. This
-  keeps the `File::open_from_env` environment semantics identical to the
-  other theories; if separate containers must be used, evaluate them
-  separately (later inputs' precedence is a conversion-time decision).
-* **Converter memory.** `xtask jpl convert` reads each SPK into memory and
-  accumulates merged records before writing; the full DE441 (3.3 GB of SPK)
-  needs several GB of RAM and was not converted end-to-end in tests. `de440s`
-  (31 MiB) was converted and verified.
-* Only SPK data types 2 and 3, frame 1, and planetary/lunar/barycentre targets
-  are supported. DE-specific files with satellite segments cannot be
-  represented beyond the supported bodies and are rejected.
-* One section stores all three XYZ components (schema 7 is vector-oriented);
-  `Section::coordinate` is fixed to `1`.
-* Sections of one body must share frame, units, time scale and validity window
-  (generic section invariant); the converter merges all records of a
-  `(target, center)` pair so a body normally has one bank and one window.
-* The source SPK and the converted `.octant` are not committed or
-  redistributed; NAIF terms for the kernels apply to the downloaded files.
-* Date validity windows are those of the records, not calendar years invented
-  by the crate: e.g. DE440s starts at JD 2396752.5 and ends at JD 2506352.5.
+- `de440s`/`de440` vs Horizons: Earth J2000 position difference `3.73e-14 AU`
+  (0.0056 m), Mars 2025 `0.158 m`, Moon 2025 `2.003 m` (dominated by DE440s vs
+  DE441 fit differences, not by the evaluator).
+- Analytical v4 regression: `vsop87.chk` oracle 420/420; planetary `.ctl`
+  worst `5.106e-11` (tolerance `5.198e-11`); long-range Chebyshev worst
+  `4.814e-9 au` (tolerance `1e-8 au`); ELP2000-82B Table H worst
+  `5.241e-6 km`.
+- The optional test is `crates/octant-jpl/tests/real_de440s.rs` and the
+  generic one is `crates/octant-spk/tests/real_de440s.rs`; set
+  `OCTANT_JPL_DE440S` to a converted container. Both skip and pass when it is
+  unset.
+
+## 7. Performance
+
+- Uniform fixed Chebyshev banks use O(1) record indexing.
+- The shared AVX2+FMA kernels evaluate four dates (`chebyshev_eval_4dates`) or
+  four arbitrary `(body, date)` queries (`chebyshev_eval_4queries`) across the
+  three components in one pass, with SSE4.1 and scalar fallbacks and
+  `force-scalar` to pin the portable path.
+- Compared with the former Chebyshev container layout, `de440s` is
+  **3.7× faster** for a single state; batch evaluations of 4 / 64 / 1024 dates
+  are **8.8–10.7×** faster; AVX2 vs scalar is about **1.6–1.7×** on batches.
+- The full benchmark table is in [`benchmarks.md`](benchmarks.md#jpl-numerical-v4).
+
+## 8. Limitations and decisions
+
+- Only geometric states in TDB are supported: no light-time, aberration,
+  precession or nutation; no TT/UTC conversion.
+- Dynamic/body-fixed frames and unknown frames are rejected by the converter
+  (`UnsupportedDynamicFrame`, `UnsupportedFrameRotation`), not silently
+  relabelled. `--skip-unsupported-frames` explicitly skips them and records the
+  skipped segments.
+- SPK types 4, 6, 7, 10 (TLE/SGP4), 16 and unknown are unsupported.
+- No runtime multi-file API: multi-part kernels and multiple inputs are merged
+  by the converter into one container. Later inputs win on overlaps.
+- `de440t` is absent on NAIF; DE441 is two parts merged by the converter.
+- The optional `octant-spk` integration test `tests/writer_roundtrip.rs`
+  includes `xtask` converter sources via relative paths (`../../../xtask/...`).
+  It is a repository test, not suited for publishing the crate standalone.
+- `octant-spk` and `octant-jpl` contain no data; the source SPK kernels and the
+  converted `.octant` files remain fetch-only and are not committed or
+  redistributed.

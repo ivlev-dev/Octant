@@ -145,9 +145,9 @@ jobs:
       - run: ./scripts/package-data.sh --no-check
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: octant-data-v3
+          name: octant-data-v4
           path: |
-            dist/octant-data-v3.tar.zst
+            dist/octant-data-v4.tar.zst
             dist/SHA256SUMS
 
   feature-matrix:
@@ -267,7 +267,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: unsafe is confined to the three documented files
+      - name: unsafe is confined to the three documented crate files
         run: |
           set -euo pipefail
           expected=$'crates/octant-data/src/container.rs\ncrates/octant-data/src/mmap.rs\ncrates/octant-series/src/sincos/x86.rs'
@@ -283,7 +283,7 @@ jobs:
           test "$(grep -cE "$allow" crates/octant-data/src/mmap.rs)" -eq 1
           test "$(grep -cE "$allow" crates/octant-data/src/container.rs)" -eq 3
           test "$(grep -cE "$allow" crates/octant-series/src/sincos/x86.rs)" -eq 1
-      - name: no unsafe blocks outside the three sites
+      - name: no unsafe blocks outside the three crate sites
         run: |
           set -euo pipefail
           matches="$(grep -rnE '\bunsafe[[:space:]]*\{' crates --include='*.rs' \
@@ -293,11 +293,31 @@ jobs:
             echo "error: unsafe blocks must not appear outside the three documented files" >&2
             exit 1
           fi
+      - name: xtask unsafe is confined to the single audited mmap helper
+        run: |
+          set -euo pipefail
+          allow='^[[:space:]]*#!?\[allow\(unsafe_code\)\]'
+          actual="$(grep -rlE "$allow" xtask --include='*.rs' | sort)"
+          expected='xtask/src/spk/mmap.rs'
+          printf 'xtask unsafe allowlist:\n%s\n' "$actual"
+          if [ "$actual" != "$expected" ]; then
+            echo "error: the xtask allow(unsafe_code) file set changed." >&2
+            exit 1
+          fi
+          test "$(grep -cE "$allow" xtask/src/spk/mmap.rs)" -eq 1
+          matches="$(grep -rnE '\bunsafe[[:space:]]*\{' xtask --include='*.rs' | grep -vE '^xtask/src/spk/mmap.rs:' || true)"
+          if [ -n "$matches" ]; then
+            echo "$matches"
+            echo "error: unsafe blocks must not appear outside xtask/src/spk/mmap.rs" >&2
+            exit 1
+          fi
+          grep -q 'deny(unsafe_code)' xtask/src/main.rs
       - name: crates forbid unsafe or keep a deny with the audited allowlist
         run: |
           set -euo pipefail
           grep -q 'forbid(unsafe_code)' crates/octant-core/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant/src/lib.rs
+          grep -q 'forbid(unsafe_code)' crates/octant-spk/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-tests/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-vsop87/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-elp2000/src/lib.rs
