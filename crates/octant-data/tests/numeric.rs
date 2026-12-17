@@ -1278,6 +1278,108 @@ fn numeric_sections_allow_negative_ids_overlap_and_frames() {
     );
 }
 
+#[test]
+fn parallel_numeric_chunks_validate_and_report_corruption() {
+    // Two large numeric sections (>2 MiB total, >1 MiB bank each): with the
+    // `parallel` feature and >1 worker the numeric bank validation splits each
+    // section into chunks (the container has fewer sections than twice the
+    // worker count). The chunked path must accept valid banks and keep the
+    // deterministic CorruptSection error for non-finite coefficients and
+    // non-zero record padding.
+    let kp = 3_u16;
+    let record_count = 20_000_usize;
+    let payload_len = 3 * usize::from(kp) * 8;
+    let stride = align(payload_len, 64);
+    let bank_len = 256 + record_count * stride;
+    assert!(bank_len > 1024 * 1024);
+    let mut bank = write_bank(&{
+        let mut f = defaults(
+            NumericEncoding::ChebUniformFixed,
+            NUMERIC_FLAG_UNIFORM_GRID | NUMERIC_FLAG_DERIVED_VELOCITY,
+            5,
+            0,
+        );
+        f.record_count = record_count as u64;
+        f.data_off = 256;
+        f.data_len = (record_count * stride) as u64;
+        f.grid_init = 1000.0;
+        f.grid_step = 100.0;
+        f.grid_inv = 0.01;
+        f.pos_coeffs = kp;
+        f.vel_coeffs = 0;
+        f.component_count = 3;
+        f.record_stride = stride as u32;
+        f.gm = 1.0;
+        f
+    });
+    bank.resize(bank_len, 0);
+    w64(&mut bank, 32, bank_len as u64);
+    for record in 0..record_count {
+        let base = 256 + record * stride;
+        for index in 0..(3 * usize::from(kp)) {
+            wf64(&mut bank, base + index * 8, (record + index) as f64 * 0.5);
+        }
+    }
+
+    let table_len = 2 * SECTION_LEN;
+    let first_off = align(HEADER_LEN + table_len, 64);
+    let second_off = align(first_off + bank.len(), 64);
+    let total_len = align(second_off + bank.len(), 64);
+    assert!(total_len >= 2 * 1024 * 1024);
+    let mut bytes = vec![0_u8; total_len];
+    bytes[..8].copy_from_slice(&MAGIC);
+    w16(&mut bytes, 8, FORMAT_VERSION_V4);
+    w16(&mut bytes, 10, HEADER_LEN as u16);
+    w32(&mut bytes, 12, ENDIANNESS_MARKER);
+    w16(&mut bytes, 20, 12);
+    w64(&mut bytes, 24, total_len as u64);
+    w64(&mut bytes, 32, HEADER_LEN as u64);
+    w64(&mut bytes, 40, table_len as u64);
+    w32(&mut bytes, 48, 2);
+    let template = build_enc1(false, 5, 0);
+    let section_src = &template[SECTION_BASE..SECTION_BASE + SECTION_LEN];
+    for (index, offset) in [first_off, second_off].into_iter().enumerate() {
+        let base = HEADER_LEN + index * SECTION_LEN;
+        bytes[base..base + SECTION_LEN].copy_from_slice(section_src);
+        w64(&mut bytes, base + 32, offset as u64);
+        w64(&mut bytes, base + 40, bank.len() as u64);
+        w64(&mut bytes, base + 48, record_count as u64);
+        w32(&mut bytes, base + 64, index as u32);
+        bytes[offset..offset + bank.len()].copy_from_slice(&bank);
+    }
+    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
+    bytes[56..88].copy_from_slice(&digest);
+
+    let header = Container::parse(&bytes, Verify::HeaderOnly).expect("large header");
+    assert_eq!(header.section_count(), 2);
+    let parsed_payload = Container::parse(&bytes, Verify::Payload).expect("large payload");
+    assert_eq!(parsed_payload.section_count(), 2);
+
+    let mut bad_coeff = bytes.clone();
+    let middle = first_off + 256 + (record_count / 2) * stride + 8;
+    bad_coeff[middle..middle + 8].copy_from_slice(&f64::NAN.to_le_bytes());
+    assert!(matches!(
+        Container::parse(&bad_coeff, Verify::HeaderOnly),
+        Err(DataError::CorruptSection)
+    ));
+
+    let mut bad_padding = bytes.clone();
+    let tail = first_off + 256 + (record_count - 1) * stride + payload_len;
+    bad_padding[tail] = 1;
+    assert!(matches!(
+        Container::parse(&bad_padding, Verify::HeaderOnly),
+        Err(DataError::CorruptSection)
+    ));
+
+    let mut bad_both = bad_padding.clone();
+    let second_middle = second_off + 256 + 128 * stride + 16;
+    bad_both[second_middle..second_middle + 8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+    assert!(matches!(
+        Container::parse(&bad_both, Verify::HeaderOnly),
+        Err(DataError::CorruptSection)
+    ));
+}
+
 fn parse_and_walk(bytes: &[u8], verify: Verify) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         if let Ok(container) = Container::parse(bytes, verify) {

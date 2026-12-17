@@ -219,6 +219,12 @@ arithmetic overflows `usize` on a 32-bit target.
 **Impact.** Panic (availability), out-of-bounds read (memory safety), or an
 infinite loop.
 
+**Parallel numeric validation note.** Chunked numeric validation runs only
+inside the already-parallel container path under `std` + `parallel`, for banks
+≥ 1 MiB and more than one worker; the sequential loop is retained otherwise
+(including all `no_std`/fuzz inputs), and errors are reduced to the lowest
+failing byte offset (`CorruptSection`) deterministically.
+
 **Mitigation.** The sequential parser/validation path is `no_std`,
 allocation-free and contains no `unsafe`, and validates in the order documented
 in `docs/container.md` §8: magic, version (`4`), endianness, header length,
@@ -238,12 +244,19 @@ With `std` and the optional `parallel` feature, containers of at least 2 MiB
 with at least two sections run the independent per-section checks (analytical
 **and** numerical) on a rayon pool; results are collected in table order and
 cross-section checks remain sequential, so the first error in table order is
-identical to the sequential path. On that path the payload SHA-256 is computed
-concurrently with structural validation, but validation is still awaited first,
-so a structural error wins over `ChecksumMismatch`. The parallel path allocates
-one bounded per-section result vector and may initialize the global rayon pool
-(physical-core sized, respecting `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS`); it
-performs no unchecked arithmetic and adds no `unsafe`.
+identical to the sequential path. When such a container has fewer sections
+than twice the worker count, large numeric record banks (≥ 1 MiB,
+`ChebUniformFixed`/`ChebVelocity`/`MDA`/SoA `Tabular`) are additionally
+validated in chunks across the pool; the failing chunk with the lowest byte
+offset is selected, returning `CorruptSection` deterministically with the same
+kind/priority as the sequential loop. Small inputs, sequential/`no_std`/fuzz
+builds keep the allocation-free loop. On that path the payload SHA-256 is
+computed concurrently with structural validation, but validation is still
+awaited first, so a structural error wins over `ChecksumMismatch`. The parallel
+path allocates one bounded per-section result vector, a bounded chunk result
+(≤ 4 × threads) and may initialize the global rayon pool (physical-core sized,
+respecting `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS`); it performs no unchecked
+arithmetic and adds no `unsafe`.
 
 All size arithmetic is checked (`checked_mul`, `checked_add`, `try_from`);
 every slice access goes through `get(..)`. Zero planes carry no bytes and are
@@ -254,7 +267,12 @@ three audited `as_slice` zero-copy helpers (T-06/T-11), not parser logic.
 The SPK converter parses untrusted DAF/SPK files with checked bounds, integer/
 finite validation, typed error strings (`UnsupportedSpkType`,
 `UnsupportedDynamicFrame`, `UnsupportedFrameRotation`, invalid directory/tail),
-and writes only to the requested `--out` path.
+and writes only to the requested `--out` path. Input SHA-256 is computed in
+background scoped threads over the read-only mmap; the output pipeline hands
+fixed 4 MiB staging buffers to a dedicated writer/hasher thread (bounded
+channels, no new `unsafe`), producing a byte-identical stream and digest.
+Numeric-bank validation in the parallel container path (including the chunked
+numeric path) preserves deterministic lowest-offset error reporting.
 
 **Residual.** Validation is hand-written. A missing check is a bug; the fuzz
 targets and the deterministic `fuzz_like` harness exist to find it. Coverage is
@@ -459,10 +477,12 @@ allowlist. Non-regular files, empty files and symlinks are rejected. Term and
 record counts are bounded by the file, and the parser is linear in input size.
 The sequential `octant-data` parser is `no_std` and allocation-free; with `std`
 + `parallel` the large-container path allocates one result vector bounded by
-`section_count` and may initialize the global rayon pool. `copy-fallback`
-allocates exactly the checked file size. The SPK converter writes streamed
-output with bounded buffers; its peak RSS is dominated by the mmap'ed input
-pages, not by a full in-memory copy.
+`section_count` plus a bounded chunk result (≤ 4 × threads), and may initialize
+the global rayon pool. `copy-fallback` allocates exactly the checked file size.
+The SPK converter writes streamed output with bounded buffers (4 MiB staging
+buffers, bounded channels, output worker) and one scoped hashing thread per
+input; its peak RSS is dominated by the mmap'ed input pages, not by a
+full in-memory copy.
 
 **Residual.** A multi-GB valid container can still take noticeable time to
 validate/evaluate (and SHA-256 costs ~seconds at GB/s rates). Extraction of an

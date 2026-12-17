@@ -146,6 +146,26 @@ fetch-only (`docs/jpl.md`), `format_version = 4`, `theory_id = 12`,
 граф); `octant` фасад имеет опциональные фичи `spk` и `jpl` (обе выключены по
 умолчанию).
 
+Для численного читателя (`octant-spk`/`octant-jpl`):
+
+- `Workspace` (`Copy`, без аллокаций, вырос ~3–4 КБ) кэширует разрешённую
+  топологию пути/`FastPathCache`, последний tabular-bracket, план Hermite
+  (обратные знаменатели) и Newton-коэффициенты, MDA-bracket и разобранную
+  MDA-запись. В горячих циклах передавайте один `Workspace` в `*_with`-методы;
+  методы без `_with` создают временный workspace на вызов. Холодный разовый
+  Tabular без `Workspace` — ~1.45× к baseline `a8f1cbf`, с `Workspace` — ~8×.
+- Граф путей предвычисляется для small-graph (all-pairs ≤ 64 узла; для больших
+  контейнеров — direct-edge fallback), batch/`states_many` идут быстрыми
+  путями без BFS и повторной валидации; uniform Chebyshev использует
+  zero-copy `ChebFast` и O(1) индекс записи; `EquinoctialFast` предвычисляет
+  константы type 17.
+- `File::ephemeris()` парсит и валидирует контейнер **один раз**
+  (`Ephemeris::from_container`) и кэширует `Ok`/`Err` в `OnceLock`; в
+  `Payload`-режиме двойного парса больше нет.
+- Численные банки в параллельном пути контейнера дополнительно валидируются
+  чанками, если секций меньше `2 × threads` (см. «Параллельная валидация»
+  ниже).
+
 ### Смешанная система (планеты + Луна)
 
 ```rust
@@ -316,8 +336,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `File::open*`/`open_from_env` проверяют payload SHA-256 один раз на handle,
 `*_with_verify(Verify::HeaderOnly)` пропускает только checksum (структурная
 валидация `OCTNUM4`/`OCTBANK4`, path confinement и mmap/`stat`-проверки
-остаются). `Ephemeris::from_bytes` проверяет payload,
-`from_bytes_with_verify` принимает режим явно.
+остаются). `File::ephemeris()` парсит и валидирует один раз
+(`Ephemeris::from_container`) и кэширует `Ok`/`Err` в `OnceLock`, поэтому
+`Payload`-режим больше не парсит байты дважды; повторные вызовы используют
+кэш. `Ephemeris::from_bytes` проверяет payload, `from_bytes_with_verify`
+принимает режим явно.
 
 
 Контейнер хранит `payload_sha256` — SHA-256 по `bytes[128..]` (таблица секций
@@ -380,6 +403,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   ownership/equality, порядок ключей, per-body metadata). Первая ошибка по
   индексу секции совпадает с последовательным путём; численные банки
   проверяются тем же путём.
+- Внутри параллельного пути, если `section_count < 2 × threads` (мало
+  секций, но они большие), численные record-банки (`ChebUniformFixed`,
+  `ChebVelocity`, `MDA`, SoA `Tabular`) размером ≥ 1 MiB дополнительно
+  делятся на чанки (`validate_record_payloads_parallel` /
+  `validate_finite_region_parallel`). Условия: `std` + `parallel` и
+  `current_num_threads() > 1`; маленькие/последовательные/`no_std`/fuzz-входы
+  идут прежним allocation-free циклом. При ошибке выбирается чанк с
+  минимальным байтовым offset и возвращается `DataError::CorruptSection` —
+  детерминированно, с тем же приоритетом, что у последовательного пути.
+  `all_finite_slice` остаётся автовекторизуемым 8-элементным циклом (ручной
+  bit-twiddling и 16-wide были медленнее и отклонены).
 - В `Verify::Payload` для больших контейнеров payload SHA-256 считается
   одновременно со структурной валидацией (`rayon::join`); структурная ошибка
   по-прежнему приоритетнее `DataError::ChecksumMismatch`.
@@ -675,6 +709,12 @@ fn sample(system: &System<'_>, targets: &[Target]) -> Result<(), SystemError> {
   TLS-`Workspace`, а длинный параллельный путь передаёт `WorkerScratch`
   `Workspace` в `Planetary::state_batch_parallel_with` и держит там же staging
   чанков.
+- `octant-spk`/`octant-jpl` не используют TLS: `Workspace` передаётся
+  вызывающим (`*_with`), методы без `_with` создают временный workspace на
+  вызов. `Workspace` — `Copy` и не аллоцирует; один экземпляр не стоит
+  разделять между потоками одновременно (он изменяемый). Кэши: топология
+  пути/`FastPathCache`, tabular/MDA brackets, Hermite-план и Newton-
+  коэффициенты, разобранная MDA-запись.
 - `octant-vsop87` и `octant-elp2000` не имеют изменяемых scratch-буферов
   (у VSOP87 при невыровненных/чужих-endian данных декодирование идёт в
   стековые массивы; у ELP калиброванные амплитуды материализуются при
@@ -810,10 +850,30 @@ header VSOP +2–5 % из-за 128-байтных секций; размеры c
 ms. Точность между ядрами не обязана быть бит-идентичной (FMA, порядок
 суммирования, собственные полиномы `sin`/`cos`, 1 ULP); тесты сравнивают с
 допусками, а данные воспроизводятся байт-в-байт.
-Численный/JPL слой: `de440s` single state 3.7× быстрее прежнего Chebyshev
-контейнера; batch 4/64/1024 дат 8.8–10.7× быстрее; AVX2 vs scalar
-~1.6–1.7× на batch; конвертация DE441 (3.37 GB, две части) ~40.3 s при
-MaxRSS ~3.23 GB (включая mmap-страницы входа).
+Численный/JPL слой (O1/O2, baseline `a8f1cbf`, release, taskset, 9
+чередующихся раундов; хост шумный, loadavg 12–20 — читать отношения, не
+абсолюты): `de440s` single state nows 1621/2127→191/223 ns (8.5×/9.5×), с
+`Workspace` 777/899→162/192 ns (4.8×/4.7×); `de440` single 8.5×/4.9×; Moon с
+`Workspace` ~4.3–5.4×, Mars ~2.6–4.5×; `de440s` batch 4/64/1024 2.7–3.3×;
+`states_many` 4×1 7.3–9.5×, 4×4 grouped/interleaved 3.4–3.6×/6.4–6.5×;
+`mar099s` 2.5–4.1×, `jup349` 2.5–4.6×; Tabular `codes_300ast` 8.2–8.5×
+(Workspace)/6.5–6.9× (batch64); `sat393` Elements 2.1×/1.35×; `ison` MDA
+2.2×/1.8×; `siding` MDA ~1.8×; `c2013a1` 3.1–3.7× single/~1.9× batch1024;
+AVX2 vs candidate scalar ~4.1× single, 2.0–3.1× batch. Точность baseline vs
+candidate: 2675 состояний по всем реальным контейнерам, worst_abs
+9.54e-7 км (`de440s`/`de440`), rel ≤1.75e-13 (Tabular), `sat393`/`ison` 0,
+`juno` 1.78e-15; счётчики инструкций аналитических ELP/VSOP не изменились.
+Загрузка/конвертер: DE440s `File::open+ephemeris` 43.5→35.1 ms (1.29×),
+DE440 232→175 ms (1.47×), DE441 `parse Payload` 4245→3804 ms (~1.11×),
+`File::open+ephemeris` 3731→3698 ms (медиана в шуме; min 3423→2855 ms, 1.20×); чанковая
+валидация `c2013a1` 30.4→13.6 ms (2.2×), `sat480` 36.1→15.2 ms (2.4×),
+`sat393_daphnis` 0.104→0.032 ms, `ison` 0.89→0.11 ms; конвертер `de440s`
+0.50→0.33 s (1.5×), `de440` 1.66→0.82 s (2×; ранее 3.7× при меньшей
+нагрузке), `de441` 71.1→51.3 s (1.39×; ранее baseline ~61 s), RSS не вырос
+(~3.25 GB, mmap входа); `HeaderOnly` в шуме 0.97–1.03×; SHA-256 остаётся
+последовательным (~1.5–1.6 GB/s SHA-NI). Исторически против прежнего
+Chebyshev-контейнера: single state 3.7×, batch 4/64/1024 8.8–10.7×, AVX2 vs
+scalar ~1.6–1.7× на batch; старая конвертация DE441 ~40.3 s на тихом хосте.
 
 ### Запуск бенчмарков и gate
 
@@ -941,7 +1001,13 @@ SPK-входов).
   `scripts/convert-jpl-ephemeris.sh`, `cargo xtask spk convert` (алиас
   `jpl convert`), `cargo xtask spk inspect/dump`; конвертер потоковый
   (mmap, pass1 plan, merge, temp+rename), `OCTANT_SPK_FILE`/`OCTANT_JPL_FILE`.
-  См. `docs/jpl.md` и `docs/data.md`.
+  Конвейер `spk convert`: входной SHA-256 считается в фоновых scoped-потоках
+  параллельно парсингу/планированию/записи (для нескольких файлов — каждый
+  вход в своём потоке); выходной payload форматируется в 4 MiB staging-буферы,
+  а выделенный worker пишет файл и считает последовательный SHA-256
+  (producer/consumer, буферы переиспользуются). Выход побайтно идентичен
+  последовательному пути, новых `unsafe` нет. См. `docs/jpl.md` и
+  `docs/data.md`.
 - `octant-spk/tests/writer_roundtrip.rs` подключает исходники
   `xtask/src/container4.rs`, `xtask/src/sha256.rs` и `xtask/src/spk/*` по
   относительным путям (`#[path = "../../../xtask/..."]`). Это тест

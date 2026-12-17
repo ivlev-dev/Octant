@@ -2001,105 +2001,298 @@ fn query_max_count(polys: &[&[f64]; 4]) -> usize {
     count
 }
 
-/// AVX2 Clenshaw value of one Chebyshev expansion at four abscissae.
+/// AVX2 Clenshaw value (shared coefficients, dense slice) at four abscissae.
 ///
-/// `stride == 0` means all lanes share the coefficients in `coeffs`; otherwise
-/// lane `lane` reads `coeffs[lane * stride + k]`.
+/// The safe wrapper in `chebyshev` guarantees `count <= coeffs.len()`.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn cheb4_value_avx2(coeffs: &[f64], count: usize, stride: usize, x: __m256d) -> __m256d {
-    // SAFETY: `avx2` + `fma` are guaranteed by this function's contract.
-    // Callers (safe wrappers in `chebyshev`) guarantee the slice bounds for
-    // every index read below.
+unsafe fn cheb4_value_shared_inner(coeffs: &[f64], count: usize, x: __m256d) -> __m256d {
+    // SAFETY: `avx2` + `fma` are guaranteed by this function's contract;
+    // `count <= coeffs.len()` by the caller.
     unsafe {
         if count == 0 {
             return _mm256_setzero_pd();
         }
+        debug_assert!(count <= coeffs.len());
+        let base = coeffs.as_ptr();
         let twox = _mm256_add_pd(x, x);
         let mut b1 = _mm256_setzero_pd();
         let mut b2 = _mm256_setzero_pd();
         let mut k = count - 1;
         while k >= 1 {
-            let c = if stride == 0 {
-                _mm256_set1_pd(coeffs[k])
-            } else {
-                _mm256_set_pd(
-                    coeffs[3 * stride + k],
-                    coeffs[2 * stride + k],
-                    coeffs[stride + k],
-                    coeffs[k],
-                )
-            };
+            let c = _mm256_set1_pd(*base.add(k));
             let b0 = _mm256_fmadd_pd(twox, b1, _mm256_sub_pd(c, b2));
             b2 = b1;
             b1 = b0;
             k -= 1;
         }
-        let c0 = if stride == 0 {
-            _mm256_set1_pd(coeffs[0])
-        } else {
-            _mm256_set_pd(
-                coeffs[3 * stride],
-                coeffs[2 * stride],
-                coeffs[stride],
-                coeffs[0],
-            )
-        };
+        let c0 = _mm256_set1_pd(*base);
         _mm256_fmadd_pd(x, b1, _mm256_sub_pd(c0, b2))
     }
 }
 
 /// AVX2 Clenshaw value and derivative (`U`-polynomial chain) at four abscissae.
+///
+/// The safe wrapper in `chebyshev` guarantees `count <= coeffs.len()`.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn cheb4_state_avx2(
-    coeffs: &[f64],
-    count: usize,
-    stride: usize,
-    x: __m256d,
-) -> (__m256d, __m256d) {
-    // SAFETY: `avx2` + `fma` are guaranteed by this function's contract; see
-    // `cheb4_value_avx2` for the bounds precondition.
+unsafe fn cheb4_state_shared_inner(coeffs: &[f64], count: usize, x: __m256d) -> (__m256d, __m256d) {
+    // SAFETY: `avx2` + `fma` are guaranteed by this function's contract;
+    // `count <= coeffs.len()` by the caller.
     unsafe {
         if count == 0 {
             let zero = _mm256_setzero_pd();
             return (zero, zero);
         }
+        debug_assert!(count <= coeffs.len());
+        let base = coeffs.as_ptr();
         let twox = _mm256_add_pd(x, x);
         let mut b1 = _mm256_setzero_pd();
         let mut b2 = _mm256_setzero_pd();
         let mut d1 = _mm256_setzero_pd();
         let mut d2 = _mm256_setzero_pd();
         let mut k = count - 1;
+        let mut kf = k as f64;
         while k >= 1 {
-            let c = if stride == 0 {
-                _mm256_set1_pd(coeffs[k])
-            } else {
-                _mm256_set_pd(
-                    coeffs[3 * stride + k],
-                    coeffs[2 * stride + k],
-                    coeffs[stride + k],
-                    coeffs[k],
-                )
-            };
+            let c = _mm256_set1_pd(*base.add(k));
             let b0 = _mm256_fmadd_pd(twox, b1, _mm256_sub_pd(c, b2));
             b2 = b1;
             b1 = b0;
-            let ck = _mm256_mul_pd(c, _mm256_set1_pd(k as f64));
+            let ck = _mm256_mul_pd(c, _mm256_set1_pd(kf));
             let d0 = _mm256_fmadd_pd(twox, d1, _mm256_sub_pd(ck, d2));
             d2 = d1;
             d1 = d0;
             k -= 1;
+            kf -= 1.0;
         }
-        let c0 = if stride == 0 {
-            _mm256_set1_pd(coeffs[0])
-        } else {
-            _mm256_set_pd(
-                coeffs[3 * stride],
-                coeffs[2 * stride],
-                coeffs[stride],
-                coeffs[0],
-            )
-        };
+        let c0 = _mm256_set1_pd(*base);
         (_mm256_fmadd_pd(x, b1, _mm256_sub_pd(c0, b2)), d1)
+    }
+}
+
+/// Single-date AVX2 value of three component polynomials packed back to back.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb_3comp_value_avx2_inner(coeffs: &[f64], count: usize, x: f64) -> [f64; 3] {
+    // SAFETY: `avx2` + `fma` guaranteed; caller checked `3 * count <= len`.
+    unsafe {
+        if count == 0 {
+            return [0.0; 3];
+        }
+        debug_assert!(count.saturating_mul(3) <= coeffs.len());
+        let base = coeffs.as_ptr();
+        let xv = _mm256_set1_pd(x);
+        let twox = _mm256_add_pd(xv, xv);
+        let mut b1 = _mm256_setzero_pd();
+        let mut b2 = _mm256_setzero_pd();
+        let mut k = count - 1;
+        while k >= 1 {
+            let c = _mm256_setr_pd(
+                *base.add(k),
+                *base.add(count + k),
+                *base.add(2 * count + k),
+                0.0,
+            );
+            let b0 = _mm256_fmadd_pd(twox, b1, _mm256_sub_pd(c, b2));
+            b2 = b1;
+            b1 = b0;
+            k -= 1;
+        }
+        let c0 = _mm256_setr_pd(*base, *base.add(count), *base.add(2 * count), 0.0);
+        let value = _mm256_fmadd_pd(xv, b1, _mm256_sub_pd(c0, b2));
+        let mut out = [0.0; 4];
+        _mm256_storeu_pd(out.as_mut_ptr(), value);
+        [out[0], out[1], out[2]]
+    }
+}
+
+/// Single-date AVX2 value and derivative of three packed component polynomials.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb_3comp_state_avx2_inner(
+    coeffs: &[f64],
+    count: usize,
+    x: f64,
+) -> ([f64; 3], [f64; 3]) {
+    // SAFETY: `avx2` + `fma` guaranteed; caller checked `3 * count <= len`.
+    unsafe {
+        if count == 0 {
+            return ([0.0; 3], [0.0; 3]);
+        }
+        debug_assert!(count.saturating_mul(3) <= coeffs.len());
+        let base = coeffs.as_ptr();
+        let xv = _mm256_set1_pd(x);
+        let twox = _mm256_add_pd(xv, xv);
+        let mut b1 = _mm256_setzero_pd();
+        let mut b2 = _mm256_setzero_pd();
+        let mut d1 = _mm256_setzero_pd();
+        let mut d2 = _mm256_setzero_pd();
+        let mut k = count - 1;
+        let mut kf = k as f64;
+        while k >= 1 {
+            let c = _mm256_setr_pd(
+                *base.add(k),
+                *base.add(count + k),
+                *base.add(2 * count + k),
+                0.0,
+            );
+            let b0 = _mm256_fmadd_pd(twox, b1, _mm256_sub_pd(c, b2));
+            b2 = b1;
+            b1 = b0;
+            let ck = _mm256_mul_pd(c, _mm256_set1_pd(kf));
+            let d0 = _mm256_fmadd_pd(twox, d1, _mm256_sub_pd(ck, d2));
+            d2 = d1;
+            d1 = d0;
+            k -= 1;
+            kf -= 1.0;
+        }
+        let c0 = _mm256_setr_pd(*base, *base.add(count), *base.add(2 * count), 0.0);
+        let value = _mm256_fmadd_pd(xv, b1, _mm256_sub_pd(c0, b2));
+        let mut vout = [0.0; 4];
+        let mut dout = [0.0; 4];
+        _mm256_storeu_pd(vout.as_mut_ptr(), value);
+        _mm256_storeu_pd(dout.as_mut_ptr(), d1);
+        ([vout[0], vout[1], vout[2]], [dout[0], dout[1], dout[2]])
+    }
+}
+
+/// Four-date AVX2 value of three packed component polynomials.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb_4dates_3comp_value_avx2_inner(
+    coeffs: &[f64],
+    count: usize,
+    x: [f64; 4],
+) -> [[f64; 4]; 3] {
+    // SAFETY: `avx2` + `fma` guaranteed; caller checked `3 * count <= len`.
+    unsafe {
+        let mut values = [[0.0; 4]; 3];
+        if count == 0 {
+            return values;
+        }
+        let xv = _mm256_loadu_pd(x.as_ptr());
+        for (component, slot) in values.iter_mut().enumerate() {
+            let start = component * count;
+            let slice = coeffs.get(start..start + count).unwrap_or(&[]);
+            let value = cheb4_value_shared_inner(slice, count, xv);
+            _mm256_storeu_pd(slot.as_mut_ptr(), value);
+        }
+        values
+    }
+}
+
+/// Four-date AVX2 value and derivative of three packed component polynomials.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb_4dates_3comp_state_avx2_inner(
+    coeffs: &[f64],
+    count: usize,
+    x: [f64; 4],
+) -> ([[f64; 4]; 3], [[f64; 4]; 3]) {
+    // SAFETY: `avx2` + `fma` guaranteed; caller checked `3 * count <= len`.
+    unsafe {
+        let mut values = [[0.0; 4]; 3];
+        let mut ders = [[0.0; 4]; 3];
+        if count == 0 {
+            return (values, ders);
+        }
+        let xv = _mm256_loadu_pd(x.as_ptr());
+        for component in 0..3 {
+            let start = component * count;
+            let slice = coeffs.get(start..start + count).unwrap_or(&[]);
+            let (value, deriv) = cheb4_state_shared_inner(slice, count, xv);
+            _mm256_storeu_pd(values[component].as_mut_ptr(), value);
+            _mm256_storeu_pd(ders[component].as_mut_ptr(), deriv);
+        }
+        (values, ders)
+    }
+}
+
+/// Four-query AVX2 value of three component polynomial families.
+///
+/// `polys[component][lane][k]` is the coefficient of `T_k`; every slice must
+/// hold at least `count` values (checked by the safe wrapper).
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb_4queries_3comp_value_avx2_inner(
+    polys: &[[&[f64]; 4]; 3],
+    count: usize,
+    x: [f64; 4],
+) -> [[f64; 4]; 3] {
+    // SAFETY: `avx2` + `fma` guaranteed; caller checked every slice length.
+    unsafe {
+        let mut values = [[0.0; 4]; 3];
+        if count == 0 {
+            return values;
+        }
+        let xv = _mm256_loadu_pd(x.as_ptr());
+        let twox = _mm256_add_pd(xv, xv);
+        for component in 0..3 {
+            debug_assert!(polys[component].iter().all(|slice| slice.len() >= count));
+            let p0 = polys[component][0].as_ptr();
+            let p1 = polys[component][1].as_ptr();
+            let p2 = polys[component][2].as_ptr();
+            let p3 = polys[component][3].as_ptr();
+            let mut b1 = _mm256_setzero_pd();
+            let mut b2 = _mm256_setzero_pd();
+            let mut k = count - 1;
+            while k >= 1 {
+                let c = _mm256_setr_pd(*p0.add(k), *p1.add(k), *p2.add(k), *p3.add(k));
+                let b0 = _mm256_fmadd_pd(twox, b1, _mm256_sub_pd(c, b2));
+                b2 = b1;
+                b1 = b0;
+                k -= 1;
+            }
+            let c0 = _mm256_setr_pd(*p0, *p1, *p2, *p3);
+            let value = _mm256_fmadd_pd(xv, b1, _mm256_sub_pd(c0, b2));
+            _mm256_storeu_pd(values[component].as_mut_ptr(), value);
+        }
+        values
+    }
+}
+
+/// Four-query AVX2 value and derivative of three component polynomial families.
+///
+/// `polys[component][lane][k]` is the coefficient of `T_k`; every slice must
+/// hold at least `count` values (checked by the safe wrapper).
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb_4queries_3comp_state_avx2_inner(
+    polys: &[[&[f64]; 4]; 3],
+    count: usize,
+    x: [f64; 4],
+) -> ([[f64; 4]; 3], [[f64; 4]; 3]) {
+    // SAFETY: `avx2` + `fma` guaranteed; caller checked every slice length.
+    unsafe {
+        let mut values = [[0.0; 4]; 3];
+        let mut ders = [[0.0; 4]; 3];
+        if count == 0 {
+            return (values, ders);
+        }
+        let xv = _mm256_loadu_pd(x.as_ptr());
+        let twox = _mm256_add_pd(xv, xv);
+        for component in 0..3 {
+            debug_assert!(polys[component].iter().all(|slice| slice.len() >= count));
+            let p0 = polys[component][0].as_ptr();
+            let p1 = polys[component][1].as_ptr();
+            let p2 = polys[component][2].as_ptr();
+            let p3 = polys[component][3].as_ptr();
+            let mut b1 = _mm256_setzero_pd();
+            let mut b2 = _mm256_setzero_pd();
+            let mut d1 = _mm256_setzero_pd();
+            let mut d2 = _mm256_setzero_pd();
+            let mut k = count - 1;
+            let mut kf = k as f64;
+            while k >= 1 {
+                let c = _mm256_setr_pd(*p0.add(k), *p1.add(k), *p2.add(k), *p3.add(k));
+                let b0 = _mm256_fmadd_pd(twox, b1, _mm256_sub_pd(c, b2));
+                b2 = b1;
+                b1 = b0;
+                let ck = _mm256_mul_pd(c, _mm256_set1_pd(kf));
+                let d0 = _mm256_fmadd_pd(twox, d1, _mm256_sub_pd(ck, d2));
+                d2 = d1;
+                d1 = d0;
+                k -= 1;
+                kf -= 1.0;
+            }
+            let c0 = _mm256_setr_pd(*p0, *p1, *p2, *p3);
+            let value = _mm256_fmadd_pd(xv, b1, _mm256_sub_pd(c0, b2));
+            _mm256_storeu_pd(values[component].as_mut_ptr(), value);
+            _mm256_storeu_pd(ders[component].as_mut_ptr(), d1);
+        }
+        (values, ders)
     }
 }
 
@@ -2181,6 +2374,231 @@ unsafe fn cheb_queries_state_inner_avx2(polys: &[&[f64]; 4], x: __m256d) -> (__m
     }
 }
 
+/// Const-order AVX2 Clenshaw value (shared coefficients, dense slice).
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb4_value_shared_const<const K: usize>(coeffs: &[f64], x: __m256d) -> __m256d {
+    // SAFETY: `avx2` + `fma` guaranteed; `K <= coeffs.len()` by the caller.
+    unsafe {
+        debug_assert!(K >= 1 && K <= coeffs.len());
+        let base = coeffs.as_ptr();
+        let twox = _mm256_add_pd(x, x);
+        let mut b1 = _mm256_setzero_pd();
+        let mut b2 = _mm256_setzero_pd();
+        for k in (1..K).rev() {
+            let c = _mm256_set1_pd(*base.add(k));
+            let b0 = _mm256_fmadd_pd(twox, b1, _mm256_sub_pd(c, b2));
+            b2 = b1;
+            b1 = b0;
+        }
+        let c0 = _mm256_set1_pd(*base);
+        _mm256_fmadd_pd(x, b1, _mm256_sub_pd(c0, b2))
+    }
+}
+
+/// Const-order AVX2 Clenshaw value and derivative (shared coefficients).
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb4_state_shared_const<const K: usize>(
+    coeffs: &[f64],
+    x: __m256d,
+) -> (__m256d, __m256d) {
+    // SAFETY: `avx2` + `fma` guaranteed; `K <= coeffs.len()` by the caller.
+    unsafe {
+        debug_assert!(K >= 1 && K <= coeffs.len());
+        let base = coeffs.as_ptr();
+        let twox = _mm256_add_pd(x, x);
+        let mut b1 = _mm256_setzero_pd();
+        let mut b2 = _mm256_setzero_pd();
+        let mut d1 = _mm256_setzero_pd();
+        let mut d2 = _mm256_setzero_pd();
+        for k in (1..K).rev() {
+            let c = _mm256_set1_pd(*base.add(k));
+            let b0 = _mm256_fmadd_pd(twox, b1, _mm256_sub_pd(c, b2));
+            b2 = b1;
+            b1 = b0;
+            let ck = _mm256_mul_pd(c, _mm256_set1_pd(k as f64));
+            let d0 = _mm256_fmadd_pd(twox, d1, _mm256_sub_pd(ck, d2));
+            d2 = d1;
+            d1 = d0;
+        }
+        let c0 = _mm256_set1_pd(*base);
+        (_mm256_fmadd_pd(x, b1, _mm256_sub_pd(c0, b2)), d1)
+    }
+}
+
+/// Const-order AVX2 value of three packed component polynomials at one point.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb_3comp_value_const<const K: usize>(coeffs: &[f64], x: f64) -> [f64; 3] {
+    // SAFETY: `avx2` + `fma` guaranteed; `3 * K <= coeffs.len()` by caller.
+    unsafe {
+        debug_assert!(K >= 1 && 3 * K <= coeffs.len());
+        let base = coeffs.as_ptr();
+        let xv = _mm256_set1_pd(x);
+        let twox = _mm256_add_pd(xv, xv);
+        let mut b1 = _mm256_setzero_pd();
+        let mut b2 = _mm256_setzero_pd();
+        for k in (1..K).rev() {
+            let c = _mm256_setr_pd(*base.add(k), *base.add(K + k), *base.add(2 * K + k), 0.0);
+            let b0 = _mm256_fmadd_pd(twox, b1, _mm256_sub_pd(c, b2));
+            b2 = b1;
+            b1 = b0;
+        }
+        let c0 = _mm256_setr_pd(*base, *base.add(K), *base.add(2 * K), 0.0);
+        let value = _mm256_fmadd_pd(xv, b1, _mm256_sub_pd(c0, b2));
+        let mut out = [0.0; 4];
+        _mm256_storeu_pd(out.as_mut_ptr(), value);
+        [out[0], out[1], out[2]]
+    }
+}
+
+/// Const-order AVX2 value and derivative of three packed polynomials.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb_3comp_state_const<const K: usize>(coeffs: &[f64], x: f64) -> ([f64; 3], [f64; 3]) {
+    // SAFETY: `avx2` + `fma` guaranteed; `3 * K <= coeffs.len()` by caller.
+    unsafe {
+        debug_assert!(K >= 1 && 3 * K <= coeffs.len());
+        let base = coeffs.as_ptr();
+        let xv = _mm256_set1_pd(x);
+        let twox = _mm256_add_pd(xv, xv);
+        let mut b1 = _mm256_setzero_pd();
+        let mut b2 = _mm256_setzero_pd();
+        let mut d1 = _mm256_setzero_pd();
+        let mut d2 = _mm256_setzero_pd();
+        for k in (1..K).rev() {
+            let c = _mm256_setr_pd(*base.add(k), *base.add(K + k), *base.add(2 * K + k), 0.0);
+            let b0 = _mm256_fmadd_pd(twox, b1, _mm256_sub_pd(c, b2));
+            b2 = b1;
+            b1 = b0;
+            let ck = _mm256_mul_pd(c, _mm256_set1_pd(k as f64));
+            let d0 = _mm256_fmadd_pd(twox, d1, _mm256_sub_pd(ck, d2));
+            d2 = d1;
+            d1 = d0;
+        }
+        let c0 = _mm256_setr_pd(*base, *base.add(K), *base.add(2 * K), 0.0);
+        let value = _mm256_fmadd_pd(xv, b1, _mm256_sub_pd(c0, b2));
+        let mut vout = [0.0; 4];
+        let mut dout = [0.0; 4];
+        _mm256_storeu_pd(vout.as_mut_ptr(), value);
+        _mm256_storeu_pd(dout.as_mut_ptr(), d1);
+        ([vout[0], vout[1], vout[2]], [dout[0], dout[1], dout[2]])
+    }
+}
+
+/// Const-order four-date value of three packed component polynomials.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb_4dates_3comp_value_const<const K: usize>(
+    coeffs: &[f64],
+    x: [f64; 4],
+) -> [[f64; 4]; 3] {
+    // SAFETY: `avx2` + `fma` guaranteed; `3 * K <= coeffs.len()` by caller.
+    unsafe {
+        let mut values = [[0.0; 4]; 3];
+        let xv = _mm256_loadu_pd(x.as_ptr());
+        for (component, slot) in values.iter_mut().enumerate() {
+            let slice = coeffs
+                .get(component * K..(component + 1) * K)
+                .unwrap_or(&[]);
+            let value = cheb4_value_shared_const::<K>(slice, xv);
+            _mm256_storeu_pd(slot.as_mut_ptr(), value);
+        }
+        values
+    }
+}
+
+/// Const-order four-date value and derivative of three packed polynomials.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb_4dates_3comp_state_const<const K: usize>(
+    coeffs: &[f64],
+    x: [f64; 4],
+) -> ([[f64; 4]; 3], [[f64; 4]; 3]) {
+    // SAFETY: `avx2` + `fma` guaranteed; `3 * K <= coeffs.len()` by caller.
+    unsafe {
+        let mut values = [[0.0; 4]; 3];
+        let mut ders = [[0.0; 4]; 3];
+        let xv = _mm256_loadu_pd(x.as_ptr());
+        for component in 0..3 {
+            let slice = coeffs
+                .get(component * K..(component + 1) * K)
+                .unwrap_or(&[]);
+            let (value, deriv) = cheb4_state_shared_const::<K>(slice, xv);
+            _mm256_storeu_pd(values[component].as_mut_ptr(), value);
+            _mm256_storeu_pd(ders[component].as_mut_ptr(), deriv);
+        }
+        (values, ders)
+    }
+}
+
+/// Const-order four-query AVX2 value of three component families.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb_4queries_3comp_value_const<const K: usize>(
+    polys: &[[&[f64]; 4]; 3],
+    x: [f64; 4],
+) -> [[f64; 4]; 3] {
+    // SAFETY: `avx2` + `fma` guaranteed; every slice length checked by caller.
+    unsafe {
+        let mut values = [[0.0; 4]; 3];
+        let xv = _mm256_loadu_pd(x.as_ptr());
+        let twox = _mm256_add_pd(xv, xv);
+        for component in 0..3 {
+            let p0 = polys[component][0].as_ptr();
+            let p1 = polys[component][1].as_ptr();
+            let p2 = polys[component][2].as_ptr();
+            let p3 = polys[component][3].as_ptr();
+            let mut b1 = _mm256_setzero_pd();
+            let mut b2 = _mm256_setzero_pd();
+            for k in (1..K).rev() {
+                let c = _mm256_setr_pd(*p0.add(k), *p1.add(k), *p2.add(k), *p3.add(k));
+                let b0 = _mm256_fmadd_pd(twox, b1, _mm256_sub_pd(c, b2));
+                b2 = b1;
+                b1 = b0;
+            }
+            let c0 = _mm256_setr_pd(*p0, *p1, *p2, *p3);
+            let value = _mm256_fmadd_pd(xv, b1, _mm256_sub_pd(c0, b2));
+            _mm256_storeu_pd(values[component].as_mut_ptr(), value);
+        }
+        values
+    }
+}
+
+/// Const-order four-query AVX2 value and derivative of three families.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cheb_4queries_3comp_state_const<const K: usize>(
+    polys: &[[&[f64]; 4]; 3],
+    x: [f64; 4],
+) -> ([[f64; 4]; 3], [[f64; 4]; 3]) {
+    // SAFETY: `avx2` + `fma` guaranteed; every slice length checked by caller.
+    unsafe {
+        let mut values = [[0.0; 4]; 3];
+        let mut ders = [[0.0; 4]; 3];
+        let xv = _mm256_loadu_pd(x.as_ptr());
+        let twox = _mm256_add_pd(xv, xv);
+        for component in 0..3 {
+            let p0 = polys[component][0].as_ptr();
+            let p1 = polys[component][1].as_ptr();
+            let p2 = polys[component][2].as_ptr();
+            let p3 = polys[component][3].as_ptr();
+            let mut b1 = _mm256_setzero_pd();
+            let mut b2 = _mm256_setzero_pd();
+            let mut d1 = _mm256_setzero_pd();
+            let mut d2 = _mm256_setzero_pd();
+            for k in (1..K).rev() {
+                let c = _mm256_setr_pd(*p0.add(k), *p1.add(k), *p2.add(k), *p3.add(k));
+                let b0 = _mm256_fmadd_pd(twox, b1, _mm256_sub_pd(c, b2));
+                b2 = b1;
+                b1 = b0;
+                let ck = _mm256_mul_pd(c, _mm256_set1_pd(k as f64));
+                let d0 = _mm256_fmadd_pd(twox, d1, _mm256_sub_pd(ck, d2));
+                d2 = d1;
+                d1 = d0;
+            }
+            let c0 = _mm256_setr_pd(*p0, *p1, *p2, *p3);
+            let value = _mm256_fmadd_pd(xv, b1, _mm256_sub_pd(c0, b2));
+            _mm256_storeu_pd(values[component].as_mut_ptr(), value);
+            _mm256_storeu_pd(ders[component].as_mut_ptr(), d1);
+        }
+        (values, ders)
+    }
+}
+
 fn load4(x: [f64; 4]) -> __m256d {
     debug_assert!(avx2_available());
     // SAFETY: AVX2 is available (single AVX2/FMA availability check); the load
@@ -2208,9 +2626,9 @@ pub(super) fn cheb_shared_avx2(
     unsafe {
         let xv = load4(x);
         if derivative {
-            store4(cheb4_state_avx2(coeffs, count, 0, xv).1)
+            store4(cheb4_state_shared_inner(coeffs, count, xv).1)
         } else {
-            store4(cheb4_value_avx2(coeffs, count, 0, xv))
+            store4(cheb4_value_shared_inner(coeffs, count, xv))
         }
     }
 }
@@ -2224,8 +2642,190 @@ pub(super) fn cheb_shared_state_avx2(
     debug_assert!(avx2_available());
     // SAFETY: see `cheb_shared_avx2`.
     unsafe {
-        let (v, d) = cheb4_state_avx2(coeffs, count, 0, load4(x));
+        let (v, d) = cheb4_state_shared_inner(coeffs, count, load4(x));
         (store4(v), store4(d))
+    }
+}
+
+/// Single-date AVX2 value of three packed component polynomials.
+pub(super) fn cheb_3comp_value_avx2(coeffs: &[f64], count: usize, x: f64) -> [f64; 3] {
+    debug_assert!(avx2_available());
+    debug_assert!(count.saturating_mul(3) <= coeffs.len());
+    // SAFETY: AVX2 + FMA checked by the caller; bounds by the safe wrapper.
+    unsafe {
+        match count {
+            1 => cheb_3comp_value_const::<1>(coeffs, x),
+            2 => cheb_3comp_value_const::<2>(coeffs, x),
+            3 => cheb_3comp_value_const::<3>(coeffs, x),
+            4 => cheb_3comp_value_const::<4>(coeffs, x),
+            5 => cheb_3comp_value_const::<5>(coeffs, x),
+            6 => cheb_3comp_value_const::<6>(coeffs, x),
+            7 => cheb_3comp_value_const::<7>(coeffs, x),
+            8 => cheb_3comp_value_const::<8>(coeffs, x),
+            9 => cheb_3comp_value_const::<9>(coeffs, x),
+            10 => cheb_3comp_value_const::<10>(coeffs, x),
+            11 => cheb_3comp_value_const::<11>(coeffs, x),
+            12 => cheb_3comp_value_const::<12>(coeffs, x),
+            13 => cheb_3comp_value_const::<13>(coeffs, x),
+            14 => cheb_3comp_value_const::<14>(coeffs, x),
+            15 => cheb_3comp_value_const::<15>(coeffs, x),
+            16 => cheb_3comp_value_const::<16>(coeffs, x),
+            _ => cheb_3comp_value_avx2_inner(coeffs, count, x),
+        }
+    }
+}
+
+/// Single-date AVX2 value/derivative of three packed component polynomials.
+pub(super) fn cheb_3comp_state_avx2(coeffs: &[f64], count: usize, x: f64) -> ([f64; 3], [f64; 3]) {
+    debug_assert!(avx2_available());
+    debug_assert!(count.saturating_mul(3) <= coeffs.len());
+    // SAFETY: AVX2 + FMA checked by the caller; bounds by the safe wrapper.
+    unsafe {
+        match count {
+            1 => cheb_3comp_state_const::<1>(coeffs, x),
+            2 => cheb_3comp_state_const::<2>(coeffs, x),
+            3 => cheb_3comp_state_const::<3>(coeffs, x),
+            4 => cheb_3comp_state_const::<4>(coeffs, x),
+            5 => cheb_3comp_state_const::<5>(coeffs, x),
+            6 => cheb_3comp_state_const::<6>(coeffs, x),
+            7 => cheb_3comp_state_const::<7>(coeffs, x),
+            8 => cheb_3comp_state_const::<8>(coeffs, x),
+            9 => cheb_3comp_state_const::<9>(coeffs, x),
+            10 => cheb_3comp_state_const::<10>(coeffs, x),
+            11 => cheb_3comp_state_const::<11>(coeffs, x),
+            12 => cheb_3comp_state_const::<12>(coeffs, x),
+            13 => cheb_3comp_state_const::<13>(coeffs, x),
+            14 => cheb_3comp_state_const::<14>(coeffs, x),
+            15 => cheb_3comp_state_const::<15>(coeffs, x),
+            16 => cheb_3comp_state_const::<16>(coeffs, x),
+            _ => cheb_3comp_state_avx2_inner(coeffs, count, x),
+        }
+    }
+}
+
+/// Four-date AVX2 value of three packed component polynomials.
+pub(super) fn cheb_4dates_3comp_value_avx2(
+    coeffs: &[f64],
+    count: usize,
+    x: [f64; 4],
+) -> [[f64; 4]; 3] {
+    debug_assert!(avx2_available());
+    debug_assert!(count.saturating_mul(3) <= coeffs.len());
+    // SAFETY: AVX2 + FMA checked by the caller; bounds by the safe wrapper.
+    unsafe {
+        match count {
+            1 => cheb_4dates_3comp_value_const::<1>(coeffs, x),
+            2 => cheb_4dates_3comp_value_const::<2>(coeffs, x),
+            3 => cheb_4dates_3comp_value_const::<3>(coeffs, x),
+            4 => cheb_4dates_3comp_value_const::<4>(coeffs, x),
+            5 => cheb_4dates_3comp_value_const::<5>(coeffs, x),
+            6 => cheb_4dates_3comp_value_const::<6>(coeffs, x),
+            7 => cheb_4dates_3comp_value_const::<7>(coeffs, x),
+            8 => cheb_4dates_3comp_value_const::<8>(coeffs, x),
+            9 => cheb_4dates_3comp_value_const::<9>(coeffs, x),
+            10 => cheb_4dates_3comp_value_const::<10>(coeffs, x),
+            11 => cheb_4dates_3comp_value_const::<11>(coeffs, x),
+            12 => cheb_4dates_3comp_value_const::<12>(coeffs, x),
+            13 => cheb_4dates_3comp_value_const::<13>(coeffs, x),
+            14 => cheb_4dates_3comp_value_const::<14>(coeffs, x),
+            15 => cheb_4dates_3comp_value_const::<15>(coeffs, x),
+            16 => cheb_4dates_3comp_value_const::<16>(coeffs, x),
+            _ => cheb_4dates_3comp_value_avx2_inner(coeffs, count, x),
+        }
+    }
+}
+
+/// Four-date AVX2 value/derivative of three packed component polynomials.
+pub(super) fn cheb_4dates_3comp_state_avx2(
+    coeffs: &[f64],
+    count: usize,
+    x: [f64; 4],
+) -> ([[f64; 4]; 3], [[f64; 4]; 3]) {
+    debug_assert!(avx2_available());
+    debug_assert!(count.saturating_mul(3) <= coeffs.len());
+    // SAFETY: AVX2 + FMA checked by the caller; bounds by the safe wrapper.
+    unsafe {
+        match count {
+            1 => cheb_4dates_3comp_state_const::<1>(coeffs, x),
+            2 => cheb_4dates_3comp_state_const::<2>(coeffs, x),
+            3 => cheb_4dates_3comp_state_const::<3>(coeffs, x),
+            4 => cheb_4dates_3comp_state_const::<4>(coeffs, x),
+            5 => cheb_4dates_3comp_state_const::<5>(coeffs, x),
+            6 => cheb_4dates_3comp_state_const::<6>(coeffs, x),
+            7 => cheb_4dates_3comp_state_const::<7>(coeffs, x),
+            8 => cheb_4dates_3comp_state_const::<8>(coeffs, x),
+            9 => cheb_4dates_3comp_state_const::<9>(coeffs, x),
+            10 => cheb_4dates_3comp_state_const::<10>(coeffs, x),
+            11 => cheb_4dates_3comp_state_const::<11>(coeffs, x),
+            12 => cheb_4dates_3comp_state_const::<12>(coeffs, x),
+            13 => cheb_4dates_3comp_state_const::<13>(coeffs, x),
+            14 => cheb_4dates_3comp_state_const::<14>(coeffs, x),
+            15 => cheb_4dates_3comp_state_const::<15>(coeffs, x),
+            16 => cheb_4dates_3comp_state_const::<16>(coeffs, x),
+            _ => cheb_4dates_3comp_state_avx2_inner(coeffs, count, x),
+        }
+    }
+}
+
+/// Four-query AVX2 value of three component polynomial families.
+pub(super) fn cheb_4queries_3comp_value_avx2(
+    polys: &[[&[f64]; 4]; 3],
+    count: usize,
+    x: [f64; 4],
+) -> [[f64; 4]; 3] {
+    debug_assert!(avx2_available());
+    // SAFETY: AVX2 + FMA checked by the caller; slice lengths by the wrapper.
+    unsafe {
+        match count {
+            1 => cheb_4queries_3comp_value_const::<1>(polys, x),
+            2 => cheb_4queries_3comp_value_const::<2>(polys, x),
+            3 => cheb_4queries_3comp_value_const::<3>(polys, x),
+            4 => cheb_4queries_3comp_value_const::<4>(polys, x),
+            5 => cheb_4queries_3comp_value_const::<5>(polys, x),
+            6 => cheb_4queries_3comp_value_const::<6>(polys, x),
+            7 => cheb_4queries_3comp_value_const::<7>(polys, x),
+            8 => cheb_4queries_3comp_value_const::<8>(polys, x),
+            9 => cheb_4queries_3comp_value_const::<9>(polys, x),
+            10 => cheb_4queries_3comp_value_const::<10>(polys, x),
+            11 => cheb_4queries_3comp_value_const::<11>(polys, x),
+            12 => cheb_4queries_3comp_value_const::<12>(polys, x),
+            13 => cheb_4queries_3comp_value_const::<13>(polys, x),
+            14 => cheb_4queries_3comp_value_const::<14>(polys, x),
+            15 => cheb_4queries_3comp_value_const::<15>(polys, x),
+            16 => cheb_4queries_3comp_value_const::<16>(polys, x),
+            _ => cheb_4queries_3comp_value_avx2_inner(polys, count, x),
+        }
+    }
+}
+
+/// Four-query AVX2 value/derivative of three component polynomial families.
+pub(super) fn cheb_4queries_3comp_state_avx2(
+    polys: &[[&[f64]; 4]; 3],
+    count: usize,
+    x: [f64; 4],
+) -> ([[f64; 4]; 3], [[f64; 4]; 3]) {
+    debug_assert!(avx2_available());
+    // SAFETY: AVX2 + FMA checked by the caller; slice lengths by the wrapper.
+    unsafe {
+        match count {
+            1 => cheb_4queries_3comp_state_const::<1>(polys, x),
+            2 => cheb_4queries_3comp_state_const::<2>(polys, x),
+            3 => cheb_4queries_3comp_state_const::<3>(polys, x),
+            4 => cheb_4queries_3comp_state_const::<4>(polys, x),
+            5 => cheb_4queries_3comp_state_const::<5>(polys, x),
+            6 => cheb_4queries_3comp_state_const::<6>(polys, x),
+            7 => cheb_4queries_3comp_state_const::<7>(polys, x),
+            8 => cheb_4queries_3comp_state_const::<8>(polys, x),
+            9 => cheb_4queries_3comp_state_const::<9>(polys, x),
+            10 => cheb_4queries_3comp_state_const::<10>(polys, x),
+            11 => cheb_4queries_3comp_state_const::<11>(polys, x),
+            12 => cheb_4queries_3comp_state_const::<12>(polys, x),
+            13 => cheb_4queries_3comp_state_const::<13>(polys, x),
+            14 => cheb_4queries_3comp_state_const::<14>(polys, x),
+            15 => cheb_4queries_3comp_state_const::<15>(polys, x),
+            16 => cheb_4queries_3comp_state_const::<16>(polys, x),
+            _ => cheb_4queries_3comp_state_avx2_inner(polys, count, x),
+        }
     }
 }
 

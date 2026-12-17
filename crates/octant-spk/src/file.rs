@@ -255,11 +255,24 @@ impl File {
     ///
     /// Returns [`EvalError`] for a checksum/container/frame mismatch.
     pub fn ephemeris(&self) -> Result<Ephemeris<'_>, EvalError> {
+        let bytes = self.store.as_bytes();
         if self.verify == Verify::Payload {
-            self.verify_payload()?;
-            Ephemeris::from_verified_bytes(self.store.as_bytes())
+            if let Some(result) = self.payload.get() {
+                return match result {
+                    Ok(()) => Ephemeris::from_verified_bytes(bytes),
+                    Err(error) => Err((*error).into()),
+                };
+            }
+            // Parse and validate once (structure + SHA-256) and build the
+            // ephemeris from that same container instead of parsing the bytes a
+            // second time.
+            let container = Container::parse(bytes, Verify::Payload)?;
+            let ephemeris = Ephemeris::from_container(container, true);
+            let _ = self.payload.set(Ok(()));
+            ephemeris
         } else {
-            Ephemeris::from_bytes_with_verify(self.store.as_bytes(), Verify::HeaderOnly)
+            let container = Container::parse(bytes, Verify::HeaderOnly)?;
+            Ephemeris::from_container(container, false)
         }
     }
 }

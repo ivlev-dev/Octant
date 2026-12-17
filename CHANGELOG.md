@@ -83,7 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     inputs, pass-1 DAF planning, later-input priority, uniform-segment merge
     (`BTreeMap`, O(n log n)), half-open intervals, type 19 expansion,
     incremental SHA-256, atomic rename; RAM independent of multi-GB input
-    (DE441 3.37 GB container in ~40.3 s, 16 sections). SPK types
+    (DE441 3.37 GB container, 16 sections; ~40.3 s on a quiet host initially,
+    then O2 pipeline 71.1 → 51.3 s on a loaded host). SPK types
     1/2/3/5/8/9/12/13/14/15/17/18/19/20/21; types 4/6/7/10/16/unknown →
     `UnsupportedSpkType`.
   - Frames: NAIF 1 identity, 17 ECLIPJ2000 (`84 381.448″`), 1 900 017
@@ -103,6 +104,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   variants and synthetic analytical layouts; `fuzz_like` 200 mutations/seed
   pass. CI artifact is `octant-data-v4`; `unsafe-audit` additionally pins the
   single `xtask/src/spk/mmap.rs` allow.
+
+#### Performance (O1/O2, baseline `a8f1cbf`)
+
+Measured on a noisy host (loadavg 12–20; release, taskset, 9 alternating
+rounds); ratios are the signal, absolutes are indicative. Full tables in
+`docs/benchmarks.md`.
+
+- Numerical compute/SIMD (O1): precomputed graph paths (all-pairs ≤ 64 nodes +
+  direct fallback, `FastPathCache`), zero-copy `ChebFast` view with O(1)
+  uniform index, `Workspace` caches (Hermite plan/Newton coefficients,
+  tabular/MDA brackets, parsed MDA records), const-generic AVX2+FMA Clenshaw
+  `K = 1..16` 3-component kernels (`chebyshev_eval_3comp_*`, 4 dates/4
+  queries, dispatch once via `ChebKernel`), `states_many`/batch fast paths
+  without BFS/re-validation, `EquinoctialFast`, inverse-denominator tables and
+  `as_slice` plane reads; no new `unsafe`/allows. `de440s` single state
+  1621/2127 → 191/223 ns (8.5×/9.5×), with `Workspace` 777/899 → 162/192 ns
+  (4.8×/4.7×); `de440` single 8.5×/4.9×; batches 2.7–3.3×; `states_many` 4×1
+  7.3–9.5×; Tabular `codes_300ast` 8.2–8.5× with Workspace; AVX2 vs candidate
+  scalar ~4.1× single, 2.0–3.1× batch. Accuracy over 2675 states across all
+  real containers: worst_abs 9.54e-7 km (`de440s`/`de440`), relative
+  ≤ 1.75e-13 (Tabular); tests/Horizons pass; analytical instruction counters
+  unchanged. Trade-offs: cold one-shot Tabular without `Workspace` ~1.45×
+  (with `Workspace` ~8×), `Workspace` +3–4 KB, larger code/compile time.
+- Loading/conversion (O2): chunked parallel validation of numeric banks
+  (`ChebUniformFixed`/`ChebVelocity`/`MDA`/SoA `Tabular`, ≥ 1 MiB, > 1 worker,
+  only inside the already-parallel container path; deterministic lowest-offset
+  `CorruptSection`; small/sequential/`no_std`/fuzz inputs keep the
+  allocation-free loop), `all_finite_slice` kept as the auto-vectorised
+  8-element scan, single-parse `File::ephemeris()` (`from_container`,
+  `OnceLock` `Ok`/`Err`, no double parse in `Payload` mode), `xtask spk
+  convert` input SHA-256 in scoped background threads and 4 MiB staging
+  producer/consumer output writer/hasher (byte-identical output, no new
+  `unsafe`). `File::open+ephemeris` DE440s 43.5 → 35.1 ms (1.29×), DE440
+  232 → 175 ms (1.47×), DE441 `parse Payload` 4245 → 3804 ms (~1.11×);
+  `c2013a1` 30.4 → 13.6 ms (2.2×), `sat480` 36.1 → 15.2 ms (2.4×); converter
+  `de440s` 0.50 → 0.33 s, `de440` 1.66 → 0.82 s, `de441` 71.1 → 51.3 s
+  (1.39×), RSS ~3.25 GB unchanged. Workspace + `xtask` 94 + `fuzz_like` 100 +
+  `no_std` + rustdoc tests green; committed data/archive sizes unchanged.
+- Historical comparison vs the former schema-7 Chebyshev layout remains in
+  `docs/benchmarks.md` (single 3.7×, batch 8.8–10.7×) and is not the current
+  baseline.
 
 #### Changed (breaking)
 

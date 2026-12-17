@@ -85,13 +85,15 @@ Accuracy is unchanged: `vsop87.chk` oracle **420/420**; planetary official
 vectors worst **4.814e-9 au** (tolerance `1e-8 au`); ELP2000-82B Table H worst
 **5.241e-6 km** (tolerance `1e-5 km`).
 
-## JPL numerical v4
+## JPL numerical v4 (historical layout comparison)
 
 The numerical reader evaluates `OCTNUM4` banks with O(1) uniform-grid indexing
 and four-lane kernels in `octant-series` (`chebyshev_eval_4dates`,
 `chebyshev_eval_4queries`, `chebyshev_eval_4queries_state`; AVX2+FMA primary,
-SSE4.1/scalar fallbacks, runtime dispatch; `force-scalar` pins scalar). Results
-measured on the same Ryzen 5 3500U host against the former Chebyshev container layout:
+SSE4.1/scalar fallbacks, runtime dispatch; `force-scalar` pins scalar). The
+table below is the historical comparison against the former Chebyshev container
+layout; it is **not** the current optimization baseline (see O1/O2 below,
+whose baseline is commit `a8f1cbf`).
 
 | Case | Speed-up vs former Chebyshev reader |
 |---|---:|
@@ -104,20 +106,129 @@ measured on the same Ryzen 5 3500U host against the former Chebyshev container l
 The batch range covers the measured 4/64/1024-date cases on `de440s` (which
 shrank from ~40.3 MB in the former Chebyshev layout to 33 328 640 B in v4; SPK input 32 726 016 B).
 
-Conversion throughput (streaming `cargo xtask spk convert` on the same host):
+Historical conversion throughput (streaming `cargo xtask spk convert`, earlier
+`1 MiB BufWriter` implementation, same host; current pipeline numbers are in O2):
 
 | Input | SPK bytes | Output | Time | MaxRSS |
 |---|---:|---:|---:|---:|
 | `de440s.bsp` | 32 726 016 | 33 328 640 B (`de440s.octant`) | — | — |
 | `de441_part-1/2.bsp` | ~3.3 GB | 3 374 421 632 B (2 parts merged, 16 sections) | **40.3 s** | **3.23 GB** (includes mmap input pages) |
 
-The converter streams records to disk with a 1 MiB BufWriter and incremental
-SHA-256; peak memory is dominated by mapped input pages, not by a full
-in-memory copy.
-
+Peak memory is dominated by mapped input pages, not by a full in-memory copy.
 Accuracy: `de440s`/`de440` vs JPL Horizons gives Earth J2000 position difference
 **3.73e-14 AU** (0.0056 m), Mars 2025 **0.158 m**, Moon 2025 **2.003 m**
 (dominated by DE440s vs DE441 fit/model differences, not the evaluator).
+
+## O1 — numerical evaluation/SIMD optimization
+
+Baseline: commit `a8f1cbf` (parent of the optimization work), release build,
+`taskset` pinning, 9 alternating baseline/candidate rounds per case. The host
+was **heavily loaded (loadavg 12–20)** during these runs, so absolute values are
+indicative only; read the ratios and their order of magnitude, not clean
+absolute timings.
+
+What changed:
+
+- precomputed graph paths: all-pairs shortest paths for graphs with ≤ 64 nodes
+  (direct-edge fallback for larger containers), plus a compact `FastPathCache`
+  in `Workspace` for short paths;
+- `ChebFast`: zero-copy view of a Chebyshev bank with precomputed record
+  offsets/steps/inverse radius and records, O(1) uniform index (no `floor`/
+  `while`);
+- `Workspace` caches: `FastPathCache`, Hermite window plan/Newton
+  coefficients, tabular and MDA brackets, and parsed MDA records;
+- const-generic AVX2+FMA Clenshaw for `K = 1..16` with 3-component kernels
+  (`chebyshev_eval_3comp_*`, 4-date/4-query variants), runtime dispatch once
+  through `ChebKernel`;
+- `states_many`/batch fast paths without BFS or repeated validation;
+- `EquinoctialFast` precomputation, inverse-denominator tables for Hermite/MDA,
+  and plane reads via `as_slice` instead of `get`;
+- no new `unsafe` blocks or `#[allow(unsafe_code)]`: SIMD stays in the existing
+  `octant-series/src/sincos/x86.rs` (with safe dispatch in `chebyshev.rs`).
+
+Representative ratios (baseline → candidate; min/median where noted):
+
+| Case | Before | After | Ratio |
+|---|---:|---:|---:|
+| `de440s` single `state`, no Workspace (min/median) | 1621 / 2127 ns | 191 / 223 ns | **8.5× / 9.5×** |
+| `de440s` single `state`, Workspace (min/median) | 777 / 899 ns | 162 / 192 ns | **4.8× / 4.7×** |
+| `de440` single, no Workspace / Workspace | — | — | **8.5× / 4.9×** |
+| Moon, Workspace | — | — | **~4.3–5.4×** |
+| Mars, Workspace | — | — | **~2.6–4.5×** |
+| `de440s` batch 4 (same/cross) | — | — | **2.8–3.2×** |
+| `de440s` batch 64 | — | — | **2.7×** |
+| `de440s` batch 1024 | — | — | **2.75–3.3×** |
+| `states_many` 4 bodies × 1 date | — | — | **7.3–9.5×** |
+| `states_many` 4×4 grouped / interleaved | — | — | **3.4–3.6× / 6.4–6.5×** |
+| `mar099s` / `jup349` | — | — | **2.5–4.1× / 2.5–4.6×** |
+| `codes_300ast` (Tabular), Workspace / batch 64 | — | — | **8.2–8.5× / 6.5–6.9×** |
+| `sat393_daphnis` (Elements), Workspace / batch 64 | — | — | **2.1× / 1.35×** |
+| `ison` (MDA), Workspace / batch 64 | — | — | **2.2× / 1.8×** |
+| `siding_spring_s46` (MDA) | — | — | **~1.8×** |
+| `c2013a1` single / batch 1024 | — | — | **3.1–3.7× / ~1.9×** |
+| AVX2 vs candidate scalar, single / batch | — | — | **~4.1× / 2.0–3.1×** |
+
+Accuracy: 2675 states compared baseline vs candidate across all real containers;
+`worst_abs = 9.54e-7 km` (`de440s`/`de440`), relative difference
+`≤ 1.75e-13` (Tabular); `sat393`/`ison` are exact (0 difference), `juno`
+`1.78e-15`. Tests and Horizons checks pass. Analytical `sincos`/VSOP/ELP/perf
+instruction counters are unchanged (ELP/VSOP counters identical).
+
+Trade-offs: a cold one-shot Tabular evaluation **without** `Workspace` is
+about **1.45× faster**; with `Workspace` it is ~**8×** (window cache). The
+`Workspace` struct grew by ~3–4 KB, and const-generic specialization increased
+code size and compile time.
+
+## O2 — loading and converter optimization
+
+Same caveat: paired median measurements on the loaded host; treat ratios as
+order-of-magnitude signals, not clean absolutes.
+
+What changed:
+
+- chunked parallel validation of numerical record banks
+  (`validate_record_payloads_parallel` / `validate_finite_region_parallel`)
+  for `ChebUniformFixed`, `ChebVelocity`, `MDA` and SoA `Tabular`, only with
+  `std` + `parallel`, a bank ≥ 1 MiB, and `> 1` worker thread; small,
+  sequential, `no_std` and fuzz inputs keep the allocation-free sequential
+  loop. A failure reports the lowest failing byte offset as `CorruptSection`
+  deterministically;
+- `all_finite_slice` remains the auto-vectorisable 8-element loop (manual
+  bit-twiddling / 16-wide variants were measured slower and rejected);
+- `File::ephemeris()` in `octant-spk`/`octant-jpl` parses and validates once
+  (`Ephemeris::from_container`, `OnceLock` caching `Ok`/`Err`, removing the
+  double parse in `Payload` mode);
+- the `xtask` converter hashes input SHA-256 in background scoped threads
+  concurrently with parsing/writing, and hashes/writes the output in a
+  dedicated worker through 4 MiB staging buffers (producer/consumer); the
+  output stays byte-identical.
+
+| Case | Before | After | Ratio |
+|---|---:|---:|---:|
+| DE440s `File::open+ephemeris` | 43.5 ms | 35.1 ms | **1.29×** |
+| DE440 `File::open+ephemeris` | 232 ms | 175 ms | **1.47×** |
+| DE441 `parse Payload` | 4245 ms | 3804 ms | **~1.11×** (min 3229 → 2959) |
+| DE441 `File::open+ephemeris` | 3731 ms | 3698 ms | median in noise (min 3423→2855 ms, **1.20×**) |
+| DE440s/440/441 `HeaderOnly` | — | — | **0.97–1.03×** (noise) |
+| Chunked path: `c2013a1` | 30.4 ms | 13.6 ms | **2.2×** |
+| Chunked path: `sat480` | 36.1 ms | 15.2 ms | **2.4×** |
+| Chunked path: `sat393_daphnis` | 0.104 ms | 0.032 ms | **~3.3×** |
+| Chunked path: `ison` | 0.89 ms | 0.11 ms | **~8×** |
+| Convert `de440s` | 0.50 s | 0.33 s | **1.5×** |
+| Convert `de440` | 1.66 s | 0.82 s | **2×** (3.7× at lower load earlier) |
+| Convert `de441` | 71.1 s | 51.3 s | **1.39×** (earlier baseline ~61 s) |
+
+Notes:
+
+- Output RSS did not grow (~3.25 GB for DE441, dominated by the mmap input).
+- SHA-256 remains sequential (~1.5–1.6 GB/s with SHA-NI), which bounds the
+  `Payload` speed-up without changing the contract.
+- With a cold page cache, `File` wins ~1.26× (DE440).
+- Analytical `File::dataset` was not changed (within noise).
+- Tests: workspace + `xtask` 94 + `fuzz_like` 100 + `no_std` + rustdoc are green;
+  committed data/archive sizes do not change.
+
+## Historical analytical records
 
 ## Historical analytical records
 

@@ -78,9 +78,8 @@ impl<'a> Ephemeris<'a> {
     }
 
     #[cfg(feature = "std")]
-    pub(crate) fn from_verified_bytes(bytes: &'a [u8]) -> Result<Self, EvalError> {
-        let inner = SpkEphemeris::from_verified_bytes(bytes)?;
-        Ok(Self { inner })
+    pub(crate) fn from_spk(inner: SpkEphemeris<'a>) -> Self {
+        Self { inner }
     }
 
     /// Returns the generic validated container view.

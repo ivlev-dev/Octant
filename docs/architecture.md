@@ -187,12 +187,18 @@ block index/aux/плоскости/finite/zero padding), cross-section checks
 выполняют независимые per-section проверки (аналитические и численные банки)
 на rayon-пуле; результаты собираются в порядке таблицы, cross-section проверки
 остаются последовательными — первая ошибка совпадает с последовательным путём.
-`Verify::Payload` перекрывает SHA-256 и структурную валидацию через
-`rayon::join`; структурная ошибка приоритетнее `ChecksumMismatch`. Пул
-инициализируется лениво, размер — physical cores, с уважением
-`RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` и чужого пула. Параллельный путь
-аллоцирует result-вектор (~42 КБ для VSOP2013) и потоки пула; `Container` heap
-не владеет.
+Если `section_count < 2 × threads` (мало больших секций), большие численные
+record-банки (`ChebUniformFixed`, `ChebVelocity`, `MDA`, SoA `Tabular`, ≥ 1 MiB,
+`threads > 1`) дополнительно делятся на чанки
+(`validate_record_payloads_parallel` / `validate_finite_region_parallel`);
+ошибка выбирает минимальный offset и даёт `CorruptSection` детерминированно.
+Маленькие/последовательные/`no_std`/fuzz-входы остаются на прежнем
+allocation-free цикле. `Verify::Payload` перекрывает SHA-256 и структурную
+валидацию через `rayon::join`; структурная ошибка приоритетнее
+`ChecksumMismatch`. Пул инициализируется лениво, размер — physical cores, с
+уважением `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` и чужого пула. Параллельный
+путь аллоцирует result-вектор (~42 КБ для VSOP2013), ограниченный результат
+чанков (≤ `4 × threads`) и потоки пула; `Container` heap не владеет.
 
 ### 2.3. Загрузчики, env, лимиты
 
@@ -213,8 +219,11 @@ block index/aux/плоскости/finite/zero padding), cross-section checks
   `SymlinkNotAllowed`.
 - Все загрузчики по умолчанию `Verify::Payload`; `*_with_verify(HeaderOnly)` —
   opt-in пропуск только SHA-256 с отложенным `verify_payload()`. Повторные
-  `dataset()`/`ephemeris()` переиспользуют проверенный digest, но заново
-  проходят структурную/теоретическую валидацию.
+  `dataset()` у аналитических теорий переиспользуют проверенный digest, но
+  заново проходят структурную/теоретическую валидацию. Численные
+  `File::ephemeris()` (`octant-spk`/`octant-jpl`) парсят и валидируют контейнер
+  один раз (`Ephemeris::from_container`) и кэшируют `Ok`/`Err` в `OnceLock`;
+  двойного парса в `Payload`-режиме нет.
 - `MmapStore` — read-only mmap; `CopyStore` — опциональный `copy-fallback`.
   fstat/TOCTOU-снимки до/после open/map; Unix `O_NOFOLLOW`; Windows
   pre-open reparse check (финальная гонка — документированный residual).
@@ -238,7 +247,10 @@ block index/aux/плоскости/finite/zero padding), cross-section checks
 - `sincos/chebyshev.rs`: `chebyshev_eval_4dates` (4 даты × 3 компоненты) и
   `chebyshev_eval_4queries` / `chebyshev_eval_4queries_state` (4 произвольных
   запроса) — AVX2+FMA с SSE4.1/скалярными fallback, safe-код (без новых
-  `unsafe`), runtime dispatch через feature detection.
+  `unsafe`), runtime dispatch через feature detection. Добавлены
+  const-generic AVX2+FMA ядра `K = 1..16` с 3-компонентными вариантами
+  (`chebyshev_eval_3comp_*`, 4 даты/4 запроса) и одноразовый runtime-dispatch
+  `ChebKernel`.
 - `x86.rs` — единственный SIMD `unsafe`-модуль воркспейса (1 allow).
 
 ---
@@ -305,22 +317,34 @@ block index/aux/плоскости/finite/zero padding), cross-section checks
   состояние), произвольная глубина, отрицательные ID, обнаружение циклов;
   выбор банка при нескольких на паре — `preferred`, затем `priority`, затем
   `series_id`. Отсутствие пути — `MissingSegment`; вне покрытия —
-  `OutOfRange`.
+  `OutOfRange`. При `build_graph` для графов ≤ 64 узлов предвычисляются
+  all-pairs кратчайшие пути (для больших контейнеров — direct-edge fallback),
+  есть компактный `FastPathCache` для коротких путей.
 - `state_km`, `state_km_et`, `state_au`, `state_au_et` и `_with(Workspace)`;
   батчи `state_batch`/`state_et_batch`/`state_km_batch`/`state_km_et_batch`
   (проверяют длину, конечность времени, покрытие всех дат до записи);
   `states_many*` для произвольных `Query`/`QueryEt` (группы по 4 одинаковых
-  `(target, center)` векторизуются). `Workspace` кэширует последний tabular
-  bracket и топологию пути. `path`/`path_et`/`paths` доступны при `std`.
+  `(target, center)` векторизуются). `Workspace` (растёт ~3–4 КБ) кэширует
+  топологию пути/`FastPathCache`, tabular/MDA brackets, Hermite-план
+  (обратные знаменатели) и Newton-коэффициенты, разобранную MDA-запись.
+  Батчи/`states_many` имеют быстрые пути без BFS и повторной валидации.
+  `path`/`path_et`/`paths` доступны при `std`.
 - Evaluator'ы encoding 1..7 — портированные SPICE-алгоритмы
   (`SPKE01/05/08/09/12/13/14/15/17/18/19/20/21`), Clenshaw для Chebyshev,
   `LAGRANGE18` — boundary-truncated окно SPKR18/SPKR19; encoding 7 требует
-  `std`/`libm`.
-- SIMD: uniform Chebyshev — O(1) индекс записи + 4-датные/4-запросные AVX2
-  ядра; `force-scalar` — portability fallback. Производительность и точность
-  — [`benchmarks.md`](benchmarks.md) и [`jpl.md`](jpl.md).
+  `std`/`libm`. Uniform Chebyshev читается через zero-copy `ChebFast`
+  (предвычисленные offsets/step/inverse radius/records, O(1) индекс без
+  `floor`/`while`); type 17 — через `EquinoctialFast`; плоскости читаются
+  через `as_slice` вместо `get`.
+- SIMD: uniform Chebyshev — O(1) индекс записи + const-generic AVX2+FMA
+  Clenshaw `K = 1..16` и 3-компонентные 4-датные/4-запросные ядра (dispatch
+  один раз через `ChebKernel`); `force-scalar` — portability fallback.
+  Производительность и точность — [`benchmarks.md`](benchmarks.md) и
+  [`jpl.md`](jpl.md).
 - `File`: `OCTANT_SPK_FILE` → `OCTANT_JPL_FILE` → `OCTANT_DATA_DIR/
-  jpl_de.octant`; default `Verify::Payload`; численный лимит 16 GiB.
+  jpl_de.octant`; default `Verify::Payload`; численный лимит 16 GiB;
+  `ephemeris()` парсит один раз (`from_container`) и кэширует `Ok`/`Err` в
+  `OnceLock`.
 - `EvalError::{Container, MissingSegment, OutOfRange, UnsupportedFrame,
   NonFiniteTime, LengthMismatch, UnsupportedEncoding, InvalidRecord}`.
 
@@ -353,8 +377,11 @@ block index/aux/плоскости/finite/zero padding), cross-section checks
    (O(n log n)), поздний вход приоритетнее, half-open интервалы, соседние
    границы сохраняются; `series_id` назначается per pair;
 5. запись во временный файл: header placeholder → таблица секций → банки
-   (64-aligned) → metadata JSON → padding до 64; инкрементальный SHA-256
-   payload; seek header; `sync_all`; atomic `rename`;
+   (64-aligned) → metadata JSON → padding до 64; payload форматируется в
+   4 MiB staging-буферы, выделенный worker пишет их и считает инкрементальный
+   SHA-256 (producer/consumer, byte-identical); входной SHA-256 считается в
+   фоновых scoped-потоках параллельно разбору/записи; seek header; `sync_all`;
+   atomic `rename`;
 6. `spk inspect`, `spk dump` для просмотра SPK/контейнеров; алиас `jpl`.
 
 ### 5.4. `xtask` аналитические конвертеры

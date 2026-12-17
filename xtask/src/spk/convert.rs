@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{BufWriter, Seek, SeekFrom, Write as _};
+use std::io::{Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 
 use crate::container4::{
     self, NUM_ENCODING_CHEB_TABLE, NUM_ENCODING_CHEB_UNIFORM_FIXED, NUM_ENCODING_CHEB_VELOCITY,
@@ -213,7 +214,6 @@ pub struct InputFile {
     pub path: String,
     pub name: String,
     pub bytes: u64,
-    pub sha256: [u8; 32],
     pub mmap: mmap::Mapped,
     pub _file: File,
     pub endian: Endian,
@@ -223,11 +223,6 @@ fn open_input(path: &Path) -> Result<InputFile, String> {
     let (file, mmap) =
         mmap::map_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let info = daf::parse(&mmap).map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut hasher = Sha256::new();
-    for chunk in mmap.chunks(1 << 20) {
-        hasher.update(chunk);
-    }
-    let digest = hasher.finish();
     let name = path
         .file_name()
         .map(|value| value.to_string_lossy().into_owned())
@@ -236,11 +231,19 @@ fn open_input(path: &Path) -> Result<InputFile, String> {
         path: path.display().to_string(),
         name,
         bytes: mmap.len() as u64,
-        sha256: digest,
         mmap,
         _file: file,
         endian: info.endian,
     })
+}
+
+/// Hashes one mapped input file with the xtask's FIPS 180-4 SHA-256.
+fn hash_input_bytes(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for chunk in data.chunks(1 << 20) {
+        hasher.update(chunk);
+    }
+    hasher.finish()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1839,6 +1842,7 @@ fn json_escape(value: &str) -> String {
 
 fn build_metadata(
     inputs: &[InputFile],
+    input_digests: &[[u8; 32]],
     banks: &[PlannedBank],
     summary_count: usize,
     skipped: &[(i32, i32, i32)],
@@ -1867,7 +1871,7 @@ fn build_metadata(
             "{{\"file\":\"{}\",\"bytes\":{},\"sha256\":\"{}\"}}",
             json_escape(&input.name),
             input.bytes,
-            sha256::to_hex(&input.sha256)
+            sha256::to_hex(&input_digests[index])
         );
     }
     out.push_str("],\"skipped\":[");
@@ -1925,30 +1929,110 @@ fn build_metadata(
     out
 }
 
+const OUTPUT_BUFFER_BYTES: usize = 4 << 20;
+
+/// Pipelined payload writer: the producing thread formats container bytes
+/// into 4 MiB staging buffers while a dedicated worker writes them to the file
+/// and updates the incremental SHA-256. The digest is a sequential chain over
+/// the payload, so hashing can never be parallelised; this pipeline overlaps
+/// that chain with the converter's record formatting/read work instead, and
+/// keeps an identical byte stream and digest.
 struct PayloadWriter {
-    out: BufWriter<File>,
+    sender: Option<SyncSender<Vec<u8>>>,
+    recycler: Receiver<Vec<u8>>,
+    worker: Option<std::thread::JoinHandle<Result<(File, Sha256), String>>>,
+    buffer: Vec<u8>,
     pos: u64,
-    hasher: Sha256,
 }
 
 impl PayloadWriter {
-    fn new(file: File) -> Self {
-        Self {
-            out: BufWriter::with_capacity(1 << 20, file),
+    fn new(file: File) -> Result<Self, String> {
+        let (sender, receiver) = sync_channel::<Vec<u8>>(4);
+        let (recycler_tx, recycler) = sync_channel::<Vec<u8>>(4);
+        let worker = std::thread::Builder::new()
+            .name("octant-output-hash".to_string())
+            .spawn(move || -> Result<(File, Sha256), String> {
+                let mut file = file;
+                let mut hasher = Sha256::new();
+                while let Ok(mut buffer) = receiver.recv() {
+                    hasher.update(&buffer);
+                    file.write_all(&buffer)
+                        .map_err(|error| format!("write output: {error}"))?;
+                    buffer.clear();
+                    // Never block returning a spare buffer: the producer may
+                    // already be joining this worker at the end of the stream.
+                    let _ = recycler_tx.try_send(buffer);
+                }
+                file.flush()
+                    .map_err(|error| format!("write output: {error}"))?;
+                Ok((file, hasher))
+            })
+            .map_err(|error| format!("cannot start output writer: {error}"))?;
+        Ok(Self {
+            sender: Some(sender),
+            recycler,
+            worker: Some(worker),
+            buffer: Vec::with_capacity(OUTPUT_BUFFER_BYTES),
             pos: 0,
-            hasher: Sha256::new(),
+        })
+    }
+
+    fn next_buffer(&mut self) -> Vec<u8> {
+        match self.recycler.try_recv() {
+            Ok(mut buffer) => {
+                buffer.clear();
+                if buffer.capacity() < OUTPUT_BUFFER_BYTES {
+                    buffer.reserve(OUTPUT_BUFFER_BYTES - buffer.capacity());
+                }
+                buffer
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+                Vec::with_capacity(OUTPUT_BUFFER_BYTES)
+            }
         }
     }
 
-    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.hasher.update(bytes);
-        self.out
-            .write_all(bytes)
-            .map_err(|error| format!("write output: {error}"))?;
+    fn worker_failure(&mut self) -> String {
+        if let Some(worker) = self.worker.take() {
+            match worker.join() {
+                Ok(Err(error)) => error,
+                _ => "output writer stopped".to_string(),
+            }
+        } else {
+            "output writer stopped".to_string()
+        }
+    }
+
+    fn flush_buffer(&mut self) -> Result<(), String> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let buffer = std::mem::take(&mut self.buffer);
+        let Some(sender) = self.sender.as_ref() else {
+            return Err("output writer is finished".to_string());
+        };
+        if sender.send(buffer).is_err() {
+            self.buffer = self.next_buffer();
+            return Err(self.worker_failure());
+        }
+        self.buffer = self.next_buffer();
+        Ok(())
+    }
+
+    fn write(&mut self, mut bytes: &[u8]) -> Result<(), String> {
         self.pos = self
             .pos
             .checked_add(bytes.len() as u64)
             .ok_or("output position overflow")?;
+        while !bytes.is_empty() {
+            if self.buffer.len() == OUTPUT_BUFFER_BYTES {
+                self.flush_buffer()?;
+            }
+            let space = OUTPUT_BUFFER_BYTES - self.buffer.len();
+            let take = space.min(bytes.len());
+            self.buffer.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+        }
         Ok(())
     }
 
@@ -1972,6 +2056,30 @@ impl PayloadWriter {
             ));
         }
         self.write_zeros(absolute - current)
+    }
+
+    /// Flushes the last buffer, stops the worker and returns the file (with
+    /// the payload written) plus the payload SHA-256 digest.
+    fn finish(mut self) -> Result<(File, [u8; 32]), String> {
+        self.flush_buffer()?;
+        self.sender.take();
+        let worker = self
+            .worker
+            .take()
+            .ok_or_else(|| "output writer is finished".to_string())?;
+        let (file, hasher) = worker
+            .join()
+            .map_err(|_| "output writer thread panicked".to_string())??;
+        Ok((file, hasher.finish()))
+    }
+}
+
+impl Drop for PayloadWriter {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -2446,201 +2554,225 @@ pub fn convert(
     for path in inputs_spec {
         inputs.push(open_input(path)?);
     }
-    let mut raw = Vec::new();
-    let mut skipped = Vec::new();
-    let mut summary_count = 0_usize;
-    for (input_index, input) in inputs.iter().enumerate() {
-        let info = daf::parse(&input.mmap).map_err(|error| format!("{}: {error}", input.path))?;
-        for summary in &info.summaries {
-            summary_count += 1;
-            let mut segs = parse_layouts(
-                input_index,
-                &input.mmap,
-                input.endian,
-                summary,
-                custom_frames,
-                skip_unsupported_frames,
-                &mut skipped,
-            )
-            .map_err(|error| {
-                format!(
-                    "{}: target {} center {} type {} frame {}: {error}",
-                    input.path, summary.target, summary.center, summary.spk_type, summary.frame
+
+    std::thread::scope(|scope| -> Result<String, String> {
+        // Input SHA-256 digests are only needed for the metadata blob and the
+        // final report, both written after the banks. Hash every mapped input
+        // on its own scoped thread while the main thread parses, plans and
+        // formats the payload; multi-file conversions hash concurrently.
+        let hash_handles: Vec<_> = inputs
+            .iter()
+            .map(|input| {
+                let data: &[u8] = &input.mmap;
+                scope.spawn(move || hash_input_bytes(data))
+            })
+            .collect();
+
+        let mut raw = Vec::new();
+        let mut skipped = Vec::new();
+        let mut summary_count = 0_usize;
+        for (input_index, input) in inputs.iter().enumerate() {
+            let info =
+                daf::parse(&input.mmap).map_err(|error| format!("{}: {error}", input.path))?;
+            for summary in &info.summaries {
+                summary_count += 1;
+                let mut segs = parse_layouts(
+                    input_index,
+                    &input.mmap,
+                    input.endian,
+                    summary,
+                    custom_frames,
+                    skip_unsupported_frames,
+                    &mut skipped,
                 )
-            })?;
-            raw.append(&mut segs);
+                .map_err(|error| {
+                    format!(
+                        "{}: target {} center {} type {} frame {}: {error}",
+                        input.path, summary.target, summary.center, summary.spk_type, summary.frame
+                    )
+                })?;
+                raw.append(&mut segs);
+            }
         }
-    }
-    if raw.is_empty() {
-        return Err("no supported SPK segments were found".to_string());
-    }
-    let mut banks = plan_banks(&raw)?;
-    // Assign absolute offsets.
-    let table_len = 128_usize
-        .checked_mul(banks.len())
-        .ok_or("section table length overflow")?;
-    let mut cursor = align(
-        128_usize.checked_add(table_len).ok_or("offset overflow")?,
-        64,
-    );
-    for bank in &mut banks {
-        bank.term_offset = cursor as u64;
-        bank.term_len = bank.header.bank_len;
-        cursor = cursor
-            .checked_add(usize::try_from(bank.term_len).map_err(|_| "bank too large")?)
-            .ok_or("container length overflow")?;
-    }
-    let metadata_offset = if banks.is_empty() {
-        0
-    } else {
-        align(cursor, 8)
-    };
-    let metadata = build_metadata(&inputs, &banks, summary_count, &skipped);
-    let metadata_len = metadata.len() as u64;
-    let total_len = align(
-        usize::try_from(
-            (metadata_offset as u64)
-                .checked_add(metadata_len)
-                .ok_or("container length overflow")?,
-        )
-        .map_err(|_| "container too large")?,
-        64,
-    );
-    let metadata_offset_u64 = if metadata.is_empty() {
-        0
-    } else {
-        metadata_offset as u64
-    };
-
-    if let Some(parent) = output.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        if raw.is_empty() {
+            return Err("no supported SPK segments were found".to_string());
         }
-    }
-    let temp = output.with_extension(format!("tmp{}", std::process::id()));
-    let file = File::create(&temp).map_err(|error| format!("{}: {error}", temp.display()))?;
-    let mut file = file;
-    file.write_all(&[0_u8; 128])
-        .map_err(|error| format!("{}: {error}", temp.display()))?;
-    let mut writer = PayloadWriter::new(file);
-    // Section table bytes.
-    let mut table = Vec::with_capacity(table_len);
-    for bank in &banks {
-        let mut section = SectionHeaderV4 {
-            body_id: bank.body_id,
-            frame_scheme: FRAME_SCHEME_OCTANT,
-            coordinate_system: 1,
-            units: 3,
-            time_scale: 1,
-            kind: bank.kind,
-            bank_kind: 2,
-            coordinate: 1,
-            frame_id: FRAME_ICRF_J2000,
-            validity_start: bank.validity_start,
-            validity_end: bank.validity_end,
-            term_offset: bank.term_offset,
-            term_len: bank.term_len,
-            term_count: bank.record_count,
-            target: bank.target,
-            center: bank.center,
-            series_id: bank.series_id,
-            bank_mode: u16::from(bank.encoding),
-            alpha: 0,
-            time_unit: 3,
-            flags: if bank.body_id != 0 { 1 } else { 0 },
-            ..SectionHeaderV4::default()
+        let mut banks = plan_banks(&raw)?;
+        // Assign absolute offsets.
+        let table_len = 128_usize
+            .checked_mul(banks.len())
+            .ok_or("section table length overflow")?;
+        let mut cursor = align(
+            128_usize.checked_add(table_len).ok_or("offset overflow")?,
+            64,
+        );
+        for bank in &mut banks {
+            bank.term_offset = cursor as u64;
+            bank.term_len = bank.header.bank_len;
+            cursor = cursor
+                .checked_add(usize::try_from(bank.term_len).map_err(|_| "bank too large")?)
+                .ok_or("container length overflow")?;
+        }
+        let metadata_offset = if banks.is_empty() {
+            0
+        } else {
+            align(cursor, 8)
         };
-        section.has_period = 0;
-        table.extend_from_slice(&container4::encode_section_v4(&section));
-    }
-    writer.write(&table)?;
-    for bank in &banks {
-        writer.pad_to(bank.term_offset)?;
-        write_bank(&mut writer, bank, &inputs, &raw)?;
-        let current = 128 + writer.pos;
-        if current != bank.term_offset + bank.term_len {
-            return Err(format!(
-                "internal: bank ended at {current}, expected {}",
-                bank.term_offset + bank.term_len
-            ));
-        }
-    }
-    if metadata_offset_u64 != 0 {
-        writer.pad_to(metadata_offset_u64)?;
-        writer.write(metadata.as_bytes())?;
-    }
-    writer.pad_to(total_len as u64)?;
-    let payload_sha = writer.hasher.clone().finish();
-    let header = container4::encode_header_v4(
-        THEORY_ID,
-        banks.len() as u32,
-        total_len as u64,
-        metadata_offset_u64,
-        metadata_len,
-        0,
-        0,
-        payload_sha,
-    );
-    let mut file = writer
-        .out
-        .into_inner()
-        .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
-    file.flush()
-        .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|error| format!("cannot seek {}: {error}", temp.display()))?;
-    file.write_all(&header)
-        .map_err(|error| format!("cannot write header {}: {error}", temp.display()))?;
-    file.sync_all()
-        .map_err(|error| format!("cannot sync {}: {error}", temp.display()))?;
-    drop(file);
-    fs::rename(&temp, output).map_err(|error| {
-        let _ = fs::remove_file(&temp);
-        format!("cannot rename {}: {error}", output.display())
-    })?;
 
-    let mut report = String::new();
-    let _ = writeln!(report, "SPK v4 container written: {}", output.display());
-    let _ = writeln!(
-        report,
-        "  format_version=4 term_schema=8 theory_id={THEORY_ID} sections={} sources={}",
-        banks.len(),
-        inputs.len()
-    );
-    let _ = writeln!(report, "  bytes: {total_len}");
-    let _ = writeln!(report, "  payload_sha256: {}", sha256::to_hex(&payload_sha));
-    if !skipped.is_empty() {
+        if let Some(parent) = output.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+            }
+        }
+        let temp = output.with_extension(format!("tmp{}", std::process::id()));
+        let file = File::create(&temp).map_err(|error| format!("{}: {error}", temp.display()))?;
+        let mut file = file;
+        file.write_all(&[0_u8; 128])
+            .map_err(|error| format!("{}: {error}", temp.display()))?;
+        let mut writer =
+            PayloadWriter::new(file).map_err(|error| format!("{}: {error}", temp.display()))?;
+        // Section table bytes.
+        let mut table = Vec::with_capacity(table_len);
+        for bank in &banks {
+            let mut section = SectionHeaderV4 {
+                body_id: bank.body_id,
+                frame_scheme: FRAME_SCHEME_OCTANT,
+                coordinate_system: 1,
+                units: 3,
+                time_scale: 1,
+                kind: bank.kind,
+                bank_kind: 2,
+                coordinate: 1,
+                frame_id: FRAME_ICRF_J2000,
+                validity_start: bank.validity_start,
+                validity_end: bank.validity_end,
+                term_offset: bank.term_offset,
+                term_len: bank.term_len,
+                term_count: bank.record_count,
+                target: bank.target,
+                center: bank.center,
+                series_id: bank.series_id,
+                bank_mode: u16::from(bank.encoding),
+                alpha: 0,
+                time_unit: 3,
+                flags: if bank.body_id != 0 { 1 } else { 0 },
+                ..SectionHeaderV4::default()
+            };
+            section.has_period = 0;
+            table.extend_from_slice(&container4::encode_section_v4(&section));
+        }
+        writer.write(&table)?;
+        for bank in &banks {
+            writer.pad_to(bank.term_offset)?;
+            write_bank(&mut writer, bank, &inputs, &raw)?;
+            let current = 128 + writer.pos;
+            if current != bank.term_offset + bank.term_len {
+                return Err(format!(
+                    "internal: bank ended at {current}, expected {}",
+                    bank.term_offset + bank.term_len
+                ));
+            }
+        }
+
+        // The bank pass overlapped the background input hashing; collect the
+        // digests now to build the metadata blob at the end of the payload.
+        let mut digests = Vec::with_capacity(hash_handles.len());
+        for handle in hash_handles {
+            digests.push(
+                handle
+                    .join()
+                    .map_err(|_| "input hashing thread panicked".to_string())?,
+            );
+        }
+        let metadata = build_metadata(&inputs, &digests, &banks, summary_count, &skipped);
+        let metadata_len = metadata.len() as u64;
+        let total_len = align(
+            usize::try_from(
+                (metadata_offset as u64)
+                    .checked_add(metadata_len)
+                    .ok_or("container length overflow")?,
+            )
+            .map_err(|_| "container too large")?,
+            64,
+        );
+        let metadata_offset_u64 = if metadata.is_empty() {
+            0
+        } else {
+            metadata_offset as u64
+        };
+        if metadata_offset_u64 != 0 {
+            writer.pad_to(metadata_offset_u64)?;
+            writer.write(metadata.as_bytes())?;
+        }
+        writer.pad_to(total_len as u64)?;
+        let (mut file, payload_sha) = writer.finish()?;
+        let header = container4::encode_header_v4(
+            THEORY_ID,
+            banks.len() as u32,
+            total_len as u64,
+            metadata_offset_u64,
+            metadata_len,
+            0,
+            0,
+            payload_sha,
+        );
+        file.flush()
+            .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| format!("cannot seek {}: {error}", temp.display()))?;
+        file.write_all(&header)
+            .map_err(|error| format!("cannot write header {}: {error}", temp.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("cannot sync {}: {error}", temp.display()))?;
+        drop(file);
+        fs::rename(&temp, output).map_err(|error| {
+            let _ = fs::remove_file(&temp);
+            format!("cannot rename {}: {error}", output.display())
+        })?;
+
+        let mut report = String::new();
+        let _ = writeln!(report, "SPK v4 container written: {}", output.display());
         let _ = writeln!(
             report,
-            "  skipped segments (unsupported frames): {}",
-            skipped.len()
+            "  format_version=4 term_schema=8 theory_id={THEORY_ID} sections={} sources={}",
+            banks.len(),
+            inputs.len()
         );
-    }
-    for input in &inputs {
-        let _ = writeln!(
-            report,
-            "  source: {} ({} bytes, sha256 {})",
-            input.name,
-            input.bytes,
-            sha256::to_hex(&input.sha256)
-        );
-    }
-    for bank in &banks {
-        let _ = writeln!(
-            report,
-            "  section: body={} series={} target={} center={} encoding={} records={} JD {:.6}..{:.6} bank={}+{}",
-            bank.body_id,
-            bank.series_id,
-            bank.target,
-            bank.center,
-            bank.encoding,
-            bank.record_count,
-            bank.validity_start,
-            bank.validity_end,
-            bank.term_offset,
-            bank.term_len
-        );
-    }
-    Ok(report)
+        let _ = writeln!(report, "  bytes: {total_len}");
+        let _ = writeln!(report, "  payload_sha256: {}", sha256::to_hex(&payload_sha));
+        if !skipped.is_empty() {
+            let _ = writeln!(
+                report,
+                "  skipped segments (unsupported frames): {}",
+                skipped.len()
+            );
+        }
+        for (input, digest) in inputs.iter().zip(&digests) {
+            let _ = writeln!(
+                report,
+                "  source: {} ({} bytes, sha256 {})",
+                input.name,
+                input.bytes,
+                sha256::to_hex(digest)
+            );
+        }
+        for bank in &banks {
+            let _ = writeln!(
+                report,
+                "  section: body={} series={} target={} center={} encoding={} records={} JD {:.6}..{:.6} bank={}+{}",
+                bank.body_id,
+                bank.series_id,
+                bank.target,
+                bank.center,
+                bank.encoding,
+                bank.record_count,
+                bank.validity_start,
+                bank.validity_end,
+                bank.term_offset,
+                bank.term_len
+            );
+        }
+        Ok(report)
+    })
 }

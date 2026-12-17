@@ -38,10 +38,17 @@ path-restricted.
   by section records: VSOP87 5 307 712 B; ELP82B 1 135 552 B; planetary total
   115 402 560 B). JPL DE containers are converted locally from NAIF SPK; none
   are committed or bundled.
-- Performance: de440s single state 3.7× faster than the former Chebyshev
-  Chebyshev container; batch of 4/64/1024 dates 8.8–10.7× faster; AVX2 vs
-  scalar ~1.6–1.7× on batches; analytical theory regression vs the master
-  baseline is within noise (see [`docs/benchmarks.md`](docs/benchmarks.md)).
+- Performance: vs the pre-optimization baseline `a8f1cbf` (noisy host,
+  loadavg 12–20; ratios, not clean absolutes), `de440s` single state improved
+  8.5×/9.5× (min/median, 1621/2127 → 191/223 ns), or 4.8×/4.7× with
+  `Workspace` (777/899 → 162/192 ns); batches 2.7–3.3×; `states_many` 4×1
+  7.3–9.5×; Tabular `codes_300ast` 8.2–8.5× with Workspace; AVX2 vs scalar
+  ~4.1× single and 2.0–3.1× batch. Loading/conversion: DE440s
+  `File::open+ephemeris` 1.29×, DE440 1.47×, chunked validation 2.2–2.4× on
+  c2013a1/sat480, `spk convert` 1.5–2× (DE440s/DE440) and 1.39× (DE441).
+  Historical vs the former schema-7 Chebyshev layout: single 3.7×, batch
+  4/64/1024 8.8–10.7×. Analytical theory regression vs the master baseline is
+  within noise (see [`docs/benchmarks.md`](docs/benchmarks.md)).
 - Accuracy unchanged: `vsop87.chk` oracle 420/420; planetary `.ctl` reference
   worst 5.106e-11 (tolerance 5.198e-11), long-range 4.814e-9 au (tolerance
   1e-8 au); ELP2000-82B Table H worst 5.241e-6 km.
@@ -56,7 +63,7 @@ path-restricted.
 | `octant-vsop87` | VSOP87 A–E semantics and evaluator, per-variant features. |
 | `octant-elp2000` | ELP2000-82B lunar theory evaluator (geocentric J2000). |
 | `octant-planetary` | VSOP2013/2010 and TOP2013/2010 planetary theories (heliocentric J2000). |
-| `octant-spk` | Generic numerical v4 `OCTNUM4` reader/evaluator: 7 encodings, graph paths, batches, `Workspace`, SIMD, `no_std`/`libm`; `forbid(unsafe_code)`. |
+| `octant-spk` | Generic numerical v4 `OCTNUM4` reader/evaluator: 7 encodings, precomputed/cached graph paths, batches and `Workspace` caches (path, tabular/MDA brackets, Hermite plan, MDA records), const-generic SIMD, `no_std`/`libm`; `forbid(unsafe_code)`. |
 | `octant-jpl` | JPL DE facade over `octant-spk`: `Body`, AU/AU-day and km/km-s states, coverage/segments, `File`; feature `jpl` in the facade (optional). |
 | `octant` | Facade that re-exports the stable API (`spk` and `jpl` features off by default). |
 | `octant-tests` | Cross-crate integration tests and benchmarks. |
@@ -254,16 +261,47 @@ The analytical evaluator picks a kernel once per dataset. **AVX2 256-bit
 whenever the CPU has AVX2+FMA. SSE4.1 (2 lanes) and the portable scalar kernel
 are fallbacks for CPUs without AVX2, for `force-scalar` builds, and for
 arguments beyond the polynomial reduction limit (which take the reference path).
-The numerical reader uses O(1) uniform-grid indexing and four-date/four-query
-Chebyshev kernels in `octant-series` with the same dispatch.
+The numerical reader uses O(1) uniform-grid indexing via a zero-copy
+`ChebFast` view, precomputed graph paths (all-pairs ≤ 64 nodes, direct-edge
+fallback), `Workspace` caches (FastPathCache, tabular/MDA brackets, Hermite
+plan/Newton coefficients, parsed MDA records), and const-generic AVX2+FMA
+Clenshaw `K = 1..16` three-component kernels in `octant-series`
+(`chebyshev_eval_3comp_*`, 4-date/4-query, dispatch once via `ChebKernel`),
+with the same `force-scalar`/SSE4.1/scalar fallbacks. Pass a reusable
+`Workspace` to the `*_with` methods in hot loops; it is `Copy`, allocation-free
+and grew ~3–4 KB with the new caches. A cold one-shot Tabular call without
+`Workspace` is ~1.45× faster, with `Workspace` ~8× (window cache).
 
-v4 regression vs the master baseline `6b6d58b` (dual-harness, quiet run, min of
-9 bursts; same-machine ratios) stays within noise for existing theories and
-`System`/load time (0.90–1.06); parse-header on VSOP grows +2–5 % because of the
-128-byte sections. Committed file sizes grew +0.03–0.22 %. JPL DE `de440s`
-single state is 3.7× faster than the former Chebyshev reader, batch 4/64/1024
-8.8–10.7× faster, AVX2 vs scalar ~1.6–1.7× on batches. Full tables, conditions
-and the historical measurements are in [`docs/benchmarks.md`](docs/benchmarks.md).
+v4 analytical regression vs the master baseline `6b6d58b` (dual-harness, quiet
+run, min of 9 bursts; same-machine ratios) stays within noise for existing
+theories and `System`/load time (0.90–1.06); parse-header on VSOP grows +2–5 %
+because of the 128-byte sections. Committed file sizes grew +0.03–0.22 %.
+
+JPL compute/SIMD (O1, baseline `a8f1cbf`, release, taskset, 9 alternating
+rounds on a noisy host with loadavg 12–20 — ratios/order, not clean absolutes):
+`de440s` single state 1621/2127 → 191/223 ns (8.5×/9.5×), with Workspace
+777/899 → 162/192 ns (4.8×/4.7×); `de440` single 8.5×/4.9×; Moon with
+Workspace ~4.3–5.4×, Mars ~2.6–4.5×; `de440s` batches 2.7–3.3×; `states_many`
+4×1 7.3–9.5×, 4×4 3.4–3.6×/6.4–6.5×; `mar099s` 2.5–4.1×, `jup349` 2.5–4.6×;
+Tabular `codes_300ast` 8.2–8.5× (Workspace) / 6.5–6.9× (batch 64); `sat393`
+Elements 2.1×/1.35×; `ison` MDA 2.2×/1.8×; `siding` MDA ~1.8×; `c2013a1`
+3.1–3.7× single / ~1.9× batch 1024; AVX2 vs candidate scalar ~4.1× single,
+2.0–3.1× batch. Accuracy baseline vs candidate over 2675 states across all
+real containers: worst absolute difference 9.54e-7 km (`de440s`/`de440`),
+relative ≤ 1.75e-13 (Tabular), `sat393`/`ison` exact, `juno` 1.78e-15;
+analytical instruction counters unchanged.
+
+Load/conversion (O2, same loaded-host caveat): chunked parallel numeric
+validation (≥ 1 MiB banks, > 1 worker, only inside the already-parallel
+container path) cut `c2013a1` 30.4 → 13.6 ms and `sat480` 36.1 → 15.2 ms;
+single-parse `File::ephemeris` cut DE440s 43.5 → 35.1 ms (1.29×) and DE440
+232 → 175 ms (1.47×); DE441 `parse Payload` 4245 → 3804 ms (~1.11×); the
+converter pipeline cut DE440s 0.50 → 0.33 s, DE440 1.66 → 0.82 s, DE441
+71.1 → 51.3 s (1.39×) with unchanged RSS (~3.25 GB) and byte-identical output.
+Historical vs the former Chebyshev container layout: single state 3.7×, batch
+4/64/1024 8.8–10.7×, AVX2 vs scalar ~1.6–1.7× on batches. Full tables,
+conditions and the historical measurements are in
+[`docs/benchmarks.md`](docs/benchmarks.md).
 
 Accuracy on the current build: the official `vsop87.chk` oracle passes all 420
 A–E records, the planetary `.ctl` reference grid has a worst difference of
@@ -271,7 +309,10 @@ A–E records, the planetary `.ctl` reference grid has a worst difference of
 4.814×10⁻⁹ au against 10⁻⁸ au), ELP2000-82B matches notice Table H within
 5.241×10⁻⁶ km (tolerance 10⁻⁵ km), and `de440s`/`de440` match Horizons to
 0.0056 m (Earth J2000), 0.158 m (Mars 2025) and 2.003 m (Moon 2025; DE440s vs
-DE441 fit difference).
+DE441 fit difference). The O1 baseline-vs-candidate comparison across 2675
+states on all real containers gives worst absolute difference 9.54e-7 km
+(`de440s`/`de440`) and relative ≤ 1.75e-13 (Tabular); tests and Horizons checks
+pass.
 
 ## `unsafe` and security
 

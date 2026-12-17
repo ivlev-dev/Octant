@@ -129,8 +129,13 @@ loader:
   cut cleanly on the 4-day grid.
 - Output is written sequentially to a temporary file with incremental SHA-256
   and atomically renamed. RAM is O(banks + small buffers), independent of the
-  input size. DE441 (3.37 GB two-part container, 16 sections) converts in
-  ~40.3 s; `MaxRSS` ~3.23 GB includes the mapped input pages.
+  input size. Input SHA-256 digests are computed in background scoped threads
+  concurrently with parsing/planning, and the output payload is formatted into
+  4 MiB staging buffers while a dedicated worker writes and hashes it
+  (producer/consumer pipeline); the output is byte-identical to the previous
+  path. DE441 (3.37 GB two-part container, 16 sections) converts in ~51 s on a
+  loaded host (paired median; earlier 40.3 s on a quiet host, baseline ~71 s in
+  the same loaded run); `MaxRSS` ~3.25 GB includes the mapped input pages.
 - Each output section gets `series_id = 0, 1, …` per `(body_id, target, center)`
   (this is how e.g. a comet with 36 149 SPK segments becomes 3 banks).
 - Source names, byte counts, SHA-256 digests, `skipped` segments, original
@@ -213,7 +218,7 @@ Main items:
 | `states_many`, `states_many_et`, `states_many_km`, `states_many_km_et` | arbitrary `Query`/`QueryEt` batches (vectorized over groups of four equal pairs) |
 | `coverage(target, center)`, `validity()`, `segments()`, `segment_count()` | coverage of one pair, overall hull, `SegmentInfo` iterator |
 | `path`, `path_et`, `paths` (only `std`) | resolved graph path (`PathStep`: edges, reversed flag, `section_index`, priority, series) and all distinct edges |
-| `Workspace` | caller-owned scratch caching last tabular bracket and graph topology; `Copy` and allocation-free |
+| `Workspace` | caller-owned scratch caching resolved path topology/`FastPathCache`, tabular and MDA brackets, Hermite plan/Newton coefficients and parsed MDA records; `Copy` and allocation-free (~3–4 KB larger than before) |
 | `EvalError` | `Container(DataError)`, `MissingSegment { target, center }`, `OutOfRange { target, center, start_jd, end_jd, jd }`, `UnsupportedFrame { frame_scheme, frame_id }`, `NonFiniteTime`, `LengthMismatch { expected, found }`, `UnsupportedEncoding { encoding }`, `InvalidRecord` |
 
 Graph resolution is generic and arbitrary-depth: banks are directed edges
@@ -327,8 +332,10 @@ have dedicated segments.
 - Default `open*`/`open_from_env` verify the payload SHA-256
   (`Verify::Payload`); `*_with_verify(Verify::HeaderOnly)` skips only the digest
   (structural validation, path confinement and mmap/stat checks remain) and
-  leaves `verify_payload()` for a later check. `File::open` with `mmap` maps
-  read-only; `copy-fallback` copies into memory.
+  leaves `verify_payload()` for a later check. `File::ephemeris()` parses and
+  validates once (`Ephemeris::from_container`) and caches the `Ok`/`Err`
+  outcome in a `OnceLock`, so `Payload` mode no longer parses the bytes twice.
+  `File::open` with `mmap` maps read-only; `copy-fallback` copies into memory.
 
 ### Features
 
@@ -349,7 +356,15 @@ finiteness of every `f64`, zero gaps/padding, section ordering and index blob
 structure. Numerical sections additionally require canonical frame, XYZ,
 km/km-s, TDB seconds, `bank_mode = encoding`, `target != center` and zero
 analytical extension fields. Parallel validation (`std` + `parallel`) applies
-to containers ≥ 2 MiB with ≥ 2 sections, including numerical banks. No new
+to containers ≥ 2 MiB with ≥ 2 sections, including numerical banks. When a
+container has fewer sections than twice the worker count (a few very large
+banks), large numeric record banks (≥ 1 MiB, more than one worker) are
+additionally split into chunks within rayon
+(`validate_record_payloads_parallel` / `validate_finite_region_parallel` for
+`ChebUniformFixed`, `ChebVelocity`, `MDA` and SoA `Tabular`); small, sequential,
+`no_std` and fuzz inputs stay on the allocation-free sequential path. A failure
+reports the lowest failing byte offset as `CorruptSection`, deterministically
+matching sequential priority. No new
 `unsafe` sites were added: the crate inventory remains three files / five
 `#[allow(unsafe_code)]` attributes (`octant-data/src/mmap.rs`,
 `octant-data/src/container.rs`, `octant-series/src/sincos/x86.rs`); `xtask`
@@ -367,7 +382,7 @@ Representative sizes:
 |---|---:|---|
 | `de440s.octant` | 33 328 640 | SPK 32 726 016; 14 sections, type 2; former Chebyshev layout was ~40.3 MB |
 | `de440.octant` | 122 155 008 | SPK 119 799 808 |
-| `de441.octant` | 3 374 421 632 | two-part SPK (~3.3 GB), 16 sections; 40.3 s conversion |
+| `de441.octant` | 3 374 421 632 | two-part SPK (~3.3 GB), 16 sections; ~51 s conversion on a loaded host (earlier 40.3 s quiet) |
 | `sat393_daphnis.octant` | 3 008 | small satellite kernel |
 | `sat480.octant` | 12 399 744 | satellite |
 | `siding_spring_s46.octant` | 37 959 488 | comet |
@@ -398,15 +413,58 @@ Accuracy checks against JPL Horizons and official reference grids:
 
 ## 7. Performance
 
-- Uniform fixed Chebyshev banks use O(1) record indexing.
-- The shared AVX2+FMA kernels evaluate four dates (`chebyshev_eval_4dates`) or
-  four arbitrary `(body, date)` queries (`chebyshev_eval_4queries`) across the
-  three components in one pass, with SSE4.1 and scalar fallbacks and
-  `force-scalar` to pin the portable path.
-- Compared with the former Chebyshev container layout, `de440s` is
-  **3.7× faster** for a single state; batch evaluations of 4 / 64 / 1024 dates
-  are **8.8–10.7×** faster; AVX2 vs scalar is about **1.6–1.7×** on batches.
-- The full benchmark table is in [`benchmarks.md`](benchmarks.md#jpl-numerical-v4).
+The compute/SIMD work (O1) is measured against commit `a8f1cbf`; the
+load/converter work (O2) against the same baseline. The measurement host was
+noisy (loadavg 12–20), so read ratios/order of magnitude rather than clean
+absolutes. Full tables and methodology are in
+[`benchmarks.md`](benchmarks.md#o1--numerical-evaluationsimd-optimization).
+
+- Uniform fixed Chebyshev banks use O(1) record indexing via a zero-copy
+  `ChebFast` view (precomputed offsets/step/inverse radius/records).
+- Graph paths are precomputed for small graphs (all-pairs shortest paths for
+  ≤ 64 nodes, direct-edge fallback otherwise) and cached in `Workspace` as
+  `FastPathCache`.
+- `Workspace` caches path topology, tabular/MDA brackets, Hermite plan/Newton
+  coefficients and parsed MDA records; `EquinoctialFast` precomputes type 17
+  constants; Hermite/MDA use inverse-denominator tables; plane reads go through
+  `as_slice`.
+- Const-generic AVX2+FMA Clenshaw kernels cover `K = 1..16` with
+  3-component variants (`chebyshev_eval_3comp_*`, 4 dates / 4 queries);
+  runtime dispatch happens once via `ChebKernel`, with SSE4.1/scalar fallbacks
+  and `force-scalar` to pin the portable path. Batch and `states_many` fast
+  paths skip BFS and repeated validation. No new `unsafe` was added.
+- Results: `de440s` single state nows 1621/2127 → 191/223 ns (min/median,
+  **8.5×/9.5×**), with Workspace 777/899 → 162/192 ns (**4.8×/4.7×**); `de440`
+  single without Workspace **8.5×**, with Workspace **4.9×**; Moon with Workspace
+  ~4.3–5.4×, Mars ~2.6–4.5×; `de440s` batches 2.7–3.3×; `states_many` 4×1
+  7.3–9.5×, 4×4 grouped/interleaved 3.4–3.6×/6.4–6.5×; `mar099s` 2.5–4.1×,
+  `jup349` 2.5–4.6×; Tabular `codes_300ast` 8.2–8.5× (Workspace) and
+  6.5–6.9× (batch 64); `sat393` Elements 2.1×/1.35×; `ison` MDA 2.2×/1.8×;
+  `siding` MDA ~1.8×; `c2013a1` 3.1–3.7× single / ~1.9× batch 1024; AVX2 vs
+  candidate scalar ~4.1× single, 2.0–3.1× batch.
+- Accuracy: 2675 states baseline vs candidate across all real containers,
+  `worst_abs = 9.54e-7 km` (`de440s`/`de440`), relative difference
+  `≤ 1.75e-13` (Tabular); `sat393`/`ison` exact, `juno` `1.78e-15`; tests and
+  Horizons checks pass; analytical `sincos`/VSOP/ELP/perf instruction counters
+  are unchanged.
+- Trade-offs: cold one-shot Tabular without `Workspace` is ~1.45× faster, with
+  `Workspace` ~8× (window cache); `Workspace` grew ~3–4 KB; const-generic
+  specialization increased code size and compile time.
+- Loading/conversion (O2): `File::open+ephemeris` DE440s 43.5 → 35.1 ms
+  (1.29×), DE440 232 → 175 ms (1.47×), DE441 `parse Payload` 4245 → 3804 ms
+  (~1.11×), DE441 `File::open+ephemeris` 3731 → 3698 ms (median in noise; min
+  3423 → 2855 ms, 1.20×); chunked validation `c2013a1` 30.4 → 13.6 ms (2.2×), `sat480`
+  36.1 → 15.2 ms (2.4×), `sat393_daphnis` 0.104 → 0.032 ms, `ison`
+  0.89 → 0.11 ms; converter `de440s` 0.50 → 0.33 s (1.5×), `de440`
+  1.66 → 0.82 s (2×; 3.7× earlier at lower load), `de441` 71.1 → 51.3 s
+  (1.39×; earlier baseline ~61 s). `HeaderOnly` is within noise (0.97–1.03×);
+  cold page cache `File` wins 1.26× (DE440); SHA-256 remains sequential
+  (~1.5–1.6 GB/s), bounding the `Payload` gain. Output RSS is unchanged
+  (~3.25 GB, mmap input). Tests: workspace + `xtask` 94 + `fuzz_like` 100 +
+  `no_std` + rustdoc green; committed data/archive sizes unchanged.
+- Historical comparison vs the former Chebyshev layout (pre-`a8f1cbf`):
+  `de440s` single state 3.7× faster, batch 4/64/1024 8.8–10.7×, AVX2 vs scalar
+  ~1.6–1.7× on batches.
 
 ## 8. Limitations and decisions
 

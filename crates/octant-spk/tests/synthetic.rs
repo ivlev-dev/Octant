@@ -1168,3 +1168,47 @@ fn metadata_and_stored_velocity_flags() {
 }
 
 const JD_J2000_FOR_TEST: f64 = 2_451_545.0;
+
+#[test]
+fn tabular_hermite_workspace_cache_matches_fresh_evaluation() {
+    let c = [0.0, 0.0, 0.0, 1.0]; // t^3
+    let tags = [0.0, 1.0, 3.0, 7.0, 12.0, 20.0, 30.0, 45.0];
+    let mut planes = vec![Vec::new(); 6];
+    for &t in &tags {
+        planes[0].push(polynomial(t, c));
+        planes[1].push(t);
+        planes[2].push(-t);
+        planes[3].push(poly_derivative(t, c));
+        planes[4].push(1.0);
+        planes[5].push(-1.0);
+    }
+    let bank = tabular_bank(21, 0, 0, 0, 4, false, 0.0, 0.0, Some(&tags), &planes);
+    let mut sections = vec![SectionSpec::new(
+        21,
+        0,
+        0,
+        jd_from_et(0.0),
+        jd_from_et(45.0),
+        NumericEncoding::Tabular,
+        8,
+        bank,
+    )];
+    let bytes = assemble(&mut sections);
+    let ep = Ephemeris::from_bytes(&bytes).unwrap();
+    let mut workspace = Workspace::new();
+    // Revisit the same window several times (plan hit then Newton cache hit)
+    // and cross window boundaries to exercise invalidation.
+    for et in [2.0, 2.4, 2.9, 15.5, 15.7, 30.0, 44.0, 2.1, 15.5, 2.2] {
+        let cached = ep
+            .state_km_et_with(Target(21), Center(0), et, &mut workspace)
+            .unwrap();
+        let fresh = ep.state_km_et(Target(21), Center(0), et).unwrap();
+        approx(cached.position.x, fresh.position.x, 1e-9);
+        approx(cached.position.y, fresh.position.y, 1e-9);
+        approx(cached.position.z, fresh.position.z, 1e-9);
+        approx(cached.velocity.x, fresh.velocity.x, 1e-8);
+        approx(cached.velocity.y, fresh.velocity.y, 1e-9);
+        approx(cached.velocity.z, fresh.velocity.z, 1e-9);
+        approx(cached.position.x, polynomial(et, c), 1e-6);
+    }
+}

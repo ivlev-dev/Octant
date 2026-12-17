@@ -532,13 +532,23 @@ per-section checks on a rayon pool (covering both analytical and numerical
 banks); results are collected in table order and cross-section checks
 (term-range overlap, shared-table ownership/equality, key ordering, per-body
 metadata) stay sequential, so the reported error is the first one the
-sequential loop would hit. `Verify::Payload` overlaps the payload SHA-256 with
-structural validation via `rayon::join`; a structural error still wins over
+sequential loop would hit. When the container has fewer sections than twice
+the worker count (a few very large sections), large numeric record banks
+`ChebUniformFixed`, `ChebVelocity`, `MDA` and SoA `Tabular` of at least 1 MiB
+are additionally split into chunks across the pool
+(`validate_record_payloads_parallel` / `validate_finite_region_parallel`,
+only with more than one worker); a failure reports the lowest failing byte
+offset as `CorruptSection`, deterministically matching sequential priority.
+Small, sequential, `no_std` and fuzz inputs keep the allocation-free
+sequential loop; `all_finite_slice` stays an auto-vectorisable 8-element
+check. `Verify::Payload` overlaps the payload SHA-256 with structural
+validation via `rayon::join`; a structural error still wins over
 `ChecksumMismatch`. The parallel path allocates a small per-section result
-vector (`~42 KiB` for VSOP2013) and initializes the global rayon pool on first
-use (physical cores unless `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` or an
-application pool is present); `Container` itself owns no heap storage. The
-small VSOP87/ELP82B containers stay below 2 MiB and on the sequential path.
+vector (`~42 KiB` for VSOP2013), a bounded chunk result (`≤ 4 × threads`), and
+initializes the global rayon pool on first use (physical cores unless
+`RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` or an application pool is present);
+`Container` itself owns no heap storage. The small VSOP87/ELP82B containers
+stay below 2 MiB and on the sequential path.
 
 ## 9. Shipped analytical instances
 

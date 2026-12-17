@@ -17,6 +17,8 @@ use octant_data::{Container, DataError, DataStore, SECTION_FLAG_PREFERRED, Verif
 use crate::error::EvalError;
 #[cfg(feature = "std")]
 use crate::evaluate::eval_cheb_uniform_fixed_4;
+#[cfg(feature = "std")]
+use crate::evaluate::{ChebFast, EquinoctialFast};
 use crate::evaluate::{RawState, et_from_jd, eval_bank, jd_from_et};
 use crate::workspace::{MAX_PATH, PathTopology, TopoStep, Workspace};
 
@@ -185,6 +187,36 @@ struct BankMeta<'a> {
     end_et: f64,
     section_index: u32,
     bank: NumericBank<'a>,
+    fast: Option<ChebFast<'a>>,
+    elements: Option<EquinoctialFast>,
+}
+
+/// One distinct `(target, center)` edge of the bank graph.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug)]
+struct Edge {
+    target: i32,
+    center: i32,
+    bank_start: u32,
+    bank_len: u32,
+}
+
+/// One step of a precomputed shortest path.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug)]
+struct PreStep {
+    edge: u32,
+    reversed: bool,
+}
+
+/// Precomputed shortest path for one ordered `(target, center)` pair.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug)]
+struct PathEntry {
+    target: i32,
+    center: i32,
+    start: u32,
+    len: u16,
 }
 
 /// A validated, borrowed numerical v4 container.
@@ -204,6 +236,12 @@ pub struct Ephemeris<'a> {
     verified: AtomicBool,
     #[cfg(feature = "std")]
     banks: Vec<BankMeta<'a>>,
+    #[cfg(feature = "std")]
+    edges: Vec<Edge>,
+    #[cfg(feature = "std")]
+    paths: Vec<PathEntry>,
+    #[cfg(feature = "std")]
+    path_steps: Vec<PreStep>,
 }
 
 impl core::fmt::Debug for Ephemeris<'_> {
@@ -307,6 +345,19 @@ impl<'a> Ephemeris<'a> {
         Self::build(container, true)
     }
 
+    /// Builds an ephemeris from an already parsed container.
+    ///
+    /// Used by the file loader so a file opened in [`Verify::Payload`] mode
+    /// validates the container once instead of parsing it again after the
+    /// checksum pass.
+    #[cfg(feature = "std")]
+    pub(crate) fn from_container(
+        container: Container<'a>,
+        verified: bool,
+    ) -> Result<Self, EvalError> {
+        Self::build(container, verified)
+    }
+
     fn build(container: Container<'a>, verified: bool) -> Result<Self, EvalError> {
         #[cfg(feature = "std")]
         let mut banks = Vec::new();
@@ -383,18 +434,217 @@ impl<'a> Ephemeris<'a> {
                 start_et: et_from_jd(section.validity_start),
                 end_et: et_from_jd(section.validity_end),
                 section_index: index as u32,
+                fast: ChebFast::from_bank(&bank),
+                elements: EquinoctialFast::from_bank(&bank),
                 bank,
             });
             let _ = (index, encoding);
         }
         #[cfg(feature = "std")]
         banks.sort_by_key(|meta| (meta.target, meta.center));
+        #[cfg(feature = "std")]
+        let (edges, paths, path_steps) = Self::build_graph(&banks);
         Ok(Self {
             container,
             verified: AtomicBool::new(verified),
             #[cfg(feature = "std")]
             banks,
+            #[cfg(feature = "std")]
+            edges,
+            #[cfg(feature = "std")]
+            paths,
+            #[cfg(feature = "std")]
+            path_steps,
         })
+    }
+
+    #[cfg(feature = "std")]
+    fn build_graph(banks: &[BankMeta<'a>]) -> (Vec<Edge>, Vec<PathEntry>, Vec<PreStep>) {
+        let mut edges: Vec<Edge> = Vec::new();
+        let mut index = 0_usize;
+        while index < banks.len() {
+            let meta = &banks[index];
+            let start = index;
+            while index < banks.len()
+                && banks[index].target == meta.target
+                && banks[index].center == meta.center
+            {
+                index += 1;
+            }
+            edges.push(Edge {
+                target: meta.target,
+                center: meta.center,
+                bank_start: start as u32,
+                bank_len: (index - start) as u32,
+            });
+        }
+        let mut nodes: Vec<i32> = Vec::new();
+        for edge in &edges {
+            nodes.push(edge.target);
+            nodes.push(edge.center);
+        }
+        nodes.sort_unstable();
+        nodes.dedup();
+        let mut paths: Vec<PathEntry> = Vec::new();
+        let mut path_steps: Vec<PreStep> = Vec::new();
+        // Precompute all-pairs shortest paths for small graphs. Containers
+        // with hundreds of bodies keep the direct-edge fast path instead.
+        if nodes.len() <= 64 && !edges.is_empty() {
+            let n_nodes = nodes.len();
+            let mut adj: Vec<Vec<(u32, usize, bool)>> = vec![Vec::new(); n_nodes];
+            for (edge_index, edge) in edges.iter().enumerate() {
+                let Ok(a) = nodes.binary_search(&edge.target) else {
+                    continue;
+                };
+                let Ok(b) = nodes.binary_search(&edge.center) else {
+                    continue;
+                };
+                if a != b {
+                    adj[a].push((edge_index as u32, b, false));
+                    adj[b].push((edge_index as u32, a, true));
+                }
+            }
+            let mut overflow = false;
+            'outer: for start in 0..n_nodes {
+                let mut prev_node = [usize::MAX; 64];
+                let mut prev_edge = [0_u32; 64];
+                let mut prev_rev = [false; 64];
+                let mut queue = [0_usize; 64];
+                let mut head = 0_usize;
+                let mut tail = 1_usize;
+                queue[0] = start;
+                prev_node[start] = start;
+                while head < tail {
+                    let current = queue[head];
+                    head += 1;
+                    for &(edge, neighbor, reversed) in &adj[current] {
+                        if prev_node[neighbor] != usize::MAX {
+                            continue;
+                        }
+                        prev_node[neighbor] = current;
+                        prev_edge[neighbor] = edge;
+                        prev_rev[neighbor] = reversed;
+                        queue[tail] = neighbor;
+                        tail += 1;
+                    }
+                }
+                let mut reversed_steps: [(u32, bool); 64] = [(0, false); 64];
+                for target in 0..n_nodes {
+                    if target == start || prev_node[target] == usize::MAX {
+                        continue;
+                    }
+                    let mut len = 0_usize;
+                    let mut cursor = target;
+                    while cursor != start {
+                        reversed_steps[len] = (prev_edge[cursor], prev_rev[cursor]);
+                        len += 1;
+                        cursor = prev_node[cursor];
+                    }
+                    if path_steps.len() + len > 65_536 {
+                        overflow = true;
+                        break 'outer;
+                    }
+                    let step_start = path_steps.len();
+                    for slot in (0..len).rev() {
+                        path_steps.push(PreStep {
+                            edge: reversed_steps[slot].0,
+                            reversed: reversed_steps[slot].1,
+                        });
+                    }
+                    paths.push(PathEntry {
+                        target: nodes[start],
+                        center: nodes[target],
+                        start: step_start as u32,
+                        len: len as u16,
+                    });
+                }
+            }
+            if overflow {
+                paths.clear();
+                path_steps.clear();
+            } else {
+                paths.sort_by_key(|entry| (entry.target, entry.center));
+                // Old resolution checks the direct `(target, center)` edge
+                // before any reversed or multi-hop route; keep that priority.
+                for (edge_index, edge) in edges.iter().enumerate() {
+                    if let Ok(index) = paths
+                        .binary_search_by_key(&(edge.target, edge.center), |entry| {
+                            (entry.target, entry.center)
+                        })
+                    {
+                        if let Some(entry) = paths.get(index) {
+                            if entry.len == 1 {
+                                if let Some(step) = path_steps.get_mut(entry.start as usize) {
+                                    step.edge = edge_index as u32;
+                                    step.reversed = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (edges, paths, path_steps)
+    }
+
+    #[cfg(feature = "std")]
+    fn find_edge_index(&self, target: i32, center: i32) -> Option<usize> {
+        self.edges
+            .binary_search_by_key(&(target, center), |edge| (edge.target, edge.center))
+            .ok()
+    }
+
+    #[cfg(feature = "std")]
+    fn find_edge(&self, target: i32, center: i32) -> Option<&Edge> {
+        self.find_edge_index(target, center)
+            .and_then(|index| self.edges.get(index))
+    }
+
+    #[cfg(feature = "std")]
+    fn lookup_path_steps(&self, target: i32, center: i32) -> Option<&[PreStep]> {
+        let index = self
+            .paths
+            .binary_search_by_key(&(target, center), |entry| (entry.target, entry.center))
+            .ok()?;
+        let entry = self.paths.get(index)?;
+        let start = entry.start as usize;
+        let end = start.checked_add(usize::from(entry.len))?;
+        self.path_steps.get(start..end)
+    }
+
+    #[cfg(feature = "std")]
+    fn select_bank_index_in_edge(&self, edge: &Edge, et: f64) -> Option<usize> {
+        let start = edge.bank_start as usize;
+        let end = start + edge.bank_len as usize;
+        if edge.bank_len == 1 {
+            let meta = self.banks.get(start)?;
+            if et >= meta.start_et - EDGE_EPSILON_SEC && et <= meta.end_et + EDGE_EPSILON_SEC {
+                Some(start)
+            } else {
+                None
+            }
+        } else {
+            let mut best: Option<(u8, u32, u32, u32, usize)> = None;
+            for index in start..end {
+                let Some(meta) = self.banks.get(index) else {
+                    break;
+                };
+                if et < meta.start_et - EDGE_EPSILON_SEC || et > meta.end_et + EDGE_EPSILON_SEC {
+                    continue;
+                }
+                let score = (
+                    u8::from(meta.preferred),
+                    meta.priority,
+                    meta.series_id,
+                    meta.section_index,
+                    index,
+                );
+                if best.is_none_or(|current| score > current) {
+                    best = Some(score);
+                }
+            }
+            best.map(|entry| entry.4)
+        }
     }
 
     /// Returns the generic validated container view.
@@ -486,25 +736,128 @@ impl<'a> Ephemeris<'a> {
 
     #[cfg(feature = "std")]
     fn select_bank_meta(&self, target: i32, center: i32, et: f64) -> Option<BankMeta<'a>> {
-        let mut best: Option<(u8, u32, u32, u32)> = None;
-        let mut selected: Option<BankMeta<'a>> = None;
-        for index in self.pair_range(target, center) {
-            let meta = self.banks[index];
-            if et < meta.start_et - EDGE_EPSILON_SEC || et > meta.end_et + EDGE_EPSILON_SEC {
-                continue;
-            }
-            let score = (
-                u8::from(meta.preferred),
-                meta.priority,
-                meta.series_id,
-                meta.section_index,
-            );
-            if best.is_none_or(|current| score > current) {
-                best = Some(score);
-                selected = Some(meta);
+        let edge = self.find_edge(target, center)?;
+        let index = self.select_bank_index_in_edge(edge, et)?;
+        self.banks.get(index).copied()
+    }
+
+    #[cfg(feature = "std")]
+    fn eval_meta_fast(
+        &self,
+        meta: &BankMeta<'a>,
+        et: f64,
+        workspace: &mut Workspace,
+    ) -> Option<RawState> {
+        if let Some(fast) = &meta.fast {
+            return fast.eval(et).ok();
+        }
+        #[cfg(any(feature = "std", feature = "libm"))]
+        if let Some(elements) = &meta.elements {
+            return elements.eval(et).ok();
+        }
+        eval_bank(&meta.bank, et, workspace).ok()
+    }
+
+    #[cfg(feature = "std")]
+    fn try_eval_fast_path(
+        &self,
+        target: i32,
+        center: i32,
+        et: f64,
+        workspace: &mut Workspace,
+    ) -> Option<RawState> {
+        let ephemeris = self as *const Self as usize;
+        if let Some(cache) = workspace.fast_path {
+            if cache.ephemeris == ephemeris
+                && cache.target == target
+                && cache.center == center
+                && cache.len > 0
+            {
+                let mut total = RawState::ZERO;
+                for slot in 0..usize::from(cache.len) {
+                    let edge = self.edges.get(cache.edges[slot] as usize)?;
+                    let index = self.select_bank_index_in_edge(edge, et)?;
+                    let meta = self.banks.get(index)?;
+                    let state = self.eval_meta_fast(meta, et, workspace)?;
+                    total = if cache.reversed & (1 << slot) != 0 {
+                        total.sub(state)
+                    } else {
+                        total.add(state)
+                    };
+                }
+                return Some(total);
             }
         }
-        selected
+        let mut direct = [PreStep {
+            edge: 0,
+            reversed: false,
+        }; 1];
+        let steps: &[PreStep] = if let Some(steps) = self.lookup_path_steps(target, center) {
+            steps
+        } else if let Some(edge) = self.find_edge_index(target, center) {
+            direct[0] = PreStep {
+                edge: edge as u32,
+                reversed: false,
+            };
+            &direct[..1]
+        } else if let Some(edge) = self.find_edge_index(center, target) {
+            direct[0] = PreStep {
+                edge: edge as u32,
+                reversed: true,
+            };
+            &direct[..1]
+        } else {
+            return None;
+        };
+        if !steps.is_empty() && steps.len() <= crate::workspace::MAX_FAST_PATH {
+            let mut cache = crate::workspace::FastPathCache {
+                ephemeris,
+                target,
+                center,
+                len: steps.len() as u8,
+                ..crate::workspace::FastPathCache::default()
+            };
+            for (slot, step) in steps.iter().enumerate() {
+                cache.edges[slot] = step.edge;
+                if step.reversed {
+                    cache.reversed |= 1 << slot;
+                }
+            }
+            workspace.fast_path = Some(cache);
+        }
+        let mut total = RawState::ZERO;
+        for step in steps {
+            let edge = self.edges.get(step.edge as usize)?;
+            let index = self.select_bank_index_in_edge(edge, et)?;
+            let meta = self.banks.get(index)?;
+            let state = self.eval_meta_fast(meta, et, workspace)?;
+            total = if step.reversed {
+                total.sub(state)
+            } else {
+                total.add(state)
+            };
+        }
+        Some(total)
+    }
+
+    #[cfg(feature = "std")]
+    fn check_path_fast(&self, target: i32, center: i32, et: f64) -> Option<bool> {
+        if let Some(steps) = self.lookup_path_steps(target, center) {
+            for step in steps {
+                let edge = self.edges.get(step.edge as usize)?;
+                if self.select_bank_index_in_edge(edge, et).is_none() {
+                    return Some(false);
+                }
+            }
+            return Some(true);
+        }
+        if let Some(edge) = self
+            .find_edge(target, center)
+            .or_else(|| self.find_edge(center, target))
+        {
+            return Some(self.select_bank_index_in_edge(edge, et).is_some());
+        }
+        None
     }
 
     fn select_bank(
@@ -996,6 +1349,9 @@ impl<'a> Ephemeris<'a> {
         }
         #[cfg(feature = "std")]
         {
+            if let Some(state) = self.try_eval_fast_path(target, center, et, workspace) {
+                return Ok(state);
+            }
             if let Some(topology) = workspace
                 .path
                 .filter(|path| path.target == target && path.center == center)
@@ -1057,6 +1413,12 @@ impl<'a> Ephemeris<'a> {
         if target == center {
             return Ok(());
         }
+        #[cfg(feature = "std")]
+        {
+            if self.check_path_fast(target, center, et) == Some(true) {
+                return Ok(());
+            }
+        }
         if let Some(topology) = workspace
             .path
             .as_ref()
@@ -1109,7 +1471,92 @@ impl<'a> Ephemeris<'a> {
     }
 
     #[cfg(feature = "std")]
+    fn select_bank_all_lanes(&self, edge: &Edge, ets: &[f64; 4]) -> Option<usize> {
+        if edge.bank_len == 1 {
+            let index = edge.bank_start as usize;
+            let meta = self.banks.get(index)?;
+            for &et in ets {
+                if et < meta.start_et - EDGE_EPSILON_SEC || et > meta.end_et + EDGE_EPSILON_SEC {
+                    return None;
+                }
+            }
+            Some(index)
+        } else {
+            let first = self.select_bank_index_in_edge(edge, ets[0])?;
+            let meta = self.banks.get(first)?;
+            for &et in &ets[1..] {
+                if et < meta.start_et - EDGE_EPSILON_SEC || et > meta.end_et + EDGE_EPSILON_SEC {
+                    return None;
+                }
+                if self.select_bank_index_in_edge(edge, et)? != first {
+                    return None;
+                }
+            }
+            Some(first)
+        }
+    }
+
+    #[cfg(feature = "std")]
     fn try_eval_batch4_raw(
+        &self,
+        target: i32,
+        center: i32,
+        ets: &[f64; 4],
+        workspace: &mut Workspace,
+    ) -> Option<[RawState; 4]> {
+        if target == center {
+            return Some([RawState::ZERO; 4]);
+        }
+        let mut direct = [PreStep {
+            edge: 0,
+            reversed: false,
+        }; 1];
+        let steps: &[PreStep] = if let Some(steps) = self.lookup_path_steps(target, center) {
+            steps
+        } else if let Some(edge) = self.find_edge_index(target, center) {
+            direct[0] = PreStep {
+                edge: edge as u32,
+                reversed: false,
+            };
+            &direct[..1]
+        } else if let Some(edge) = self.find_edge_index(center, target) {
+            direct[0] = PreStep {
+                edge: edge as u32,
+                reversed: true,
+            };
+            &direct[..1]
+        } else {
+            return self.try_eval_batch4_raw_legacy(target, center, ets, workspace);
+        };
+        if steps.is_empty() {
+            return None;
+        }
+        let mut accum = [RawState::ZERO; 4];
+        for step in steps {
+            let edge = self.edges.get(step.edge as usize)?;
+            let index = self.select_bank_all_lanes(edge, ets)?;
+            let meta = self.banks.get(index)?;
+            let states = if let Some(fast) = &meta.fast {
+                fast.eval_4(ets)?
+            } else {
+                if meta.bank.encoding() != NumericEncoding::ChebUniformFixed {
+                    return None;
+                }
+                eval_cheb_uniform_fixed_4(&meta.bank, ets)?
+            };
+            for lane in 0..4 {
+                accum[lane] = if step.reversed {
+                    accum[lane].sub(states[lane])
+                } else {
+                    accum[lane].add(states[lane])
+                };
+            }
+        }
+        Some(accum)
+    }
+
+    #[cfg(feature = "std")]
+    fn try_eval_batch4_raw_legacy(
         &self,
         target: i32,
         center: i32,
@@ -1195,6 +1642,159 @@ impl<'a> Ephemeris<'a> {
         Some(accum)
     }
 
+    /// Fast batch path for a single-bank-per-edge path of Chebyshev uniform
+    /// fixed banks. Returns `None` to fall back to the general evaluator.
+    #[cfg(feature = "std")]
+    fn eval_batch_fast(
+        &self,
+        target: i32,
+        center: i32,
+        times: &BatchTimes<'_>,
+        out: &mut [State<Cartesian>],
+        km: bool,
+        workspace: &mut Workspace,
+    ) -> Option<()> {
+        let n = out.len();
+        if target == center {
+            for index in 0..n {
+                let _ = times.et(index).ok()?;
+            }
+            let zero = raw_to_state(RawState::ZERO, km);
+            for slot in out.iter_mut() {
+                *slot = zero;
+            }
+            return Some(());
+        }
+        let mut direct = [PreStep {
+            edge: 0,
+            reversed: false,
+        }; 1];
+        let steps: &[PreStep] = if let Some(steps) = self.lookup_path_steps(target, center) {
+            steps
+        } else if let Some(edge) = self.find_edge_index(target, center) {
+            direct[0] = PreStep {
+                edge: edge as u32,
+                reversed: false,
+            };
+            &direct[..1]
+        } else if let Some(edge) = self.find_edge_index(center, target) {
+            direct[0] = PreStep {
+                edge: edge as u32,
+                reversed: true,
+            };
+            &direct[..1]
+        } else {
+            return None;
+        };
+        if steps.is_empty() || steps.len() > MAX_PATH {
+            return None;
+        }
+        let mut lo = f64::NEG_INFINITY;
+        let mut hi = f64::INFINITY;
+        let mut all_cheb = true;
+        for step in steps {
+            let edge = self.edges.get(step.edge as usize)?;
+            if edge.bank_len != 1 {
+                return None;
+            }
+            let meta = self.banks.get(edge.bank_start as usize)?;
+            lo = lo.max(meta.start_et - EDGE_EPSILON_SEC);
+            hi = hi.min(meta.end_et + EDGE_EPSILON_SEC);
+            if let Some(fast) = &meta.fast {
+                let (grid_start, grid_end) = fast.coverage_sec();
+                lo = lo.max(grid_start);
+                hi = hi.min(grid_end);
+            } else {
+                all_cheb = false;
+            }
+        }
+        if lo > hi {
+            return None;
+        }
+        if !all_cheb {
+            // Non-Chebyshev encodings still benefit from a single validation
+            // and bank-selection pass; evaluate each date through the cached
+            // bank views and workspace brackets.
+            for index in 0..n {
+                let et = times.et(index).ok()?;
+                if et < lo || et > hi {
+                    return None;
+                }
+            }
+            for index in 0..n {
+                let et = times.et(index).ok()?;
+                let mut total = RawState::ZERO;
+                for step in steps {
+                    let edge = self.edges.get(step.edge as usize)?;
+                    let meta = self.banks.get(edge.bank_start as usize)?;
+                    let state = if let Some(fast) = &meta.fast {
+                        fast.eval(et).ok()?
+                    } else if let Some(elements) = &meta.elements {
+                        elements.eval(et).ok()?
+                    } else {
+                        eval_bank(&meta.bank, et, workspace).ok()?
+                    };
+                    total = if step.reversed {
+                        total.sub(state)
+                    } else {
+                        total.add(state)
+                    };
+                }
+                out[index] = raw_to_state(total, km);
+            }
+            return Some(());
+        }
+        for index in 0..n {
+            let et = times.et(index).ok()?;
+            if et < lo || et > hi {
+                return None;
+            }
+        }
+        let mut index = 0_usize;
+        while index + 4 <= n {
+            let mut ets = [0.0_f64; 4];
+            for lane in 0..4 {
+                ets[lane] = times.et(index + lane).ok()?;
+            }
+            let mut accum = [RawState::ZERO; 4];
+            for step in steps {
+                let edge = self.edges.get(step.edge as usize)?;
+                let meta = self.banks.get(edge.bank_start as usize)?;
+                let fast = meta.fast.as_ref()?;
+                let states = fast.eval_4(&ets)?;
+                for lane in 0..4 {
+                    accum[lane] = if step.reversed {
+                        accum[lane].sub(states[lane])
+                    } else {
+                        accum[lane].add(states[lane])
+                    };
+                }
+            }
+            for lane in 0..4 {
+                out[index + lane] = raw_to_state(accum[lane], km);
+            }
+            index += 4;
+        }
+        while index < n {
+            let et = times.et(index).ok()?;
+            let mut total = RawState::ZERO;
+            for step in steps {
+                let edge = self.edges.get(step.edge as usize)?;
+                let meta = self.banks.get(edge.bank_start as usize)?;
+                let fast = meta.fast.as_ref()?;
+                let state = fast.eval(et).ok()?;
+                total = if step.reversed {
+                    total.sub(state)
+                } else {
+                    total.add(state)
+                };
+            }
+            out[index] = raw_to_state(total, km);
+            index += 1;
+        }
+        Some(())
+    }
+
     fn eval_batch_into(
         &self,
         target: Target,
@@ -1209,6 +1809,13 @@ impl<'a> Ephemeris<'a> {
                 expected: times.len(),
                 found: out.len(),
             });
+        }
+        #[cfg(feature = "std")]
+        if self
+            .eval_batch_fast(target.0, center.0, &times, out, km, workspace)
+            .is_some()
+        {
+            return Ok(());
         }
         // Validate every length and epoch before writing any output. The fast
         // path checks the cached path topology once when every step has a

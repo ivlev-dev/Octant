@@ -381,6 +381,188 @@ fn check_finite_slice(bytes: &[u8], start: usize, len: usize) -> Result<(), Data
     }
 }
 
+/// Returns whether the `[start..end)` byte range exists and is all zero.
+fn slice_is_zero(bytes: &[u8], start: usize, end: usize) -> bool {
+    bytes
+        .get(start..end)
+        .is_some_and(|slice| !slice.iter().any(|byte| *byte != 0))
+}
+
+/// Returns whether the chunked parallel record-plane path should run for a
+/// bank of `record_count` records of `stride` bytes.
+///
+/// Chunking is only used inside the already-parallel container path when the
+/// container has fewer sections than twice the worker count (a few very large
+/// banks would otherwise leave most of the pool idle), for banks of at least
+/// 1 MiB and with more than one worker. All sequential/small/no-parallel
+/// builds return `false`, keeping the exact allocation-free sequential loop.
+#[cfg(all(feature = "std", feature = "parallel"))]
+fn record_payloads_parallel_enabled(
+    record_count: usize,
+    stride: usize,
+    allow_parallel: bool,
+) -> bool {
+    const PARALLEL_RECORD_MIN_BYTES: usize = 1024 * 1024;
+    allow_parallel
+        && record_count
+            .checked_mul(stride)
+            .is_some_and(|len| len >= PARALLEL_RECORD_MIN_BYTES)
+        && rayon::current_num_threads() > 1
+}
+
+#[cfg(not(all(feature = "std", feature = "parallel")))]
+#[inline(always)]
+fn record_payloads_parallel_enabled(
+    _record_count: usize,
+    _stride: usize,
+    _allow_parallel: bool,
+) -> bool {
+    false
+}
+
+/// Chunked parallel validation of fixed-stride coefficient records.
+///
+/// A chunk first checks its whole contiguous byte range (payload plus zero
+/// padding are all finite; padding is re-checked for zero below) with the
+/// vectorised finite scan, then checks every record's zero padding. Every
+/// error here is [`DataError::CorruptSection`]; the failing chunk with the
+/// lowest byte offset is reported, so the outcome is deterministic and
+/// matches the sequential error kind and priority.
+#[cfg(all(feature = "std", feature = "parallel"))]
+fn validate_record_payloads_parallel(
+    bytes: &[u8],
+    data_start: usize,
+    record_count: usize,
+    stride: usize,
+    payload_len: usize,
+) -> Result<(), DataError> {
+    crate::container::ensure_parallel_pool();
+    use rayon::prelude::*;
+    let threads = rayon::current_num_threads();
+    let target_chunks = threads.saturating_mul(4).max(2);
+    let chunk_records = record_count.div_ceil(target_chunks).max(1);
+    let chunk_count = record_count.div_ceil(chunk_records);
+    let first_error = (0..chunk_count)
+        .into_par_iter()
+        .filter_map(|chunk| {
+            let start_record = chunk * chunk_records;
+            let end_record = (start_record + chunk_records).min(record_count);
+            let chunk_start = data_start.checked_add(start_record.checked_mul(stride)?)?;
+            let chunk_len = end_record.checked_sub(start_record)?.checked_mul(stride)?;
+            let chunk_end = chunk_start.checked_add(chunk_len)?;
+            let Some(chunk_bytes) = bytes.get(chunk_start..chunk_end) else {
+                return Some((chunk_start, DataError::CorruptSection));
+            };
+            if !f64_plane_all_finite(F64Array::new(chunk_bytes)) {
+                return Some((chunk_start, DataError::CorruptSection));
+            }
+            if payload_len < stride {
+                for index in start_record..end_record {
+                    let Some(record_start) = data_start.checked_add(index.checked_mul(stride)?)
+                    else {
+                        return Some((chunk_start, DataError::CorruptSection));
+                    };
+                    let Some(tail_start) = record_start.checked_add(payload_len) else {
+                        return Some((chunk_start, DataError::CorruptSection));
+                    };
+                    let Some(tail_end) = record_start.checked_add(stride) else {
+                        return Some((chunk_start, DataError::CorruptSection));
+                    };
+                    if !slice_is_zero(bytes, tail_start, tail_end) {
+                        return Some((tail_start, DataError::CorruptSection));
+                    }
+                }
+            }
+            None
+        })
+        .min_by_key(|(offset, _)| *offset);
+    if let Some((_, error)) = first_error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(not(all(feature = "std", feature = "parallel")))]
+#[inline(always)]
+fn validate_record_payloads_parallel(
+    _bytes: &[u8],
+    _data_start: usize,
+    _record_count: usize,
+    _stride: usize,
+    _payload_len: usize,
+) -> Result<(), DataError> {
+    Ok(())
+}
+
+/// Returns whether the chunked parallel contiguous finite scan should run.
+#[cfg(all(feature = "std", feature = "parallel"))]
+#[inline]
+fn finite_region_parallel_enabled(len: usize, allow_parallel: bool) -> bool {
+    const PARALLEL_REGION_MIN_BYTES: usize = 1024 * 1024;
+    allow_parallel
+        && len >= PARALLEL_REGION_MIN_BYTES
+        && len % 8 == 0
+        && rayon::current_num_threads() > 1
+}
+
+#[cfg(not(all(feature = "std", feature = "parallel")))]
+#[inline(always)]
+fn finite_region_parallel_enabled(_len: usize, _allow_parallel: bool) -> bool {
+    false
+}
+
+/// Split a contiguous finite `f64` region on 8-byte boundaries across the
+/// current rayon pool; lowest failing chunk offset wins deterministically.
+#[cfg(all(feature = "std", feature = "parallel"))]
+fn validate_finite_region_parallel(
+    bytes: &[u8],
+    start: usize,
+    len: usize,
+) -> Result<(), DataError> {
+    crate::container::ensure_parallel_pool();
+    use rayon::prelude::*;
+    let end = start.checked_add(len).ok_or(DataError::CorruptSection)?;
+    if end > bytes.len() || len % 8 != 0 {
+        return Err(DataError::CorruptSection);
+    }
+    let threads = rayon::current_num_threads();
+    let elements = len / 8;
+    let target_chunks = threads.saturating_mul(4).max(2);
+    let chunk_elements = elements.div_ceil(target_chunks).max(1);
+    let chunk_count = elements.div_ceil(chunk_elements);
+    let first_error = (0..chunk_count)
+        .into_par_iter()
+        .filter_map(|chunk| {
+            let chunk_start =
+                start.checked_add(chunk.checked_mul(chunk_elements)?.checked_mul(8)?)?;
+            let remaining = elements.checked_sub(chunk.checked_mul(chunk_elements)?)?;
+            let take = remaining.min(chunk_elements).checked_mul(8)?;
+            let Some(slice) = bytes.get(chunk_start..chunk_start.checked_add(take)?) else {
+                return Some((chunk_start, DataError::CorruptSection));
+            };
+            if f64_plane_all_finite(F64Array::new(slice)) {
+                None
+            } else {
+                Some((chunk_start, DataError::CorruptSection))
+            }
+        })
+        .min_by_key(|(offset, _)| *offset);
+    if let Some((_, error)) = first_error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(not(all(feature = "std", feature = "parallel")))]
+#[inline(always)]
+fn validate_finite_region_parallel(
+    _bytes: &[u8],
+    _start: usize,
+    _len: usize,
+) -> Result<(), DataError> {
+    Ok(())
+}
+
 /// Validates an array of `n` ascending finite time tags at `offset`.
 fn validate_time_tags(
     bytes: &[u8],
@@ -456,7 +638,10 @@ fn validate_block_index_absent(
 }
 
 /// Validates a numeric bank fully.
-pub(crate) fn parse_numeric_bank<'a>(section: &Section<'a>) -> Result<NumericBank<'a>, DataError> {
+pub(crate) fn parse_numeric_bank<'a>(
+    section: &Section<'a>,
+    chunk_parallel: bool,
+) -> Result<NumericBank<'a>, DataError> {
     let header = decode_header(section)?;
     let bytes = section.terms;
     let mut ranges = Ranges::new();
@@ -464,13 +649,17 @@ pub(crate) fn parse_numeric_bank<'a>(section: &Section<'a>) -> Result<NumericBan
 
     let bank = match header.encoding {
         NumericEncoding::ChebUniformFixed => {
-            validate_cheb_uniform_fixed(section, &header, &mut ranges)?
+            validate_cheb_uniform_fixed(section, &header, &mut ranges, chunk_parallel)?
         }
         NumericEncoding::ChebTable => validate_cheb_table(section, &header, &mut ranges)?,
-        NumericEncoding::ChebVelocity => validate_cheb_velocity(section, &header, &mut ranges)?,
-        NumericEncoding::Tabular => validate_tabular(section, &header, &mut ranges)?,
-        NumericEncoding::Mda => validate_mda(section, &header, &mut ranges)?,
-        NumericEncoding::Kepler => validate_kepler(section, &header, &mut ranges)?,
+        NumericEncoding::ChebVelocity => {
+            validate_cheb_velocity(section, &header, &mut ranges, chunk_parallel)?
+        }
+        NumericEncoding::Tabular => {
+            validate_tabular(section, &header, &mut ranges, chunk_parallel)?
+        }
+        NumericEncoding::Mda => validate_mda(section, &header, &mut ranges, chunk_parallel)?,
+        NumericEncoding::Kepler => validate_kepler(section, &header, &mut ranges, chunk_parallel)?,
         NumericEncoding::Elements => validate_elements(section, &header, &mut ranges)?,
     };
 
@@ -530,6 +719,7 @@ fn validate_cheb_uniform_fixed<'a>(
     section: &Section<'a>,
     header: &BankHeader,
     ranges: &mut Ranges,
+    chunk_parallel: bool,
 ) -> Result<NumericBank<'a>, DataError> {
     const ALLOWED: u32 =
         NUMERIC_FLAG_UNIFORM_GRID | NUMERIC_FLAG_STORED_VELOCITY | NUMERIC_FLAG_DERIVED_VELOCITY;
@@ -588,27 +778,38 @@ fn validate_cheb_uniform_fixed<'a>(
     if data_start < NUMERIC_BANK_HEADER_LEN {
         return Err(DataError::CorruptSection);
     }
-    for index in 0..header.record_count {
-        let record_start = data_start
-            .checked_add(
-                index
-                    .checked_mul(expected_stride)
-                    .ok_or(DataError::CorruptSection)?,
-            )
-            .ok_or(DataError::CorruptSection)?;
-        check_finite_slice(section.terms, record_start, full_payload)?;
-        let tail_start = record_start
-            .checked_add(full_payload)
-            .ok_or(DataError::CorruptSection)?;
-        let tail_end = record_start
-            .checked_add(expected_stride)
-            .ok_or(DataError::CorruptSection)?;
-        if section
-            .terms
-            .get(tail_start..tail_end)
-            .is_none_or(|tail| tail.iter().any(|byte| *byte != 0))
-        {
-            return Err(DataError::CorruptSection);
+    let _ = chunk_parallel;
+    if record_payloads_parallel_enabled(header.record_count, expected_stride, chunk_parallel) {
+        validate_record_payloads_parallel(
+            section.terms,
+            data_start,
+            header.record_count,
+            expected_stride,
+            full_payload,
+        )?;
+    } else {
+        for index in 0..header.record_count {
+            let record_start = data_start
+                .checked_add(
+                    index
+                        .checked_mul(expected_stride)
+                        .ok_or(DataError::CorruptSection)?,
+                )
+                .ok_or(DataError::CorruptSection)?;
+            check_finite_slice(section.terms, record_start, full_payload)?;
+            let tail_start = record_start
+                .checked_add(full_payload)
+                .ok_or(DataError::CorruptSection)?;
+            let tail_end = record_start
+                .checked_add(expected_stride)
+                .ok_or(DataError::CorruptSection)?;
+            if section
+                .terms
+                .get(tail_start..tail_end)
+                .is_none_or(|tail| tail.iter().any(|byte| *byte != 0))
+            {
+                return Err(DataError::CorruptSection);
+            }
         }
     }
     finish_bank(
@@ -811,6 +1012,7 @@ fn validate_cheb_velocity<'a>(
     section: &Section<'a>,
     header: &BankHeader,
     ranges: &mut Ranges,
+    chunk_parallel: bool,
 ) -> Result<NumericBank<'a>, DataError> {
     const ALLOWED: u32 =
         NUMERIC_FLAG_UNIFORM_GRID | NUMERIC_FLAG_VELOCITY_ONLY | NUMERIC_FLAG_NORMALIZED_KM;
@@ -859,27 +1061,38 @@ fn validate_cheb_velocity<'a>(
     if data_start < NUMERIC_BANK_HEADER_LEN {
         return Err(DataError::CorruptSection);
     }
-    for index in 0..header.record_count {
-        let record_start = data_start
-            .checked_add(
-                index
-                    .checked_mul(expected_stride)
-                    .ok_or(DataError::CorruptSection)?,
-            )
-            .ok_or(DataError::CorruptSection)?;
-        check_finite_slice(section.terms, record_start, payload)?;
-        let tail_start = record_start
-            .checked_add(payload)
-            .ok_or(DataError::CorruptSection)?;
-        let tail_end = record_start
-            .checked_add(expected_stride)
-            .ok_or(DataError::CorruptSection)?;
-        if section
-            .terms
-            .get(tail_start..tail_end)
-            .is_none_or(|tail| tail.iter().any(|byte| *byte != 0))
-        {
-            return Err(DataError::CorruptSection);
+    let _ = chunk_parallel;
+    if record_payloads_parallel_enabled(header.record_count, expected_stride, chunk_parallel) {
+        validate_record_payloads_parallel(
+            section.terms,
+            data_start,
+            header.record_count,
+            expected_stride,
+            payload,
+        )?;
+    } else {
+        for index in 0..header.record_count {
+            let record_start = data_start
+                .checked_add(
+                    index
+                        .checked_mul(expected_stride)
+                        .ok_or(DataError::CorruptSection)?,
+                )
+                .ok_or(DataError::CorruptSection)?;
+            check_finite_slice(section.terms, record_start, payload)?;
+            let tail_start = record_start
+                .checked_add(payload)
+                .ok_or(DataError::CorruptSection)?;
+            let tail_end = record_start
+                .checked_add(expected_stride)
+                .ok_or(DataError::CorruptSection)?;
+            if section
+                .terms
+                .get(tail_start..tail_end)
+                .is_none_or(|tail| tail.iter().any(|byte| *byte != 0))
+            {
+                return Err(DataError::CorruptSection);
+            }
         }
     }
     finish_bank(
@@ -935,6 +1148,7 @@ fn validate_soa_planes(
     section: &Section<'_>,
     header: &BankHeader,
     ranges: &mut Ranges,
+    chunk_parallel: bool,
 ) -> Result<(usize, usize), DataError> {
     let n = header.record_count;
     let plane_size = align64(n.checked_mul(8).ok_or(DataError::CorruptSection)?)?;
@@ -953,27 +1167,54 @@ fn validate_soa_planes(
         return Err(DataError::CorruptSection);
     }
     let payload = n.checked_mul(8).ok_or(DataError::CorruptSection)?;
-    for component in 0..components {
-        let plane_start = data_start
-            .checked_add(
-                component
-                    .checked_mul(plane_size)
-                    .ok_or(DataError::CorruptSection)?,
-            )
-            .ok_or(DataError::CorruptSection)?;
-        check_finite_slice(section.terms, plane_start, payload)?;
-        let pad_start = plane_start
-            .checked_add(payload)
-            .ok_or(DataError::CorruptSection)?;
-        let pad_end = plane_start
-            .checked_add(plane_size)
-            .ok_or(DataError::CorruptSection)?;
-        if section
-            .terms
-            .get(pad_start..pad_end)
-            .is_none_or(|pad| pad.iter().any(|byte| *byte != 0))
-        {
-            return Err(DataError::CorruptSection);
+    let _ = chunk_parallel;
+    if finite_region_parallel_enabled(data_len, chunk_parallel) {
+        // The whole component area is contiguous: every payload coefficient
+        // plus zero padding is finite, and the padding is re-checked for zero.
+        validate_finite_region_parallel(section.terms, data_start, data_len)?;
+        if payload < plane_size {
+            for component in 0..components {
+                let plane_start = data_start
+                    .checked_add(
+                        component
+                            .checked_mul(plane_size)
+                            .ok_or(DataError::CorruptSection)?,
+                    )
+                    .ok_or(DataError::CorruptSection)?;
+                let pad_start = plane_start
+                    .checked_add(payload)
+                    .ok_or(DataError::CorruptSection)?;
+                let pad_end = plane_start
+                    .checked_add(plane_size)
+                    .ok_or(DataError::CorruptSection)?;
+                if !slice_is_zero(section.terms, pad_start, pad_end) {
+                    return Err(DataError::CorruptSection);
+                }
+            }
+        }
+    } else {
+        for component in 0..components {
+            let plane_start = data_start
+                .checked_add(
+                    component
+                        .checked_mul(plane_size)
+                        .ok_or(DataError::CorruptSection)?,
+                )
+                .ok_or(DataError::CorruptSection)?;
+            check_finite_slice(section.terms, plane_start, payload)?;
+            let pad_start = plane_start
+                .checked_add(payload)
+                .ok_or(DataError::CorruptSection)?;
+            let pad_end = plane_start
+                .checked_add(plane_size)
+                .ok_or(DataError::CorruptSection)?;
+            if section
+                .terms
+                .get(pad_start..pad_end)
+                .is_none_or(|pad| pad.iter().any(|byte| *byte != 0))
+            {
+                return Err(DataError::CorruptSection);
+            }
         }
     }
     ranges.push(data_start, data_end)?;
@@ -984,6 +1225,7 @@ fn validate_tabular<'a>(
     section: &Section<'a>,
     header: &BankHeader,
     ranges: &mut Ranges,
+    chunk_parallel: bool,
 ) -> Result<NumericBank<'a>, DataError> {
     let known = NUMERIC_FLAG_LAGRANGE
         | NUMERIC_FLAG_LAGRANGE18
@@ -1042,7 +1284,7 @@ fn validate_tabular<'a>(
         return Err(DataError::CorruptSection);
     }
     let layout = validate_times(section, header, ranges)?;
-    let (data_start, data_end) = validate_soa_planes(section, header, ranges)?;
+    let (data_start, data_end) = validate_soa_planes(section, header, ranges, chunk_parallel)?;
     if header.flags & NUMERIC_FLAG_HAS_BLOCK_INDEX != 0 {
         validate_block_index(
             section.terms,
@@ -1072,6 +1314,7 @@ fn validate_mda<'a>(
     section: &Section<'a>,
     header: &BankHeader,
     ranges: &mut Ranges,
+    chunk_parallel: bool,
 ) -> Result<NumericBank<'a>, DataError> {
     if header.flags != 0 {
         return Err(DataError::BadBankFlags {
@@ -1109,27 +1352,38 @@ fn validate_mda<'a>(
     if data_start < NUMERIC_BANK_HEADER_LEN {
         return Err(DataError::CorruptSection);
     }
-    for index in 0..header.record_count {
-        let record_start = data_start
-            .checked_add(
-                index
-                    .checked_mul(expected_stride)
-                    .ok_or(DataError::CorruptSection)?,
-            )
-            .ok_or(DataError::CorruptSection)?;
-        check_finite_slice(section.terms, record_start, payload)?;
-        let tail_start = record_start
-            .checked_add(payload)
-            .ok_or(DataError::CorruptSection)?;
-        let tail_end = record_start
-            .checked_add(expected_stride)
-            .ok_or(DataError::CorruptSection)?;
-        if section
-            .terms
-            .get(tail_start..tail_end)
-            .is_none_or(|tail| tail.iter().any(|byte| *byte != 0))
-        {
-            return Err(DataError::CorruptSection);
+    let _ = chunk_parallel;
+    if record_payloads_parallel_enabled(header.record_count, expected_stride, chunk_parallel) {
+        validate_record_payloads_parallel(
+            section.terms,
+            data_start,
+            header.record_count,
+            expected_stride,
+            payload,
+        )?;
+    } else {
+        for index in 0..header.record_count {
+            let record_start = data_start
+                .checked_add(
+                    index
+                        .checked_mul(expected_stride)
+                        .ok_or(DataError::CorruptSection)?,
+                )
+                .ok_or(DataError::CorruptSection)?;
+            check_finite_slice(section.terms, record_start, payload)?;
+            let tail_start = record_start
+                .checked_add(payload)
+                .ok_or(DataError::CorruptSection)?;
+            let tail_end = record_start
+                .checked_add(expected_stride)
+                .ok_or(DataError::CorruptSection)?;
+            if section
+                .terms
+                .get(tail_start..tail_end)
+                .is_none_or(|tail| tail.iter().any(|byte| *byte != 0))
+            {
+                return Err(DataError::CorruptSection);
+            }
         }
     }
     validate_block_index_absent(header.index_off, header.index_len, header.flags)?;
@@ -1147,6 +1401,7 @@ fn validate_kepler<'a>(
     section: &Section<'a>,
     header: &BankHeader,
     ranges: &mut Ranges,
+    chunk_parallel: bool,
 ) -> Result<NumericBank<'a>, DataError> {
     const ALLOWED: u32 = NUMERIC_FLAG_UNIFORM_GRID | NUMERIC_FLAG_HAS_BLOCK_INDEX;
     if header.flags & !ALLOWED != 0 {
@@ -1161,7 +1416,7 @@ fn validate_kepler<'a>(
         return Err(DataError::CorruptSection);
     }
     let layout = validate_times(section, header, ranges)?;
-    let (data_start, data_end) = validate_soa_planes(section, header, ranges)?;
+    let (data_start, data_end) = validate_soa_planes(section, header, ranges, chunk_parallel)?;
     if header.flags & NUMERIC_FLAG_HAS_BLOCK_INDEX != 0 {
         validate_block_index(
             section.terms,

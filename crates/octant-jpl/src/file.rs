@@ -192,11 +192,10 @@ impl File {
     ///
     /// Returns [`EvalError`] for checksum/container/frame errors.
     pub fn ephemeris(&self) -> Result<Ephemeris<'_>, EvalError> {
-        if self.verify_mode() == Verify::Payload {
-            self.verify_payload()?;
-            Ephemeris::from_verified_bytes(self.bytes())
-        } else {
-            Ephemeris::from_bytes_with_verify(self.bytes(), Verify::HeaderOnly)
-        }
+        let inner = self
+            .inner
+            .ephemeris()
+            .map_err(|error| EvalError::from_spk(error, 0))?;
+        Ok(Ephemeris::from_spk(inner))
     }
 }

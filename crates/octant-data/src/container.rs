@@ -204,7 +204,7 @@ const PARALLEL_VALIDATION_MIN_SECTIONS: usize = 2;
 /// `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` (or already initialized a pool),
 /// rayon's own configuration wins and this is a no-op.
 #[cfg(all(feature = "std", feature = "parallel"))]
-fn ensure_parallel_pool() {
+pub(crate) fn ensure_parallel_pool() {
     use std::sync::Once;
 
     static INIT: Once = Once::new();
@@ -1103,11 +1103,13 @@ impl<'a> Container<'a> {
         if self.parallel_validation_enabled() {
             ensure_parallel_pool();
             use rayon::prelude::*;
+            let threads = rayon::current_num_threads();
+            let chunk_parallel = self.section_count() < threads.saturating_mul(2);
             let results: Vec<Result<u64, DataError>> = (0..self.section_count())
                 .into_par_iter()
                 .map(|index| {
                     let section = self.section(index).ok_or(DataError::InvalidSection)?;
-                    self.validate_section(&section, terms_start, terms_end)
+                    self.validate_section(&section, terms_start, terms_end, chunk_parallel)
                 })
                 .collect();
             let mut previous: Option<Section<'a>> = None;
@@ -1136,7 +1138,8 @@ impl<'a> Container<'a> {
 
         for index in 0..self.section_count() {
             let section = self.section(index).ok_or(DataError::InvalidSection)?;
-            let section_term_end = self.validate_section(&section, terms_start, terms_end)?;
+            let section_term_end =
+                self.validate_section(&section, terms_start, terms_end, false)?;
             self.validate_section_order(
                 &section,
                 section_term_end,
@@ -1290,6 +1293,7 @@ impl<'a> Container<'a> {
         section: &Section<'a>,
         terms_start: u64,
         terms_end: u64,
+        chunk_parallel: bool,
     ) -> Result<u64, DataError> {
         if section.body_id > 12 {
             return Err(DataError::InvalidSection);
@@ -1485,7 +1489,7 @@ impl<'a> Container<'a> {
                 {
                     return Err(DataError::CorruptSection);
                 }
-                let _bank = parse_numeric_bank(section)?;
+                let _bank = parse_numeric_bank(section, chunk_parallel)?;
             }
         }
 
@@ -2212,6 +2216,12 @@ pub(crate) fn f64_plane_all_finite(plane: F64Array<'_>) -> bool {
 
 /// Finite check for a native `f64` slice, equivalent to
 /// `values.iter().all(f64::is_finite)`.
+///
+/// The 8-element groups with a branchless AND let LLVM auto-vectorise the
+/// exponent check with the baseline target features (this build's codegen is
+/// already vectorised; bit-twiddling alternatives and wider groups produced
+/// more instructions per element in measurements and were rejected). No
+/// `unsafe` or target-specific code is involved.
 fn all_finite_slice(values: &[f64]) -> bool {
     let mut chunks = values.chunks_exact(8);
     for chunk in chunks.by_ref() {

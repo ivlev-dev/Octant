@@ -95,17 +95,21 @@ Please do not:
   units/time-scale checks and all seven encodings (1..7). No panics or
   out-of-bounds reads on mutated/truncated containers.
 - Parallel validation (`std` + `parallel`, containers ≥ 2 MiB with ≥ 2
-  sections, analytical and numerical): any divergence from the sequential path
-  — changed error order or priority (including `ChecksumMismatch` reported
-  before a structural error in the overlapped `Verify::Payload` path), missed
-  check, or panic/data race in the rayon pool path.
+  sections, analytical and numerical, including chunked validation of large
+  numeric record banks when sections < 2 × threads): any divergence from the
+  sequential path — changed error order or priority (including the lowest
+  failing byte offset for `CorruptSection`, `ChecksumMismatch` reported before
+  a structural error in the overlapped `Verify::Payload` path), missed check,
+  or panic/data race in the rayon pool path.
 - Checksum bypass: a container accepted with a wrong `payload_sha256`, or a
   release archive accepted with modified contents.
 - Packaging defects that put data files into a `.crate`, or fetch-only IMCCE
   or NAIF/JPL data into a release archive.
-- SPK converter issues: panic, out-of-bounds read, infinite loop or writing
-  outside `--out`/temporary file when converting a malformed DAF/SPK file;
-  silently relabelling an unsupported frame instead of returning a typed error.
+- SPK converter issues: panic, out-of-bounds read, infinite loop, non-bounded
+  memory/thread use, non-byte-identical output in the background input-hash /
+  4 MiB staging output pipeline, or writing outside `--out`/temporary file when
+  converting a malformed DAF/SPK file; silently relabelling an unsupported
+  frame instead of returning a typed error.
 - Integer/alignment/endianness assumptions that break a supported platform.
 - A malformed container that makes the evaluator return `NaN`/`inf` without a
   typed error when the container itself should have been rejected.
