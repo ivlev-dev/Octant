@@ -15,10 +15,14 @@
 //! each of which requires native little-endian, a whole number of elements and
 //! the target alignment and otherwise returns `None`.
 //!
-//! Only the unified format is supported: `format_version = 3`, 112-byte section
-//! records, `term_schema = 6` and the 192-byte [`Schema6Bank`] header with
-//! `bank_version = 3`. Legacy container versions, term schemas and older bank
-//! revisions are rejected. The full byte layout is documented in
+//! Only `format_version = 3` with 112-byte section records is supported:
+//!  * `term_schema = 6`: the 192-byte [`Schema6Bank`] header (`OCTBANK3`,
+//!    `bank_version = 3`) for analytical trigonometric series;
+//!  * `term_schema = 7`: the 192-byte [`ChebyshevBank`] header (`OCTCHEB1`,
+//!    `bank_version = 1`) for JPL DE Chebyshev segments.
+//!
+//! Legacy container versions, unknown term schemas and older bank revisions are
+//! rejected. The full byte layout is documented in
 //! [docs/container.md](../../../docs/container.md).
 //!
 //! # Data model
@@ -46,6 +50,8 @@
 
 use crate::checksum::sha256;
 use crate::error::DataError;
+use octant_core::JD_J2000;
+
 use crate::ids::{BankMode, CoordinateSystem, SeriesKind, TermSchema, TimeScale, TimeUnit, Units};
 
 /// Container magic bytes.
@@ -74,6 +80,29 @@ pub const SCHEMA6_BANK_VERSION: u16 = 3;
 
 /// Magic bytes at the start of a schema-6 bank.
 pub const SHARED_BANK_MAGIC: [u8; 8] = *b"OCTBANK3";
+
+/// Magic bytes at the start of a schema-7 Chebyshev bank.
+pub const CHEBYSHEV_BANK_MAGIC: [u8; 8] = *b"OCTCHEB1";
+
+/// Revision stored at offset 8 of a schema-7 Chebyshev bank header.
+pub const CHEBYSHEV_BANK_VERSION: u16 = 1;
+
+/// Size in bytes of the schema-7 Chebyshev bank header.
+pub const CHEBYSHEV_BANK_HEADER_LEN: usize = 192;
+
+/// Size in bytes of one schema-7 record descriptor.
+pub const CHEBYSHEV_RECORD_LEN: usize = 64;
+
+/// Maximum number of Chebyshev coefficients per coordinate component.
+pub const MAX_CHEBYSHEV_COEFFICIENTS: usize = 64;
+
+/// Number of TDB seconds in one Julian day.
+const SECONDS_PER_DAY: f64 = 86_400.0;
+
+/// Converts TDB seconds past J2000 to a Julian date.
+fn et_to_jd(seconds: f64) -> f64 {
+    JD_J2000 + seconds / SECONDS_PER_DAY
+}
 
 /// Bank flag: linear `S`/`C` planes with `F = phi0 + phi1*T`.
 pub const BANK_FLAG_LINEAR: u64 = 1 << 0;
@@ -551,12 +580,13 @@ impl<'a> Section<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`DataError::UnsupportedTermSchema`] for a schema other than
-    /// [`crate::ids::TermSchema::Schema6`]. For schema 6, this forwards the
-    /// errors of [`Section::schema6_bank`].
+    /// Returns [`DataError::UnsupportedTermSchema`] for an unknown schema. For
+    /// schema 6 this forwards the errors of [`Section::schema6_bank`]; for
+    /// schema 7 it forwards [`Section::chebyshev_bank`].
     pub fn terms_view(&self) -> Result<TermView<'a>, DataError> {
         match self.term_schema {
             x if x == TermSchema::Schema6.id() => Ok(TermView::Schema6(self.schema6_bank()?)),
+            x if x == TermSchema::Chebyshev.id() => Ok(TermView::Chebyshev(self.chebyshev_bank()?)),
             found => Err(DataError::UnsupportedTermSchema { found }),
         }
     }
@@ -582,6 +612,30 @@ impl<'a> Section<'a> {
             });
         }
         Schema6Bank::parse(self)
+    }
+
+    /// Returns the Chebyshev bank of a schema-7 section.
+    ///
+    /// The returned [`ChebyshevBank`] borrows the section's bank bytes and
+    /// exposes its record descriptors and zero-copy coefficient planes. The
+    /// container parser has already validated the bank (header, 64-byte
+    /// alignment, monotonic non-overlapping records, per-record coefficient
+    /// bounds, finiteness of every coefficient and trailing zero padding), so
+    /// this only decodes the header and descriptor slice and allocates
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataError::UnsupportedTermSchema`] when the section is not
+    /// schema 7, or [`DataError::CorruptSection`] if the header or descriptor
+    /// slice is malformed.
+    pub fn chebyshev_bank(&self) -> Result<ChebyshevBank<'a>, DataError> {
+        if self.term_schema != TermSchema::Chebyshev.id() {
+            return Err(DataError::UnsupportedTermSchema {
+                found: self.term_schema,
+            });
+        }
+        ChebyshevBank::decode(self)
     }
 }
 
@@ -1152,10 +1206,64 @@ impl<'a> Container<'a> {
                     return Err(non_finite(section));
                 }
             }
+            TermSchema::Chebyshev => {
+                if section.term_size != 0 {
+                    return Err(DataError::UnsupportedTermSize {
+                        found: section.term_size,
+                    });
+                }
+                if section.term_offset % 64 != 0 {
+                    return Err(DataError::Unaligned);
+                }
+                validate_chebyshev_section(section)?;
+                let _bank = ChebyshevBank::parse(section)?;
+            }
         }
 
         Ok(section_term_end)
     }
+}
+
+/// Validates the section-level contract of a schema-7 Chebyshev section.
+///
+/// A Chebyshev section describes one full XYZ vector segment: `kind =
+/// Chebyshev`, `bank_mode = Chebyshev`, `time_unit = TdbSecond`, `alpha = 0`,
+/// `coordinate = 1` and `term_size = 0`. Fields that only carry meaning for
+/// schema-6 trigonometric banks (`arg_*`, `coef_count`, calibration, period)
+/// must be zero/empty.
+fn validate_chebyshev_section(section: &Section<'_>) -> Result<(), DataError> {
+    if section.kind != SeriesKind::Chebyshev.id() {
+        return Err(DataError::UnsupportedSeriesKind {
+            found: section.kind,
+        });
+    }
+    if section.bank_mode != BankMode::Chebyshev.id() {
+        return Err(DataError::BadBankMode {
+            found: section.bank_mode,
+        });
+    }
+    if section.time_unit != TimeUnit::TdbSecond.id() {
+        return Err(DataError::BadTimeUnit {
+            found: section.time_unit,
+        });
+    }
+    if section.alpha != 0 || section.coordinate != 1 {
+        return Err(DataError::InvalidSection);
+    }
+    if section.arg_count != 0
+        || section.coef_count != 0
+        || section.arg_set != 0
+        || section.param_set != 0
+        || section.arg_max_power != 0
+        || section.cal.kind != 0
+        || section.cal.count != 0
+        || section.has_period
+        || section.arg_ids.iter().any(|id| *id != 0)
+        || section.cal.param_ids.iter().any(|id| *id != 0)
+    {
+        return Err(DataError::CorruptSection);
+    }
+    Ok(())
 }
 
 fn non_finite(section: &Section<'_>) -> DataError {
@@ -1945,11 +2053,14 @@ fn all_indices_below(indices: U16Array<'_>, argument_count: usize) -> bool {
 ///
 /// The enum is `#[non_exhaustive]` so future term schemas can add variants
 /// without a breaking change. This crate currently accepts only schema 6.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum TermView<'a> {
     /// `term_schema = 6`: linear or multi-argument bank.
     Schema6(Schema6Bank<'a>),
+    /// `term_schema = 7`: Chebyshev segment bank (`OCTCHEB1`).
+    Chebyshev(ChebyshevBank<'a>),
 }
 
 /// Resolves one `count`-element plane that must start at or after `min_offset`.
@@ -3193,6 +3304,487 @@ fn schema6_shared_table<'a>(bytes: &'a [u8], terms: &[u8]) -> &'a [u8] {
     bytes.get(offset..end).unwrap_or(&[])
 }
 
+/// Validates one Chebyshev coefficient plane (three contiguous components of
+/// `coefficients` `f64` values each) and returns its bytes and exclusive end.
+///
+/// Planes must be 64-byte aligned, lie after the descriptor table, be laid out
+/// in record order without overlaps, and the gap after the previous plane must
+/// be zero padding.
+fn chebyshev_plane(
+    bytes: &[u8],
+    previous_end: usize,
+    offset: usize,
+    coefficients: usize,
+) -> Result<(&[u8], usize), DataError> {
+    if coefficients == 0 || coefficients > MAX_CHEBYSHEV_COEFFICIENTS || offset % 64 != 0 {
+        return Err(DataError::CorruptSection);
+    }
+    if offset < previous_end {
+        return Err(DataError::CorruptSection);
+    }
+    let size = 3_usize
+        .checked_mul(coefficients)
+        .and_then(|count| count.checked_mul(8))
+        .ok_or(DataError::CorruptSection)?;
+    let end = offset.checked_add(size).ok_or(DataError::CorruptSection)?;
+    let plane = bytes.get(offset..end).ok_or(DataError::CorruptSection)?;
+    if bytes
+        .get(previous_end..offset)
+        .ok_or(DataError::CorruptSection)?
+        .iter()
+        .any(|byte| *byte != 0)
+    {
+        return Err(DataError::CorruptSection);
+    }
+    Ok((plane, end))
+}
+
+/// Zero-copy schema-7 bank (`term_schema = 7`, `bank_version = 1`).
+///
+/// A schema-7 bank stores the Chebyshev position (and optionally velocity)
+/// coefficients of one SPK target relative to one SPK centre over a sequence
+/// of non-overlapping time intervals. The 192-byte `OCTCHEB1` header is
+/// followed by `record_count` 64-byte record descriptors and then, in record
+/// order, 64-byte aligned coefficient planes. All offsets in the header and
+/// descriptors are byte offsets relative to the start of the bank.
+///
+/// For record `i` with midpoint `m_i` and radius `r_i` (TDB seconds past
+/// J2000), the normalised time is `x = (t - m_i) / r_i` in `[-1, 1]`. The
+/// position in each component is `Σ_k c_k T_k(x)` in km, where `c_k` are the
+/// stored coefficients (`T_k` is the Chebyshev polynomial of degree `k`). If
+/// the record carries no stored velocity plane, the velocity is the analytic
+/// derivative `Σ_{k>=1} c_k T_k'(x) / r_i` in km/s. Otherwise the velocity is
+/// the same Chebyshev sum evaluated on the stored velocity coefficients.
+///
+/// The bank never allocates. Construct one through
+/// [`Section::chebyshev_bank`], [`Container::parse`] already having validated
+/// the header, alignment, interval monotonicity, coefficient finiteness and
+/// zero padding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChebyshevBank<'a> {
+    bytes: &'a [u8],
+    count: usize,
+    target: i32,
+    center: i32,
+    records: &'a [u8],
+}
+
+impl<'a> ChebyshevBank<'a> {
+    fn parse(section: &Section<'a>) -> Result<Self, DataError> {
+        let bytes = section.terms;
+        let count = usize::try_from(section.term_count).map_err(|_| DataError::InvalidSection)?;
+        if count == 0 || bytes.len() < CHEBYSHEV_BANK_HEADER_LEN || bytes.len() % 64 != 0 {
+            return Err(DataError::CorruptSection);
+        }
+        let header = bytes
+            .get(..CHEBYSHEV_BANK_HEADER_LEN)
+            .ok_or(DataError::CorruptSection)?;
+        if header.get(..CHEBYSHEV_BANK_MAGIC.len()) != Some(CHEBYSHEV_BANK_MAGIC.as_slice()) {
+            return Err(DataError::CorruptSection);
+        }
+        let version = read_u16(header, 8).ok_or(DataError::CorruptSection)?;
+        if version != CHEBYSHEV_BANK_VERSION {
+            return Err(DataError::UnsupportedBankVersion { found: version });
+        }
+        if read_u16(header, 10) != Some(CHEBYSHEV_BANK_HEADER_LEN as u16)
+            || read_u32(header, 12) != Some(0)
+        {
+            return Err(DataError::CorruptSection);
+        }
+        let target = read_i32(header, 16).ok_or(DataError::CorruptSection)?;
+        let center = read_i32(header, 20).ok_or(DataError::CorruptSection)?;
+        if target <= 0 || center < 0 || target == center {
+            return Err(DataError::CorruptSection);
+        }
+        if read_u64(header, 24) != Some(section.term_count) {
+            return Err(DataError::CorruptSection);
+        }
+        let records_off = usize::try_from(read_u64(header, 32).ok_or(DataError::CorruptSection)?)
+            .map_err(|_| DataError::CorruptSection)?;
+        let records_len = usize::try_from(read_u64(header, 40).ok_or(DataError::CorruptSection)?)
+            .map_err(|_| DataError::CorruptSection)?;
+        if read_u64(header, 48) != Some(bytes.len() as u64)
+            || read_u64(header, 56) != Some(0)
+            || header
+                .get(64..CHEBYSHEV_BANK_HEADER_LEN)
+                .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
+        {
+            return Err(DataError::CorruptSection);
+        }
+        let expected_records_len = count
+            .checked_mul(CHEBYSHEV_RECORD_LEN)
+            .ok_or(DataError::CorruptSection)?;
+        if records_len != expected_records_len
+            || records_off % 64 != 0
+            || records_off < CHEBYSHEV_BANK_HEADER_LEN
+        {
+            return Err(DataError::CorruptSection);
+        }
+        let records_end = records_off
+            .checked_add(records_len)
+            .ok_or(DataError::CorruptSection)?;
+        let records = bytes
+            .get(records_off..records_end)
+            .ok_or(DataError::CorruptSection)?;
+        if bytes
+            .get(CHEBYSHEV_BANK_HEADER_LEN..records_off)
+            .is_none_or(|gap| gap.iter().any(|byte| *byte != 0))
+        {
+            return Err(DataError::CorruptSection);
+        }
+
+        let mut previous_plane_end = records_end;
+        let mut previous_record_end: Option<f64> = None;
+        let mut first_start = 0.0;
+        let mut last_end = 0.0;
+        for index in 0..count {
+            let base = index * CHEBYSHEV_RECORD_LEN;
+            let descriptor = records
+                .get(base..base + CHEBYSHEV_RECORD_LEN)
+                .ok_or(DataError::CorruptSection)?;
+            let midpoint = read_f64(descriptor, 0).ok_or(DataError::CorruptSection)?;
+            let radius = read_f64(descriptor, 8).ok_or(DataError::CorruptSection)?;
+            if !midpoint.is_finite() || !radius.is_finite() || radius <= 0.0 {
+                return Err(DataError::CorruptSection);
+            }
+            let start = midpoint - radius;
+            let end = midpoint + radius;
+            if !start.is_finite() || !end.is_finite() || start >= end {
+                return Err(DataError::CorruptSection);
+            }
+            match previous_record_end {
+                None => first_start = start,
+                Some(previous) if start < previous => return Err(DataError::CorruptSection),
+                Some(_) => {}
+            }
+            previous_record_end = Some(end);
+            last_end = end;
+
+            let pos_count =
+                usize::try_from(read_u32(descriptor, 32).ok_or(DataError::CorruptSection)?)
+                    .map_err(|_| DataError::CorruptSection)?;
+            let vel_count =
+                usize::try_from(read_u32(descriptor, 36).ok_or(DataError::CorruptSection)?)
+                    .map_err(|_| DataError::CorruptSection)?;
+            if pos_count == 0
+                || pos_count > MAX_CHEBYSHEV_COEFFICIENTS
+                || (vel_count != 0 && vel_count != pos_count)
+                || descriptor
+                    .get(40..CHEBYSHEV_RECORD_LEN)
+                    .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
+            {
+                return Err(DataError::CorruptSection);
+            }
+
+            let pos_off =
+                usize::try_from(read_u64(descriptor, 16).ok_or(DataError::CorruptSection)?)
+                    .map_err(|_| DataError::CorruptSection)?;
+            let (pos_plane, pos_end) =
+                chebyshev_plane(bytes, previous_plane_end, pos_off, pos_count)?;
+            previous_plane_end = pos_end;
+            if !f64_plane_all_finite(F64Array::new(pos_plane)) {
+                return Err(non_finite(section));
+            }
+
+            let vel_off = read_u64(descriptor, 24).ok_or(DataError::CorruptSection)?;
+            if vel_count == 0 {
+                if vel_off != 0 {
+                    return Err(DataError::CorruptSection);
+                }
+            } else {
+                let vel_off = usize::try_from(vel_off).map_err(|_| DataError::CorruptSection)?;
+                let (vel_plane, vel_end) =
+                    chebyshev_plane(bytes, previous_plane_end, vel_off, vel_count)?;
+                previous_plane_end = vel_end;
+                if !f64_plane_all_finite(F64Array::new(vel_plane)) {
+                    return Err(non_finite(section));
+                }
+            }
+        }
+
+        if bytes.len().saturating_sub(previous_plane_end) >= 64
+            || bytes
+                .get(previous_plane_end..)
+                .is_none_or(|padding| padding.iter().any(|byte| *byte != 0))
+        {
+            return Err(DataError::CorruptSection);
+        }
+        if et_to_jd(first_start).to_bits() != section.validity_start.to_bits()
+            || et_to_jd(last_end).to_bits() != section.validity_end.to_bits()
+        {
+            return Err(DataError::CorruptSection);
+        }
+        Ok(Self {
+            bytes,
+            count,
+            target,
+            center,
+            records,
+        })
+    }
+
+    fn decode(section: &Section<'a>) -> Result<Self, DataError> {
+        let bytes = section.terms;
+        let count = usize::try_from(section.term_count).map_err(|_| DataError::InvalidSection)?;
+        let header = bytes
+            .get(..CHEBYSHEV_BANK_HEADER_LEN)
+            .ok_or(DataError::CorruptSection)?;
+        if header.get(..CHEBYSHEV_BANK_MAGIC.len()) != Some(CHEBYSHEV_BANK_MAGIC.as_slice())
+            || read_u16(header, 8) != Some(CHEBYSHEV_BANK_VERSION)
+            || read_u16(header, 10) != Some(CHEBYSHEV_BANK_HEADER_LEN as u16)
+            || read_u32(header, 12) != Some(0)
+        {
+            return Err(DataError::CorruptSection);
+        }
+        let target = read_i32(header, 16).ok_or(DataError::CorruptSection)?;
+        let center = read_i32(header, 20).ok_or(DataError::CorruptSection)?;
+        let records_off = usize::try_from(read_u64(header, 32).ok_or(DataError::CorruptSection)?)
+            .map_err(|_| DataError::CorruptSection)?;
+        let records_len = count
+            .checked_mul(CHEBYSHEV_RECORD_LEN)
+            .ok_or(DataError::CorruptSection)?;
+        if read_u64(header, 24) != Some(section.term_count)
+            || read_u64(header, 40) != Some(records_len as u64)
+            || read_u64(header, 48) != Some(bytes.len() as u64)
+        {
+            return Err(DataError::CorruptSection);
+        }
+        let records_end = records_off
+            .checked_add(records_len)
+            .ok_or(DataError::CorruptSection)?;
+        let records = bytes
+            .get(records_off..records_end)
+            .ok_or(DataError::CorruptSection)?;
+        Ok(Self {
+            bytes,
+            count,
+            target,
+            center,
+            records,
+        })
+    }
+
+    /// Returns the bank revision (`1`).
+    #[must_use]
+    pub const fn revision(&self) -> u16 {
+        CHEBYSHEV_BANK_VERSION
+    }
+
+    /// Returns the number of Chebyshev records (time intervals) in the bank.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Returns whether the bank holds no records.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Returns the total bank size in bytes, including the header, descriptors,
+    /// coefficient planes and trailing zero padding.
+    #[must_use]
+    pub fn bank_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Returns the NAIF target identifier stored in the bank header.
+    #[must_use]
+    pub const fn target(&self) -> i32 {
+        self.target
+    }
+
+    /// Returns the NAIF centre identifier stored in the bank header.
+    #[must_use]
+    pub const fn center(&self) -> i32 {
+        self.center
+    }
+
+    fn descriptor(&self, index: usize) -> Option<&'a [u8]> {
+        if index >= self.count {
+            return None;
+        }
+        let base = index.checked_mul(CHEBYSHEV_RECORD_LEN)?;
+        self.records
+            .get(base..base.checked_add(CHEBYSHEV_RECORD_LEN)?)
+    }
+
+    /// Returns the record at `index`, or `None` when `index` is out of bounds.
+    ///
+    /// The descriptor fields and coefficient planes were validated when the
+    /// container was parsed; this only decodes their offsets and allocates
+    /// nothing.
+    #[must_use]
+    pub fn record(&self, index: usize) -> Option<ChebyshevRecord<'a>> {
+        let descriptor = self.descriptor(index)?;
+        let midpoint = read_f64(descriptor, 0)?;
+        let radius = read_f64(descriptor, 8)?;
+        let pos_count = usize::try_from(read_u32(descriptor, 32)?).ok()?;
+        let vel_count = usize::try_from(read_u32(descriptor, 36)?).ok()?;
+        let pos_off = usize::try_from(read_u64(descriptor, 16)?).ok()?;
+        let pos_len = 3_usize.checked_mul(pos_count)?.checked_mul(8)?;
+        let pos_end = pos_off.checked_add(pos_len)?;
+        let position = F64Array::new(self.bytes.get(pos_off..pos_end)?);
+        let velocity = if vel_count == 0 {
+            None
+        } else {
+            let vel_off = usize::try_from(read_u64(descriptor, 24)?).ok()?;
+            let vel_len = 3_usize.checked_mul(vel_count)?.checked_mul(8)?;
+            let vel_end = vel_off.checked_add(vel_len)?;
+            Some(F64Array::new(self.bytes.get(vel_off..vel_end)?))
+        };
+        Some(ChebyshevRecord {
+            midpoint,
+            radius,
+            position,
+            velocity,
+            position_coefficients: pos_count,
+            velocity_coefficients: vel_count,
+        })
+    }
+
+    /// Iterates over all records in ascending time order.
+    #[must_use]
+    pub const fn records(&self) -> ChebyshevIter<'a> {
+        ChebyshevIter {
+            bank: *self,
+            index: 0,
+        }
+    }
+
+    /// Finds the record covering `seconds`, the TDB epoch in seconds past
+    /// J2000.0.
+    ///
+    /// The binary search is `O(log n)` and allocation-free. Records are
+    /// validated to be ordered and non-overlapping; at a shared endpoint
+    /// (`end_i == start_{i+1}`) the earlier record is returned. Returns `None`
+    /// for a non-finite epoch or an epoch outside the bank's coverage.
+    #[must_use]
+    pub fn find(&self, seconds: f64) -> Option<ChebyshevRecord<'a>> {
+        if !seconds.is_finite() {
+            return None;
+        }
+        let mut low = 0_usize;
+        let mut high = self.count;
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let descriptor = self.descriptor(middle)?;
+            let midpoint = read_f64(descriptor, 0)?;
+            let radius = read_f64(descriptor, 8)?;
+            if midpoint + radius < seconds {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        let record = self.record(low)?;
+        (record.start_seconds() <= seconds && seconds <= record.end_seconds()).then_some(record)
+    }
+}
+
+/// One Chebyshev record borrowed from a [`ChebyshevBank`].
+///
+/// The record covers `[start_seconds(), end_seconds()]` in TDB seconds past
+/// J2000.0. `position` is a contiguous `F64Array` of `3 * position_coefficients`
+/// values laid out as `x[0..k], y[0..k], z[0..k]` in km. When
+/// [`ChebyshevRecord::velocity`] is `Some`, it holds `3 * k` values with the
+/// same layout in km/s; when it is `None`, velocity is the analytic derivative
+/// of the position polynomial divided by [`ChebyshevRecord::radius`] (km/s).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChebyshevRecord<'a> {
+    midpoint: f64,
+    radius: f64,
+    position: F64Array<'a>,
+    velocity: Option<F64Array<'a>>,
+    position_coefficients: usize,
+    velocity_coefficients: usize,
+}
+
+impl<'a> ChebyshevRecord<'a> {
+    /// Midpoint of the record's time interval in TDB seconds past J2000.0.
+    #[must_use]
+    pub const fn midpoint(&self) -> f64 {
+        self.midpoint
+    }
+
+    /// Half-width of the record's time interval in TDB seconds.
+    #[must_use]
+    pub const fn radius(&self) -> f64 {
+        self.radius
+    }
+
+    /// Start of the record's time interval in TDB seconds past J2000.0.
+    #[must_use]
+    pub fn start_seconds(&self) -> f64 {
+        self.midpoint - self.radius
+    }
+
+    /// End of the record's time interval in TDB seconds past J2000.0.
+    #[must_use]
+    pub fn end_seconds(&self) -> f64 {
+        self.midpoint + self.radius
+    }
+
+    /// Number of position coefficients per coordinate component (`>= 1`).
+    ///
+    /// The polynomial degree is this value minus one.
+    #[must_use]
+    pub const fn position_coefficients(&self) -> usize {
+        self.position_coefficients
+    }
+
+    /// Number of stored velocity coefficients per component, or `0` when the
+    /// velocity is derived analytically from the position coefficients.
+    #[must_use]
+    pub const fn velocity_coefficients(&self) -> usize {
+        self.velocity_coefficients
+    }
+
+    /// Returns whether the record stores an explicit velocity polynomial.
+    #[must_use]
+    pub const fn has_stored_velocity(&self) -> bool {
+        self.velocity.is_some()
+    }
+
+    /// Contiguous position coefficient plane (`3 * k` little-endian `f64`).
+    #[must_use]
+    pub const fn position(&self) -> F64Array<'a> {
+        self.position
+    }
+
+    /// Optional stored velocity coefficient plane (`3 * k` little-endian
+    /// `f64`), or `None` for derivative velocity.
+    #[must_use]
+    pub const fn velocity(&self) -> Option<F64Array<'a>> {
+        self.velocity
+    }
+}
+
+/// Iterator over the records of a [`ChebyshevBank`].
+#[derive(Clone, Copy, Debug)]
+pub struct ChebyshevIter<'a> {
+    bank: ChebyshevBank<'a>,
+    index: usize,
+}
+
+impl<'a> Iterator for ChebyshevIter<'a> {
+    type Item = ChebyshevRecord<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let record = self.bank.record(self.index)?;
+        self.index += 1;
+        Some(record)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.bank.count.saturating_sub(self.index);
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for ChebyshevIter<'_> {}
+
 /// Collects the byte ranges of a bank so that overlaps can be rejected.
 struct BankRanges {
     ranges: [Option<(usize, usize)>; 16],
@@ -3388,6 +3980,11 @@ fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
 fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     let raw: [u8; 4] = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
     Some(u32::from_le_bytes(raw))
+}
+
+fn read_i32(bytes: &[u8], offset: usize) -> Option<i32> {
+    let raw: [u8; 4] = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(i32::from_le_bytes(raw))
 }
 
 fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {

@@ -30,14 +30,20 @@ pub enum Frame {
     ///
     /// Used by lunar theories such as ELP2000-82B and ELP/MPP02.
     GeocentricEclipticJ2000,
+    /// ICRF / J2000 mean equator and equinox (equatorial J2000).
+    ///
+    /// Used by the numerical JPL DE Chebyshev ephemerides
+    /// (`term_schema = 7`); their states are geometric, relative to the
+    /// section's centre (SSB, EMB or the Sun), in km and km/s.
+    IcrfEquatorialJ2000,
 }
 
 impl Frame {
     /// Returns the stable numeric identifier used by the `.octant` container.
     ///
     /// The mapping is fixed: `1` heliocentric ecliptic J2000, `2` heliocentric
-    /// ecliptic of date, `3` barycentric ecliptic J2000 and `4` geocentric
-    /// ecliptic J2000.
+    /// ecliptic of date, `3` barycentric ecliptic J2000, `4` geocentric
+    /// ecliptic J2000 and `5` ICRF/J2000 equatorial.
     #[must_use]
     pub const fn id(self) -> u8 {
         match self {
@@ -45,6 +51,7 @@ impl Frame {
             Self::HeliocentricEclipticOfDate => 2,
             Self::BarycentricEclipticJ2000 => 3,
             Self::GeocentricEclipticJ2000 => 4,
+            Self::IcrfEquatorialJ2000 => 5,
         }
     }
 
@@ -59,6 +66,7 @@ impl Frame {
             2 => Some(Self::HeliocentricEclipticOfDate),
             3 => Some(Self::BarycentricEclipticJ2000),
             4 => Some(Self::GeocentricEclipticJ2000),
+            5 => Some(Self::IcrfEquatorialJ2000),
             _ => None,
         }
     }
@@ -75,11 +83,13 @@ mod tests {
             Frame::HeliocentricEclipticOfDate,
             Frame::BarycentricEclipticJ2000,
             Frame::GeocentricEclipticJ2000,
+            Frame::IcrfEquatorialJ2000,
         ] {
             assert_eq!(Frame::from_id(frame.id()), Some(frame));
         }
         assert_eq!(Frame::from_id(4), Some(Frame::GeocentricEclipticJ2000));
+        assert_eq!(Frame::from_id(5), Some(Frame::IcrfEquatorialJ2000));
         assert_eq!(Frame::from_id(0), None);
-        assert_eq!(Frame::from_id(5), None);
+        assert_eq!(Frame::from_id(6), None);
     }
 }

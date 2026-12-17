@@ -11,8 +11,9 @@
 //! The crate is split into three layers:
 //!
 //! * **Parsing and validation** — [`Container`] borrows a byte slice, parses
-//!   the 128-byte [`Header`], the 112-byte section records and the schema-6
-//!   term banks, and validates every structural invariant. It is `no_std` and
+//!   the 128-byte [`Header`], the 112-byte section records, schema-6 term
+//!   banks and schema-7 Chebyshev banks, and validates every structural
+//!   invariant. It is `no_std` and
 //!   allocation-free on the sequential path. With `std` and the `parallel`
 //!   feature, containers of at least 2 MiB with at least two sections validate
 //!   their independent per-section checks on a rayon pool (which allocates a
@@ -56,14 +57,18 @@
 //! * unsorted or duplicated sections, sections of one body that disagree on
 //!   frame, units, time scale or validity window;
 //! * invalid validity windows, non-finite term values, malformed schema-6 bank
-//!   flags/planes/padding, or a missing coordinate component (`0` or
-//!   out-of-range is reported as [`DataError::BadCoordinate`], never guessed);
+//!   flags/planes/padding, malformed schema-7 `OCTCHEB1` headers/descriptors/
+//!   coefficient planes/record ordering, or a missing coordinate component
+//!   (`0` or out-of-range is reported as [`DataError::BadCoordinate`], never
+//!   guessed);
 //! * a payload SHA-256 mismatch when [`Verify::Payload`] is requested.
 //!
-//! Only `format_version = 3` and `term_schema = 6` with the 192-byte
-//! [`Schema6Bank`] header (`bank_version = 3`) are accepted. See
-//! [`Container::parse`], [`Section::terms_view`] and
-//! [`Section::schema6_bank`] for the detailed contracts.
+//! Only `format_version = 3` is accepted, with either `term_schema = 6` and
+//! the 192-byte [`Schema6Bank`] header (`OCTBANK3`, `bank_version = 3`) or
+//! `term_schema = 7` and the 192-byte [`ChebyshevBank`] header (`OCTCHEB1`,
+//! `bank_version = 1`). See [`Container::parse`], [`Section::terms_view`],
+//! [`Section::schema6_bank`] and [`Section::chebyshev_bank`] for the detailed
+//! contracts.
 //!
 //! # Errors
 //!
@@ -217,9 +222,11 @@ pub use container::{
     BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS, BANK_FLAG_HAS_PERIOD, BANK_FLAG_INTERLEAVED_SC,
     BANK_FLAG_LINEAR, BANK_FLAG_MULTI_ARG, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE,
     BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B, BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S,
-    BANK_FLAGS_KNOWN, COORDINATE_OFFSET, Calibration, Container, ENDIANNESS_MARKER, F64Array,
-    F64Iter, FORMAT_VERSION_V3, HEADER_LEN, Header, I16Array, I16Iter, LATEST_FORMAT_VERSION,
-    LinearIter, LinearTerm, LinearView, MAGIC, MAX_ARGUMENTS, MAX_CALIBRATION_PARAMS,
+    BANK_FLAGS_KNOWN, CHEBYSHEV_BANK_HEADER_LEN, CHEBYSHEV_BANK_MAGIC, CHEBYSHEV_BANK_VERSION,
+    CHEBYSHEV_RECORD_LEN, COORDINATE_OFFSET, Calibration, ChebyshevBank, ChebyshevIter,
+    ChebyshevRecord, Container, ENDIANNESS_MARKER, F64Array, F64Iter, FORMAT_VERSION_V3,
+    HEADER_LEN, Header, I16Array, I16Iter, LATEST_FORMAT_VERSION, LinearIter, LinearTerm,
+    LinearView, MAGIC, MAX_ARGUMENTS, MAX_CALIBRATION_PARAMS, MAX_CHEBYSHEV_COEFFICIENTS,
     MAX_COEFFICIENTS, MAX_SHARED_ARGUMENTS, MultiArgIter, MultiArgTerm, MultiArgView,
     SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2, SHARED_ARGUMENT_LEN,
     SHARED_BANK_MAGIC, Schema6Bank, Schema6View, Section, Sections, SharedTable, TermView,

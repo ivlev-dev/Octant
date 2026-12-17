@@ -6,7 +6,8 @@
 //! - `check`   — verify raw hashes and byte-for-byte reproducibility;
 //! - `dump`    — inspect a generated container;
 //! - `elp82b`  — ELP2000-82B converter;
-//! - `planetary` — VSOP2013/2010 and TOP2013/2010 converters.
+//! - `planetary` — VSOP2013/2010 and TOP2013/2010 converters;
+//! - `jpl`       — NAIF DAF/SPK type-2/type-3 JPL DE → schema-7 `.octant`.
 //!
 //! The tool is dependency-free and deliberately independent from the library
 //! crates so it can run before they exist.
@@ -18,6 +19,7 @@ mod container6;
 mod dump;
 mod elp82b;
 mod inputs;
+mod jpl;
 mod parse;
 mod planetary;
 mod sha256;
@@ -40,6 +42,7 @@ commands:
   elp82b <command>        ELP2000-82B converter (convert, check, convert6, check6, dump)
   planetary <command>     VSOP/TOP converter (convert, check, dump)
   vsop87 <command>        VSOP87 schema-6 rev3 converter (convert6, check6)
+  jpl <command>           JPL DE SPK type-2/type-3 → schema-7 converter (convert)
 
 options:
   --root <dir>            repository root (default: .)
@@ -77,6 +80,12 @@ fn run() -> Result<(), String> {
 
     if arguments.first().map(String::as_str) == Some("vsop87") {
         let report = vsop87::run_cli(&arguments[1..])?;
+        print!("{report}");
+        return Ok(());
+    }
+
+    if arguments.first().map(String::as_str) == Some("jpl") {
+        let report = jpl::run_cli(&arguments[1..])?;
         print!("{report}");
         return Ok(());
     }
@@ -174,5 +183,6 @@ mod tests {
         assert!(USAGE.contains("planetary"));
         assert!(USAGE.contains("vsop87"));
         assert!(USAGE.contains("elp82b"));
+        assert!(USAGE.contains("jpl"));
     }
 }

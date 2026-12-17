@@ -230,6 +230,8 @@ pub enum SeriesKind {
     Sine = 2,
     /// Multi-argument cosine series `A * cos(B + Σ m_j*arg_j) * T^alpha`.
     MultiArgCosine = 3,
+    /// Chebyshev polynomial segments (`term_schema = 7`, `OCTCHEB1` bank).
+    Chebyshev = 4,
 }
 
 impl SeriesKind {
@@ -246,6 +248,7 @@ impl SeriesKind {
             1 => Some(Self::Cosine),
             2 => Some(Self::Sine),
             3 => Some(Self::MultiArgCosine),
+            4 => Some(Self::Chebyshev),
             _ => None,
         }
     }
@@ -253,8 +256,9 @@ impl SeriesKind {
 
 /// Term record schema.
 ///
-/// Only schema `6` (the unified `OCTBANK3` revision-3 bank) is accepted by
-/// this crate. The enum is `#[non_exhaustive]` to allow future schemas.
+/// Schema `6` is the unified `OCTBANK3` revision-3 bank for trigonometric
+/// series; schema `7` is the `OCTCHEB1` Chebyshev bank used by numerical JPL
+/// DE ephemerides. The enum is `#[non_exhaustive]` to allow future schemas.
 #[repr(u16)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -262,6 +266,9 @@ pub enum TermSchema {
     /// Unified schema-6 bank (`OCTBANK3`, `bank_version = 3`) with linear
     /// shared, linear per-term and multi-argument layouts.
     Schema6 = 6,
+    /// Chebyshev segment bank (`OCTCHEB1`, `bank_version = 1`) for a target
+    /// relative to a centre, in km and TDB seconds past J2000.
+    Chebyshev = 7,
 }
 
 impl TermSchema {
@@ -276,6 +283,7 @@ impl TermSchema {
     pub const fn from_id(id: u16) -> Option<Self> {
         match id {
             6 => Some(Self::Schema6),
+            7 => Some(Self::Chebyshev),
             _ => None,
         }
     }
@@ -294,6 +302,9 @@ pub enum TimeUnit {
     Millennium = 1,
     /// Julian century, `T = (JD - 2451545.0) / 36525` (ELP2000-82B).
     Century = 2,
+    /// TDB seconds past J2000.0; schema-7 records normalise the offset from
+    /// their midpoint by their radius to `[-1, 1]`.
+    TdbSecond = 3,
 }
 
 impl TimeUnit {
@@ -309,6 +320,7 @@ impl TimeUnit {
         match id {
             1 => Some(Self::Millennium),
             2 => Some(Self::Century),
+            3 => Some(Self::TdbSecond),
             _ => None,
         }
     }
@@ -329,6 +341,8 @@ pub enum BankMode {
     LinearPerTerm = 2,
     /// Multi-argument terms with `A`, `B`, `m` and optional coefs/cal/period.
     MultiArg = 3,
+    /// Chebyshev segments (`term_schema = 7`, `OCTCHEB1` bank).
+    Chebyshev = 4,
 }
 
 impl BankMode {
@@ -345,6 +359,7 @@ impl BankMode {
             1 => Some(Self::LinearShared),
             2 => Some(Self::LinearPerTerm),
             3 => Some(Self::MultiArg),
+            4 => Some(Self::Chebyshev),
             _ => None,
         }
     }
@@ -477,12 +492,16 @@ pub const fn frame_from_id(id: u8) -> Option<octant_core::Frame> {
 /// format (numeric value `4`).
 pub const FRAME_GEOCENTRIC_ECLIPTIC_J2000: u8 = octant_core::Frame::GeocentricEclipticJ2000.id();
 
+/// Container frame identifier for ICRF/J2000 equatorial coordinates (JPL DE
+/// numerical ephemerides, `term_schema = 7`).
+pub const FRAME_ICRF_EQUATORIAL_J2000: u8 = octant_core::Frame::IcrfEquatorialJ2000.id();
+
 /// Returns whether `id` is a frame identifier known to the container format.
 ///
-/// Known identifiers are the contiguous range `1..=4`.
+/// Known identifiers are the contiguous range `1..=5`.
 #[must_use]
 pub const fn frame_id_known(id: u8) -> bool {
-    matches!(id, 1..=FRAME_GEOCENTRIC_ECLIPTIC_J2000)
+    matches!(id, 1..=FRAME_ICRF_EQUATORIAL_J2000)
 }
 
 /// Returns the container frame identifier for a [`octant_core::Frame`].
@@ -505,34 +524,38 @@ mod tests {
             assert_eq!(system.id(), id);
             let scale = TimeScale::from_id(id).expect("known time scale");
             assert_eq!(scale.id(), id);
-            let kind = SeriesKind::from_id(id).expect("known series kind");
-            assert_eq!(kind.id(), id);
+            if id <= 4 {
+                let kind = SeriesKind::from_id(id).expect("known series kind");
+                assert_eq!(kind.id(), id);
+            }
         }
+        assert_eq!(SeriesKind::from_id(4), Some(SeriesKind::Chebyshev));
         for id in 1..=4 {
             let units = Units::from_id(id).expect("known units");
             assert_eq!(units.id(), id);
         }
         let schema = TermSchema::from_id(6).expect("known term schema");
         assert_eq!(schema.id(), 6);
-        for id in 1_u8..=2 {
+        assert_eq!(TermSchema::from_id(7), Some(TermSchema::Chebyshev));
+        for id in 1_u8..=3 {
             let unit = TimeUnit::from_id(id).expect("known time unit");
             assert_eq!(unit.id(), id);
             assert_eq!(
                 unit,
-                if id == 1 {
-                    TimeUnit::Millennium
-                } else {
-                    TimeUnit::Century
+                match id {
+                    1 => TimeUnit::Millennium,
+                    2 => TimeUnit::Century,
+                    _ => TimeUnit::TdbSecond,
                 }
             );
         }
-        for id in 1_u8..=3 {
+        for id in 1_u8..=4 {
             let mode = BankMode::from_id(id).expect("known bank mode");
             assert_eq!(mode.id(), id);
         }
         assert_eq!(TimeUnit::from_id(0), None);
         assert_eq!(BankMode::from_id(0), None);
-        assert_eq!(BankMode::from_id(4), None);
+        assert_eq!(BankMode::from_id(5), None);
         assert_eq!(TermSchema::Schema6.id(), 6);
         assert_eq!(Units::from_id(4), Some(Units::ArcsecKm));
         assert_eq!(theory_id::ELP2000_82B, 10);
@@ -543,11 +566,12 @@ mod tests {
         assert_eq!(Units::from_id(0), None);
         assert_eq!(TimeScale::from_id(0), None);
         assert_eq!(SeriesKind::from_id(0), None);
-        assert_eq!(SeriesKind::from_id(4), None);
+        assert_eq!(SeriesKind::from_id(5), None);
         assert_eq!(TermSchema::from_id(0), None);
         assert_eq!(TermSchema::from_id(2), None);
         assert_eq!(TermSchema::from_id(4), None);
         assert_eq!(TermSchema::from_id(5), None);
+        assert_eq!(TermSchema::from_id(8), None);
         assert_eq!(argument_id::COUNT, 19);
         assert_eq!(argument_id::MU as usize, argument_id::COUNT - 1);
         assert_eq!(calibration_param_id::COUNT, 5);
@@ -562,10 +586,12 @@ mod tests {
 
     #[test]
     fn frame_ids_roundtrip() {
-        for id in 1..=3 {
+        for id in 1..=5 {
             let frame = frame_from_id(id).expect("known frame");
             assert_eq!(frame_id(frame), id);
         }
+        assert_eq!(frame_from_id(6), None);
+        assert_eq!(FRAME_ICRF_EQUATORIAL_J2000, 5);
         assert_eq!(frame_from_id(9), None);
     }
 }

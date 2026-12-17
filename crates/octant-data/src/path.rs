@@ -7,9 +7,10 @@ use crate::LoadError;
 /// Container file names accepted by [`crate::DataRoot::open`].
 ///
 /// VSOP87A–E and ELP2000-82B are bundled with the data archive; the four
-/// planetary containers are fetch-only (see `NOTICE`) but are legitimate
-/// container names of this workspace, so a data directory populated by
-/// `cargo xtask planetary convert` resolves them through the same allowlist.
+/// planetary containers and `jpl_de.octant` (JPL DE schema 7) are fetch-only
+/// (see `NOTICE`/`docs/jpl.md`) but are legitimate container names of this
+/// workspace, so a data directory populated by `cargo xtask planetary convert`
+/// or `cargo xtask jpl convert` resolves them through the same allowlist.
 pub const ALLOWED_FILE_NAMES: &[&str] = &[
     "vsop87a.octant",
     "vsop87b.octant",
@@ -21,6 +22,7 @@ pub const ALLOWED_FILE_NAMES: &[&str] = &[
     "vsop2010.octant",
     "top2013.octant",
     "top2010.octant",
+    "jpl_de.octant",
 ];
 
 /// Returns whether `name` is one of the bundled container file names.
@@ -90,6 +92,7 @@ mod tests {
             "vsop2010.octant",
             "top2013.octant",
             "top2010.octant",
+            "jpl_de.octant",
         ] {
             assert!(is_allowed_file_name(name), "rejected {name:?}");
             assert!(validate_file_name(name).is_ok(), "invalid {name:?}");
@@ -104,6 +107,8 @@ mod tests {
             "VSOP2013.octant",
             "top2013.ocnt",
             "planetary.octant",
+            "jpl.octant",
+            "de440s.octant",
             "manifest.toml",
             "manifest-vsop87.toml",
             "manifest-elp82b.toml",

@@ -314,7 +314,7 @@ impl fmt::Display for DataError {
                 write!(f, "unsupported term size {found}")
             }
             Self::UnsupportedBankVersion { found } => {
-                write!(f, "unsupported schema-6 bank revision {found}")
+                write!(f, "unsupported term bank revision {found}")
             }
             Self::BadBankFlags { found } => {
                 write!(f, "invalid schema-6 bank flags {found:#x}")

@@ -278,6 +278,7 @@ dependencies = [
  "octant-core",
  "octant-data",
  "octant-elp2000",
+ "octant-jpl",
  "octant-planetary",
  "octant-vsop87",
  "rayon",
@@ -307,6 +308,14 @@ dependencies = [
  "octant-data",
  "octant-series",
  "rayon",
+]
+
+[[package]]
+name = "octant-jpl"
+version = "0.1.0"
+dependencies = [
+ "octant-core",
+ "octant-data",
 ]
 
 [[package]]

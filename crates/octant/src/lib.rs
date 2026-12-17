@@ -278,6 +278,9 @@ pub use octant_elp2000 as elp2000;
 #[cfg(feature = "planetary")]
 pub use octant_planetary as planetary;
 
+#[cfg(feature = "jpl")]
+pub use octant_jpl as jpl;
+
 #[cfg(feature = "system")]
 pub mod system;
 
@@ -381,6 +384,15 @@ mod tests {
         assert_eq!(elp2000::THEORY_ID, 10);
         assert_eq!(elp2000::BODY_ID, 12);
         assert_eq!(elp2000::FRAME, Frame::GeocentricEclipticJ2000);
+    }
+
+    #[cfg(feature = "jpl")]
+    #[test]
+    fn jpl_is_reexported() {
+        assert_eq!(jpl::THEORY_ID, 12);
+        assert_eq!(jpl::TERM_SCHEMA, 7);
+        assert_eq!(jpl::Body::Moon.id(), 12);
+        assert_eq!(jpl::FRAME, Frame::IcrfEquatorialJ2000);
     }
 
     #[cfg(feature = "planetary")]
