@@ -110,6 +110,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 проверяйте через `dataset.theory()`. При работе с несколькими контейнерами
 удобнее открывать их по имени через `File::open(&root, theory)`.
 
+### JPL DE (численные эфемериды, `octant::jpl`)
+
+```rust
+use octant::jpl::{Body, File};
+use octant::JulianDate;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Cargo: features = ["jpl"]. OCTANT_JPL_FILE (внутри OCTANT_DATA_DIR) или
+    // OCTANT_DATA_DIR/jpl_de.octant.
+    let file = File::open_from_env()?;
+    let ephemeris = file.ephemeris()?;
+    let earth = ephemeris.state(Body::Earth, JulianDate::J2000)?;       // AU, AU/day
+    let moon_geo = ephemeris.state_geo(Body::Moon, JulianDate::J2000)?; // Moon - Earth
+    let mars_km = ephemeris.state_helio_km(Body::Mars, JulianDate::J2000)?; // km, km/s
+    let et = 0.0; // TDB-секунды от J2000 — без потери точности JD
+    let _ = ephemeris.state_km_et(Body::Mercury, et)?;
+    println!("Earth x = {:.9} AU, Moon x = {:.9} AU", earth.position.x, moon_geo.position.x);
+    let _ = mars_km;
+    Ok(())
+}
+```
+
+`state`/`state_helio`/`state_geo` — геометрические **ICRF/J2000 equatorial**
+состояния (не эклиптика аналитических теорий; без light-time/aberration/
+nutation). `Body::Jupiter`…`Pluto` в DE440s/DE440/DE441 — барицентры (планетных
+сегментов 599…999 в этих ядрах нет); `Earth = EMB + (Earth - EMB)`,
+`Moon = EMB + (Moon - EMB)`, гелио/гео вычитают Sun/Earth. Контейнеры
+fetch-only (`docs/jpl.md`), `format_version = 3`, `theory_id = 12`,
+`term_schema = 7`; формат банка — [`container.md`](container.md#8-term-schema-7--chebyshev-bank).
+Экстраполяции нет: вне покрытия `EvalError::OutOfRange`; батч
+(`state_batch`/`states_into`) валидирует длину и все даты до записи.
+
 ### Смешанная система (планеты + Луна)
 
 ```rust
@@ -157,12 +189,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `octant-vsop87` | VSOP87 A–E: позиции и аналитические скорости. | `octant-core`, `octant-data`, `octant-series`, `libm`/`rayon` (опц.) |
 | `octant-elp2000` | ELP2000-82B: геоцентрическая Луна. | то же + `alloc` |
 | `octant-planetary` | VSOP2013/2010, TOP2013/2010: эллиптические элементы → `ELLXYZ` → гелиоцентрические состояния. | то же + `alloc` |
-| `octant` | Фасад: реэкспорт стабильного API, `Vsop87`, `system`. | `octant-core`, `octant-data`, `octant-vsop87`; опц. `octant-elp2000`/`octant-planetary` |
+| `octant-jpl` | JPL DE: schema-7 Chebyshev-сегменты; бари/гелио/гео состояния, батчи, `no_std` без `libm`, без аллокаций, `forbid(unsafe_code)`. | `octant-core`, `octant-data` |
+| `octant` | Фасад: реэкспорт стабильного API, `Vsop87`, `system`, опц. `jpl`. | `octant-core`, `octant-data`, `octant-vsop87`; опц. `octant-elp2000`/`octant-planetary`/`octant-jpl` |
 | `octant-tests` | Кросс-крейтовые интеграционные тесты и бенчмарки (не публикуется). | `octant-core`, `octant-data`, `octant-vsop87`, dev `octant` |
 | `xtask` | Отдельный workspace для конвертации/проверки данных, без внешних зависимостей. | — |
 
 Направление зависимостей: `octant` → `octant-vsop87` (+ опционально
-`octant-elp2000`, `octant-planetary`) → `octant-series`, `octant-data` →
+`octant-elp2000`, `octant-planetary`, `octant-jpl`) → `octant-series`, `octant-data` →
 `octant-core`. Теории не зависят друг от друга; общий numerics — только
 `octant-core`, `octant-data` и `octant-series`. `octant-tests` и `xtask` не
 являются частью публичного runtime API.
@@ -179,7 +212,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `octant-vsop87` | `std`, `mmap`, `simd`, `vsop87a`…`vsop87e` | `copy-fallback`, `libm`, `force-scalar`, `parallel`, `bench-kernels` |
 | `octant-elp2000` | `std`, `mmap`, `simd` | `copy-fallback`, `libm`, `force-scalar`, `parallel`, `bench-kernels` |
 | `octant-planetary` | `std`, `mmap`, `simd` | `copy-fallback`, `libm`, `force-scalar`, `parallel`, `bench-kernels` |
-| `octant` | `std`, `mmap`, `simd`, `vsop87a`…`e`, `elp2000`, `planetary`, `system`, `parallel` | `copy-fallback`, `libm`, `force-scalar`, `bench-kernels` |
+| `octant-jpl` | `std`, `mmap` | `copy-fallback` (без `libm`-фичи: тригонометрия не нужна) |
+| `octant` | `std`, `mmap`, `simd`, `vsop87a`…`e`, `elp2000`, `planetary`, `system`, `parallel` | `copy-fallback`, `libm`, `force-scalar`, `bench-kernels`, `jpl` (опционально, не default) |
 
 Пояснения:
 
@@ -214,6 +248,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `octant-vsop87` | да | да | `default-features = false, features = ["vsop87a"]`; аллокатор не нужен |
 | `octant-elp2000` | **нет** (`compile_error!`) | да | нужны `sqrt`/`atan2`; нужен `alloc` |
 | `octant-planetary` | **нет** (`compile_error!`) | да | нужны `sqrt`/`atan2`/`hypot`/`powf`; нужен `alloc` |
+| `octant-jpl` | да | да (фичи нет) | только `+ - * /`; `Ephemeris::from_bytes`/`from_store`, без аллокаций |
 | `octant` | только VSOP87-фичи без `elp2000`/`planetary`/`system` | да (кроме `system`) | `system` всегда требует `std`; без `std` нет `File`/`DataRoot`/`LoadError` |
 
 На `no_std` контейнеры передаются как байты или через `DataStore`:
@@ -231,6 +266,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `OCTANT_VSOP87A_FILE` … `OCTANT_VSOP87E_FILE` | Явный путь к конкретному VSOP87-контейнеру. |
 | `OCTANT_ELP82B_FILE` | Явный путь к `elp82b.octant`. |
 | `OCTANT_PLANETARY_FILE` | Явный путь к планетарному контейнеру (имеет приоритет над `Theory` в `File::open_from_env`). |
+| `OCTANT_JPL_FILE` | Явный путь к schema-7 контейнеру JPL DE внутри `OCTANT_DATA_DIR`; иначе `jpl_de.octant`. |
 | `RAYON_NUM_THREADS`, `RAYON_RS_NUM_CPUS` | Управляют числом потоков rayon; при установке библиотека не переопределяет пул (см. §7). |
 
 Для тестов/бенчмарков (не runtime API): `OCTANT_PLANETARY_DIR` (каталог с
@@ -260,6 +296,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   граница безопасности.
 
 ### `Verify` и контрольные суммы
+
+`octant-jpl` следует тому же контракту `Verify`: `File::open*`/`open_from_env`
+проверяют payload SHA-256 один раз на handle, `*_with_verify(Verify::HeaderOnly)`
+пропускает только checksum (структурная валидация schema-7 банка, path
+confinement и mmap/`stat`-проверки остаются). `Ephemeris::from_bytes`
+проверяет payload, `from_bytes_with_verify` принимает режим явно.
+
 
 Контейнер хранит `payload_sha256` — SHA-256 по `bytes[128..]` (таблица секций
 + банки + metadata). `Container::parse(bytes, verify)` принимает:
@@ -934,7 +977,7 @@ cargo test -p octant-tests --test oracle --locked
 тесты), [`container.md`](container.md) (бинарный формат), [`data.md`](data.md)
 (pipeline, архив, env, security), [`benchmarks.md`](benchmarks.md) (замеры,
 методика, performance gate), [`system.md`](system.md) (смешанные системы),
-[`elp2000.md`](elp2000.md) и [`planetary.md`](planetary.md) (теории, точность,
-данные), [`licenses.md`](licenses.md) (лицензии данных/кода),
+[`elp2000.md`](elp2000.md), [`planetary.md`](planetary.md) и
+[`jpl.md`](jpl.md) (теории, точность, данные), [`licenses.md`](licenses.md) (лицензии данных/кода),
 [`../THREAT_MODEL.md`](../THREAT_MODEL.md), [`../SECURITY.md`](../SECURITY.md),
 [`../NOTICE`](../NOTICE). Rustdoc: `cargo doc --workspace --no-deps --all-features --open`.

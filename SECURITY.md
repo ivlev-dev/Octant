@@ -64,7 +64,7 @@ Please do not:
 - test against infrastructure you do not own;
 - publish details before a fix or a coordinated disclosure date;
 - attach the fetch-only IMCCE planetary data (VSOP2013/VSOP2010/TOP2013/TOP2010)
-  to a report; a description is enough.
+  or large JPL DE SPK/container data to a report; a description is enough.
 
 ## What is in scope
 
@@ -85,6 +85,10 @@ Please do not:
   schema-6 revision-3 parser, including acceptance of structurally valid
   fully-zero sections and rejection of `args_count > 65 536`
   (`BadSharedArgumentCount`) or out-of-range indices.
+- Schema-7 (`OCTCHEB1`) Chebyshev bank validation and `octant-jpl` parsing:
+  alignment, descriptor/plane bounds, finite coefficients, monotonic
+  non-overlapping record intervals, zero padding and validity equality; no
+  panics or out-of-bounds reads on mutated/truncated containers.
 - Parallel validation (`std` + `parallel`, containers ≥ 2 MiB with ≥ 2
   sections): any divergence from the sequential path — changed error order or
   priority (including `ChecksumMismatch` reported before a structural error in

@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — JPL DE numerical ephemerides (`octant-jpl`, schema 7)
+
+- New workspace crate `octant-jpl` and optional facade feature `jpl`
+  (`octant::jpl`): reads fetch-only `.octant` containers with `format_version =
+  3`, `theory_id = 12`, `term_schema = 7` and `OCTCHEB1` Chebyshev banks
+  (`bank_version = 1`, 192-byte header, 64-byte record descriptors, 64-byte
+  aligned `f64` planes). Evaluates SPK type 2 (derivative velocity) and type 3
+  (stored velocity) segments zero-copy and without allocation, including on
+  `no_std` targets; `#![forbid(unsafe_code)]`.
+- `Body` covers Mercury…Pluto (with planet/barycentre resolution), Earth,
+  Moon, Sun and EMB; API provides barycentric, heliocentric (`body - Sun`) and
+  geocentric (`body - Earth`) states in AU/au-day or km/km-s, `state_et`/`_km`
+  variants in TDB seconds past J2000, `state_batch`/`states_into`,
+  `coverage(body)`, `validity()` and `segments()`. States are geometric
+  ICRF/J2000 equatorial (`Frame::IcrfEquatorialJ2000`, id `5`); no
+  extrapolation (`EvalError::OutOfRange`).
+- `octant-data`: `TermSchema::Chebyshev = 7`, `BankMode::Chebyshev = 4`,
+  `TimeUnit::TdbSecond = 3`, `SeriesKind::Chebyshev = 4`, new `ChebyshevBank`,
+  `ChebyshevRecord`, `ChebyshevIter`, `TermView::Chebyshev`,
+  `Section::chebyshev_bank()` and validation of schema-7 sections/banks
+  (alignment, finiteness, sorted non-overlapping records, zero padding,
+  validity equality). Schema-6 layout and the three safe `as_slice` allowlist
+  sites are unchanged.
+- `xtask jpl convert --raw <spk-or-dir>... --out <file.octant>`: dependency-free
+  DAF/SPK reader for little- and big-endian type-2/type-3 files with frame 1,
+  merging multiple inputs/DE441 parts per `(target, center)` (later input
+  supersedes overlapping records); emits deterministic containers with source
+  sha256/counts in metadata.
+- `scripts/fetch-jpl-ephemeris.sh`: NAIF fetch helper for DE440s/DE440/DE441/
+  DE442s/DE442/older kernels with `Content-Length` verification and local
+  SHA-256 sidecars; nothing large is committed.
+- Tests: schema-7 parser/corruption/fuzz-like tests (`octant-data`), synthetic
+  SPK/container evaluation, derived states, batches and errors (`octant-jpl`),
+  synthetic SPK type 2/3 LE/BE and converter merge tests (`xtask`), and an
+  optional real `de440s` comparison with JPL Horizons (12 bodies at J2000 and
+  2025; worst observed difference ~2 m, dominated by DE440s vs DE441).
+- Docs: new [`docs/jpl.md`](docs/jpl.md); schema-7 specification in
+  [`docs/container.md`](docs/container.md); updates to `data.md`,
+  `architecture.md`, `developers.md`, `README.md`, `THREAT_MODEL.md` and
+  `SECURITY.md`.
+
+
 ### Breaking API alignment: validity and extrapolation
 
 #### Changed

@@ -1,13 +1,16 @@
 # `.octant` container format
 
-Status: the shipped format is `format_version = 3` with `term_schema = 6` and
-the revision-3 192-byte `OCTBANK3` bank (`bank_version = 3`). It is the only
-layout the reader accepts; the converter (`cargo xtask`) writes nothing else.
-VSOP87 A–E and ELP2000-82B are committed in this format, and the fetch-only
-planetary theories (VSOP2013/VSOP2010/TOP2013/TOP2010) are converted to it.
-Older containers are rejected: `format_version` 1 or 2 raises
-`DataError::UnsupportedVersion`, and a bank whose revision is not 3 raises
-`DataError::UnsupportedBankVersion`; there is no fallback reader.
+Status: the shipped format is `format_version = 3` with either `term_schema = 6`
+and the revision-3 192-byte `OCTBANK3` bank (`bank_version = 3`) or
+`term_schema = 7` and the revision-1 192-byte `OCTCHEB1` Chebyshev bank
+(`bank_version = 1`). `format_version = 3` is the only container version the
+reader accepts. VSOP87 A–E and ELP2000-82B are committed in schema 6; the
+fetch-only planetary theories (VSOP2013/VSOP2010/TOP2013/TOP2010) use schema 6;
+converted JPL DE kernels (`de440s`, `de440`, `de441`, …) use schema 7 (see
+§8). Older containers are rejected: `format_version` 1 or 2 raises
+`DataError::UnsupportedVersion`; a schema-6 bank with revision other than 3 or
+a schema-7 bank with revision other than 1 raises
+`DataError::UnsupportedBankVersion`. There is no fallback reader.
 
 The container is a self-describing, mmap-friendly, little-endian binary file.
 One file represents one theory variant (for example `vsop87a.octant` or
@@ -86,9 +89,9 @@ Any other `format_version` (notably 1 and 2) is rejected with
 | 4 | 2 | `units` |
 | 6 | 1 | `time_scale` |
 | 7 | 1 | `kind` |
-| 8 | 2 | `term_schema` (always `6`) |
-| 10 | 1 | `alpha` (`t_power`) |
-| 11 | 1 | `coordinate` (component index `1..3`, or `1..6` for elements) |
+| 8 | 2 | `term_schema` (`6` analytical, `7` Chebyshev) |
+| 10 | 1 | `alpha` (`t_power`; `0` for schema 7) |
+| 11 | 1 | `coordinate` (component index `1..3`, or `1..6` for elements; always `1` for schema 7, whose bank stores the full XYZ vector) |
 | 12 | 2 | `term_size` (always `0`: terms live in a bank) |
 | 14 | 2 | reserved |
 | 16 | 8 | `validity_start` (JD in `time_scale`) |
@@ -108,15 +111,17 @@ Any other `format_version` (notably 1 and 2) is rejected with
 | 88 | 1 | `has_period` (`0`/`1`) |
 | 89 | 8 | `cal_param_ids: [u8; 8]` |
 | 97 | 2 | `series_id` |
-| 99 | 1 | `time_unit` (`1` millennium, `2` century) |
-| 100 | 1 | `bank_mode` (`1` linear-shared, `2` linear per-term, `3` multi-argument) |
+| 99 | 1 | `time_unit` (`1` millennium, `2` century, `3` TDB seconds past J2000 for schema 7) |
+| 100 | 1 | `bank_mode` (`1` linear-shared, `2` linear per-term, `3` multi-argument, `4` Chebyshev for schema 7) |
 | 101 | 11 | reserved (zero) |
 
 Rules:
 
 - `body_id != 0`; `frame`, `coordinate_system`, `units`, `time_scale`, `kind`,
   `term_schema`, `time_unit` and `bank_mode` are known identifiers;
-- `term_schema == 6`, `term_size == 0`, `term_count > 0`, `term_len > 0`;
+- `term_schema` is `6` or `7`; for either, `term_size == 0`, `term_count > 0`
+  and `term_len > 0` (for schema 7, `term_count` is the number of Chebyshev
+  records);
 - `term_offset` is 8-aligned and every term range lies inside the file;
   section term ranges are disjoint and ascending in table order;
 - `alpha` is `0..=20`; `validity_start`/`validity_end` are finite and
@@ -175,12 +180,12 @@ Numeric identifiers:
 
 | Field | Values |
 |---|---|
-| `frame` | 1 heliocentric ecliptic J2000; 2 heliocentric ecliptic of date; 3 barycentric ecliptic J2000; 4 geocentric ecliptic J2000 |
+| `frame` | 1 heliocentric ecliptic J2000; 2 heliocentric ecliptic of date; 3 barycentric ecliptic J2000; 4 geocentric ecliptic J2000; 5 ICRF/J2000 equatorial (schema 7) |
 | `coordinate_system` | 1 XYZ; 2 LBR; 3 elliptic elements (6 components) |
 | `units` | 1 AU + rad; 2 AU + rad + dimensionless; 3 km + rad; 4 arcsec + km (ELP) |
 | `time_scale` | 1 TDB; 2 TT; 3 UTC |
 | `kind` | 1 single-argument cosine; 2 multi-argument sine, or `S·sin(F)+C·cos(F)` for a linear bank; 3 multi-argument cosine |
-| `term_schema` | `6` only |
+| `term_schema` | `6` (analytical series) or `7` (Chebyshev segments) |
 | `time_unit` | 1 Julian millennium; 2 Julian century |
 | `bank_mode` | 1 linear-shared; 2 linear per-term; 3 multi-argument |
 | `arg_set` | 0 custom; 1 ELP82B; 2 ELP/MPP02; 3 VSOP2013; 4 VSOP2010; 5 TOP2013; 6 TOP2010 |
@@ -425,14 +430,101 @@ version E. B/C/D have no code 9.
 | 9 | `top2013.octant` | heliocentric ecliptic J2000 | elements (AU, rad) | Mercury..Neptune, Pluto |
 | 10 | `elp82b.octant` | geocentric ecliptic J2000 | LBR | Moon |
 | 11 | `elpmpp02.octant` (future) | geocentric ecliptic J2000 | LBR | Moon |
-| 12 | `jpl_de.octant` (future) | — | — | — |
+| 12 | `jpl_de.octant` (fetch-only) | ICRF/J2000 equatorial | XYZ km | DE bodies: Mercury…Pluto, Earth, Moon, Sun, EMB (schema 7) |
 
 VSOP87 validity windows are conservative and per body, in years around J2000:
 Mercury/Venus/Earth/Mars ±4000, Jupiter/Saturn ±2000, Uranus/Neptune ±6000,
 EMB ±4000, Sun ±4000. EMB and the Sun have no published `p0`; the conservative
 value is documented rather than invented.
 
-## 8. Shipped instances
+## 8. Term schema 7 — Chebyshev bank
+
+`term_schema == 7`, `term_size == 0`, `kind == 4`, `bank_mode == 4`,
+`time_unit == 3`, `alpha == 0`, `coordinate == 1`. A schema-7 section describes
+one full XYZ vector relative to one centre (`frame = 5`, ICRF/J2000
+equatorial; `units = 3`, km and km/s; `time_scale = 1`, TDB). Fields that only
+carry meaning for schema-6 trigonometric banks (`arg_count`, `coef_count`,
+`arg_max_power`, `arg_set`, `param_set`, `arg_ids`, calibration and
+`has_period`) must be zero/empty; violation is `DataError::CorruptSection`.
+The section `term_offset` must be 64-byte aligned (`DataError::Unaligned`) and
+`term_count` is the number of Chebyshev records.
+
+The section points at one `OCTCHEB1` bank (`bank_version = 1`, `bank_len` =
+`term_len`, multiple of 64 bytes). Header (192 bytes):
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 8 | magic `OCTCHEB1` |
+| 8 | 2 | `bank_version` (`1`) |
+| 10 | 2 | `header_len` (`192`) |
+| 12 | 4 | flags (must be `0`) |
+| 16 | 4 | `target` NAIF ID (`i32`, `> 0`) |
+| 20 | 4 | `center` NAIF ID (`i32`, `>= 0`, `!= target`) |
+| 24 | 8 | `record_count` (must equal `term_count`) |
+| 32 | 8 | `records_off` (bank-relative, 64-aligned, `>= 192`) |
+| 40 | 8 | `records_len` (`64 * record_count`) |
+| 48 | 8 | `bank_len` (must equal `term_len`) |
+| 56 | 8 | reserved (zero) |
+| 64 | 128 | reserved (zero) |
+
+All offset fields in this schema are **bank-relative** byte offsets (unlike the
+absolute `args_off` of schema 6). Immediately after the header at `records_off`
+is a table of 64-byte descriptors, one per record:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 8 | `midpoint_sec` (`f64`, TDB seconds past J2000) |
+| 8 | 8 | `radius_sec` (`f64`, `> 0`) |
+| 16 | 8 | `position_off` (bank-relative, 64-aligned) |
+| 24 | 8 | `velocity_off` (bank-relative, 64-aligned; `0` if derivative velocity) |
+| 32 | 4 | `position_coefficients` per component (`u32`, `1..=64`) |
+| 36 | 4 | `velocity_coefficients` per component (`u32`; `0` or equal to `position_coefficients`) |
+| 40 | 24 | reserved (zero) |
+
+Coefficient planes follow the descriptor table in record order, each starting
+on a 64-byte boundary relative to the bank:
+
+* position plane: `3 * position_coefficients` little-endian `f64` values laid
+  out as `x[0..k], y[0..k], z[0..k]` in km;
+* optional stored velocity plane: `3 * velocity_coefficients` values with the
+  same layout in km/s;
+* planes must lie inside the bank, be in record order without overlaps, and
+  all gaps/padding between planes, descriptors and header must be zero; the
+  trailing padding is `< 64` bytes and zero.
+
+Record `i` covers `[midpoint - radius, midpoint + radius]` in TDB seconds past
+J2000.0. Records must be in non-overlapping ascending order (`start_i >=
+end_{i-1}`; equal adjacent endpoints are allowed and the earlier record is
+selected at the shared point). The section validity window in JD(TDB) must
+equal `2451545.0 + start/86400` for the first record start and
+`2451545.0 + end/86400` for the last record end (bit-exact). Every descriptor
+midpoint/radius and every coefficient value must be finite; a non-finite
+coefficient raises `DataError::NonFiniteTerm`.
+
+For a record and epoch `et` (TDB seconds past J2000), let
+`x = (et - midpoint) / radius` in `[-1, 1]`:
+
+```text
+position_c = Σ_{k=0}^{K-1} c_{c,k} T_k(x)                  (km)
+velocity_c = Σ_{k=0}^{K-1} v_{c,k} T_k(x)                  (km/s, if stored)
+velocity_c = (1 / radius) Σ_{k=1}^{K-1} k c_{c,k} U_{k-1}(x)  (km/s, otherwise)
+```
+
+where `c = x,y,z`, `T_k`/`U_k` are Chebyshev polynomials of the first/second
+kind. `xtask jpl convert` emits `position_coefficients = (RSIZE - 2)/3` for
+SPK type 2 and `(RSIZE - 2)/6` for SPK type 3, preserving every coefficient
+`f64` bit-for-bit. Schema-7 banks are zero-copy: the `ChebyshevBank` view
+exposes `ChebyshevRecord::position()` / `velocity()` as `F64Array`s over the
+stored planes; native little-endian aligned planes use the audited
+`F64Array::as_slice` fast path, otherwise evaluation falls back to `get`
+without allocation.
+
+The converter groups all SPK segments by `(target, center)` and merges
+multi-part kernels (DE441, DE431) into one bank per pair; later inputs
+supersede overlapping records. `theory_id = 12` identifies JPL DE containers
+(§7).
+
+## 9. Shipped instances
 
 ### VSOP87
 
@@ -508,7 +600,7 @@ The 27 `ZERO_S` sections are distributed as 8 (VSOP2013), 7 (VSOP2010),
 6 (TOP2013) and 6 (TOP2010). All four containers use `theory_id` 6–9,
 `time_unit = 1` and `bank_mode = 1`.
 
-## 9. Validation
+## 10. Validation
 
 A reader must validate, in order:
 
@@ -525,9 +617,13 @@ A reader must validate, in order:
    shared-table ownership/equality rule, `args_count` in `1..=65 536`, every
    `u16` index `< args_count`, finiteness of every present `f64` and zero
    trailing padding shorter than 64 bytes;
-6. key ordering and per-body consistency;
-7. `payload_sha256`;
-8. metadata bounds.
+6. for schema-7 sections: `kind/coordinate/time_unit/bank_mode/alpha` and
+   empty schema-6 extension fields, 64-byte section alignment, `OCTCHEB1`
+   header/descriptor/planes, record ordering/non-overlap, finiteness and
+   section-validity equality;
+7. key ordering and per-body consistency;
+8. `payload_sha256`;
+9. metadata bounds.
 
 All arithmetic must be checked; malformed input must produce a typed error, not
 a panic.
@@ -579,7 +675,7 @@ when a stored boundary differs from the documented theory window by more than
 400 days; the container parser rejects non-finite/inverted bounds earlier as
 `InvalidSection`.
 
-## 10. Compatibility notes
+## 11. Compatibility notes
 
 - One layout exists (schema-6 revision-3). A container that declares another
   format version, term schema or bank revision is rejected; there is no
@@ -595,5 +691,10 @@ when a stored boundary differs from the documented theory window by more than
   `Container::find_series(body, coordinate, series_id, alpha)`.
 - `arg_set`/`param_set` accept the values used by the shipped and fetch-only
   converters: `0..=6`.
+- Schema 7 adds `TermSchema::Chebyshev = 7`, `BankMode::Chebyshev = 4`,
+  `TimeUnit::TdbSecond = 3`, `SeriesKind::Chebyshev = 4` and
+  `Frame::IcrfEquatorialJ2000 = 5`; schema-6 identifiers and layouts are
+  unchanged.
 - The archive name `octant-data-v3.tar.zst` refers to this container
-  `format_version = 3`; it does not encode a term schema revision.
+  `format_version = 3`; it does not encode a term schema revision, and the
+  archive still contains only schema-6 VSOP87/ELP82B containers.

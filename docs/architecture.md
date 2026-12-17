@@ -8,8 +8,9 @@ zero-плоскости, interleaved `S`/`C`, `u16`-индексы и P6 — п�
 Область: VSOP87 A–E (v0.1), ELP2000-82B (v0.2), VSOP2013/VSOP2010 и
 TOP2013/TOP2010 (v0.3, fetch-only), общие ядра `octant-series` (v0.4).
 Формат данных: единый self-describing контейнер `.octant`
-(`format_version = 3`, `term_schema = 6`, revision 3); release-архив
-`octant-data-v3.tar.zst` (VSOP87 + ELP2000-82B).
+(`format_version = 3`): schema 6 (`OCTBANK3`, revision 3) для аналитических
+теорий и schema 7 (`OCTCHEB1`, revision 1) для fetch-only JPL DE; release-архив
+`octant-data-v3.tar.zst` (VSOP87 + ELP2000-82B, только schema 6).
 
 Финальные решения, учтённые в документе:
 
@@ -21,6 +22,7 @@ TOP2013/TOP2010 (v0.3, fetch-only), общие ядра `octant-series` (v0.4).
 - **B8:** отдельный data-архив `tar.zst` + manifest + `SHA256SUMS`; явный путь только внутри `OCTANT_DATA_DIR`; данные не входят в `.crate`.
 - **Roadmap:** v0.1 VSOP87 A–E → v0.2 **ELP2000-82B** → v0.3 **VSOP2013+TOP2013+VSOP2010+TOP2010** (все четыре в одном крейте `octant-planetary`, fetch-only) → v0.4 `octant-series` (общие ядра, **реализовано**) → v0.5 ELP/MPP02 (official-only) → v0.6 JPL DE.
 - **B9:** спецификация `.dat` VSOP2013/TOP2013 — v0.3, VSOP2010/TOP2010 — v0.4; в v0.1 не проектируется.
+- **JPL DE (реализовано):** отдельный крейт `octant-jpl` (`#![forbid(unsafe_code)]`, `no_std` без `libm`, zero-allocation) читает fetch-only контейнеры `format_version = 3`, `theory_id = 12`, `term_schema = 7` (`OCTCHEB1`, `bank_version = 1`). Секция хранит полный XYZ-вектор (`coordinate = 1`, `frame = 5` ICRF/J2000 equatorial, `units = 3` км, `time_unit = 3` TDB-секунды, `kind/bank_mode = 4`). Банк: 192-байтный заголовок (`target`/`center` NAIF ID), 64-байтные дескрипторы записей `(midpoint, radius, offsets, counts)`, 64-выровненные `f64`-плоскости коэффициентов; velocity либо хранится (SPK type 3), либо вычисляется производной (SPK type 2). Валидация: checked arithmetic, границы, выравнивание, конечность, монотонные неперекрывающиеся интервалы, совпадение validity секции с покрытием записей, нулевой padding; без новых `unsafe`-сайтов. Конвертер `cargo xtask jpl convert` читает DAF/SPK type 2/3 (LE/BE), мержит несколько входов/частей DE441 по `(target, center)` (поздний вход замещает перекрытия), пишет `.octant` и provenance JSON. API: `Ephemeris::{from_bytes,from_store,state,state_helio,state_geo,state_km*,state_batch,states_into,coverage,validity,segments}`; `Body` включает планеты, Землю, Луну, Солнце, EMB и барицентры; гиганты/Плутон в DE — барицентры (см. [`jpl.md`](jpl.md)). Фича фасада `jpl` опциональна (не default). Данные не коммитятся; `scripts/fetch-jpl-ephemeris.sh` проверяет размер и сохраняет sha256.
 - **P6 (load-time, реализовано):** `octant-data` получил опциональную фичу `parallel` (`std` + `rayon = "=1.12.0"`), проброшенную из `parallel` у `octant`, `octant-vsop87`, `octant-elp2000`, `octant-planetary`. При `std` + `parallel` контейнеры ≥ 2 MiB и ≥ 2 секций валидируют независимые per-section проверки на rayon-пуле, результаты собираются в порядке таблицы, cross-section проверки (overlap, shared-table ownership, ключи, metadata) остаются последовательными; порядок ошибок совпадает с последовательным путём. Для `Verify::Payload` на этом пути SHA-256 payload считается параллельно со структурной валидацией (`rayon::join`), структурная ошибка приоритетнее `ChecksumMismatch`. Последовательный путь (включая `no_std`, сборки без `parallel` и маленькие контейнеры) остаётся allocation-free; параллельный путь аллоцирует result-вектор (~42 КБ для VSOP2013) и при первом использовании инициализирует глобальный пул rayon по physical cores (с уважением `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` и чужого пула). Замеры P6 — в [`benchmarks.md`](benchmarks.md#load-time-validation-and-overlap-p6-2026-12).
 
 ---
@@ -136,6 +138,10 @@ Octant/
 │   │   │   └── file.rs                  # std mmap/copy loader
 │   │   ├── benches/planetary.rs
 │   │   └── tests/{structural,schema6,kernels,batch,boundaries,file_env,file_verify,libm_smoke,reference,reference_synthetic}.rs
+│   ├── octant-jpl/
+│   │   ├── Cargo.toml
+│   │   └── src/{lib.rs,body.rs,ephemeris.rs,error.rs,file.rs}
+│   │       tests/{synthetic.rs,real_de440s.rs,support/mod.rs}
 │   ├── octant-tests/
 │   │   ├── src/lib.rs
 │   │   ├── benches/{eval,system}.rs
@@ -151,7 +157,8 @@ Octant/
 │       ├── inputs.rs, parse.rs, sha256.rs, spec.rs, sums.rs, validate.rs
 │       ├── vsop87/{mod,convert6,check6,manifest_out}.rs
 │       ├── elp82b/{mod,args,calibration,check6,convert6,dump,inputs,manifest6_out,parse,reference,spec}.rs
-│       └── planetary/{mod,check,convert,dump,eval,inputs,manifest_out,parse,theory,writer}.rs
+│       ├── planetary/{mod,check,convert,dump,eval,inputs,manifest_out,parse,theory,writer}.rs
+│       └── jpl/{mod.rs,spk.rs,convert.rs,tests.rs}
 ├── fuzz/                                # cargo-fuzz targets + fuzz_like fallback
 └── docs/
     ├── architecture.md
@@ -159,6 +166,7 @@ Octant/
     ├── data.md
     ├── licenses.md
     ├── planetary.md
+    ├── jpl.md
     ├── elp2000.md
     ├── system.md
     └── benchmarks.md
@@ -173,9 +181,9 @@ octant-data (no_std; sha2; std/mmap/copy-fallback/parallel опциональн�
      ↑
 octant-series (no_std без libm; simd требует std; libm опционально)
      ↑
-octant-vsop87 / octant-elp2000 / octant-planetary
+octant-vsop87 / octant-elp2000 / octant-planetary / octant-jpl
      ↑
-octant (facade; system объединяет теории)
+octant (facade; system объединяет теории; jpl — опциональная фича)
 
 xtask (std; собственный SHA-256; без сети)
 ```
@@ -494,7 +502,7 @@ pub enum TermSchema {
 
 ## 5. Спецификация контейнера `.octant`
 
-Один контейнер — одна теория/вариант (например, `vsop87a.octant`) и много секций (body × coordinate × series × alpha). Формат единственный: `format_version = 3`, `term_schema = 6`, revision-3 банк `OCTBANK3` (`bank_version = 3`). Все multi-byte значения — **little-endian**; выравнивание 8; скалярное декодирование через `from_le_bytes`, без reliance на выравнивание. Zero-copy `F64Array`/`I16Array`/`U16Array::as_slice` — три аудированных `allow(unsafe_code)` в `container.rs`, каждая с проверками endianness/длины/выравнивания и fallback на `from_le_bytes`; сам парсер/валидация unsafe-free.
+Один контейнер — одна теория/вариант (например, `vsop87a.octant` или `jpl_de.octant`) и много секций (body × coordinate × series × alpha). `format_version = 3`; для аналитических теорий `term_schema = 6` (revision-3 банк `OCTBANK3`, `bank_version = 3`), для JPL DE — `term_schema = 7` (revision-1 банк `OCTCHEB1`, `bank_version = 1`, см. [`jpl.md`](jpl.md)). Все multi-byte значения — **little-endian**; выравнивание 8; скалярное декодирование через `from_le_bytes`, без reliance на выравнивание. Zero-copy `F64Array`/`I16Array`/`U16Array::as_slice` — три аудированных `allow(unsafe_code)` в `container.rs`, каждая с проверками endianness/длины/выравнивания и fallback на `from_le_bytes`; сам парсер/валидация unsafe-free.
 
 ### 5.1. Header — 128 байт
 

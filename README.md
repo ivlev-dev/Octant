@@ -5,7 +5,10 @@ container. v0.1 covers the VSOP87 A–E planetary solutions (heliocentric and
 barycentric positions plus analytic velocities, AU and radians); v0.2 adds the
 ELP2000-82B lunar theory (geocentric arcseconds/kilometres, J2000 ecliptic);
 v0.3 adds VSOP2013/VSOP2010 and TOP2013/TOP2010 (fetch-only). The shared
-`sin`/`cos` kernels live in `octant-series`.
+`sin`/`cos` kernels live in `octant-series`. The optional `octant-jpl` crate
+reads **numerical JPL DE** ephemerides (`de440s`, `de440`, `de441`, `de442`, …)
+converted locally to schema-7 Chebyshev containers (`OCTCHEB1`); it is
+zero-allocation, `no_std`-capable and `#![forbid(unsafe_code)]`.
 
 The library does not ship numerical data inside Rust crates. Data is installed
 separately (the `octant-data-v3.tar.zst` release archive, or the vendored tree
@@ -48,7 +51,8 @@ Developer guide: [`docs/developers.md`](docs/developers.md).
 | `octant-vsop87` | VSOP87 semantics and evaluator, per-variant features. |
 | `octant-elp2000` | ELP2000-82B lunar theory evaluator (geocentric J2000). |
 | `octant-planetary` | VSOP2013/2010 and TOP2013/2010 planetary theories (heliocentric J2000). |
-| `octant` | Facade that re-exports the stable API. |
+| `octant-jpl` | Numerical JPL DE ephemerides from schema-7 Chebyshev `.octant` containers: barycentric/heliocentric/geocentric states, ICRF/J2000 equatorial, AU/day and km/s, batch zero-allocation; feature `jpl` in the facade (optional). |
+| `octant` | Facade that re-exports the stable API (`jpl` feature off by default). |
 | `octant-tests` | Cross-crate integration tests. |
 | `xtask` | Standalone data converter/checker (not published). |
 
@@ -98,6 +102,37 @@ export OCTANT_DATA_DIR=/tmp/octant-planetary-out
 # Optional explicit path, confined to OCTANT_DATA_DIR:
 export OCTANT_PLANETARY_FILE=/tmp/octant-planetary-out/vsop2013.octant
 ```
+
+JPL DE numerical kernels are **fetch-only** (never committed or bundled). Fetch
+from NAIF and convert to a schema-7 container:
+
+```bash
+./scripts/fetch-jpl-ephemeris.sh --dest /tmp/jpl-kernels --de440s
+cargo xtask jpl convert --raw /tmp/jpl-kernels/de440s.bsp --out /tmp/jpl-out/jpl_de.octant
+export OCTANT_DATA_DIR=/tmp/jpl-out
+# optional explicit family inside OCTANT_DATA_DIR:
+# export OCTANT_JPL_FILE=/tmp/jpl-out/jpl_de.octant
+```
+
+For DE441 pass both parts to one conversion:
+`cargo xtask jpl convert --raw /tmp/jpl-kernels/de441_part-1.bsp /tmp/jpl-kernels/de441_part-2.bsp --out /tmp/jpl-out/de441.octant`.
+The optional facade feature `jpl` re-exports `octant::jpl` (`Body`, `Ephemeris`,
+`File`, `EvalError`):
+
+```rust
+use octant::JulianDate;
+// Cargo features: ["jpl"]
+let file = octant::jpl::File::open_from_env()?;
+let ephem = file.ephemeris()?;
+let moon_geo = ephem.state_geo(octant::jpl::Body::Moon, JulianDate::J2000)?;
+println!("Moon x = {:.9} AU", moon_geo.position.x);
+```
+
+States are geometric **ICRF/J2000 equatorial** (not ecliptic like the
+analytical theories), AU and AU/day (`*_km` variants km and km/s). Giant
+planets and Pluto resolve to DE barycentre segments when no planet segment is
+present; see [`docs/jpl.md`](docs/jpl.md) for supported kernels, format,
+validity, body derivation and verification.
 
 The Moon is read from `data/elp82b/octant/elp82b.octant`; point
 `OCTANT_DATA_DIR` at its directory or keep the containers together (as in the

@@ -8,7 +8,9 @@ Octant ships two analytical theories as a separate, deterministic data archive:
   `term_schema = 6` revision-3 banks, one file.
 
 The planetary theories **VSOP2013/VSOP2010/TOP2013/TOP2010 are fetch-only** and
-are never committed, packaged or redistributed; see §8.
+are never committed, packaged or redistributed; see §8. The **JPL DE numerical
+ephemerides** (`octant-jpl`, schema 7 Chebyshev banks) are also fetch-only and
+converted locally from NAIF SPK kernels; see §8.1 and [`jpl.md`](jpl.md).
 
 Everything in this document is offline and reproducible. Raw files are vendored
 byte-for-byte; the converters never edit them. The wire formats are specified in
@@ -283,10 +285,12 @@ The archive is **not** embedded in any `.crate`;
 ## 7. Runtime lookup and security
 
 - `OCTANT_DATA_DIR` selects the data root. The loader opens `vsop87a.octant` …
-  `vsop87e.octant`, `elp82b.octant` and the four planetary containers
-  (`vsop2013/vsop2010/top2013/top2010.octant`) inside it by exact name.
+  `vsop87e.octant`, `elp82b.octant`, the four planetary containers
+  (`vsop2013/vsop2010/top2013/top2010.octant`) and the fetch-only JPL DE
+  container `jpl_de.octant` inside it by exact name.
 - Explicit paths: `OCTANT_VSOP87A_FILE` … `OCTANT_VSOP87E_FILE`,
-  `OCTANT_ELP82B_FILE`, `OCTANT_PLANETARY_FILE`, or the API `open_path`.
+  `OCTANT_ELP82B_FILE`, `OCTANT_PLANETARY_FILE`, `OCTANT_JPL_FILE`, or the API
+  `open_path`.
   The environment variables are resolved through `DataRoot::from_env()`, so
   `OCTANT_DATA_DIR` is required whenever one of them is set (otherwise
   `LoadError::DataDirRequiredForExplicitPath`). The path must stay inside the
@@ -321,10 +325,10 @@ The archive is **not** embedded in any `.crate`;
   52.40 MB, VSOP2010 50.77 MB, TOP2013 6.75 MB, TOP2010 5.46 MB) use the
   parallel path, while VSOP87 (0.81–1.31 MB) and ELP2000-82B (1.13 MB) stay
   below the 2 MiB threshold on the sequential path. See
-  [`container.md`](container.md#9-validation) and
+  [`container.md`](container.md#10-validation) and
   [`benchmarks.md`](benchmarks.md#load-time-validation-and-overlap-p6-2026-12).
-- All three theory loaders (`octant-vsop87`, `octant-elp2000`,
-  `octant-planetary`) default to `Verify::Payload`: `File::open*` /
+- All four theory loaders (`octant-vsop87`, `octant-elp2000`,
+  `octant-planetary`, `octant-jpl`) default to `Verify::Payload`: `File::open*` /
   `File::open_from_env` verify the payload SHA-256 once per handle (cached in a
   `OnceLock`) before `File::dataset()` returns; repeated `dataset()` calls
   reuse the digest but re-run structural/theory validation. Keep the returned
@@ -342,12 +346,16 @@ The archive is **not** embedded in any `.crate`;
   boundary is the path allowlist plus the checksum. The largest containers
   (VSOP2013 52.40 MB and VSOP2010 50.77 MB) fit well inside it. Special files,
   empty files and symlinks are rejected.
-- Every shipped container must be `format_version = 3`, `term_schema = 6`
-  revision 3. Any other format version, term schema or bank revision is
-  rejected with `UnsupportedVersion`, `UnsupportedTermSchema` or
-  `UnsupportedBankVersion` when the dataset is built; a shared argument table
-  above 65 536 entries is rejected by the parser with
-  `DataError::BadSharedArgumentCount { found }`.
+- Every shipped archive container is `format_version = 3`, `term_schema = 6`
+  revision 3. The fetch-only JPL DE containers are also `format_version = 3`
+  but use `term_schema = 7` (`OCTCHEB1` revision 1). Any other format version,
+  term schema or bank revision is rejected with `UnsupportedVersion`,
+  `UnsupportedTermSchema` or `UnsupportedBankVersion` when the dataset is
+  built; a shared argument table above 65 536 entries is rejected with
+  `DataError::BadSharedArgumentCount { found }`. Schema-7 banks additionally
+  reject misalignment, non-finite coefficients/descriptors, overlapping or
+  unsorted records, reserved/padding bytes and mismatched section validity as
+  described in [`container.md`](container.md#8-term-schema-7--chebyshev-bank).
 - Treat the data directory as immutable. Truncating a file after `mmap` can
   raise `SIGBUS`; this is a documented residual risk. Use the `copy-fallback`
   feature or a read-only mount if that matters.
@@ -450,6 +458,36 @@ Without `OCTANT_PLANETARY_DIR` the planetary tests and benchmarks look in
 elsewhere. The `.ctl` files are read from `OCTANT_PLANETARY_DATA` (default
 `/tmp/octant-planetary-data`). The `System` test/bench for `octant` defaults to
 `/tmp/opencode/planetary-out`.
+
+## 8.1 Fetch-only JPL DE kernels
+
+JPL DE kernels (`de440s`, `de440`, `de441_part-1/2`, `de442s`, `de442`, older
+`de4xx`) are **not** vendored, packaged or redistributed. Fetch them to a
+scratch directory and convert to schema-7 Chebyshev containers:
+
+```bash
+./scripts/fetch-jpl-ephemeris.sh --dest /tmp/jpl-kernels --de440s
+cargo xtask jpl convert --raw /tmp/jpl-kernels/de440s.bsp --out /tmp/jpl-out/de440s.octant
+# DE441: both parts into one container (later input wins on overlaps)
+cargo xtask jpl convert \
+  --raw /tmp/jpl-kernels/de441_part-1.bsp /tmp/jpl-kernels/de441_part-2.bsp \
+  --out /tmp/jpl-out/de441.octant
+export OCTANT_DATA_DIR=/tmp/jpl-out
+# optional explicit name inside OCTANT_DATA_DIR:
+export OCTANT_JPL_FILE=/tmp/jpl-out/de440s.octant
+```
+
+`fetch-jpl-ephemeris.sh` checks `Content-Length`, computes SHA-256 locally and
+writes `<file>.sha256` and `SHA256SUMS.jpl`; it reuses a cached file only when
+size and digest still match. `xtask jpl convert` reads binary DAF/SPK little-
+or big-endian type-2/type-3 segments in frame 1, merges all segments by
+`(target, center)` (multi-part inputs are supported) and writes one
+`OCTCHEB1` bank per pair with a JSON provenance metadata blob (source names,
+bytes, SHA-256, per-section counts). The container is `theory_id = 12`,
+`term_schema = 7`; `octant-jpl` never extrapolates and reports
+`EvalError::OutOfRange` outside a required segment's records. See
+[`jpl.md`](jpl.md) for units, frames, body derivation, the barycentre caveat
+for giant planets/Pluto and verification against JPL Horizons.
 
 ## 9. Fuzzing and integrity checks
 

@@ -188,8 +188,11 @@ does not change the default and does not accept structurally malformed or
 non-finite containers.
 
 **Evidence.** `Container::parse`, `Verify::Payload`, `checksum.rs`,
-`crates/octant-{planetary,vsop87,elp2000}/src/file.rs` (or `variant.rs` for the
-VSOP87 variants), `scripts/verify-data.sh`, `scripts/package-data.sh`.
+`crates/octant-{planetary,vsop87,elp2000,jpl}/src/file.rs` (or `variant.rs` for
+the VSOP87 variants), `scripts/verify-data.sh`, `scripts/package-data.sh`.
+JPL DE kernels are fetched only by `scripts/fetch-jpl-ephemeris.sh` into a
+scratch directory (with `Content-Length` and local SHA-256 sidecars) and are
+converted locally; no DE SPK/container is bundled in the archive.
 
 ### T-05 — Parser bounds, overflow and panics
 
@@ -202,7 +205,7 @@ infinite loop.
 
 **Mitigation.** The sequential parser/validation path is `no_std`,
 allocation-free and contains no `unsafe`, and validates in the order documented
-in `docs/container.md` §9: magic, version, endianness, header length,
+in `docs/container.md` §10: magic, version, endianness, header length,
 `total_len == bytes.len()`, 8-byte alignment, section-table bounds, per-section
 enums and validity, term bounds and non-overlap, section extension fields, key
 ordering, per-body consistency, payload digest, metadata bounds. With `std` and
@@ -235,9 +238,18 @@ three audited `as_slice` zero-copy helpers (T-06/T-11), not parser logic.
 targets and the deterministic `fuzz_like` harness exist to find it. Coverage is
 not exhaustive, and `cargo-fuzz` is not run in CI yet.
 
+Schema-7 (`OCTCHEB1`) sections are checked by the same parser before checksum:
+`term_schema`, kind/mode/time-unit enums, empty schema-6 extension fields,
+64-byte section alignment, 192-byte bank header/revision/flags/target/center,
+64-byte descriptor table bounds, checked plane offsets/lengths without overlaps
+or unordered planes, zero gaps/padding, finite midpoints/radii/coefficients,
+strictly ascending non-overlapping record intervals and exact validity equality.
+The zero-copy `ChebyshevRecord` planes reuse `F64Array::as_slice` (no new
+allow). No schema-7 byte can reach unchecked slicing; fuzz-like mutation and
+truncation tests cover the new parser path.
+
 **Evidence.** `container.rs` (parser and unit tests),
-`crates/octant-data/tests/v2_container.rs`,
-`crates/octant-data/tests/schema6_rev3.rs`, `fuzz/**`.
+`crates/octant-data/tests/{v2_container,schema6_rev3,schema7}.rs`, `fuzz/**`.
 
 ### T-06 — Endianness and alignment
 
