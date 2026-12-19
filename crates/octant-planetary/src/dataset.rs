@@ -350,6 +350,16 @@ impl<'a> Planetary<'a> {
         Self::build(Container::parse(bytes, Verify::HeaderOnly)?)
     }
 
+    /// Builds a dataset from an already parsed container.
+    ///
+    /// Used by the file loader so a `Verify::Payload` open parses the
+    /// container once instead of parsing the bytes a second time after the
+    /// checksum pass.
+    #[cfg(all(feature = "std", any(feature = "mmap", feature = "copy-fallback")))]
+    pub(crate) fn from_container(container: Container<'a>) -> Result<Self, DataError> {
+        Self::build(container)
+    }
+
     fn build(container: Container<'a>) -> Result<Self, DataError> {
         let format_version = container.header().format_version;
         if format_version != FORMAT_VERSION_V4 {
@@ -1485,7 +1495,7 @@ impl<'a> Planetary<'a> {
                     count,
                     workspace,
                 );
-                data.elements_shared(t, &workspace.trig)
+                data.elements_shared(t, &workspace.trig, self.kernels)
             }
         }
     }
@@ -1849,15 +1859,26 @@ fn fill_trig_planes(
     // arguments, which the scalar kernel evaluates bit-identically to lane 0
     // of `sin_cos4`; this is what preserves exact agreement with the dense
     // strategy.
-    let mut phases = phase0
-        .as_bytes()
-        .chunks_exact(8)
-        .zip(phase1.as_bytes().chunks_exact(8));
-    for slot in &mut workspace.phases[..count] {
-        if let Some((left, right)) = phases.next() {
-            *slot = read_f64(left) + read_f64(right) * t;
-        } else {
+    if let (Some(p0), Some(p1)) = (phase0.as_slice(), phase1.as_slice()) {
+        let p0 = &p0[..count.min(p0.len())];
+        let p1 = &p1[..count.min(p1.len())];
+        for (slot, (&a, &b)) in workspace.phases[..count].iter_mut().zip(p0.iter().zip(p1)) {
+            *slot = a + b * t;
+        }
+        for slot in &mut workspace.phases[p0.len().min(p1.len()).min(count)..count] {
             *slot = 0.0;
+        }
+    } else {
+        let mut phases = phase0
+            .as_bytes()
+            .chunks_exact(8)
+            .zip(phase1.as_bytes().chunks_exact(8));
+        for slot in &mut workspace.phases[..count] {
+            if let Some((left, right)) = phases.next() {
+                *slot = read_f64(left) + read_f64(right) * t;
+            } else {
+                *slot = 0.0;
+            }
         }
     }
     let batch_len = count - count % LANES;

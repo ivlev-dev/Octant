@@ -83,8 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     inputs, pass-1 DAF planning, later-input priority, uniform-segment merge
     (`BTreeMap`, O(n log n)), half-open intervals, type 19 expansion,
     incremental SHA-256, atomic rename; RAM independent of multi-GB input
-    (DE441 3.37 GB container, 16 sections; ~40.3 s on a quiet host initially,
-    then O2 pipeline 71.1 → 51.3 s on a loaded host). SPK types
+    (DE441 3 130 220 992 B compact container, 16 sections; 3 374 421 632 B in
+    the earlier 64-byte-padded layout; ~40.3 s on a quiet host initially,
+    then O2 pipeline 71.1 → 51.3 s and compact paired 137.72 → 122.45 s on a
+    loaded host). SPK types
     1/2/3/5/8/9/12/13/14/15/17/18/19/20/21; types 4/6/7/10/16/unknown →
     `UnsupportedSpkType`.
   - Frames: NAIF 1 identity, 17 ECLIPJ2000 (`84 381.448″`), 1 900 017
@@ -133,7 +135,8 @@ rounds); ratios are the signal, absolutes are indicative. Full tables in
   `CorruptSection`; small/sequential/`no_std`/fuzz inputs keep the
   allocation-free loop), `all_finite_slice` kept as the auto-vectorised
   8-element scan, single-parse `File::ephemeris()` (`from_container`,
-  `OnceLock` `Ok`/`Err`, no double parse in `Payload` mode), `xtask spk
+  `OnceLock` `Ok` (and `Err` only via `verify_payload()`), no double parse in
+  `Payload` mode), `xtask spk
   convert` input SHA-256 in scoped background threads and 4 MiB staging
   producer/consumer output writer/hasher (byte-identical output, no new
   `unsafe`). `File::open+ephemeris` DE440s 43.5 → 35.1 ms (1.29×), DE440
@@ -145,6 +148,72 @@ rounds); ratios are the signal, absolutes are indicative. Full tables in
 - Historical comparison vs the former schema-7 Chebyshev layout remains in
   `docs/benchmarks.md` (single 3.7×, batch 8.8–10.7×) and is not the current
   baseline.
+
+#### X1–X3 (compact numeric records, single-parse analytical loaders, planetary single-date SIMD)
+
+- **X1 — compact exact-payload `OCTNUM4` fixed records:** encodings 1
+  `ChebUniformFixed`, 3 `ChebVelocity` and 5 `MDA` now write
+  `record_stride == payload` (multiple of 8, no per-record 64-byte padding),
+  while headers/descriptors/planes/`data_off`/`time_tags`/`aux` and
+  `bank_len`/`total_len` stay 64-byte aligned. The validator requires
+  `record_stride >= payload`, `% 8 == 0`, non-zero, and still accepts legacy
+  64-byte-padded strides when every tail byte in
+  `[payload..record_stride)` is zero. `ChebTable`/`Tabular`/`Elements` layouts
+  are unchanged (MDA `time_tags_off` is compact but 64-aligned). Zero-copy/SIMD
+  never required 64-byte-aligned records. All 15 converted kernels were
+  reconverted to `~/.cache/jpl-converted-compact/`: 6 278 667 328 →
+  5 912 367 104 B (−366 300 224 B, −5.834%), e.g. `de440s` 33 328 640 →
+  30 917 760 B, `de440` 122 155 008 → 113 315 648 B, `de441` 3 374 421 632 →
+  3 130 220 992 B. Coefficients, time tags and `state_km_et` on 7 dates per
+  segment are bit-identical to padded outputs. Paired noisy-host checks:
+  converter not slower (`de441` 137.72 → 122.45 s, RSS ~3.26 GB; `de440`
+  4.58–4.83 → 3.93–4.13 s), loading improved (`de440s` parse `Payload` min
+  37.67 → 32.09 ms, `File::open+ephemeris` min 39.5 → 34.9 ms; `de441`
+  `parse Payload` median 4311 → 3086 ms, `File::open+ephemeris` min
+  4114 → 3013 ms), computation in noise. 16/32-byte record alignment rejected
+  (would give back 55–100+ MB without a proven need). `verify-data.sh`
+  unaffected.
+- **X2 — single-parse analytical loading and archive check:** in
+  `octant-vsop87`, `octant-elp2000` and `octant-planetary`, `File::dataset()`
+  in `Verify::Payload` mode parses/validates `Container` once and builds the
+  dataset from that same container (`from_container`), caching `Ok`/`Err` in
+  `OnceLock`; repeated calls reuse the digest (structural re-parse at `Ok`,
+  cached error at `Err`). `HeaderOnly` does one `HeaderOnly` parse; standalone
+  `verify_payload()` and `from_bytes`/`from_store` parsing are unchanged.
+  Concurrent first calls may parse in parallel until `OnceLock` is set.
+  Median pair ratios (release, noisy host): VSOP2013 `Payload` 0.669 (min
+  134.598 → 88.993 ms), TOP2013 0.700 (17.462 → 11.848 ms), VSOP2010 0.725
+  (77.999 → 55.560 ms), VSOP87A 0.746 (2.492 → 2.086 ms), ELP82B 0.907
+  (1.805 → 1.600 ms), TOP2010 0.737; `HeaderOnly` in noise; `dataset()` twice
+  VSOP2013 0.778 (159.355 → 130.010 ms). Release archive remains
+  2 975 571 B / SHA-256
+  `31be48aa7ba380491eefcef1c376101141c5c0110cbf08a509eaa7871d1bea14`
+  (13 files); `zstd -19 -T1` confirmed optimal (`-22` no gain,
+  `--ultra -22 --long=27` only −803 B / −0.027% at ~38 s and 128 MiB window,
+  file reorder worse). `verify-data.sh`, `cargo xtask check` and `cargo xtask
+  elp82b check` pass byte-for-byte.
+- **X3 — SIMD single-date planetary term sums:** new safe `KernelSet` methods
+  `sum_terms_1date_u16`, `sum_terms_1date_pairs`, `sum_terms_1date_sine`
+  (`ZERO_C`) and `sum_terms_1date_cosine` (`ZERO_S`) with exact scalar
+  four-accumulator grouping `i % 4` and fold `(a0+a1)+(a2+a3)`, mul+add without
+  FMA; AVX2 (`hadd_pd`+permute for pairs, 4 terms/vector, `max_epu16` vector
+  index validation), SSE4.1, portable/Scalar/Reference/no_std/libm/force-scalar
+  are bit-identical; `_mm256_i32gather_pd` (~2× slower on Zen+) and prefetch
+  (~20% slower) rejected; out-of-bounds index panics. Wired into
+  `octant-planetary/src/series.rs` native slice paths, `elements_shared`/
+  `elements_at` and native-LE `fill_trig_planes`; byte fallbacks and
+  Dense/4-date/parallel paths unchanged. Single Jupiter profile:
+  `elements_shared` 74.8% → `sum_terms_1date_avx2_pairs` 66%; instructions per
+  Jupiter state 10.476B → 5.469B (−47.8%). Median single-date Mercury
+  1254 → 795 µs (1.58×), Jupiter 1450 → 1004 µs (1.44×), Mars 1183 → 906 µs
+  (1.31×), EMB 1159 → 934 µs (1.24×), min 1.04–1.22× (EMB min 0.95 noise);
+  Jupiter `elements_with` 1.34×, `state_batch[1]` 1.36×; batch4/64 and
+  VSOP87/ELP/System long series in noise (±5% min, no regression); hashes
+  bit-identical for all bodies in VSOP2013/TOP2013/VSOP87A/ELP/System; `.ctl`
+  worst 5.106e-11 and long-range 4.814e-9 unchanged.
+- `docs/benchmarks.md`, `docs/jpl.md`, `docs/container.md`,
+  `docs/developers.md`, `docs/architecture.md`, `docs/data.md`, `README.md`,
+  `THREAT_MODEL.md`, `SECURITY.md` and `fuzz/README.md` updated for X1–X3.
 
 #### Changed (breaking)
 
@@ -178,8 +247,9 @@ rounds); ratios are the signal, absolutes are indicative. Full tables in
   5.241e-6 km.
 - Numerical/JPL performance: `de440s` single state 3.7× faster than the former
   schema-7 Chebyshev container; batch 4/64/1024 dates 8.8–10.7× faster; AVX2
-  vs scalar ~1.6–1.7× on batches. Converted DE440s is 33 328 640 B (SPK
-  32 726 016; old schema-7 was ~40.3 MB). Accuracy vs Horizons: Earth J2000
+  vs scalar ~1.6–1.7× on batches. Converted DE440s is 30 917 760 B compact
+  (SPK 32 726 016; 33 328 640 B in the initial 64-byte-padded v4 layout; old
+  schema-7 was ~40.3 MB). Accuracy vs Horizons: Earth J2000
   3.73e-14 AU (0.0056 m), Mars 2025 0.158 m, Moon 2025 2.003 m (DE440s/DE441
   difference).
 - Documentation rewritten/updated for v4: `docs/container.md`,

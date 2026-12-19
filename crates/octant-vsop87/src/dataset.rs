@@ -68,7 +68,7 @@ where
     parse(store.as_bytes(), spec)
 }
 
-fn validate(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataError> {
+pub(crate) fn validate(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataError> {
     let header = container.header();
     if header.format_version != FORMAT_VERSION_V4 {
         return Err(DataError::UnsupportedVersion {

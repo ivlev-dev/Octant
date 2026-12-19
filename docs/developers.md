@@ -140,6 +140,13 @@ nutation). `Body::Jupiter`…`Pluto` в DE440s/DE440/DE441 — барицент�
 fetch-only (`docs/jpl.md`), `format_version = 4`, `theory_id = 12`,
 `term_schema = 8`, численный банк `OCTNUM4` (`bank_version = 4`); формат банка
 — [`container.md`](container.md#4-numerical-bank-octnum4-bank_kind--2).
+В fixed-кодировках 1/3/5 (`ChebUniformFixed`, `ChebVelocity`, `MDA`) писатель
+хранит компактные записи с `record_stride == payload` (кратно 8, без
+per-record padding); заголовочные/дескрипторные/плоскостные регионы,
+`data_off`/`time_tags_off`/`aux_off` и конец банка остаются 64-выровненными.
+Legacy 64-байтные padded-записи всё ещё принимаются, если хвост
+`[payload..record_stride)` каждой записи нулевой; SIMD/zero-copy не требуют
+64-байтного выравнивания записи (достаточно кратности 8).
 Экстраполяции нет: вне покрытия `EvalError::OutOfRange`; батч
 (`state_batch`/`states_into`) валидирует длину и все даты до записи.
 `octant-spk` — generic-читатель (произвольные `Target`/`Center`, 7 encoding,
@@ -160,8 +167,11 @@ fetch-only (`docs/jpl.md`), `format_version = 4`, `theory_id = 12`,
   zero-copy `ChebFast` и O(1) индекс записи; `EquinoctialFast` предвычисляет
   константы type 17.
 - `File::ephemeris()` парсит и валидирует контейнер **один раз**
-  (`Ephemeris::from_container`) и кэширует `Ok`/`Err` в `OnceLock`; в
-  `Payload`-режиме двойного парса больше нет.
+  (`Ephemeris::from_container`), кэшируя успешный `Ok` в `OnceLock` (ошибка
+  `Container::parse` из этого пути не кэшируется; кэшированный `Err` возможна
+  после `verify_payload()`); в `Payload`-режиме двойного парса больше нет,
+  повторный вызов при `Ok` переиспользует digest и проходит структурный
+  разбор.
 - Численные банки в параллельном пути контейнера дополнительно валидируются
   чанками, если секций меньше `2 × threads` (см. «Параллельная валидация»
   ниже).
@@ -337,9 +347,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `*_with_verify(Verify::HeaderOnly)` пропускает только checksum (структурная
 валидация `OCTNUM4`/`OCTBANK4`, path confinement и mmap/`stat`-проверки
 остаются). `File::ephemeris()` парсит и валидирует один раз
-(`Ephemeris::from_container`) и кэширует `Ok`/`Err` в `OnceLock`, поэтому
-`Payload`-режим больше не парсит байты дважды; повторные вызовы используют
-кэш. `Ephemeris::from_bytes` проверяет payload, `from_bytes_with_verify`
+(`Ephemeris::from_container`) и кэширует `Ok` в `OnceLock` (кэш `Err` — только
+через `verify_payload()`), поэтому `Payload`-режим больше не парсит байты
+дважды; повторный вызов при `Ok` переиспользует digest и делает структурный
+разбор. `Ephemeris::from_bytes` проверяет payload, `from_bytes_with_verify`
 принимает режим явно.
 
 
@@ -356,12 +367,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Все три теории по умолчанию используют `Verify::Payload`: `File::open`,
   `open_path`, `open_copy`, `open_path_copy`, `open_from_env` (в
   `octant-planetary` методы `open`, `open_copy`, `open_from_env` дополнительно
-  принимают `Theory`), а также `from_bytes`/`from_store`. При вызове
-  `File::dataset()` на таком handle payload SHA-256 проверяется один раз и
-  результат кэшируется в `OnceLock`; повторные вызовы `dataset()`
-  переиспользуют проверенный digest, но заново проходят
-  структурную/теоретическую валидацию. Держите `Dataset`/`Elp82b`/`Planetary`
-  один раз, а не вызывайте `dataset()` в горячем цикле.
+  принимают `Theory`), а также `from_bytes`/`from_store`. Первый вызов
+  `File::dataset()` на таком handle **один раз** парсит и валидирует
+  `Container` в режиме `Payload` и строит датасет из этого же контейнера
+  (`from_container`); результат `Ok`/`Err` кэшируется в `OnceLock`. Повторный
+  `dataset()` при `Ok` переиспользует проверенный digest, но снова делает
+  структурный разбор (`from_verified_bytes`), при `Err` сразу возвращает
+  кэшированную ошибку. При конкурентном первом вызове возможен параллельный
+  parse до установки `OnceLock` (корректность сохраняется). Держите
+  `Dataset`/`Elp82b`/`Planetary` один раз, а не вызывайте `dataset()` в
+  горячем цикле.
 - Для явного выбора режима у всех трёх теорий есть конструкторы
   `open_with_verify`, `open_path_with_verify`, `open_copy_with_verify`,
   `open_path_copy_with_verify`, `open_from_env_with_verify` (в
@@ -372,13 +387,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   SHA-256; структурный парсер (включая проверки конечности коэффициентов и
   индексов), `DataRoot` path allowlist/confinement и mmap/`stat` TOCTOU-проверки
   выполняются как обычно.
-- В режиме `HeaderOnly` `File::dataset()` не проверяет checksum, поэтому
-  `File::payload_verified()` остаётся `false`. `File::verify_mode()` сообщает
-  **запрошенный** при открытии режим (это не признак успешной проверки), а
+- В режиме `HeaderOnly` `File::dataset()` делает один `HeaderOnly`-parse (без
+  checksum), поэтому `File::payload_verified()` остаётся `false`; повторный
+  `dataset()` на таком handle снова делает структурный parse (кэшируется
+  только SHA-256, не датасет). `File::verify_mode()` сообщает **запрошенный**
+  при открытии режим (это не признак успешной проверки), а
   `File::verify_payload()` запускает `Container::parse(..., Verify::Payload)`
   один раз на handle, кэширует результат и возвращает
   `DataError::ChecksumMismatch` при порче payload (неудачный результат тоже
-  кэшируется, `payload_verified()` остаётся `false`).
+  кэшируется, `payload_verified()` остаётся `false`; standalone-семантика не
+  изменилась).
 - Рекомендуемый паттерн: по умолчанию оставляйте `Verify::Payload`. Переходите
   на `HeaderOnly` только для доверенного read-only каталога (или если файл уже
   сверен внешним `SHA256SUMS`); если важна задержка старта, вызовите
@@ -826,6 +844,31 @@ rayon. Чанки и staging ограничены 256 состояниями н�
   в [`benchmarks.md`](benchmarks.md).
 - Внутренний `KernelKind::sin_cos` определён как lane 0 `sin_cos4`, поэтому
   `Shared`/`Dense` и одиночный/четырёхlane пути согласованы.
+- Одиночный (single-date) терм-сум `Strategy::Shared` планетарных теорий
+  использует безопасные `KernelSet::sum_terms_1date_u16`,
+  `sum_terms_1date_pairs`, `sum_terms_1date_sine` (`ZERO_C`) и
+  `sum_terms_1date_cosine` (`ZERO_S`) из `octant-series`: семантика
+  `Σ(S·sin + C·cos)` (или односторонняя сумма), скалярная 4-аккумуляторная
+  группировка `i % 4` со свёрткой `(a0 + a1) + (a2 + a3)`, mul+add без FMA —
+  результат **бит-в-бит** совпадает со скаляром на AVX2 (`hadd_pd` + permute
+  для пар, 4 терма на вектор), SSE4.1, portable/Scalar/Reference, `no_std`,
+  `libm` и `force-scalar`. Индексы проверяются вектором (`max_epu16`) один раз
+  на вызов; индексы вне таблицы дают panic. `_mm256_i32gather_pd` отвергнут
+  (~2× медленнее на Zen+), prefetch — тоже (~20% медленнее). В
+  `octant-planetary` подключены native slice-пути `SectionData::sum_terms` и
+  native-LE fast-path `fill_trig_planes`; byte-fallback для unaligned/BE
+  прежний, `Dense`/4-датные/параллельные пути не тронуты.
+- Итоги X1–X3 (шумный хост, читать отношения): компактные записи уменьшили
+  суммарный JPL-набор 6 278 667 328 → 5 912 367 104 B (−5.834%), загрузка
+  `de441` `parse Payload` median 4311 → 3086 ms при бит-идентичных
+  коэффициентах/состояниях; single-parse аналитики дал VSOP2013 `Payload`
+  134.598 → 88.993 ms (0.669), TOP2013 17.462 → 11.848 ms (0.700), VSOP2010
+  77.999 → 55.560 ms (0.725), VSOP87A 2.492 → 2.086 ms (0.746), ELP82B
+  1.805 → 1.600 ms (0.907); single-date SIMD планетарных дал Jupiter
+  1450 → 1004 µs (медиана, 1.44×), Mercury 1254 → 795 µs (1.58×), Mars
+  1183 → 906 µs (1.31×), EMB 1159 → 934 µs (1.24×) при сокращении инструкций
+  Jupiter-state 10.476B → 5.469B (−47.8%) и бит-идентичных хешах по всем
+  телам. Полные таблицы — в [`benchmarks.md`](benchmarks.md).
 
 ### Как читать цифры
 
@@ -943,7 +986,11 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
   `SHA256SUMS` ловят порчу/подмену, но атакующий с правом записи в каталог
   может пересчитать payload-хеш; подписи нет. Парсер контейнера не паникует на
   произвольных байтах, проверяет bounds/alignment/overflow и возвращает
-  типизированный `DataError`; `./fuzz/run-fuzz-like.sh` и
+  типизированный `DataError`; для компактных fixed-записей проверяются
+  `record_stride >= payload`, `record_stride % 8 == 0`, non-zero и нулевой
+  хвост legacy padded-записей (включая chunked parallel-путь). SIMD
+  терм-суммы проверяют все `u16`-индексы до доступа к таблице (OOB → panic,
+  без OOB-чтения); `./fuzz/run-fuzz-like.sh` и
   `./scripts/check-crate-contents.sh` — вспомогательные проверки.
 - Полная модель угроз и residual-риски — в [`../THREAT_MODEL.md`](../THREAT_MODEL.md)
   и [`../SECURITY.md`](../SECURITY.md).

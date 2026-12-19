@@ -2026,26 +2026,26 @@ fn parse_numeric_bank(bank: &[u8], section: &SectionView) -> Result<NumericBankV
                 return Err("numeric ChebUniformFixed has descriptor stride".to_string());
             }
             let payload = if stored { 6 * kp * 8 } else { 3 * kp * 8 };
-            let expected_stride = align(payload, 64);
-            if record_stride as usize != expected_stride || data_off == 0 || data_len == 0 {
+            let stride = record_stride as usize;
+            if stride == 0 || stride % 8 != 0 || stride < payload || data_off == 0 || data_len == 0
+            {
                 return Err("numeric ChebUniformFixed record layout is invalid".to_string());
             }
             let expected_data = record_count
-                .checked_mul(expected_stride as u64)
+                .checked_mul(stride as u64)
                 .ok_or("numeric data length overflow")?;
             if data_len != expected_data {
                 return Err("numeric ChebUniformFixed data_len mismatch".to_string());
             }
             let (start, end) = region(data_off, data_len, "data")?;
             for index in 0..record_count {
-                let record_start = start
-                    + usize::try_from(index).map_err(|_| "record index too large")?
-                        * expected_stride;
+                let record_start =
+                    start + usize::try_from(index).map_err(|_| "record index too large")? * stride;
                 check_finite_region(bank, record_start, payload, "Chebyshev record")?;
                 check_zero_region(
                     bank,
                     record_start + payload,
-                    record_start + expected_stride,
+                    record_start + stride,
                     "Chebyshev record tail",
                 )?;
             }
@@ -2185,26 +2185,26 @@ fn parse_numeric_bank(bank: &[u8], section: &SectionView) -> Result<NumericBankV
                 return Err("numeric ChebVelocity has descriptor stride".to_string());
             }
             let payload = 3 * (k + 1) * 8;
-            let expected_stride = align(payload, 64);
-            if record_stride as usize != expected_stride || data_off == 0 || data_len == 0 {
+            let stride = record_stride as usize;
+            if stride == 0 || stride % 8 != 0 || stride < payload || data_off == 0 || data_len == 0
+            {
                 return Err("numeric ChebVelocity record layout is invalid".to_string());
             }
             let expected_data = record_count
-                .checked_mul(expected_stride as u64)
+                .checked_mul(stride as u64)
                 .ok_or("numeric data length overflow")?;
             if data_len != expected_data {
                 return Err("numeric ChebVelocity data_len mismatch".to_string());
             }
             let (start, _) = region(data_off, data_len, "data")?;
             for index in 0..record_count {
-                let record_start = start
-                    + usize::try_from(index).map_err(|_| "record index too large")?
-                        * expected_stride;
+                let record_start =
+                    start + usize::try_from(index).map_err(|_| "record index too large")? * stride;
                 check_finite_region(bank, record_start, payload, "velocity record")?;
                 check_zero_region(
                     bank,
                     record_start + payload,
-                    record_start + expected_stride,
+                    record_start + stride,
                     "velocity record tail",
                 )?;
             }
@@ -2299,34 +2299,35 @@ fn parse_numeric_bank(bank: &[u8], section: &SectionView) -> Result<NumericBankV
                 return Err("numeric MDA DLSIZE is invalid".to_string());
             }
             let payload = dlsize * 8;
-            let expected_stride = align(payload, 64);
-            if record_stride as usize != expected_stride
+            let stride = record_stride as usize;
+            if stride == 0
+                || stride % 8 != 0
+                || stride < payload
                 || descriptor_off != 0
                 || descriptor_stride != 0
                 || aux_off != 0
             {
                 return Err("numeric MDA layout is invalid".to_string());
             }
-            if data_off == 0 || time_tags_off == 0 || record_stride == 0 {
+            if data_off == 0 || time_tags_off == 0 {
                 return Err("numeric MDA is missing data or time tags".to_string());
             }
             validate_time_tags(bank, time_tags_off, record_count)?;
             let expected_data = record_count
-                .checked_mul(expected_stride as u64)
+                .checked_mul(stride as u64)
                 .ok_or("numeric MDA data length overflow")?;
             if data_len != expected_data {
                 return Err("numeric MDA data_len mismatch".to_string());
             }
             let (start, _) = region(data_off, data_len, "MDA data")?;
             for index in 0..record_count {
-                let record_start = start
-                    + usize::try_from(index).map_err(|_| "record index too large")?
-                        * expected_stride;
+                let record_start =
+                    start + usize::try_from(index).map_err(|_| "record index too large")? * stride;
                 check_finite_region(bank, record_start, payload, "MDA record")?;
                 check_zero_region(
                     bank,
                     record_start + payload,
-                    record_start + expected_stride,
+                    record_start + stride,
                     "MDA record tail",
                 )?;
             }

@@ -1,10 +1,13 @@
 //! Numerical ephemeris bank (`OCTNUM4`, `bank_kind = 2`).
 //!
-//! A numerical bank is a 256-byte little-endian header followed by
-//! 64-byte-aligned regions: descriptor tables, time tags, block indexes,
-//! auxiliary parameters and coefficient/state data. All offsets are relative to
-//! the start of the bank; the parser validates every range, alignment, overlap,
-//! zero padding, finiteness and encoding-specific invariant without allocating.
+//! A numerical bank is a 256-byte little-endian header followed by regions
+//! (descriptor tables, time tags, block indexes, auxiliary parameters and
+//! coefficient/state data). Region offsets are relative to the start of the
+//! bank; data/descriptor/time-tag/aux regions are 64-byte aligned, optional
+//! block indexes are 8-byte aligned, and compact fixed records only need
+//! 8-byte (native `f64`) alignment. All offsets are validated together with
+//! every range, overlap, zero padding, finiteness and encoding-specific
+//! invariant without allocating.
 
 use crate::container::{
     F64Array, Section, f64_plane_all_finite, read_f64, read_i32, read_u16, read_u32, read_u64,
@@ -70,6 +73,21 @@ fn align64(value: usize) -> Result<usize, DataError> {
         .checked_add(63)
         .map(|value| value & !63)
         .ok_or(DataError::CorruptSection)
+}
+
+/// Validates a fixed-record stride for a payload of `payload` bytes.
+///
+/// The compact writer emits `stride == payload` (a multiple of 8 for every
+/// fixed encoding). Legacy 64-byte-padded banks with `stride > payload` stay
+/// accepted as long as the stride is still 8-byte aligned; every byte of the
+/// per-record tail `[payload..stride)` must then be zero (validated by the
+/// encoding loops and the chunked parallel path).
+fn fixed_record_stride(record_stride: u32, payload: usize) -> Result<usize, DataError> {
+    let stride = record_stride as usize;
+    if stride == 0 || stride % 8 != 0 || stride < payload {
+        return Err(DataError::CorruptSection);
+    }
+    Ok(stride)
 }
 
 /// A decoded and validated numerical bank.
@@ -766,12 +784,11 @@ fn validate_cheb_uniform_fixed<'a>(
     } else {
         payload
     };
-    let expected_stride = align64(full_payload)?;
-    corrupt_if(header.record_stride as usize != expected_stride)?;
+    let stride = fixed_record_stride(header.record_stride, full_payload)?;
     corrupt_if(header.data_off == 0 || header.data_len == 0)?;
     let data_len = header
         .record_count
-        .checked_mul(expected_stride)
+        .checked_mul(stride)
         .ok_or(DataError::CorruptSection)?;
     corrupt_if(usize::try_from(header.data_len).ok() != Some(data_len))?;
     let (data_start, data_end) = checked_region(bytes_len(section), header.data_off, data_len)?;
@@ -779,29 +796,25 @@ fn validate_cheb_uniform_fixed<'a>(
         return Err(DataError::CorruptSection);
     }
     let _ = chunk_parallel;
-    if record_payloads_parallel_enabled(header.record_count, expected_stride, chunk_parallel) {
+    if record_payloads_parallel_enabled(header.record_count, stride, chunk_parallel) {
         validate_record_payloads_parallel(
             section.terms,
             data_start,
             header.record_count,
-            expected_stride,
+            stride,
             full_payload,
         )?;
     } else {
         for index in 0..header.record_count {
             let record_start = data_start
-                .checked_add(
-                    index
-                        .checked_mul(expected_stride)
-                        .ok_or(DataError::CorruptSection)?,
-                )
+                .checked_add(index.checked_mul(stride).ok_or(DataError::CorruptSection)?)
                 .ok_or(DataError::CorruptSection)?;
             check_finite_slice(section.terms, record_start, full_payload)?;
             let tail_start = record_start
                 .checked_add(full_payload)
                 .ok_or(DataError::CorruptSection)?;
             let tail_end = record_start
-                .checked_add(expected_stride)
+                .checked_add(stride)
                 .ok_or(DataError::CorruptSection)?;
             if section
                 .terms
@@ -1049,12 +1062,11 @@ fn validate_cheb_velocity<'a>(
         .checked_mul(k.checked_add(1).ok_or(DataError::CorruptSection)?)
         .and_then(|count| count.checked_mul(8))
         .ok_or(DataError::CorruptSection)?;
-    let expected_stride = align64(payload)?;
-    corrupt_if(header.record_stride as usize != expected_stride)?;
+    let stride = fixed_record_stride(header.record_stride, payload)?;
     corrupt_if(header.data_off == 0 || header.data_len == 0)?;
     let data_len = header
         .record_count
-        .checked_mul(expected_stride)
+        .checked_mul(stride)
         .ok_or(DataError::CorruptSection)?;
     corrupt_if(usize::try_from(header.data_len).ok() != Some(data_len))?;
     let (data_start, data_end) = checked_region(bytes_len(section), header.data_off, data_len)?;
@@ -1062,29 +1074,25 @@ fn validate_cheb_velocity<'a>(
         return Err(DataError::CorruptSection);
     }
     let _ = chunk_parallel;
-    if record_payloads_parallel_enabled(header.record_count, expected_stride, chunk_parallel) {
+    if record_payloads_parallel_enabled(header.record_count, stride, chunk_parallel) {
         validate_record_payloads_parallel(
             section.terms,
             data_start,
             header.record_count,
-            expected_stride,
+            stride,
             payload,
         )?;
     } else {
         for index in 0..header.record_count {
             let record_start = data_start
-                .checked_add(
-                    index
-                        .checked_mul(expected_stride)
-                        .ok_or(DataError::CorruptSection)?,
-                )
+                .checked_add(index.checked_mul(stride).ok_or(DataError::CorruptSection)?)
                 .ok_or(DataError::CorruptSection)?;
             check_finite_slice(section.terms, record_start, payload)?;
             let tail_start = record_start
                 .checked_add(payload)
                 .ok_or(DataError::CorruptSection)?;
             let tail_end = record_start
-                .checked_add(expected_stride)
+                .checked_add(stride)
                 .ok_or(DataError::CorruptSection)?;
             if section
                 .terms
@@ -1326,15 +1334,11 @@ fn validate_mda<'a>(
         return Err(DataError::CorruptSection);
     }
     let payload = dlsize.checked_mul(8).ok_or(DataError::CorruptSection)?;
-    let expected_stride = align64(payload)?;
-    if header.record_stride as usize != expected_stride
-        || header.descriptor_off != 0
-        || header.descriptor_stride != 0
-        || header.aux_off != 0
-    {
+    let stride = fixed_record_stride(header.record_stride, payload)?;
+    if header.descriptor_off != 0 || header.descriptor_stride != 0 || header.aux_off != 0 {
         return Err(DataError::CorruptSection);
     }
-    if header.data_off == 0 || header.time_tags_off == 0 || header.record_stride == 0 {
+    if header.data_off == 0 || header.time_tags_off == 0 {
         return Err(DataError::CorruptSection);
     }
     validate_time_tags(
@@ -1345,7 +1349,7 @@ fn validate_mda<'a>(
     )?;
     let data_len = header
         .record_count
-        .checked_mul(expected_stride)
+        .checked_mul(stride)
         .ok_or(DataError::CorruptSection)?;
     corrupt_if(usize::try_from(header.data_len).ok() != Some(data_len))?;
     let (data_start, data_end) = checked_region(bytes_len(section), header.data_off, data_len)?;
@@ -1353,29 +1357,25 @@ fn validate_mda<'a>(
         return Err(DataError::CorruptSection);
     }
     let _ = chunk_parallel;
-    if record_payloads_parallel_enabled(header.record_count, expected_stride, chunk_parallel) {
+    if record_payloads_parallel_enabled(header.record_count, stride, chunk_parallel) {
         validate_record_payloads_parallel(
             section.terms,
             data_start,
             header.record_count,
-            expected_stride,
+            stride,
             payload,
         )?;
     } else {
         for index in 0..header.record_count {
             let record_start = data_start
-                .checked_add(
-                    index
-                        .checked_mul(expected_stride)
-                        .ok_or(DataError::CorruptSection)?,
-                )
+                .checked_add(index.checked_mul(stride).ok_or(DataError::CorruptSection)?)
                 .ok_or(DataError::CorruptSection)?;
             check_finite_slice(section.terms, record_start, payload)?;
             let tail_start = record_start
                 .checked_add(payload)
                 .ok_or(DataError::CorruptSection)?;
             let tail_end = record_start
-                .checked_add(expected_stride)
+                .checked_add(stride)
                 .ok_or(DataError::CorruptSection)?;
             if section
                 .terms
@@ -1630,6 +1630,10 @@ impl<'a> NumericBank<'a> {
     }
 
     /// Returns the fixed record stride in bytes.
+    ///
+    /// For encodings 1, 3 and 5 the compact layout uses the exact payload
+    /// length (a multiple of 8); legacy 64-byte-padded banks keep their larger
+    /// stride with a zero per-record tail.
     #[must_use]
     pub const fn record_stride(&self) -> u32 {
         self.record_stride

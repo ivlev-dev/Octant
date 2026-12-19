@@ -311,13 +311,33 @@ impl File {
     /// Returns [`DataError`] when the requested checksum fails or the container
     /// does not belong to a supported planetary theory.
     pub fn dataset(&self) -> Result<Planetary<'_>, DataError> {
-        // `HeaderOnly` deliberately skips the digest: `from_verified_bytes`
-        // still runs the full structural validation, and the checksum is left
-        // to `verify_payload`.
+        let bytes = self.store.as_bytes();
         if self.verify == Verify::Payload {
-            self.verify_payload()?;
+            if let Some(result) = self.payload.get() {
+                return match result {
+                    Ok(()) => Planetary::from_verified_bytes(bytes),
+                    Err(error) => Err(*error),
+                };
+            }
+            // Parse and validate once (structure + SHA-256) and build the
+            // dataset from that same container instead of parsing the bytes a
+            // second time.
+            let container = match Container::parse(bytes, Verify::Payload) {
+                Ok(container) => container,
+                Err(error) => {
+                    let _ = self.payload.set(Err(error));
+                    return Err(error);
+                }
+            };
+            let dataset = Planetary::from_container(container);
+            let _ = self.payload.set(Ok(()));
+            dataset
+        } else {
+            // `HeaderOnly` deliberately skips the digest: `from_verified_bytes`
+            // still runs the full structural validation, and the checksum is
+            // left to `verify_payload`.
+            Planetary::from_verified_bytes(bytes)
         }
-        Planetary::from_verified_bytes(self.store.as_bytes())
     }
 }
 

@@ -531,6 +531,114 @@ fn four_date_u16_rejects_out_of_range_index() {
     let _ = kernel.sum_terms_4dates_u16(&[1.0], &[1.0], &[1], &[FourDateTrig::zero()]);
 }
 
+#[test]
+fn single_date_term_sums_match_scalar_for_every_layout() {
+    // Covers empty banks, every tail residue, short vector chunks and a long
+    // bank; separate planes, interleaved pairs and the zero-plane variants.
+    let cases = [
+        (1_usize, 0_usize),
+        (1, 1),
+        (1, 3),
+        (1, 4),
+        (3, 2),
+        (3, 3),
+        (3, 4),
+        (5, 5),
+        (7, 7),
+        (7, 8),
+        (7, 9),
+        (17, 37),
+        (257, 4_003),
+    ];
+    for (args, terms) in cases {
+        let trig: std::vec::Vec<[f64; 2]> = (0..args)
+            .map(|arg| {
+                let (sin, cos) = portable::sin_cos(0.13 * (arg * 17) as f64 - 0.75);
+                [sin, cos]
+            })
+            .collect();
+        let sine: std::vec::Vec<f64> = samples(terms, 2.0, 0x3000 + terms as u64);
+        let cosine: std::vec::Vec<f64> = samples(terms, 2.0, 0x4000 + terms as u64);
+        let index: std::vec::Vec<u16> = if terms == 0 {
+            std::vec::Vec::new()
+        } else {
+            (0..terms)
+                .map(|term| ((term * 5 + 1) % args) as u16)
+                .collect()
+        };
+        let mut pairs = std::vec::Vec::with_capacity(terms * 2);
+        for term in 0..terms {
+            pairs.push(sine[term]);
+            pairs.push(cosine[term]);
+        }
+
+        let scalar = reference::KERNELS;
+        let expected_u16 = scalar.sum_terms_1date_u16(&sine, &cosine, &index, &trig);
+        let expected_pairs = scalar.sum_terms_1date_pairs(&pairs, &index, &trig);
+        let expected_sine = scalar.sum_terms_1date_sine(&sine, &index, &trig);
+        let expected_cosine = scalar.sum_terms_1date_cosine(&cosine, &index, &trig);
+
+        // The pair layout and separate planes must agree bit for bit.
+        assert_eq!(expected_u16.to_bits(), expected_pairs.to_bits());
+        for kernel in kernels() {
+            let got_u16 = kernel.sum_terms_1date_u16(&sine, &cosine, &index, &trig);
+            let got_pairs = kernel.sum_terms_1date_pairs(&pairs, &index, &trig);
+            let got_sine = kernel.sum_terms_1date_sine(&sine, &index, &trig);
+            let got_cosine = kernel.sum_terms_1date_cosine(&cosine, &index, &trig);
+            assert_eq!(
+                got_u16.to_bits(),
+                expected_u16.to_bits(),
+                "{} u16 args={args} terms={terms}",
+                kernel.name()
+            );
+            assert_eq!(
+                got_pairs.to_bits(),
+                expected_pairs.to_bits(),
+                "{} pairs args={args} terms={terms}",
+                kernel.name()
+            );
+            assert_eq!(
+                got_sine.to_bits(),
+                expected_sine.to_bits(),
+                "{} sine args={args} terms={terms}",
+                kernel.name()
+            );
+            assert_eq!(
+                got_cosine.to_bits(),
+                expected_cosine.to_bits(),
+                "{} cosine args={args} terms={terms}",
+                kernel.name()
+            );
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "index plane must have the same length as the amplitudes")]
+fn single_date_u16_rejects_mismatched_index() {
+    let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    let _ = kernel.sum_terms_1date_u16(&[1.0], &[1.0], &[0, 0], &[[0.0, 1.0]]);
+}
+
+#[test]
+#[should_panic(expected = "pairs must hold one (sin, cos) pair per term")]
+fn single_date_pairs_rejects_odd_pairs() {
+    let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    let _ = kernel.sum_terms_1date_pairs(&[1.0], &[0], &[[0.0, 1.0]]);
+}
+
+#[test]
+#[should_panic]
+fn single_date_select_kernel_rejects_out_of_range_index() {
+    let kernel = KernelSet::select(0.0);
+    let _ = kernel.sum_terms_1date_u16(
+        &[1.0, 2.0, 3.0, 4.0],
+        &[1.0; 4],
+        &[0, 0, 0, 1],
+        &[[0.0, 1.0]],
+    );
+}
+
 fn f64_bytes(values: &[f64]) -> std::vec::Vec<u8> {
     let mut bytes = std::vec::Vec::with_capacity(values.len() * 8);
     for &value in values {

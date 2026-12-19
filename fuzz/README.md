@@ -40,7 +40,7 @@ fuzz/
 | theory caches | `theories` | `Planetary::from_bytes`, `Elp82b::from_bytes`, VSOP87 `Dataset::from_bytes`: section caches, shared argument tables, kernel bounds |
 | every truncation | corpus prefixes + `edit_seed` | short reads, mmap length changes, `total_len` mismatch |
 | optional index | `synthetic/planetary-shared-index.octant` | `OCTIDX1` pair/edge tables, section references, index bounds |
-| numerical banks | `synthetic/numeric-*.octant` | all `OCTNUM4` encodings 1..7 (stored/derived velocity, normalized velocity, Lagrange/Lagrange18/Hermite/split-Hermite grids and block indexes, MDA, Kepler uniform/nonuniform, Elements 12/17), record accessors and flags |
+| numerical banks | `synthetic/numeric-*.octant` | all `OCTNUM4` encodings 1..7 (stored/derived velocity, normalized velocity, Lagrange/Lagrange18/Hermite/split-Hermite grids and block indexes, MDA, Kepler uniform/nonuniform, Elements 12/17), compact exact-payload fixed record strides (legacy 64-byte padded zero-tail strides covered by unit tests), record accessors and flags |
 | unsupported legacy ids | `container` | `format_version != 4`, `term_schema != 8` and `bank_version != 4` are rejected with a typed error |
 
 The corpus generator writes prefixes at every structural boundary: 0..128 and
@@ -51,9 +51,9 @@ property is that they produce a typed `DataError`, never a panic.
 The committed `vsop87a..e.octant` and `elp82b.octant` v4 files are the real
 seeds. `make-corpus.py` generates the synthetic analytic shared-table layout
 (with and without `OCTIDX1` index) and compact synthetic `OCTNUM4` seeds for
-`python3 fuzz/scripts/make-corpus.py` generates the synthetic analytic
-shared-table layout (with and without `OCTIDX1` index) and compact synthetic
-`OCTNUM4` seeds for every encoding, flag family and index variant. The full
+every encoding, flag family and index variant (encodings 1/3/5 use exact
+compact payload strides and 64-byte-aligned banks; legacy padded zero-tail
+strides are covered by the unit tests in `octant-data`). The full
 corpus contains **1 065 seeds (~13 MB)**; it stays in the low double-digit
 megabytes. The synthetic containers contain no real ephemeris
 values; they exist because the IMCCE planetary containers and JPL DE kernels

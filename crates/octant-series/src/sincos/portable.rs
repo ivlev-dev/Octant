@@ -160,6 +160,123 @@ pub(crate) fn sum_terms_4dates(
     out
 }
 
+/// Sums a single-date shared linear term bank with the scalar four-lane
+/// grouping. `trig[arg]` holds `[sin, cos]` for argument `arg`.
+pub(crate) fn sum_terms_1date_u16(
+    sine: &[f64],
+    cosine: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> f64 {
+    let mut acc = [0.0_f64; 4];
+    let mut s_chunks = sine.chunks_exact(4);
+    let mut c_chunks = cosine.chunks_exact(4);
+    let mut i_chunks = index.chunks_exact(4);
+    for ((s, c), indices) in s_chunks
+        .by_ref()
+        .zip(c_chunks.by_ref())
+        .zip(i_chunks.by_ref())
+    {
+        let sc0 = trig[usize::from(indices[0])];
+        let sc1 = trig[usize::from(indices[1])];
+        let sc2 = trig[usize::from(indices[2])];
+        let sc3 = trig[usize::from(indices[3])];
+        acc[0] += s[0] * sc0[0] + c[0] * sc0[1];
+        acc[1] += s[1] * sc1[0] + c[1] * sc1[1];
+        acc[2] += s[2] * sc2[0] + c[2] * sc2[1];
+        acc[3] += s[3] * sc3[0] + c[3] * sc3[1];
+    }
+    let s_tail = s_chunks.remainder();
+    let c_tail = c_chunks.remainder();
+    let i_tail = i_chunks.remainder();
+    for lane in 0..s_tail.len().min(c_tail.len()).min(i_tail.len()) {
+        let sc = trig[usize::from(i_tail[lane])];
+        acc[lane] += s_tail[lane] * sc[0] + c_tail[lane] * sc[1];
+    }
+    fold1(acc)
+}
+
+/// Sums a single-date interleaved `[S, C]` pair bank with the scalar four-lane
+/// grouping.
+pub(crate) fn sum_terms_1date_pairs(pairs: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
+    let mut acc = [0.0_f64; 4];
+    let mut p_chunks = pairs.chunks_exact(8);
+    let mut i_chunks = index.chunks_exact(4);
+    for (p, indices) in p_chunks.by_ref().zip(i_chunks.by_ref()) {
+        let sc0 = trig[usize::from(indices[0])];
+        let sc1 = trig[usize::from(indices[1])];
+        let sc2 = trig[usize::from(indices[2])];
+        let sc3 = trig[usize::from(indices[3])];
+        acc[0] += p[0] * sc0[0] + p[1] * sc0[1];
+        acc[1] += p[2] * sc1[0] + p[3] * sc1[1];
+        acc[2] += p[4] * sc2[0] + p[5] * sc2[1];
+        acc[3] += p[6] * sc3[0] + p[7] * sc3[1];
+    }
+    let p_tail = p_chunks.remainder();
+    let i_tail = i_chunks.remainder();
+    for lane in 0..i_tail.len().min(p_tail.len() / 2) {
+        let sc = trig[usize::from(i_tail[lane])];
+        acc[lane] += p_tail[lane * 2] * sc[0] + p_tail[lane * 2 + 1] * sc[1];
+    }
+    fold1(acc)
+}
+
+/// Sums a single-date cosine-only (`ZERO_S`) bank with the scalar four-lane
+/// grouping.
+pub(crate) fn sum_terms_1date_cosine(cosine: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
+    let mut acc = [0.0_f64; 4];
+    let mut c_chunks = cosine.chunks_exact(4);
+    let mut i_chunks = index.chunks_exact(4);
+    for (c, indices) in c_chunks.by_ref().zip(i_chunks.by_ref()) {
+        let sc0 = trig[usize::from(indices[0])];
+        let sc1 = trig[usize::from(indices[1])];
+        let sc2 = trig[usize::from(indices[2])];
+        let sc3 = trig[usize::from(indices[3])];
+        acc[0] += c[0] * sc0[1];
+        acc[1] += c[1] * sc1[1];
+        acc[2] += c[2] * sc2[1];
+        acc[3] += c[3] * sc3[1];
+    }
+    let c_tail = c_chunks.remainder();
+    let i_tail = i_chunks.remainder();
+    for lane in 0..c_tail.len().min(i_tail.len()) {
+        let sc = trig[usize::from(i_tail[lane])];
+        acc[lane] += c_tail[lane] * sc[1];
+    }
+    fold1(acc)
+}
+
+/// Sums a single-date sine-only (`ZERO_C`) bank with the scalar four-lane
+/// grouping.
+pub(crate) fn sum_terms_1date_sine(sine: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
+    let mut acc = [0.0_f64; 4];
+    let mut s_chunks = sine.chunks_exact(4);
+    let mut i_chunks = index.chunks_exact(4);
+    for (s, indices) in s_chunks.by_ref().zip(i_chunks.by_ref()) {
+        let sc0 = trig[usize::from(indices[0])];
+        let sc1 = trig[usize::from(indices[1])];
+        let sc2 = trig[usize::from(indices[2])];
+        let sc3 = trig[usize::from(indices[3])];
+        acc[0] += s[0] * sc0[0];
+        acc[1] += s[1] * sc1[0];
+        acc[2] += s[2] * sc2[0];
+        acc[3] += s[3] * sc3[0];
+    }
+    let s_tail = s_chunks.remainder();
+    let i_tail = i_chunks.remainder();
+    for lane in 0..s_tail.len().min(i_tail.len()) {
+        let sc = trig[usize::from(i_tail[lane])];
+        acc[lane] += s_tail[lane] * sc[0];
+    }
+    fold1(acc)
+}
+
+/// Folds the four single-date term-lane accumulators.
+#[inline]
+fn fold1(acc: [f64; 4]) -> f64 {
+    (acc[0] + acc[1]) + (acc[2] + acc[3])
+}
+
 /// Sums a shared linear term bank for four dates with the scalar grouping,
 /// using `u16` argument indices.
 pub(crate) fn sum_terms_4dates_u16(

@@ -92,6 +92,17 @@ file.verify_payload()?;              // SHA-256, cached per handle
 Both paths report corruption as `DataError::ChecksumMismatch`; the difference is
 only *when* the check happens.
 
+In the default `Verify::Payload` mode the first `File::dataset()` call parses
+and validates the `Container` **once** and builds the dataset from that same
+container (`from_container`), caching the `Ok`/`Err` outcome in a `OnceLock`
+(repeated `Ok` calls reuse the digest and re-run structural validation; cached
+`Err` returns immediately; concurrent first calls may parse in parallel until
+the lock is set). `HeaderOnly` does one `HeaderOnly` parse; repeated
+`dataset()` on such a handle still runs a structural parse (only the SHA is
+cached), and standalone `verify_payload()` is unchanged. Measured `Payload`
+median ratios: VSOP2013 0.669, TOP2013 0.700, VSOP2010 0.725 (X2 in
+[`benchmarks.md`](benchmarks.md#x2--single-parse-analytical-loading-and-archive-check)).
+
 With `std` + `parallel` (default in the `octant` facade, opt-in for the
 `octant-planetary` crate), containers of at least **2 MiB** with at least
 **2 sections** validate their independent per-section checks on the rayon pool
@@ -201,7 +212,11 @@ The public safe primitives live in `octant-series`: `FourDateTrig` (a
 (four phase values per argument; every lane matches `KernelSet::sin_cos` for
 the same kernel bit-for-bit) and `KernelSet::sum_terms_4dates` (sweeps the
 `sine`/`cosine`/`index` planes once for four dates; panics on mismatched plane
-lengths or an out-of-range index).
+lengths or an out-of-range index). The single-date `Strategy::Shared` path
+uses the matching `KernelSet::sum_terms_1date_u16`, `sum_terms_1date_pairs`,
+`sum_terms_1date_sine` and `sum_terms_1date_cosine` kernels (AVX2/SSE4.1/
+portable, same four-lane grouping and fold order, bit-identical to scalar;
+out-of-range indices panic). See X3 in [`benchmarks.md`](benchmarks.md#x3--simd-single-date-term-sum-for-planetary-theories).
 
 With `--features parallel` and at least `PARALLEL_MIN_DATES` (128) dates, the
 `Shared` path builds one four-date `trig4` table in the calling thread's
@@ -275,7 +290,11 @@ same bank payload and is within noise of the previous analytical layout
 (load-time and sizes grew only from 128-byte section records); see [P6 load-time](benchmarks.md).
 The full VSOP2013/TOP2013 table is in [`benchmarks.md`](benchmarks.md).
 
-Single-date paths (`state` hot path is unchanged by P1/P2):
+Single-date paths (`state` hot path is unchanged by P1/P2; the later X3
+single-date SIMD term sum improves the `Strategy::Shared` single-date path
+further — median Mercury 1254 → 795 µs (1.58×), Jupiter 1450 → 1004 µs
+(1.44×), Mars 1.31×, EMB 1.24×, min 1.04–1.22×, with bit-identical results;
+see [`benchmarks.md`](benchmarks.md#x3--simd-single-date-term-sum-for-planetary-theories)):
 
 | path | ns/term | µs per date |
 |---|---:|---:|

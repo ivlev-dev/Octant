@@ -25,6 +25,7 @@ mod spk;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use octant_data::ids::NumericEncoding;
 use octant_data::{Container, Verify};
 use octant_spk::{Center, Ephemeris, Target};
 
@@ -704,6 +705,50 @@ fn convert_parse_evaluate_frames_and_elements_roundtrip() {
     let ephemeris = Ephemeris::from_bytes(&bytes).unwrap();
     let state = ephemeris.state_km_et(Target(1), Center(0), 100.0).unwrap();
     assert!((state.position.y - 1.0).abs() < 1e-12);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn converter_writes_compact_fixed_record_strides() {
+    let dir = temp_dir("compact-strides");
+    let file = dir.join("input.bsp");
+    let out = dir.join("output.octant");
+    std::fs::write(&file, build_daf(Order::Little, &all_type_segments())).unwrap();
+    convert::convert(&[file], &out, &[], false).unwrap();
+    let bytes = std::fs::read(&out).unwrap();
+    let container = Container::parse(&bytes, Verify::Payload).unwrap();
+    let mut seen = [0_usize; 3];
+    for section in container.sections() {
+        let Some(bank) = section.numeric_bank() else {
+            continue;
+        };
+        let stride = bank.record_stride() as usize;
+        match bank.encoding() {
+            NumericEncoding::ChebUniformFixed => {
+                let kp = bank.pos_coeffs() as usize;
+                let stored = bank.vel_coeffs() as usize == kp && kp != 0;
+                let payload = 3 * kp * 8 * if stored { 2 } else { 1 };
+                assert_eq!(stride, payload, "ChebUniformFixed stride");
+                assert_eq!(bank.bank_bytes().len() % 64, 0);
+                seen[0] += 1;
+            }
+            NumericEncoding::ChebVelocity => {
+                let k = bank.pos_coeffs() as usize;
+                assert_eq!(stride, 3 * (k + 1) * 8, "ChebVelocity stride");
+                seen[1] += 1;
+            }
+            NumericEncoding::Mda => {
+                let dlsize = bank.degree_or_window() as usize;
+                assert_eq!(stride, dlsize * 8, "MDA stride");
+                let tags = bank.time_tags().expect("MDA tags");
+                assert_eq!(tags.len(), bank.record_count());
+                assert_eq!(bank.time_tags_offset() % 64, 0);
+                seen[2] += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(seen.iter().all(|&count| count > 0), "{seen:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

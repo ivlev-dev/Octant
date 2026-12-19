@@ -238,7 +238,9 @@ fn header_only_dataset_matches_the_default_path() {
     assert!(!default_file.payload_verified(), "verification is lazy");
     let default = default_file.dataset().expect("payload-verified dataset");
     assert!(default_file.payload_verified());
+    let cached = default_file.dataset().expect("cached payload dataset");
     assert!(default_file.verify_payload().is_ok(), "cached success");
+    assert_eq!(cached.term_count(), default.term_count());
 
     let header_file = open_verified(&root, &path, Verify::HeaderOnly).expect("header-only open");
     let header = header_file.dataset().expect("header-only dataset");
@@ -283,6 +285,11 @@ fn default_open_still_rejects_a_corrupted_payload() {
         other => panic!("expected ChecksumMismatch, got {other:?}"),
     }
     assert!(!default_file.payload_verified());
+    // A cached failure is returned without re-verifying.
+    assert!(matches!(
+        default_file.dataset(),
+        Err(DataError::ChecksumMismatch { .. })
+    ));
     // The cached failure does not turn into a pass.
     match default_file.verify_payload() {
         Err(DataError::ChecksumMismatch { .. }) => {}

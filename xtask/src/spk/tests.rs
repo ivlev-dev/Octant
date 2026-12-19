@@ -269,7 +269,7 @@ fn converts_type2_type3_le_be_and_deterministic() {
         let stride = n1.record_stride as usize;
         let vx0 = container4::read_f64(bank, n1.data_off as usize + 3 * 2 * 8).unwrap();
         assert_eq!(vx0, 0.1);
-        assert_eq!(stride, 128);
+        assert_eq!(stride, 96);
         // Deterministic rebuild.
         let out2 = dir.join("out2.octant");
         convert_to(std::slice::from_ref(&file), &out2).unwrap();
@@ -323,6 +323,7 @@ fn merges_uniform_inputs_with_priority_and_alignment() {
     assert_eq!(numeric.priority, 2);
     let bank = &data[section.term_offset as usize..][..section.term_len as usize];
     let stride = numeric.record_stride as usize;
+    assert_eq!(stride, 48);
     let data_off = numeric.data_off as usize;
     let field = |record: usize, component: usize| {
         container4::read_f64(bank, data_off + record * stride + component * 2 * 8).unwrap()
@@ -636,7 +637,7 @@ fn converts_all_supported_spk_types() {
     assert_eq!(by_target[&17].degree_or_window, 71);
     assert_eq!(by_target[&18].encoding, 5);
     assert_eq!(by_target[&18].degree_or_window, 71);
-    assert_eq!(by_target[&18].record_stride, 576);
+    assert_eq!(by_target[&18].record_stride, 568);
     // dump works for every section (all encodings).
     for index in 0..view.sections.len() {
         let dump = crate::dump::run(&out, Some(index)).unwrap();

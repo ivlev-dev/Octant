@@ -246,6 +246,11 @@ SHA-256
 `31be48aa7ba380491eefcef1c376101141c5c0110cbf08a509eaa7871d1bea14`;
 `dist/SHA256SUMS` covers only that archive. The archive name keeps the `v4`
 suffix because it is the container `format_version` (= `term_schema = 8`).
+Compression parameters were re-checked: `zstd -19 -T1` is already optimal
+(`-22` gave no gain; `--ultra -22 --long=27` saved only 803 B, ~0.027%, at
+~38 s and a 128 MiB window; reordering files was worse), so the parameters
+and bytes are unchanged. `verify-data.sh`, `cargo xtask check` and `cargo
+xtask elp82b check` pass byte-for-byte.
 
 ### Verify
 
@@ -325,10 +330,17 @@ The archive is **not** embedded in any `.crate`;
 - All theory loaders (`octant-vsop87`, `octant-elp2000`, `octant-planetary`,
   `octant-spk`, `octant-jpl`) default to `Verify::Payload`: `File::open*` /
   `File::open_from_env` verify the payload SHA-256 once per handle (cached in a
-  `OnceLock`) before `File::dataset()`/`File::ephemeris()` returns; repeated
-  calls reuse the digest but re-run structural/theory validation. Keep the
-  returned `Dataset`/`Elp82b`/`Planetary`/`Ephemeris` rather than calling the
-  accessor in a hot loop. The `File::*_with_verify(..., Verify::HeaderOnly)`
+  `OnceLock`) before `File::dataset()`/`File::ephemeris()` returns. The first
+  analytical `dataset()` call parses and validates the `Container` once and
+  builds the dataset from that same container (`from_container`), caching
+  `Ok`/`Err`; repeated calls at `Ok` reuse the digest but re-run structural
+  validation, and cached `Err` returns immediately (concurrent first calls may
+  parse in parallel before `OnceLock` is set). `HeaderOnly` performs one
+  `HeaderOnly` parse; repeated `dataset()` on such a handle still does a
+  structural parse (only the SHA is cached), and `verify_payload()` is
+  unchanged. Keep the returned `Dataset`/`Elp82b`/`Planetary`/`Ephemeris`
+  rather than calling the accessor in a hot loop. The
+  `File::*_with_verify(..., Verify::HeaderOnly)`
   constructors are an explicit opt-in fast start-up path for a trusted,
   immutable data directory: they skip **only** the payload SHA-256 (the
   structural parser, path confinement and mmap/`stat` checks still run). In
@@ -409,7 +421,13 @@ types 1/2/3/5/8/9/12/13/14/15/17/18/19/20/21, strips dynamic frames or rotates
 fixed frames to canonical ICRF/J2000, merges inputs per `(target, center)` with
 later-input priority, expands type 19, and writes `OCTNUM4` banks with JSON
 provenance metadata (source names, sizes, SHA-256, original frame/type, counts).
-It refuses/records unsupported frames and SPK types with typed errors. See
+It refuses/records unsupported frames and SPK types with typed errors. Fixed
+numeric records (encodings 1/3/5) are written with compact exact-payload
+strides (8-byte aligned; legacy 64-byte-padded zero-tail strides remain
+readable), shrinking the converted 15-kernel set from 6 278 667 328 B to
+5 912 367 104 B (−366 300 224 B, −5.834%) with bit-identical coefficients and
+states; the compact local cache is `~/.cache/jpl-converted-compact/`
+(`~/.cache/jpl-converted-v4pad/` keeps the previous outputs). See
 [`jpl.md`](jpl.md) for units, frame rules, accuracy, limits and converted sizes.
 
 `convert` writes the universal v4 layout (`format_version = 4`,

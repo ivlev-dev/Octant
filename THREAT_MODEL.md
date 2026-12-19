@@ -185,6 +185,14 @@ check`) rebuilds containers and compares them byte-for-byte with the committed
 files. The SPK converter hashes its inputs into metadata and writes output via a
 temporary file + atomic rename with incremental payload SHA-256.
 
+Analytical `File::dataset()` performs one `Payload` parse/validation on the
+first call and builds the dataset from that same container; `OnceLock` caches
+only the verification outcome (`Ok`/`Err`) per handle, so repeated calls at
+`Ok` still run structural validation and a cached `Err` is returned without
+bypassing any check. Concurrent first calls may parse in parallel until the
+`OnceLock` is installed; the outcome is the same. `HeaderOnly` skips only the
+digest, never structural validation.
+
 **Residual.** The digest is not a signature. An attacker who can write the
 container can recompute it. A modification between the checksum pass and later
 reads is covered by T-05/T-01.
@@ -234,7 +242,9 @@ per-section enums, frame scheme/id, coordinate bound, alpha, finite ordered
 validity, `term_count > 0`, 64-byte aligned offsets/multiple-of-64 lengths,
 payload bounds/overlap, extension fields; analytical bank layout/planes/
 zero-plane invariants/shared-table ownership/`args_count` `1..=65_536`/`u16`
-indices; numerical bank header/flags/record strides/descriptor table/
+indices; numerical bank header/flags/record strides (fixed encodings 1/3/5:
+non-zero, multiple of 8, `>= payload`; compact exact-payload or legacy
+64-byte-padded with every tail byte `[payload..stride)` zero)/descriptor table/
 ascending time tags/block-index maxima/aux parameters/SoA planes/finiteness;
 sorted strictly increasing section keys, per-body analytical consistency,
 cross-section range disjointness, optional `OCTIDX1` index structure; payload
@@ -247,8 +257,9 @@ cross-section checks remain sequential, so the first error in table order is
 identical to the sequential path. When such a container has fewer sections
 than twice the worker count, large numeric record banks (≥ 1 MiB,
 `ChebUniformFixed`/`ChebVelocity`/`MDA`/SoA `Tabular`) are additionally
-validated in chunks across the pool; the failing chunk with the lowest byte
-offset is selected, returning `CorruptSection` deterministically with the same
+validated in chunks across the pool (including the per-record tail check for
+legacy padded strides); the failing chunk with the lowest byte offset is
+selected, returning `CorruptSection` deterministically with the same
 kind/priority as the sequential loop. Small inputs, sequential/`no_std`/fuzz
 builds keep the allocation-free loop. On that path the payload SHA-256 is
 computed concurrently with structural validation, but validation is still
@@ -295,10 +306,14 @@ marker `0x01020304`; a wrong marker is rejected. Scalar decoding uses
 only pointer casts (three audited `#[allow(unsafe_code)]` sites); each checks
 little-endian target endianness, whole-element length and alignment before
 casting, and returns `Option<&[T]>`, with `None` falling back to
-`from_le_bytes`. Section terms and banks are 64-byte aligned as a format
-invariant, but correctness does not depend on the mapping base address.
-Numerical evaluators decode unaligned/foreign-endian coefficient planes through
-`F64Array::get`/iterators; supported maps are little-endian.
+`from_le_bytes`. Section terms, bank starts, header/descriptor/time-tag/aux
+regions and SoA planes are 64-byte aligned as a format invariant, but compact
+fixed records (encodings 1/3/5) only need 8-byte (`f64`) alignment and the
+zero-copy/SIMD paths make no 64-byte aligned-load assumption (`as_slice`
+checks whole-element alignment; kernels use unaligned loads). Correctness does
+not depend on the mapping base address. Numerical evaluators decode
+unaligned/foreign-endian coefficient planes through `F64Array::get`/iterators;
+supported maps are little-endian.
 
 **Residual.** None identified beyond the invariants above.
 
@@ -439,9 +454,13 @@ sites are exempt, each with a SAFETY comment. The library inventory is exactly
    conversions, each guarded by little-endian, length and alignment checks and
    returning `Option<&[T]>` (fallback: `from_le_bytes`).
 3. `crates/octant-series/src/sincos/x86.rs` — one allow: the shared AVX2/FMA
-   `sin`/`cos` and Chebyshev intrinsics behind runtime feature detection, with
-   scalar, portable and reference/libm fallbacks. `sincos/chebyshev.rs` uses
-   safe code only.
+   `sin`/`cos`, Chebyshev and single-date term-sum intrinsics behind runtime
+   feature detection, with scalar, portable and reference/libm fallbacks.
+   `sincos/chebyshev.rs` and all `KernelSet::sum_terms_1date_*` safe wrappers
+   use safe code only; the wrappers check slice lengths and validate every
+   `u16` argument index against the trig table (AVX2/SSE4.1 vector maximum)
+   before any pointer load, and out-of-range indices panic without an
+   out-of-bounds read. The rejected gather/prefetch variants were not added.
 
 `octant-data` and `octant-series` keep `#![deny(unsafe_code)]` with the
 allowlist; every other crate — including `octant-spk`, `octant-jpl`,

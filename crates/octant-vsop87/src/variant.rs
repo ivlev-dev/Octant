@@ -192,6 +192,21 @@ macro_rules! define_vsop87_variant {
                     Self::build(container)
                 }
 
+                /// Builds a dataset from an already parsed container, applying
+                /// the variant-level checks once.
+                ///
+                /// Used by the file loader so a `Verify::Payload` open parses
+                /// and validates the container once instead of parsing the
+                /// bytes a second time after the checksum pass.
+                #[cfg(all(
+                    feature = "std",
+                    any(feature = "mmap", feature = "copy-fallback")
+                ))]
+                pub(crate) fn from_container(container: Container<'a>) -> Result<Self, DataError> {
+                    crate::dataset::validate(&container, &SPEC)?;
+                    Self::build(container)
+                }
+
                 /// Parses a container with structural validation only.
                 ///
                 /// Used by [`File::dataset`] once the file loader has applied
@@ -1031,13 +1046,34 @@ macro_rules! define_vsop87_variant {
                 /// # fn main() {}
                 /// ```
                 pub fn dataset(&self) -> Result<Dataset<'_>, DataError> {
-                    // `HeaderOnly` deliberately skips the digest:
-                    // `from_verified_bytes` still runs the full structural
-                    // validation, and the checksum is left to `verify_payload`.
+                    let bytes = self.data.as_bytes();
                     if self.data.verify_mode() == Verify::Payload {
-                        self.data.verify_payload()?;
+                        if let Some(result) = self.data.cached_payload() {
+                            return match result {
+                                Ok(()) => Dataset::from_verified_bytes(bytes),
+                                Err(error) => Err(*error),
+                            };
+                        }
+                        // Parse and validate once (structure + SHA-256) and
+                        // build the dataset from that same container instead
+                        // of parsing the bytes a second time.
+                        let container = match Container::parse(bytes, Verify::Payload) {
+                            Ok(container) => container,
+                            Err(error) => {
+                                self.data.cache_payload(Err(error));
+                                return Err(error);
+                            }
+                        };
+                        let dataset = Dataset::from_container(container);
+                        self.data.cache_payload(Ok(()));
+                        dataset
+                    } else {
+                        // `HeaderOnly` deliberately skips the digest:
+                        // `from_verified_bytes` still runs the full structural
+                        // validation, and the checksum is left to
+                        // `verify_payload`.
+                        Dataset::from_verified_bytes(bytes)
                     }
-                    Dataset::from_verified_bytes(self.data.as_bytes())
                 }
             }
 
@@ -1501,10 +1537,19 @@ macro_rules! define_vsop87_variant {
                         assert!(!default.payload_verified());
                         let verified = default.dataset().expect("verified dataset");
                         assert!(default.payload_verified());
+                        let cached = default.dataset().expect("cached dataset");
                         assert!(default.verify_payload().is_ok(), "cached success");
                         let verified_state = verified
                             .state(Body::ALL[0], JulianDate::J2000)
                             .expect("state");
+                        assert_eq!(
+                            cached
+                                .state(Body::ALL[0], JulianDate::J2000)
+                                .expect("state")
+                                .position
+                                .to_array(),
+                            verified_state.position.to_array()
+                        );
 
                         let header =
                             open_verified(&root, &path, Verify::HeaderOnly).expect("header open");
@@ -1561,6 +1606,11 @@ macro_rules! define_vsop87_variant {
                             other => panic!("expected ChecksumMismatch, got {other:?}"),
                         }
                         assert!(!default.payload_verified());
+                        // A cached failure is returned without re-verifying.
+                        assert!(matches!(
+                            default.dataset(),
+                            Err(DataError::ChecksumMismatch { .. })
+                        ));
                         assert!(matches!(
                             default.verify_payload(),
                             Err(DataError::ChecksumMismatch { .. })

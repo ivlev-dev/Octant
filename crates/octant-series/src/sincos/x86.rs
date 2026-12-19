@@ -1482,6 +1482,657 @@ pub(super) fn sum_terms_4dates_pairs(
     }
 }
 
+// ------------------------------------------------------ single-date term sums
+
+/// Panics when a term's argument index does not address the `trig` table.
+#[cold]
+#[inline(never)]
+fn index_out_of_bounds() -> ! {
+    panic!("argument index does not address the trig table");
+}
+
+/// Panics if any `u16` index does not address a table of `len` arguments.
+///
+/// SIMD kernels validate the whole index plane once with a vector maximum
+/// instead of branching on every term; `u16` indices always fit when the table
+/// has 65,536 or more rows.
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+unsafe fn validate_indices_u16_avx2(index: &[u16], len: usize) {
+    if index.is_empty() || len >= 1 << 16 {
+        return;
+    }
+    // SAFETY: `avx2` is guaranteed by this function's contract; the vector loop
+    // only reads full 16-lane chunks inside `index` and the tail is scalar.
+    unsafe {
+        let count = index.len();
+        let ptr = index.as_ptr();
+        let mut at = 0;
+        let mut vmax = _mm256_setzero_si256();
+        while at + 16 <= count {
+            let v = _mm256_loadu_si256(ptr.add(at).cast::<__m256i>());
+            vmax = _mm256_max_epu16(vmax, v);
+            at += 16;
+        }
+        let mut lanes = [0_u16; 16];
+        _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), vmax);
+        let mut max = 0_u16;
+        for &value in &lanes {
+            if value > max {
+                max = value;
+            }
+        }
+        while at < count {
+            let value = *ptr.add(at);
+            if value > max {
+                max = value;
+            }
+            at += 1;
+        }
+        if usize::from(max) >= len {
+            index_out_of_bounds();
+        }
+    }
+}
+
+/// Panics if any `u16` index does not address a table of `len` arguments.
+#[inline(never)]
+#[target_feature(enable = "sse4.1")]
+unsafe fn validate_indices_u16_sse41(index: &[u16], len: usize) {
+    if index.is_empty() || len >= 1 << 16 {
+        return;
+    }
+    // SAFETY: `sse4.1` is guaranteed by this function's contract; the vector
+    // loop only reads full 8-lane chunks inside `index` and the tail is scalar.
+    unsafe {
+        let count = index.len();
+        let ptr = index.as_ptr();
+        let mut at = 0;
+        let mut vmax = _mm_setzero_si128();
+        while at + 8 <= count {
+            let v = _mm_loadu_si128(ptr.add(at).cast::<__m128i>());
+            vmax = _mm_max_epu16(vmax, v);
+            at += 8;
+        }
+        let mut lanes = [0_u16; 8];
+        _mm_storeu_si128(lanes.as_mut_ptr().cast::<__m128i>(), vmax);
+        let mut max = 0_u16;
+        for &value in &lanes {
+            if value > max {
+                max = value;
+            }
+        }
+        while at < count {
+            let value = *ptr.add(at);
+            if value > max {
+                max = value;
+            }
+            at += 1;
+        }
+        if usize::from(max) >= len {
+            index_out_of_bounds();
+        }
+    }
+}
+
+/// Loads four interleaved `(sin, cos)` pairs into separate vectors.
+///
+/// `trig` points at the first `f64` of a `[[f64; 2]]` table whose entries
+/// `i0..=i3` have been checked against the table length.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn trig4_avx2(
+    trig: *const f64,
+    i0: usize,
+    i1: usize,
+    i2: usize,
+    i3: usize,
+) -> (__m256d, __m256d) {
+    // SAFETY: `avx2` is guaranteed by this function's contract and every index
+    // addresses a 16-byte `(sin, cos)` row of the table.
+    unsafe {
+        let p0 = _mm_loadu_pd(trig.add(i0 * 2));
+        let p1 = _mm_loadu_pd(trig.add(i1 * 2));
+        let p2 = _mm_loadu_pd(trig.add(i2 * 2));
+        let p3 = _mm_loadu_pd(trig.add(i3 * 2));
+        let sin_lo = _mm_unpacklo_pd(p0, p1);
+        let sin_hi = _mm_unpacklo_pd(p2, p3);
+        let cos_lo = _mm_unpackhi_pd(p0, p1);
+        let cos_hi = _mm_unpackhi_pd(p2, p3);
+        let sin = _mm256_insertf128_pd(_mm256_castpd128_pd256(sin_lo), sin_hi, 1);
+        let cos = _mm256_insertf128_pd(_mm256_castpd128_pd256(cos_lo), cos_hi, 1);
+        (sin, cos)
+    }
+}
+
+/// Loads two interleaved `(sin, cos)` pairs into separate vectors.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+unsafe fn trig2_sse41(trig: *const f64, i0: usize, i1: usize) -> (__m128d, __m128d) {
+    // SAFETY: `sse4.1` is guaranteed by this function's contract and every index
+    // addresses a 16-byte `(sin, cos)` row of the table.
+    unsafe {
+        let p0 = _mm_loadu_pd(trig.add(i0 * 2));
+        let p1 = _mm_loadu_pd(trig.add(i1 * 2));
+        (_mm_unpacklo_pd(p0, p1), _mm_unpackhi_pd(p0, p1))
+    }
+}
+
+/// Adds one vector of four terms to a single-date accumulator without fusing.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn accumulate4_1date_avx2(
+    acc: __m256d,
+    s: __m256d,
+    c: __m256d,
+    sin: __m256d,
+    cos: __m256d,
+) -> __m256d {
+    // SAFETY: `avx2` is guaranteed by the caller's contract.
+    unsafe {
+        let term = _mm256_add_pd(_mm256_mul_pd(s, sin), _mm256_mul_pd(c, cos));
+        _mm256_add_pd(acc, term)
+    }
+}
+
+/// Adds one vector of four terms to a single-date accumulator without fusing.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+unsafe fn accumulate2_1date_sse41(
+    acc: __m128d,
+    s: __m128d,
+    c: __m128d,
+    sin: __m128d,
+    cos: __m128d,
+) -> __m128d {
+    // SAFETY: `sse4.1` is guaranteed by the caller's contract.
+    unsafe {
+        let term = _mm_add_pd(_mm_mul_pd(s, sin), _mm_mul_pd(c, cos));
+        _mm_add_pd(acc, term)
+    }
+}
+
+/// Single-date sum from separate `S`/`C` `f64` planes with `u16` indices.
+#[target_feature(enable = "avx2")]
+unsafe fn sum_terms_1date_avx2_u16(
+    sine: &[f64],
+    cosine: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> f64 {
+    // SAFETY: `avx2` is guaranteed by this function's contract; the safe wrapper
+    // checked the plane lengths, the loop keeps every plane load inside them,
+    // and each trig access is bounds-checked before the raw load.
+    unsafe {
+        let count = sine.len();
+        let sp = sine.as_ptr();
+        let cp = cosine.as_ptr();
+        let ip = index.as_ptr();
+        let trigp = trig.as_ptr().cast::<f64>();
+        let tlen = trig.len();
+        validate_indices_u16_avx2(index, tlen);
+        let mut acc = _mm256_setzero_pd();
+        let mut term = 0;
+        while term + 4 <= count {
+            let i0 = *ip.add(term) as usize;
+            let i1 = *ip.add(term + 1) as usize;
+            let i2 = *ip.add(term + 2) as usize;
+            let i3 = *ip.add(term + 3) as usize;
+            let (sin, cos) = trig4_avx2(trigp, i0, i1, i2, i3);
+            let s = _mm256_loadu_pd(sp.add(term));
+            let c = _mm256_loadu_pd(cp.add(term));
+            acc = accumulate4_1date_avx2(acc, s, c, sin, cos);
+            term += 4;
+        }
+        let mut lanes = [0.0_f64; 4];
+        _mm256_storeu_pd(lanes.as_mut_ptr(), acc);
+        let mut lane = 0;
+        while term < count {
+            let i = *ip.add(term) as usize;
+            if i >= tlen {
+                index_out_of_bounds();
+            }
+            let sc = trig[i];
+            lanes[lane] += sine[term] * sc[0] + cosine[term] * sc[1];
+            term += 1;
+            lane += 1;
+        }
+        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+    }
+}
+
+/// Single-date sum from separate `S`/`C` `f64` planes with `u16` indices.
+#[target_feature(enable = "sse4.1")]
+unsafe fn sum_terms_1date_sse41_u16(
+    sine: &[f64],
+    cosine: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> f64 {
+    // SAFETY: `sse4.1` is guaranteed by this function's contract; the safe
+    // wrapper checked the plane lengths, the loop keeps every plane load inside
+    // them, and each trig access is bounds-checked before the raw load.
+    unsafe {
+        let count = sine.len();
+        let sp = sine.as_ptr();
+        let cp = cosine.as_ptr();
+        let ip = index.as_ptr();
+        let trigp = trig.as_ptr().cast::<f64>();
+        let tlen = trig.len();
+        validate_indices_u16_sse41(index, tlen);
+        let mut acc01 = _mm_setzero_pd();
+        let mut acc23 = _mm_setzero_pd();
+        let mut term = 0;
+        while term + 4 <= count {
+            let i0 = *ip.add(term) as usize;
+            let i1 = *ip.add(term + 1) as usize;
+            let i2 = *ip.add(term + 2) as usize;
+            let i3 = *ip.add(term + 3) as usize;
+            let (sin01, cos01) = trig2_sse41(trigp, i0, i1);
+            let (sin23, cos23) = trig2_sse41(trigp, i2, i3);
+            let s01 = _mm_loadu_pd(sp.add(term));
+            let c01 = _mm_loadu_pd(cp.add(term));
+            let s23 = _mm_loadu_pd(sp.add(term + 2));
+            let c23 = _mm_loadu_pd(cp.add(term + 2));
+            acc01 = accumulate2_1date_sse41(acc01, s01, c01, sin01, cos01);
+            acc23 = accumulate2_1date_sse41(acc23, s23, c23, sin23, cos23);
+            term += 4;
+        }
+        let mut lanes = [0.0_f64; 4];
+        _mm_storeu_pd(lanes.as_mut_ptr(), acc01);
+        _mm_storeu_pd(lanes.as_mut_ptr().add(2), acc23);
+        let mut lane = 0;
+        while term < count {
+            let i = *ip.add(term) as usize;
+            if i >= tlen {
+                index_out_of_bounds();
+            }
+            let sc = trig[i];
+            lanes[lane] += sine[term] * sc[0] + cosine[term] * sc[1];
+            term += 1;
+            lane += 1;
+        }
+        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+    }
+}
+
+/// Single-date sum from an interleaved `[S, C]` pair plane.
+#[target_feature(enable = "avx2")]
+unsafe fn sum_terms_1date_avx2_pairs(pairs: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
+    // SAFETY: `avx2` is guaranteed by this function's contract; the safe wrapper
+    // checked the pair and index lengths, the loop keeps every plane load inside
+    // them, and each trig access is bounds-checked before the raw load.
+    unsafe {
+        let count = index.len();
+        let pp = pairs.as_ptr();
+        let ip = index.as_ptr();
+        let trigp = trig.as_ptr().cast::<f64>();
+        let tlen = trig.len();
+        validate_indices_u16_avx2(index, tlen);
+        let mut acc = _mm256_setzero_pd();
+        let mut term = 0;
+        while term + 4 <= count {
+            let i0 = *ip.add(term) as usize;
+            let i1 = *ip.add(term + 1) as usize;
+            let i2 = *ip.add(term + 2) as usize;
+            let i3 = *ip.add(term + 3) as usize;
+            // Keep the interleaved `[S, C]` layout and the interleaved trig
+            // rows together: two lane-wise multiplies plus an adjacent-pair
+            // horizontal add produce `S·sin + C·cos` per term with the same
+            // rounding (and no FMA) as the scalar expression.
+            let a = _mm256_loadu_pd(pp.add(term * 2));
+            let b = _mm256_loadu_pd(pp.add(term * 2 + 4));
+            let r0 = _mm_loadu_pd(trigp.add(i0 * 2));
+            let r1 = _mm_loadu_pd(trigp.add(i1 * 2));
+            let r2 = _mm_loadu_pd(trigp.add(i2 * 2));
+            let r3 = _mm_loadu_pd(trigp.add(i3 * 2));
+            let t01 = _mm256_insertf128_pd(_mm256_castpd128_pd256(r0), r1, 1);
+            let t23 = _mm256_insertf128_pd(_mm256_castpd128_pd256(r2), r3, 1);
+            let p01 = _mm256_mul_pd(a, t01);
+            let p23 = _mm256_mul_pd(b, t23);
+            // `_mm256_hadd_pd` yields `[t0, t2, t1, t3]`; permute to term
+            // order before adding into the four-lane accumulator.
+            let terms = _mm256_permute4x64_pd(_mm256_hadd_pd(p01, p23), 0xD8);
+            acc = _mm256_add_pd(acc, terms);
+            term += 4;
+        }
+        let mut lanes = [0.0_f64; 4];
+        _mm256_storeu_pd(lanes.as_mut_ptr(), acc);
+        let mut lane = 0;
+        while term < count {
+            let i = *ip.add(term) as usize;
+            if i >= tlen {
+                index_out_of_bounds();
+            }
+            let sc = trig[i];
+            lanes[lane] += pairs[term * 2] * sc[0] + pairs[term * 2 + 1] * sc[1];
+            term += 1;
+            lane += 1;
+        }
+        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+    }
+}
+
+/// Single-date sum from an interleaved `[S, C]` pair plane.
+#[target_feature(enable = "sse4.1")]
+unsafe fn sum_terms_1date_sse41_pairs(pairs: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
+    // SAFETY: `sse4.1` is guaranteed by this function's contract; the safe
+    // wrapper checked the pair and index lengths, the loop keeps every plane
+    // load inside them, and each trig access is bounds-checked before the raw
+    // load.
+    unsafe {
+        let count = index.len();
+        let pp = pairs.as_ptr();
+        let ip = index.as_ptr();
+        let trigp = trig.as_ptr().cast::<f64>();
+        let tlen = trig.len();
+        validate_indices_u16_sse41(index, tlen);
+        let mut acc01 = _mm_setzero_pd();
+        let mut acc23 = _mm_setzero_pd();
+        let mut term = 0;
+        while term + 4 <= count {
+            let i0 = *ip.add(term) as usize;
+            let i1 = *ip.add(term + 1) as usize;
+            let i2 = *ip.add(term + 2) as usize;
+            let i3 = *ip.add(term + 3) as usize;
+            // Interleaved `[S, C]` pairs times interleaved trig rows: each
+            // adjacent-pair horizontal add is the scalar `S·sin + C·cos` with
+            // the same rounding and no FMA.
+            let a01 = _mm_loadu_pd(pp.add(term * 2));
+            let b01 = _mm_loadu_pd(pp.add(term * 2 + 2));
+            let a23 = _mm_loadu_pd(pp.add(term * 2 + 4));
+            let b23 = _mm_loadu_pd(pp.add(term * 2 + 6));
+            let r0 = _mm_loadu_pd(trigp.add(i0 * 2));
+            let r1 = _mm_loadu_pd(trigp.add(i1 * 2));
+            let r2 = _mm_loadu_pd(trigp.add(i2 * 2));
+            let r3 = _mm_loadu_pd(trigp.add(i3 * 2));
+            let t01 = _mm_hadd_pd(_mm_mul_pd(a01, r0), _mm_mul_pd(b01, r1));
+            let t23 = _mm_hadd_pd(_mm_mul_pd(a23, r2), _mm_mul_pd(b23, r3));
+            acc01 = _mm_add_pd(acc01, t01);
+            acc23 = _mm_add_pd(acc23, t23);
+            term += 4;
+        }
+        let mut lanes = [0.0_f64; 4];
+        _mm_storeu_pd(lanes.as_mut_ptr(), acc01);
+        _mm_storeu_pd(lanes.as_mut_ptr().add(2), acc23);
+        let mut lane = 0;
+        while term < count {
+            let i = *ip.add(term) as usize;
+            if i >= tlen {
+                index_out_of_bounds();
+            }
+            let sc = trig[i];
+            lanes[lane] += pairs[term * 2] * sc[0] + pairs[term * 2 + 1] * sc[1];
+            term += 1;
+            lane += 1;
+        }
+        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+    }
+}
+
+/// Single-date sine-only sum (`ZERO_C` bank).
+#[target_feature(enable = "avx2")]
+unsafe fn sum_terms_1date_avx2_sine(sine: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
+    // SAFETY: `avx2` is guaranteed by this function's contract; the safe wrapper
+    // checked the plane lengths, the loop keeps every plane load inside them,
+    // and each trig access is bounds-checked before the raw load.
+    unsafe {
+        let count = sine.len();
+        let sp = sine.as_ptr();
+        let ip = index.as_ptr();
+        let trigp = trig.as_ptr().cast::<f64>();
+        let tlen = trig.len();
+        validate_indices_u16_avx2(index, tlen);
+        let mut acc = _mm256_setzero_pd();
+        let mut term = 0;
+        while term + 4 <= count {
+            let i0 = *ip.add(term) as usize;
+            let i1 = *ip.add(term + 1) as usize;
+            let i2 = *ip.add(term + 2) as usize;
+            let i3 = *ip.add(term + 3) as usize;
+            let (sin, _) = trig4_avx2(trigp, i0, i1, i2, i3);
+            let s = _mm256_loadu_pd(sp.add(term));
+            acc = _mm256_add_pd(acc, _mm256_mul_pd(s, sin));
+            term += 4;
+        }
+        let mut lanes = [0.0_f64; 4];
+        _mm256_storeu_pd(lanes.as_mut_ptr(), acc);
+        let mut lane = 0;
+        while term < count {
+            let i = *ip.add(term) as usize;
+            if i >= tlen {
+                index_out_of_bounds();
+            }
+            lanes[lane] += sine[term] * trig[i][0];
+            term += 1;
+            lane += 1;
+        }
+        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+    }
+}
+
+/// Single-date sine-only sum (`ZERO_C` bank).
+#[target_feature(enable = "sse4.1")]
+unsafe fn sum_terms_1date_sse41_sine(sine: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
+    // SAFETY: `sse4.1` is guaranteed by this function's contract; the safe
+    // wrapper checked the plane lengths, the loop keeps every plane load inside
+    // them, and each trig access is bounds-checked before the raw load.
+    unsafe {
+        let count = sine.len();
+        let sp = sine.as_ptr();
+        let ip = index.as_ptr();
+        let trigp = trig.as_ptr().cast::<f64>();
+        let tlen = trig.len();
+        validate_indices_u16_sse41(index, tlen);
+        let mut acc01 = _mm_setzero_pd();
+        let mut acc23 = _mm_setzero_pd();
+        let mut term = 0;
+        while term + 4 <= count {
+            let i0 = *ip.add(term) as usize;
+            let i1 = *ip.add(term + 1) as usize;
+            let i2 = *ip.add(term + 2) as usize;
+            let i3 = *ip.add(term + 3) as usize;
+            let (sin01, _) = trig2_sse41(trigp, i0, i1);
+            let (sin23, _) = trig2_sse41(trigp, i2, i3);
+            let s01 = _mm_loadu_pd(sp.add(term));
+            let s23 = _mm_loadu_pd(sp.add(term + 2));
+            acc01 = _mm_add_pd(acc01, _mm_mul_pd(s01, sin01));
+            acc23 = _mm_add_pd(acc23, _mm_mul_pd(s23, sin23));
+            term += 4;
+        }
+        let mut lanes = [0.0_f64; 4];
+        _mm_storeu_pd(lanes.as_mut_ptr(), acc01);
+        _mm_storeu_pd(lanes.as_mut_ptr().add(2), acc23);
+        let mut lane = 0;
+        while term < count {
+            let i = *ip.add(term) as usize;
+            if i >= tlen {
+                index_out_of_bounds();
+            }
+            lanes[lane] += sine[term] * trig[i][0];
+            term += 1;
+            lane += 1;
+        }
+        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+    }
+}
+
+/// Single-date cosine-only sum (`ZERO_S` bank).
+#[target_feature(enable = "avx2")]
+unsafe fn sum_terms_1date_avx2_cosine(cosine: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
+    // SAFETY: `avx2` is guaranteed by this function's contract; the safe wrapper
+    // checked the plane lengths, the loop keeps every plane load inside them,
+    // and each trig access is bounds-checked before the raw load.
+    unsafe {
+        let count = cosine.len();
+        let cp = cosine.as_ptr();
+        let ip = index.as_ptr();
+        let trigp = trig.as_ptr().cast::<f64>();
+        let tlen = trig.len();
+        validate_indices_u16_avx2(index, tlen);
+        let mut acc = _mm256_setzero_pd();
+        let mut term = 0;
+        while term + 4 <= count {
+            let i0 = *ip.add(term) as usize;
+            let i1 = *ip.add(term + 1) as usize;
+            let i2 = *ip.add(term + 2) as usize;
+            let i3 = *ip.add(term + 3) as usize;
+            let (_, cos) = trig4_avx2(trigp, i0, i1, i2, i3);
+            let c = _mm256_loadu_pd(cp.add(term));
+            acc = _mm256_add_pd(acc, _mm256_mul_pd(c, cos));
+            term += 4;
+        }
+        let mut lanes = [0.0_f64; 4];
+        _mm256_storeu_pd(lanes.as_mut_ptr(), acc);
+        let mut lane = 0;
+        while term < count {
+            let i = *ip.add(term) as usize;
+            if i >= tlen {
+                index_out_of_bounds();
+            }
+            lanes[lane] += cosine[term] * trig[i][1];
+            term += 1;
+            lane += 1;
+        }
+        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+    }
+}
+
+/// Single-date cosine-only sum (`ZERO_S` bank).
+#[target_feature(enable = "sse4.1")]
+unsafe fn sum_terms_1date_sse41_cosine(cosine: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
+    // SAFETY: `sse4.1` is guaranteed by this function's contract; the safe
+    // wrapper checked the plane lengths, the loop keeps every plane load inside
+    // them, and each trig access is bounds-checked before the raw load.
+    unsafe {
+        let count = cosine.len();
+        let cp = cosine.as_ptr();
+        let ip = index.as_ptr();
+        let trigp = trig.as_ptr().cast::<f64>();
+        let tlen = trig.len();
+        validate_indices_u16_sse41(index, tlen);
+        let mut acc01 = _mm_setzero_pd();
+        let mut acc23 = _mm_setzero_pd();
+        let mut term = 0;
+        while term + 4 <= count {
+            let i0 = *ip.add(term) as usize;
+            let i1 = *ip.add(term + 1) as usize;
+            let i2 = *ip.add(term + 2) as usize;
+            let i3 = *ip.add(term + 3) as usize;
+            let (_, cos01) = trig2_sse41(trigp, i0, i1);
+            let (_, cos23) = trig2_sse41(trigp, i2, i3);
+            let c01 = _mm_loadu_pd(cp.add(term));
+            let c23 = _mm_loadu_pd(cp.add(term + 2));
+            acc01 = _mm_add_pd(acc01, _mm_mul_pd(c01, cos01));
+            acc23 = _mm_add_pd(acc23, _mm_mul_pd(c23, cos23));
+            term += 4;
+        }
+        let mut lanes = [0.0_f64; 4];
+        _mm_storeu_pd(lanes.as_mut_ptr(), acc01);
+        _mm_storeu_pd(lanes.as_mut_ptr().add(2), acc23);
+        let mut lane = 0;
+        while term < count {
+            let i = *ip.add(term) as usize;
+            if i >= tlen {
+                index_out_of_bounds();
+            }
+            lanes[lane] += cosine[term] * trig[i][1];
+            term += 1;
+            lane += 1;
+        }
+        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+    }
+}
+
+/// Runs the single-date separate-plane term sum with `strategy`.
+pub(super) fn sum_terms_1date_u16(
+    strategy: Strategy,
+    sine: &[f64],
+    cosine: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> Option<f64> {
+    match strategy {
+        Strategy::Avx2 if avx2_available() => {
+            // SAFETY: `avx2` is available, confirmed above, and the safe wrapper
+            // in `KernelSet::sum_terms_1date_u16` checked the plane lengths.
+            Some(unsafe { sum_terms_1date_avx2_u16(sine, cosine, index, trig) })
+        }
+        Strategy::Sse41 if sse41_available() => {
+            // SAFETY: `sse4.1` is available, confirmed above, and the safe
+            // wrapper checked the plane lengths.
+            Some(unsafe { sum_terms_1date_sse41_u16(sine, cosine, index, trig) })
+        }
+        _ => None,
+    }
+}
+
+/// Runs the single-date pair-plane term sum with `strategy`.
+pub(super) fn sum_terms_1date_pairs(
+    strategy: Strategy,
+    pairs: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> Option<f64> {
+    match strategy {
+        Strategy::Avx2 if avx2_available() => {
+            // SAFETY: `avx2` is available, confirmed above, and the safe wrapper
+            // in `KernelSet::sum_terms_1date_pairs` checked the plane lengths.
+            Some(unsafe { sum_terms_1date_avx2_pairs(pairs, index, trig) })
+        }
+        Strategy::Sse41 if sse41_available() => {
+            // SAFETY: `sse4.1` is available, confirmed above, and the safe
+            // wrapper checked the plane lengths.
+            Some(unsafe { sum_terms_1date_sse41_pairs(pairs, index, trig) })
+        }
+        _ => None,
+    }
+}
+
+/// Runs the single-date sine-only term sum with `strategy`.
+pub(super) fn sum_terms_1date_sine(
+    strategy: Strategy,
+    sine: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> Option<f64> {
+    match strategy {
+        Strategy::Avx2 if avx2_available() => {
+            // SAFETY: `avx2` is available, confirmed above, and the safe wrapper
+            // in `KernelSet::sum_terms_1date_sine` checked the plane lengths.
+            Some(unsafe { sum_terms_1date_avx2_sine(sine, index, trig) })
+        }
+        Strategy::Sse41 if sse41_available() => {
+            // SAFETY: `sse4.1` is available, confirmed above, and the safe
+            // wrapper checked the plane lengths.
+            Some(unsafe { sum_terms_1date_sse41_sine(sine, index, trig) })
+        }
+        _ => None,
+    }
+}
+
+/// Runs the single-date cosine-only term sum with `strategy`.
+pub(super) fn sum_terms_1date_cosine(
+    strategy: Strategy,
+    cosine: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> Option<f64> {
+    match strategy {
+        Strategy::Avx2 if avx2_available() => {
+            // SAFETY: `avx2` is available, confirmed above, and the safe wrapper
+            // in `KernelSet::sum_terms_1date_cosine` checked the plane lengths.
+            Some(unsafe { sum_terms_1date_avx2_cosine(cosine, index, trig) })
+        }
+        Strategy::Sse41 if sse41_available() => {
+            // SAFETY: `sse4.1` is available, confirmed above, and the safe
+            // wrapper checked the plane lengths.
+            Some(unsafe { sum_terms_1date_sse41_cosine(cosine, index, trig) })
+        }
+        _ => None,
+    }
+}
+
 // ------------------------------------------------------- linear-phase banks
 
 /// Sums the four lanes of `v`.

@@ -1334,25 +1334,34 @@ fn uniform_header(
                 unreachable!()
             };
             let components = if *stored { 6_usize } else { 3_usize };
-            let stride = align(components * kp * 8, 64);
+            // Compact fixed records: exact coefficient payload, 8-byte aligned
+            // (no per-record 64-byte padding). Only the bank end is padded to
+            // the 64-byte bank alignment.
+            let stride = components
+                .checked_mul(*kp)
+                .and_then(|count| count.checked_mul(8))
+                .ok_or("record stride overflow")?;
             if stride > u32::MAX as usize {
                 return Err("record stride overflow".to_string());
             }
+            let data_len = count
+                .checked_mul(stride as u64)
+                .ok_or("bank size overflow")?;
+            let bank_len = 256_u64
+                .checked_add(data_len)
+                .ok_or("bank size overflow")?
+                .checked_add(63)
+                .map(|value| value & !63)
+                .ok_or("bank size overflow")?;
             header.flags = NUM_FLAG_UNIFORM_GRID
                 | if *stored {
                     NUM_FLAG_STORED_VELOCITY
                 } else {
                     NUM_FLAG_DERIVED_VELOCITY
                 };
-            header.bank_len = 256_u64
-                .checked_add(
-                    count
-                        .checked_mul(stride as u64)
-                        .ok_or("bank size overflow")?,
-                )
-                .ok_or("bank size overflow")?;
+            header.bank_len = bank_len;
             header.data_off = 256;
-            header.data_len = header.bank_len - 256;
+            header.data_len = data_len;
             header.grid_init_sec = grid_init;
             header.grid_step_sec = step;
             header.grid_inv_step_sec = 1.0 / step;
@@ -1369,20 +1378,26 @@ fn uniform_header(
             else {
                 unreachable!()
             };
-            let stride = align(3 * (k + 1) * 8, 64);
+            let stride = 3_usize
+                .checked_mul(k.checked_add(1).ok_or("record stride overflow")?)
+                .and_then(|count| count.checked_mul(8))
+                .ok_or("record stride overflow")?;
             if stride > u32::MAX as usize {
                 return Err("record stride overflow".to_string());
             }
-            header.flags = NUM_FLAG_UNIFORM_GRID | NUM_FLAG_VELOCITY_ONLY;
-            header.bank_len = 256_u64
-                .checked_add(
-                    count
-                        .checked_mul(stride as u64)
-                        .ok_or("bank size overflow")?,
-                )
+            let data_len = count
+                .checked_mul(stride as u64)
                 .ok_or("bank size overflow")?;
+            let bank_len = 256_u64
+                .checked_add(data_len)
+                .ok_or("bank size overflow")?
+                .checked_add(63)
+                .map(|value| value & !63)
+                .ok_or("bank size overflow")?;
+            header.flags = NUM_FLAG_UNIFORM_GRID | NUM_FLAG_VELOCITY_ONLY;
+            header.bank_len = bank_len;
             header.data_off = 256;
-            header.data_len = header.bank_len - 256;
+            header.data_len = data_len;
             header.grid_init_sec = grid_init;
             header.grid_step_sec = step;
             header.grid_inv_step_sec = 1.0 / step;
@@ -1699,11 +1714,23 @@ fn plan_banks(raw: &[RawSeg]) -> Result<Vec<PlannedBank>, String> {
                 record_count = *n;
             }
             SegLayout::Mda { dlsize, n, .. } => {
-                let stride = align(*dlsize * 8, 64);
+                // Compact MDA records (exact raw f64 payload); time tags and
+                // bank end keep their 64-byte alignment.
+                let stride = dlsize.checked_mul(8).ok_or("MDA stride overflow")?;
                 let n_usize = usize::try_from(*n).map_err(|_| "count overflow")?;
                 let data_len = n_usize.checked_mul(stride).ok_or("MDA data overflow")?;
-                let time_tags_off = 256 + data_len;
-                let bank_len = align(time_tags_off + n_usize * 8, 64);
+                let time_tags_off = 256_usize
+                    .checked_add(data_len)
+                    .ok_or("MDA layout overflow")?
+                    .checked_add(63)
+                    .map(|value| value & !63)
+                    .ok_or("MDA layout overflow")?;
+                let bank_len = align(
+                    time_tags_off
+                        .checked_add(n_usize.checked_mul(8).ok_or("MDA tags overflow")?)
+                        .ok_or("MDA layout overflow")?,
+                    64,
+                );
                 header.flags = 0;
                 header.bank_len = bank_len as u64;
                 header.record_count = *n;
@@ -2171,6 +2198,7 @@ fn write_bank(
                     writer.write(&buffer)?;
                 }
             }
+            writer.pad_to(bank.term_offset + bank.term_len)?;
             if writer.pos + 128 != bank.term_offset + bank.term_len {
                 return Err("internal: uniform bank length mismatch".to_string());
             }
@@ -2233,6 +2261,7 @@ fn write_bank(
                     writer.write(&buffer)?;
                 }
             }
+            writer.pad_to(bank.term_offset + bank.term_len)?;
             if writer.pos + 128 != bank.term_offset + bank.term_len {
                 return Err("internal: velocity bank length mismatch".to_string());
             }

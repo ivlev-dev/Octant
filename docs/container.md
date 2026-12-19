@@ -282,11 +282,21 @@ indices (`U32Array`/`U32Iter` no longer exist).
 
 ## 4. Numerical bank `OCTNUM4` (`bank_kind = 2`)
 
-`term_len` bytes at `term_offset`; fixed 256-byte header followed by
-64-byte-aligned regions. All offsets inside the bank are **bank-relative**
-except the region placement itself (busy regions must lie after the 256-byte
-header; all gaps/padding/trailing bytes are zero and shorter than 64 bytes at
-the end).
+`term_len` bytes at `term_offset`; fixed 256-byte header followed by regions.
+All offsets inside the bank are **bank-relative** except the region placement
+itself (busy regions must lie after the 256-byte header; all gaps/padding and
+the trailing bank padding are zero, and the bank ends on a 64-byte boundary so
+the trailing padding is shorter than 64 bytes). Region starts for `data_off`,
+`descriptor_off`, `time_tags_off` and `aux_off` stay 64-byte aligned; `data_off`
+is the start of the coefficient/state region (SoA planes remain 64-aligned).
+Fixed-stride coefficient records (encodings 1, 3 and 5) start at `data_off`
+(64-aligned), are `record_stride` bytes apart and only need 8-byte alignment
+per record: the compact writer stores the exact payload (`record_stride ==
+required_bytes`, a multiple of 8) with no per-record padding. Legacy 64-byte-
+padded banks (`record_stride > required_bytes`, still a multiple of 8) remain
+accepted; every byte of each record tail `[required_bytes..record_stride)` must
+be zero. `record_stride` itself must be non-zero, a multiple of 8 and at least
+the required payload size.
 
 | Offset | Size | Field |
 |---:|---:|---|---|
@@ -344,9 +354,10 @@ Encoding map and validation:
 1. **`ChebUniformFixed`** (SPK type 2/3, encoding 1) — `UNIFORM_GRID` plus
    exactly one of `STORED_VELOCITY`/`DERIVED_VELOCITY`; `component_count = 3`;
    `pos_coeffs = k` in `1..=64`; `vel_coeffs = 0` (derived) or `k` (stored);
-   `record_stride = align64(3*k*8 + stored?3*k*8:0)`; `data_off` points at
-   `record_count` fixed records `[x[0..k], y[0..k], z[0..k]]` (+
-   `[vx,vy,vz]` when stored), zero tail to stride. Record `i` covers
+   `record_stride = 3*k*8 + (stored?3*k*8:0)` (compact exact payload; legacy
+   `align64` with zero tail accepted); `data_off` points at `record_count`
+   fixed records `[x[0..k], y[0..k], z[0..k]]` (+ `[vx,vy,vz]` when stored),
+   zero tail to stride (none for compact banks). Record `i` covers
    `[grid_init + i*step, grid_init + (i+1)*step)`. Evaluation uses
    `x = (et - mid)/radius`, `mid = init + (i+0.5)*step`, `radius = step/2`;
    derived velocity is the Chebyshev derivative divided by `radius`. O(1)
@@ -364,7 +375,8 @@ Encoding map and validation:
 3. **`ChebVelocity`** (SPK type 20, encoding 3) — `UNIFORM_GRID |
    VELOCITY_ONLY` (+ optional `NORMALIZED_KM`); `pos_coeffs = k` (velocity
    coefficients, `1..=64`), `vel_coeffs = 0`, `component_count = 3`,
-   `record_stride = align64(3*(k+1)*8)`. Record per component is
+   `record_stride = 3*(k+1)*8` (compact exact payload; legacy `align64` with
+   zero tail accepted). Record per component is
    `[v[0..k], pos_mid]`; `dscale`/`tscale` are positive unless
    `NORMALIZED_KM`. Position is `pos_mid + integral(velocity)`, velocity is
    `Cheb(v) * scales`.
@@ -388,10 +400,12 @@ Encoding map and validation:
    subtypes 1; also used on type 19 subtype 2 plain Hermite). Type 19 is
    expanded by the converter into separate banks.
 5. **`MDA`** (SPK types 1/21, encoding 5) — flags must be zero;
-   `degree_or_window = DLSIZE`; `record_stride = align64(DLSIZE*8)`;
-   `data_off` points at `record_count` records of `DLSIZE` raw finite `f64`
-   values; `time_tags_off` holds `record_count` strictly ascending finite final
-   epochs; no descriptor/aux/index. Evaluator ports SPICE `SPKE01/SPKE21`.
+   `degree_or_window = DLSIZE`; `record_stride = DLSIZE*8` (compact exact
+   payload; legacy `align64` with zero tail accepted); `data_off` points at
+   `record_count` records of `DLSIZE` raw finite `f64` values;
+   `time_tags_off` (64-aligned, zero gap after the records) holds
+   `record_count` strictly ascending finite final epochs; no descriptor/aux/index.
+   Evaluator ports SPICE `SPKE01/SPKE21`.
 6. **`Kepler`** (SPK type 5, encoding 6) — flags `UNIFORM_GRID` and/or
    `HAS_BLOCK_INDEX` only; `component_count = 6` (positions+velocities SoA
    planes like tabular); `gm_km3_s2 > 0`; uniform grid or ascending time tags;
@@ -468,8 +482,10 @@ container:
   precedence and half-open record intervals (equal adjacent endpoints allowed).
   Output is written to a temporary file with incremental SHA-256 and atomically
   renamed; RAM is O(banks + small buffers), independent of the multi-GB input
-  size. DE441 (3.37 GB container from two ~3.3 GB SPK parts, 16 sections)
-  converts in ~40 s with MaxRSS ~3.2 GB (including mapped input pages).
+  size. DE441 (3 130 220 992 B compact container from two ~3.3 GB SPK parts,
+  16 sections; 3 374 421 632 B in the earlier 64-byte-padded layout) converts
+  with MaxRSS ~3.2–3.3 GB (including mapped input pages); timing depends on
+  host load (O2 ~51 s on a loaded host; X1 paired 137.72 → 122.45 s).
 - Frames accepted: NAIF `1` (identity), `17` ECLIPJ2000 (X rotation
   `84 381.448″`), `1 900 017` ECLIPJ2000_DE405 (X rotation `84 381.412″`) and
   user `--fixed-frame ID:identity|rotx|roty|rotz:ARCSEC`; rotations are applied

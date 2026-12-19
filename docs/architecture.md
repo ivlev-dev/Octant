@@ -163,7 +163,10 @@ octant (facade)
   descriptor/time-tags/index/aux offsets, `gm/dscale/tscale`.
 - Кодировки: 1 `ChebUniformFixed` (SPK 2/3), 2 `ChebTable` (14), 3
   `ChebVelocity` (20), 4 `Tabular` (8/9/12/13/18/19-expanded), 5 `MDA` (1/21),
-  6 `Kepler` (5), 7 `Elements` (15/17).
+  6 `Kepler` (5), 7 `Elements` (15/17). Fixed-кодировки 1/3/5 пишутся
+  компактно: `record_stride == payload` (кратно 8, без 64-байтного
+  per-record padding), legacy padded-записи принимаются с нулевым хвостом;
+  регионы/плоскости/`time_tags`/`aux` и конец банка остаются 64-выровненными.
 - `OCTIDX1`: 64 B header + 32 B pair entries + 16 B edge entries;
   интервальный поиск пар с десятками тысяч банков.
 - Metadata: опциональный blob (JSON у `spk convert`), не разбирается
@@ -218,12 +221,20 @@ allocation-free цикле. `Verify::Payload` перекрывает SHA-256 и 
   `jpl_de.octant`. Выходы из root → `PathNotAllowed`, symlink/reparse →
   `SymlinkNotAllowed`.
 - Все загрузчики по умолчанию `Verify::Payload`; `*_with_verify(HeaderOnly)` —
-  opt-in пропуск только SHA-256 с отложенным `verify_payload()`. Повторные
-  `dataset()` у аналитических теорий переиспользуют проверенный digest, но
-  заново проходят структурную/теоретическую валидацию. Численные
+  opt-in пропуск только SHA-256 с отложенным `verify_payload()`.
+  Аналитические `File::dataset()` в `Payload`-режиме **один раз** парсят и
+  валидируют `Container` и строят датасет из него (`from_container`),
+  кэшируя исход `Ok`/`Err` в `OnceLock`; повторный `dataset()` при `Ok`
+  переиспользует digest, но заново проходит структурный разбор, при `Err`
+  возвращает кэшированную ошибку. `HeaderOnly` делает один `HeaderOnly`-parse;
+  повторный `dataset()` на таком handle снова делает структурный parse
+  (кэшируется только SHA-256). При конкурентном первом вызове возможен
+  параллельный parse до установки `OnceLock` (корректность сохраняется);
+  standalone `verify_payload()` не изменился. Численные
   `File::ephemeris()` (`octant-spk`/`octant-jpl`) парсят и валидируют контейнер
-  один раз (`Ephemeris::from_container`) и кэшируют `Ok`/`Err` в `OnceLock`;
-  двойного парса в `Payload`-режиме нет.
+  один раз (`Ephemeris::from_container`) и кэшируют `Ok` (ошибка `parse` из
+  этого пути не кэшируется, кэшированный `Err` возможен после
+  `verify_payload()`); двойного парса в `Payload`-режиме нет.
 - `MmapStore` — read-only mmap; `CopyStore` — опциональный `copy-fallback`.
   fstat/TOCTOU-снимки до/после open/map; Unix `O_NOFOLLOW`; Windows
   pre-open reparse check (финальная гонка — документированный residual).
@@ -243,7 +254,11 @@ allocation-free цикле. `Verify::Payload` перекрывает SHA-256 и 
   `sin`/`cos` (1 ULP), редукция `π/2`, `Strategy::select` (`Avx2` → `Sse41`
   → `Scalar`; `Reference` при `NaN`/`|x| > LIMIT = 1e8`), `KernelSet`:
   `linear_phase`, `multi_arg_phase`, `sin_cos_batch`, `sin_cos_4dates`,
-  `sum_terms_4dates`; `force-scalar` pins scalar, `simd` требует `std`.
+  `sum_terms_4dates` и single-date безопасные `sum_terms_1date_u16`/
+  `sum_terms_1date_pairs`/`sum_terms_1date_sine`/`sum_terms_1date_cosine`
+  (AVX2 `hadd_pd`+permute, SSE4.1/portable fallback, бит-в-бит со скаляром,
+  векторная проверка индексов); `force-scalar` pins scalar, `simd` требует
+  `std`.
 - `sincos/chebyshev.rs`: `chebyshev_eval_4dates` (4 даты × 3 компоненты) и
   `chebyshev_eval_4queries` / `chebyshev_eval_4queries_state` (4 произвольных
   запроса) — AVX2+FMA с SSE4.1/скалярными fallback, safe-код (без новых
@@ -289,7 +304,10 @@ allocation-free цикле. `Verify::Payload` перекрывает SHA-256 и 
   `ELLXYZ` → гелиоцентрические J2000 состояния; `state_icrf` — поворот к
   ICRF; `Strategy::Shared` (по умолчанию, `sin`/`cos` на уникальный аргумент)
   и `Dense`; `Workspace`; батчи по датам, 4-датная блокировка, optional
-  `parallel`.
+  `parallel`. Одиночный `Shared`-путь использует SIMD
+  `KernelSet::sum_terms_1date_*` (AVX2/SSE4.1/portable, бит-в-бит со
+  скаляром); `Dense`/4-датные/параллельные пути не тронуты. Загрузчик
+  `File::dataset()` парсит `Container` один раз в `Payload`-режиме (см. §2.3).
 - v4 контейнеры fetch-only (VSOP2013 52 411 520 B, VSOP2010 50 777 280 B,
   TOP2013 6 752 320 B, TOP2010 5 461 440 B; всего 115 402 560 B; 27 секций
   `ZERO_S`, 1 910 `INTERLEAVED_SC`).
@@ -334,7 +352,8 @@ allocation-free цикле. `Verify::Payload` перекрывает SHA-256 и 
   `LAGRANGE18` — boundary-truncated окно SPKR18/SPKR19; encoding 7 требует
   `std`/`libm`. Uniform Chebyshev читается через zero-copy `ChebFast`
   (предвычисленные offsets/step/inverse radius/records, O(1) индекс без
-  `floor`/`while`); type 17 — через `EquinoctialFast`; плоскости читаются
+  `floor`/`while`; записи кратны 8, 64-байтного выравнивания записи не
+  требуется); type 17 — через `EquinoctialFast`; плоскости читаются
   через `as_slice` вместо `get`.
 - SIMD: uniform Chebyshev — O(1) индекс записи + const-generic AVX2+FMA
   Clenshaw `K = 1..16` и 3-компонентные 4-датные/4-запросные ядра (dispatch
@@ -343,8 +362,8 @@ allocation-free цикле. `Verify::Payload` перекрывает SHA-256 и 
   [`jpl.md`](jpl.md).
 - `File`: `OCTANT_SPK_FILE` → `OCTANT_JPL_FILE` → `OCTANT_DATA_DIR/
   jpl_de.octant`; default `Verify::Payload`; численный лимит 16 GiB;
-  `ephemeris()` парсит один раз (`from_container`) и кэширует `Ok`/`Err` в
-  `OnceLock`.
+  `ephemeris()` парсит один раз (`from_container`), кэширует `Ok` (кэш
+  ошибки — только через `verify_payload()`).
 - `EvalError::{Container, MissingSegment, OutOfRange, UnsupportedFrame,
   NonFiniteTime, LengthMismatch, UnsupportedEncoding, InvalidRecord}`.
 

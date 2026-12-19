@@ -90,10 +90,21 @@ Please do not:
   fully-zero sections and rejection of `args_count > 65 536`
   (`BadSharedArgumentCount`) or out-of-range indices.
 - Numerical `OCTNUM4` v4 bank validation: header/flags/version, target/center,
-  record strides, 32-byte descriptors, time tags, block indexes, auxiliary
-  parameters, SoA planes, finite values, zero gaps/padding, validity/frame/
-  units/time-scale checks and all seven encodings (1..7). No panics or
-  out-of-bounds reads on mutated/truncated containers.
+  record strides (fixed encodings 1/3/5: non-zero, multiple of 8, at least the
+  exact payload size; compact exact-payload or legacy 64-byte-padded with a
+  zero per-record tail), 32-byte descriptors, time tags, block indexes,
+  auxiliary parameters, SoA planes, finite values, zero gaps/padding,
+  validity/frame/units/time-scale checks and all seven encodings (1..7). No
+  panics or out-of-bounds reads on mutated/truncated containers.
+- Verification-cache and single-parse behavior: analytic `File::dataset()`
+  parses `Container` once in `Payload` mode, builds the dataset from it, and
+  caches only the `Ok`/`Err` outcome in a per-handle `OnceLock` (repeated `Ok`
+  calls still validate structurally; concurrent first calls may parse in
+  parallel); no cached error or `HeaderOnly` path bypasses structural checks.
+- Single-date SIMD term sums: safe `KernelSet::sum_terms_1date_*` wrappers
+  validate slice lengths and all `u16` argument indices (vector maximum on
+  AVX2/SSE4.1) before accessing the trig table; out-of-bounds indices panic
+  without an out-of-bounds read, and AVX2/SSE4.1/portable paths are bit-identical.
 - Parallel validation (`std` + `parallel`, containers ≥ 2 MiB with ≥ 2
   sections, analytical and numerical, including chunked validation of large
   numeric record banks when sections < 2 × threads): any divergence from the

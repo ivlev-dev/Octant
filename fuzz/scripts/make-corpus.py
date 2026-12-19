@@ -493,7 +493,8 @@ def build_enc1(stored: bool) -> bytes:
     kp = 3
     record_count = 2
     payload = 3 * kp * 8 * (2 if stored else 1)
-    stride = align(payload, 64)
+    # Compact fixed records: exact payload stride, 8-byte aligned.
+    stride = payload
     flags = NUM_FLAG_UNIFORM_GRID | (
         NUM_FLAG_STORED_VELOCITY if stored else NUM_FLAG_DERIVED_VELOCITY
     )
@@ -516,6 +517,7 @@ def build_enc1(stored: bool) -> bytes:
                     struct.pack_into(
                         "<d", bank, base + vel_base + (component * kp + k) * 8, value * 0.5
                     )
+    pad64(bank)
     return container_from_numeric_bank(bank, encoding=1, record_count=record_count,
                                        target=-82, center=0)
 
@@ -569,7 +571,7 @@ def build_enc3(normalized: bool) -> bytes:
     k = 3
     record_count = 2
     payload = 3 * (k + 1) * 8
-    stride = align(payload, 64)
+    stride = payload
     flags = NUM_FLAG_UNIFORM_GRID | NUM_FLAG_VELOCITY_ONLY
     if normalized:
         flags |= NUM_FLAG_NORMALIZED_KM
@@ -589,6 +591,7 @@ def build_enc3(normalized: bool) -> bytes:
                     "<d", bank, base + (component * (k + 1) + j) * 8,
                     float(record * 100 + component * 10 + j),
                 )
+    pad64(bank)
     return container_from_numeric_bank(bank, encoding=3, record_count=record_count,
                                        target=-82, center=0)
 
@@ -642,18 +645,20 @@ def build_tabular(flags: int, components: int, degree: int, record_count: int,
 def build_enc5() -> bytes:
     dlsize = 3
     record_count = 2
-    stride = align(dlsize * 8, 64)
-    tags_off = 256 + record_count * stride
+    stride = dlsize * 8
+    data_len = record_count * stride
+    tags_off = align(256 + data_len, 64)
     bank = numeric_bank(
         encoding=5, flags=0, target=1, center=0, priority=0,
-        record_count=record_count, data_off=256, data_len=record_count * stride,
+        record_count=record_count, data_off=256, data_len=data_len,
         degree_or_window=dlsize, record_stride=stride, time_tags_off=tags_off,
     )
-    bank.extend(bytes(record_count * stride))
+    bank.extend(bytes(data_len))
     for record in range(record_count):
         base = 256 + record * stride
         for j in range(dlsize):
             struct.pack_into("<d", bank, base + j * 8, float(record * 10 + j))
+    bank.extend(bytes(tags_off - len(bank)))
     bank.extend(struct.pack("<dd", 10.0, 20.0))
     pad64(bank)
     return container_from_numeric_bank(bank, encoding=5, record_count=record_count,

@@ -133,9 +133,13 @@ loader:
   concurrently with parsing/planning, and the output payload is formatted into
   4 MiB staging buffers while a dedicated worker writes and hashes it
   (producer/consumer pipeline); the output is byte-identical to the previous
-  path. DE441 (3.37 GB two-part container, 16 sections) converts in ~51 s on a
-  loaded host (paired median; earlier 40.3 s on a quiet host, baseline ~71 s in
-  the same loaded run); `MaxRSS` ~3.25 GB includes the mapped input pages.
+  path. The compact DE441 container is 3 130 220 992 B (3.13 GB; 16 sections)
+  versus 3 374 421 632 B in the previous 64-byte-padded layout. The O2
+  baseline converted DE441 in ~51 s on a loaded host (paired median; earlier
+  40.3 s on a quiet host, baseline ~71 s in the same loaded run); compact
+  conversion in a later paired run on the noisy host was not slower
+  (137.72 → 122.45 s, RSS ~3.26 GB including mapped input pages; see X1 in
+  [`benchmarks.md`](benchmarks.md#x1--compact-exact-payload-fixed-numeric-records)).
 - Each output section gets `series_id = 0, 1, …` per `(body_id, target, center)`
   (this is how e.g. a comet with 36 149 SPK segments becomes 3 banks).
 - Source names, byte counts, SHA-256 digests, `skipped` segments, original
@@ -182,6 +186,10 @@ byte-level `OCTNUM4` specification. Summary:
   `series_id`. The optional `OCTIDX1` container index (`header flags` bit 1)
   provides interval lookup for pairs with many banks (e.g. tens of thousands of
   small banks); without it the reader falls back to scanning/searches.
+- Fixed coefficient records of encodings 1/3/5 use compact exact-payload
+  strides (8-byte aligned, no per-record padding); legacy 64-byte-padded
+  strides with zero tails remain accepted. Region starts and planes stay
+  64-byte aligned.
 - The banks are zero-copy over the container bytes (slice, `DataStore` or mmap);
   optional `copy-fallback` copies the file instead.
 
@@ -333,8 +341,11 @@ have dedicated segments.
   (`Verify::Payload`); `*_with_verify(Verify::HeaderOnly)` skips only the digest
   (structural validation, path confinement and mmap/stat checks remain) and
   leaves `verify_payload()` for a later check. `File::ephemeris()` parses and
-  validates once (`Ephemeris::from_container`) and caches the `Ok`/`Err`
-  outcome in a `OnceLock`, so `Payload` mode no longer parses the bytes twice.
+  validates once (`Ephemeris::from_container`) and caches the successful `Ok`
+  outcome in a `OnceLock` (a parse error from this path is not cached; a cached
+  `Err` is possible after `verify_payload()`), so `Payload` mode no longer
+  parses the bytes twice; a repeated call at `Ok` reuses the digest and runs
+  structural validation.
   `File::open` with `mmap` maps read-only; `copy-fallback` copies into memory.
 
 ### Features
@@ -350,8 +361,10 @@ default.
 ## 5. Validation and security
 
 `octant-data` validates both `OCTBANK4` and `OCTNUM4` banks before any
-evaluation: header/length/version/flags, offsets and alignment, record strides,
-descriptor tables, time tags, block indexes, auxiliary parameters, SoA planes,
+evaluation: header/length/version/flags, offsets and alignment, record strides
+(compact exact-payload `f64`-aligned records for encodings 1/3/5, with legacy
+64-byte-padded zero-tail strides still accepted), descriptor tables, time tags,
+block indexes, auxiliary parameters, SoA planes,
 finiteness of every `f64`, zero gaps/padding, section ordering and index blob
 structure. Numerical sections additionally require canonical frame, XYZ,
 km/km-s, TDB seconds, `bank_mode = encoding`, `target != center` and zero
@@ -373,30 +386,38 @@ See [`../THREAT_MODEL.md`](../THREAT_MODEL.md).
 
 ## 6. Converted data and verification
 
-Converted JPL containers are kept in `~/.cache/jpl-converted/` (not committed:
-15 files, 6 278 667 328 bytes). The raw-kernel cache `~/.cache/jpl-kernels/`
-carries `SHA256SUMS.jpl` (17 lines: one comment plus 16 SHA-256 entries).
-Representative sizes:
+Converted JPL containers are kept in `~/.cache/jpl-converted-compact/` (not
+committed: 15 files, 5 912 367 104 bytes); the previous 64-byte-padded v4
+outputs are kept for comparison in `~/.cache/jpl-converted-v4pad/`
+(6 278 667 328 bytes). The raw-kernel cache `~/.cache/jpl-kernels/` carries
+`SHA256SUMS.jpl` (17 lines: one comment plus 16 SHA-256 entries). Compact
+fixed records (encodings 1/3/5, exact payload stride) save 366 300 224 bytes
+(~5.8%) across the set with bit-identical coefficients and states.
+Representative sizes (compact layout):
 
 | Container | Bytes | Notes |
 |---|---:|---|
-| `de440s.octant` | 33 328 640 | SPK 32 726 016; 14 sections, type 2; former Chebyshev layout was ~40.3 MB |
-| `de440.octant` | 122 155 008 | SPK 119 799 808 |
-| `de441.octant` | 3 374 421 632 | two-part SPK (~3.3 GB), 16 sections; ~51 s conversion on a loaded host (earlier 40.3 s quiet) |
-| `sat393_daphnis.octant` | 3 008 | small satellite kernel |
-| `sat480.octant` | 12 399 744 | satellite |
-| `siding_spring_s46.octant` | 37 959 488 | comet |
-| `c2013a1_s105_merged.octant` | 9 738 880 | 36 149 segments expanded into 3 banks |
-| `ison.octant` | 63 360 | comet |
-| `mar099s.octant` | 64 331 904 | satellite |
-| `jup349.octant` | 101 767 936 | Jovian satellite |
-| `codes_300ast_20100725.octant` | 61 630 208 | 300 sections, frame 1900017 → ICRF |
-| `juno_pred_orbit.octant` | 34 256 128 | spacecraft |
-| `sat415.octant` | 612 641 792 | satellite |
+| `de440s.octant` | 30 917 760 | SPK 32 726 016; 14 sections, type 2; v4-padded 33 328 640, former schema-7 ~40.3 MB |
+| `de440.octant` | 113 315 648 | SPK 119 799 808 (padded 122 155 008) |
+| `de441.octant` | 3 130 220 992 | two-part SPK (~3.3 GB), 16 sections (padded 3 374 421 632, −244 200 640 B) |
+| `sat393_daphnis.octant` | 3 008 | small satellite kernel (elements banks, unchanged) |
+| `sat480.octant` | 11 958 528 | satellite (padded 12 399 744) |
+| `siding_spring_s46.octant` | 37 827 520 | comet (padded 37 959 488) |
+| `c2013a1_s105_merged.octant` | 8 951 040 | 36 149 segments expanded into 3 banks (padded 9 738 880) |
+| `ison.octant` | 62 592 | comet (padded 63 360) |
+| `mar099s.octant` | 64 176 256 | satellite (padded 64 331 904) |
+| `jup349.octant` | 91 778 816 | Jovian satellite (padded 101 767 936) |
+| `codes_300ast_20100725.octant` | 61 630 208 | 300 sections, frame 1900017 → ICRF (unchanged) |
+| `juno_pred_orbit.octant` | 33 792 192 | spacecraft (padded 34 256 128) |
+| `sat415.octant` | 611 225 856 | satellite (padded 612 641 792) |
 | `sat441.octant` | 658 084 096 | satellite |
 | `jup365.octant` | 1 155 885 504 | Jovian satellite |
 
-Total: 15 files, 6 278 667 328 bytes (in the local cache; none shipped).
+Total: 15 files, 5 912 367 104 bytes compact (6 278 667 328 bytes padded;
+−366 300 224 B, −5.834%; in the local cache, none shipped). Full old→new table
+and per-kernel percentages are in
+[`benchmarks.md`](benchmarks.md#x1--compact-exact-payload-fixed-numeric-records).
+
 Accuracy checks against JPL Horizons and official reference grids:
 
 - `de440s`/`de440` vs Horizons: Earth J2000 position difference `3.73e-14 AU`
@@ -406,6 +427,9 @@ Accuracy checks against JPL Horizons and official reference grids:
   worst `5.106e-11` (tolerance `5.198e-11`); long-range Chebyshev worst
   `4.814e-9 au` (tolerance `1e-8 au`); ELP2000-82B Table H worst
   `5.241e-6 km`.
+- Compact vs padded conversions are **bit-identical** for coefficients, time
+  tags and `state_km_et` on 7 dates per segment (`de440s`/`de440`/`de441` all
+  bodies, `codes_300ast` 2100 checks, and the remaining kernels).
 - The optional test is `crates/octant-jpl/tests/real_de440s.rs` and the
   generic one is `crates/octant-spk/tests/real_de440s.rs`; set
   `OCTANT_JPL_DE440S` to a converted container. Both skip and pass when it is
@@ -414,10 +438,12 @@ Accuracy checks against JPL Horizons and official reference grids:
 ## 7. Performance
 
 The compute/SIMD work (O1) is measured against commit `a8f1cbf`; the
-load/converter work (O2) against the same baseline. The measurement host was
-noisy (loadavg 12–20), so read ratios/order of magnitude rather than clean
-absolutes. Full tables and methodology are in
-[`benchmarks.md`](benchmarks.md#o1--numerical-evaluationsimd-optimization).
+load/converter work (O2) against the same baseline. X1–X3 are incremental
+changes measured against the post-O2 tree; X2 also covers the analytical
+loaders, and X3 the planetary single-date kernel (see `benchmarks.md`). The
+measurement host was noisy (loadavg 12–20, later varying), so read ratios and
+order of magnitude rather than clean absolutes. Full tables and methodology are
+in [`benchmarks.md`](benchmarks.md#o1--numerical-evaluationsimd-optimization).
 
 - Uniform fixed Chebyshev banks use O(1) record indexing via a zero-copy
   `ChebFast` view (precomputed offsets/step/inverse radius/records).
@@ -462,6 +488,32 @@ absolutes. Full tables and methodology are in
   (~1.5–1.6 GB/s), bounding the `Payload` gain. Output RSS is unchanged
   (~3.25 GB, mmap input). Tests: workspace + `xtask` 94 + `fuzz_like` 100 +
   `no_std` + rustdoc green; committed data/archive sizes unchanged.
+- Compact fixed records (X1): total converted set 6 278 667 328 →
+  5 912 367 104 B (−366 300 224 B, −5.834%); `de441` 3.37 → 3.13 GB; outputs
+  bit-identical; loading improved (`de440s` `parse Payload` min 37.67 →
+  32.09 ms, median 42.1 → 35.0, `from_bytes` min 36.9 → 33.0,
+  `File::open+ephemeris` min 39.5 → 34.9; `de440` `parse Payload` min
+  137.1 → 124.0; `de441` `parse Payload` median 4311 → 3086 ms, `from_bytes`
+  min 3007 → 2895, `File::open+ephemeris` min 4114 → 3013, median
+  4338 → 3082). Conversion not slower (paired `de441` 137.72 → 122.45 s, RSS
+  ~3.26 GB; `de440` 4.58–4.83 → 3.93–4.13 s); computation in noise (paired
+  `de441` `state` min 201.1 → 195.8 ns, `state_batch` 121.8 → 115.6 ns).
+  16/32-byte record alignment was rejected (would return padding and give back
+  55–100+ MB without a proven need).
+- Single-parse analytical loading (X2): `VSOP2013` `File::dataset` `Payload`
+  134.598 → 88.993 ms (0.669), `TOP2013` 17.462 → 11.848 ms (0.700),
+  `VSOP2010` 77.999 → 55.560 ms (0.725), `VSOP87A` 2.492 → 2.086 ms (0.746),
+  `ELP82B` 1.805 → 1.600 ms (0.907); `HeaderOnly` in noise; `dataset()` twice
+  VSOP2013 159.355 → 130.010 ms. Release archive unchanged at 2 975 571 B
+  (`zstd -19 -T1` already optimal).
+- Planetary single-date SIMD term sums (X3): safe `KernelSet::sum_terms_1date_*`
+  methods, bit-identical to scalar, AVX2/SSE4.1/portable fallbacks, vector
+  index validation. Jupiter state instructions 10.476B → 5.469B (−47.8%);
+  median single-date Mercury 1254 → 795 µs (1.58×), Jupiter 1450 → 1004 µs
+  (1.44×), Mars 1183 → 906 µs (1.31×), EMB 1159 → 934 µs (1.24×), min
+  1.04–1.22×; Jupiter `elements_with` 1.34×, `state_batch[1]` 1.36×; 4/64
+  date batches, VSOP87/ELP/System long series in noise; accuracy hashes
+  bit-identical across all bodies.
 - Historical comparison vs the former Chebyshev layout (pre-`a8f1cbf`):
   `de440s` single state 3.7× faster, batch 4/64/1024 8.8–10.7×, AVX2 vs scalar
   ~1.6–1.7× on batches.

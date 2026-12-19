@@ -254,6 +254,16 @@ impl<'a> Elp82b<'a> {
         Self::build(Container::parse(bytes, Verify::HeaderOnly)?)
     }
 
+    /// Builds a dataset from an already parsed container.
+    ///
+    /// Used by the file loader so a `Verify::Payload` open parses the
+    /// container once instead of parsing the bytes a second time after the
+    /// checksum pass.
+    #[cfg(all(feature = "std", any(feature = "mmap", feature = "copy-fallback")))]
+    pub(crate) fn from_container(container: Container<'a>) -> Result<Self, DataError> {
+        Self::build(container)
+    }
+
     fn build(container: Container<'a>) -> Result<Self, DataError> {
         let header = container.header();
         if header.format_version != FORMAT_VERSION_V4 {

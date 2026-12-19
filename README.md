@@ -37,7 +37,15 @@ path-restricted.
 - VSOP87/ELP2000-82B/planetary analytical data migrated to v4 (sizes grew only
   by section records: VSOP87 5 307 712 B; ELP82B 1 135 552 B; planetary total
   115 402 560 B). JPL DE containers are converted locally from NAIF SPK; none
-  are committed or bundled.
+  are committed or bundled. Fixed numerical records (`OCTNUM4` encodings 1/3/5)
+  use compact exact-payload strides (8-byte aligned, no per-record padding;
+  legacy 64-byte-padded zero-tail strides remain accepted), shrinking the
+  converted JPL set from 6 278 667 328 B to 5 912 367 104 B (−366 300 224 B,
+  −5.834%; `de441` 3 374 421 632 → 3 130 220 992 B, `de440` 122 155 008 →
+  113 315 648 B, `de440s` 33 328 640 → 30 917 760 B) with bit-identical
+  coefficients and states. Analytical `File::dataset()` now parses the
+  container once in `Payload` mode (`from_container`), caching the `Ok`/`Err`
+  outcome in `OnceLock`.
 - Performance: vs the pre-optimization baseline `a8f1cbf` (noisy host,
   loadavg 12–20; ratios, not clean absolutes), `de440s` single state improved
   8.5×/9.5× (min/median, 1621/2127 → 191/223 ns), or 4.8×/4.7× with
@@ -46,9 +54,18 @@ path-restricted.
   ~4.1× single and 2.0–3.1× batch. Loading/conversion: DE440s
   `File::open+ephemeris` 1.29×, DE440 1.47×, chunked validation 2.2–2.4× on
   c2013a1/sat480, `spk convert` 1.5–2× (DE440s/DE440) and 1.39× (DE441).
-  Historical vs the former schema-7 Chebyshev layout: single 3.7×, batch
-  4/64/1024 8.8–10.7×. Analytical theory regression vs the master baseline is
-  within noise (see [`docs/benchmarks.md`](docs/benchmarks.md)).
+  Incremental X1–X3 changes (same noisy host, ratios): compact records cut the
+  JPL set by 5.834% with bit-identical outputs and no slowdown in conversion
+  (`de441` paired 137.72 → 122.45 s; `File::open+ephemeris` min 4114 → 3013 ms);
+  single-parse analytical loading cut VSOP2013 `Payload` 0.669× (134.598 →
+  88.993 ms), TOP2013 0.700×, VSOP2010 0.725×, VSOP87A 0.746×, ELP82B 0.907×;
+  planetary single-date SIMD term sums (`KernelSet::sum_terms_1date_*`,
+  bit-identical to scalar) cut Jupiter state instructions 10.476B → 5.469B
+  (−47.8%) and median single-date Mercury 1254 → 795 µs (1.58×), Jupiter
+  1450 → 1004 µs (1.44×), Mars 1.31×, EMB 1.24× (min 1.04–1.22×; batches and
+  other theories in noise). Historical vs the former schema-7 Chebyshev layout:
+  single 3.7×, batch 4/64/1024 8.8–10.7×. Analytical theory regression vs the
+  master baseline is within noise (see [`docs/benchmarks.md`](docs/benchmarks.md)).
 - Accuracy unchanged: `vsop87.chk` oracle 420/420; planetary `.ctl` reference
   worst 5.106e-11 (tolerance 5.198e-11), long-range 4.814e-9 au (tolerance
   1e-8 au); ELP2000-82B Table H worst 5.241e-6 km.
@@ -59,7 +76,7 @@ path-restricted.
 |---|---|
 | `octant-core` | Time (`JulianDate<Tdb>`), coordinates, frames, core errors. `no_std`, no dependencies. |
 | `octant-data` | `.octant` v4 container, `DataStore`/`DataRoot`/`MmapStore`, SHA-256, path security, optional `parallel` validation for large containers. |
-| `octant-series` | Shared `sin`/`cos` and Chebyshev kernels: AVX2 256-bit primary, SSE4.1/scalar fallback, runtime dispatch; `chebyshev_eval_4dates`/`chebyshev_eval_4queries`. |
+| `octant-series` | Shared `sin`/`cos` and Chebyshev kernels: AVX2 256-bit primary, SSE4.1/scalar fallback, runtime dispatch; `chebyshev_eval_4dates`/`chebyshev_eval_4queries`; single-date `KernelSet::sum_terms_1date_*` term sums. |
 | `octant-vsop87` | VSOP87 A–E semantics and evaluator, per-variant features. |
 | `octant-elp2000` | ELP2000-82B lunar theory evaluator (geocentric J2000). |
 | `octant-planetary` | VSOP2013/2010 and TOP2013/2010 planetary theories (heliocentric J2000). |
@@ -264,10 +281,13 @@ arguments beyond the polynomial reduction limit (which take the reference path).
 The numerical reader uses O(1) uniform-grid indexing via a zero-copy
 `ChebFast` view, precomputed graph paths (all-pairs ≤ 64 nodes, direct-edge
 fallback), `Workspace` caches (FastPathCache, tabular/MDA brackets, Hermite
-plan/Newton coefficients, parsed MDA records), and const-generic AVX2+FMA
-Clenshaw `K = 1..16` three-component kernels in `octant-series`
-(`chebyshev_eval_3comp_*`, 4-date/4-query, dispatch once via `ChebKernel`),
-with the same `force-scalar`/SSE4.1/scalar fallbacks. Pass a reusable
+plan/Newton coefficients, parsed MDA records), compact exact-payload fixed
+records (8-byte aligned; legacy padded records still accepted) and
+const-generic AVX2+FMA Clenshaw `K = 1..16` three-component kernels in
+`octant-series` (`chebyshev_eval_3comp_*`, 4-date/4-query, dispatch once via
+`ChebKernel`), with the same `force-scalar`/SSE4.1/scalar fallbacks. Planetary
+single-date `Strategy::Shared` sums use the safe `KernelSet::sum_terms_1date_*`
+kernels (AVX2/SSE4.1/portable, bit-identical to scalar). Pass a reusable
 `Workspace` to the `*_with` methods in hot loops; it is `Copy`, allocation-free
 and grew ~3–4 KB with the new caches. A cold one-shot Tabular call without
 `Workspace` is ~1.45× faster, with `Workspace` ~8× (window cache).
@@ -277,8 +297,9 @@ run, min of 9 bursts; same-machine ratios) stays within noise for existing
 theories and `System`/load time (0.90–1.06); parse-header on VSOP grows +2–5 %
 because of the 128-byte sections. Committed file sizes grew +0.03–0.22 %.
 
-JPL compute/SIMD (O1, baseline `a8f1cbf`, release, taskset, 9 alternating
-rounds on a noisy host with loadavg 12–20 — ratios/order, not clean absolutes):
+JPL compute/SIMD (O1, baseline before X1–X3: `a8f1cbf`, release, taskset, 9
+alternating rounds on a noisy host with loadavg 12–20 — ratios/order, not clean
+absolutes):
 `de440s` single state 1621/2127 → 191/223 ns (8.5×/9.5×), with Workspace
 777/899 → 162/192 ns (4.8×/4.7×); `de440` single 8.5×/4.9×; Moon with
 Workspace ~4.3–5.4×, Mars ~2.6–4.5×; `de440s` batches 2.7–3.3×; `states_many`
@@ -291,17 +312,27 @@ real containers: worst absolute difference 9.54e-7 km (`de440s`/`de440`),
 relative ≤ 1.75e-13 (Tabular), `sat393`/`ison` exact, `juno` 1.78e-15;
 analytical instruction counters unchanged.
 
-Load/conversion (O2, same loaded-host caveat): chunked parallel numeric
+Load/conversion (O2, baseline before X1–X3, same loaded-host caveat): chunked
+parallel numeric
 validation (≥ 1 MiB banks, > 1 worker, only inside the already-parallel
 container path) cut `c2013a1` 30.4 → 13.6 ms and `sat480` 36.1 → 15.2 ms;
 single-parse `File::ephemeris` cut DE440s 43.5 → 35.1 ms (1.29×) and DE440
 232 → 175 ms (1.47×); DE441 `parse Payload` 4245 → 3804 ms (~1.11×); the
 converter pipeline cut DE440s 0.50 → 0.33 s, DE440 1.66 → 0.82 s, DE441
 71.1 → 51.3 s (1.39×) with unchanged RSS (~3.25 GB) and byte-identical output.
-Historical vs the former Chebyshev container layout: single state 3.7×, batch
-4/64/1024 8.8–10.7×, AVX2 vs scalar ~1.6–1.7× on batches. Full tables,
-conditions and the historical measurements are in
-[`docs/benchmarks.md`](docs/benchmarks.md).
+Incremental X1–X3 (same noisy-host caveat; ratios and deterministic counts):
+compact records cut the converted JPL set 6 278 667 328 → 5 912 367 104 B
+(−5.834%) with bit-identical outputs and no conversion slowdown (`de441`
+paired 137.72 → 122.45 s; `File::open+ephemeris` min 4114 → 3013 ms); single-parse
+analytical loading cut VSOP2013 `Payload` 0.669× (min 134.598 → 88.993 ms),
+TOP2013 0.700×, VSOP2010 0.725×, VSOP87A 0.746×, ELP82B 0.907×; planetary
+single-date SIMD term sums cut Jupiter state instructions 10.476B → 5.469B
+(−47.8%) and median single-date Mercury 1254 → 795 µs (1.58×), Jupiter
+1450 → 1004 µs (1.44×), Mars 1183 → 906 µs (1.31×), EMB 1159 → 934 µs (1.24×),
+min 1.04–1.22×, with bit-identical hashes across all bodies. Historical vs the
+former Chebyshev container layout: single state 3.7×, batch 4/64/1024
+8.8–10.7×, AVX2 vs scalar ~1.6–1.7× on batches. Full tables, conditions and
+the historical measurements are in [`docs/benchmarks.md`](docs/benchmarks.md).
 
 Accuracy on the current build: the official `vsop87.chk` oracle passes all 420
 A–E records, the planetary `.ctl` reference grid has a worst difference of

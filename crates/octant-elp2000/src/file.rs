@@ -347,13 +347,33 @@ impl File {
     /// # fn main() {}
     /// ```
     pub fn dataset(&self) -> Result<Elp82b<'_>, DataError> {
-        // `HeaderOnly` deliberately skips the digest: `from_verified_bytes`
-        // still runs the full structural validation, and the checksum is left
-        // to `verify_payload`.
+        let bytes = self.store.as_bytes();
         if self.verify == Verify::Payload {
-            self.verify_payload()?;
+            if let Some(result) = self.payload.get() {
+                return match result {
+                    Ok(()) => Elp82b::from_verified_bytes(bytes),
+                    Err(error) => Err(*error),
+                };
+            }
+            // Parse and validate once (structure + SHA-256) and build the
+            // dataset from that same container instead of parsing the bytes a
+            // second time.
+            let container = match Container::parse(bytes, Verify::Payload) {
+                Ok(container) => container,
+                Err(error) => {
+                    let _ = self.payload.set(Err(error));
+                    return Err(error);
+                }
+            };
+            let dataset = Elp82b::from_container(container);
+            let _ = self.payload.set(Ok(()));
+            dataset
+        } else {
+            // `HeaderOnly` deliberately skips the digest: `from_verified_bytes`
+            // still runs the full structural validation, and the checksum is
+            // left to `verify_payload`.
+            Elp82b::from_verified_bytes(bytes)
         }
-        Elp82b::from_verified_bytes(self.store.as_bytes())
     }
 }
 
@@ -471,10 +491,18 @@ mod tests {
         assert!(!default.payload_verified());
         let moon = default.dataset().expect("verified dataset");
         assert!(default.payload_verified());
+        let cached = default.dataset().expect("cached dataset");
         assert!(default.verify_payload().is_ok(), "cached success");
         let state = moon
             .state_cartesian(JulianDate::<Tdb>::J2000)
             .expect("state");
+        assert_eq!(
+            cached
+                .state_cartesian(JulianDate::<Tdb>::J2000)
+                .expect("cached state")
+                .position(),
+            state.position()
+        );
 
         let header = open_verified(&root, &path, Verify::HeaderOnly).expect("header open");
         assert_eq!(header.verify_mode(), Verify::HeaderOnly);
@@ -522,6 +550,11 @@ mod tests {
             Err(DataError::ChecksumMismatch { .. })
         ));
         assert!(!default.payload_verified());
+        // The cached failure is returned by a second call too.
+        assert!(matches!(
+            default.dataset(),
+            Err(DataError::ChecksumMismatch { .. })
+        ));
         assert!(matches!(
             default.verify_payload(),
             Err(DataError::ChecksumMismatch { .. })

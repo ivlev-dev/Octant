@@ -181,10 +181,15 @@ fn parse_ok(bytes: &[u8]) -> Container<'_> {
 }
 
 fn build_enc1(stored: bool, target: i32, center: i32) -> Vec<u8> {
+    let payload = 3 * 3 * 8 * if stored { 2 } else { 1 };
+    build_enc1_with_stride(stored, target, center, align(payload, 64))
+}
+
+fn build_enc1_with_stride(stored: bool, target: i32, center: i32, stride: usize) -> Vec<u8> {
     let kp = 3_u16;
     let record_count = 2_usize;
     let payload = 3 * usize::from(kp) * 8 * if stored { 2 } else { 1 };
-    let stride = align(payload, 64);
+    assert!(stride >= payload && stride % 8 == 0);
     let mut bank = write_bank(&{
         let mut f = defaults(
             NumericEncoding::ChebUniformFixed,
@@ -232,6 +237,7 @@ fn build_enc1(stored: bool, target: i32, center: i32) -> Vec<u8> {
             }
         }
     }
+    pad64(&mut bank);
     let fields = BankFields {
         flags: if stored {
             NUMERIC_FLAG_UNIFORM_GRID | NUMERIC_FLAG_STORED_VELOCITY
@@ -359,10 +365,15 @@ fn build_enc2(index: bool) -> Vec<u8> {
 }
 
 fn build_enc3(normalized: bool) -> Vec<u8> {
+    let payload = 3 * (3 + 1) * 8;
+    build_enc3_with_stride(normalized, align(payload, 64))
+}
+
+fn build_enc3_with_stride(normalized: bool, stride: usize) -> Vec<u8> {
     let k = 3_usize;
     let record_count = 2_usize;
     let payload = 3 * (k + 1) * 8;
-    let stride = align(payload, 64);
+    assert!(stride >= payload && stride % 8 == 0);
     let mut bank = vec![0_u8; 256 + record_count * stride];
     for record in 0..record_count {
         let base = 256 + record * stride;
@@ -373,6 +384,7 @@ fn build_enc3(normalized: bool) -> Vec<u8> {
             }
         }
     }
+    pad64(&mut bank);
     let full = BankFields {
         encoding: NumericEncoding::ChebVelocity,
         flags: NUMERIC_FLAG_UNIFORM_GRID
@@ -501,10 +513,15 @@ fn build_tabular_variant(
 }
 
 fn build_enc5() -> Vec<u8> {
+    build_enc5_with_stride(align(3 * 8, 64))
+}
+
+fn build_enc5_with_stride(stride: usize) -> Vec<u8> {
     let dlsize = 3_usize;
     let record_count = 2_usize;
-    let stride = align(dlsize * 8, 64);
-    let tags_off = 256 + record_count * stride;
+    let payload = dlsize * 8;
+    assert!(stride >= payload && stride % 8 == 0);
+    let tags_off = align(256 + record_count * stride, 64);
     let mut bank = vec![0_u8; 256 + record_count * stride];
     for record in 0..record_count {
         let base = 256 + record * stride;
@@ -728,6 +745,118 @@ fn encoding1_uniform_fixed_valid_views_and_rejections() {
     let mut bytes = build_enc1(false, 1, 0);
     bytes[BANK_BASE + 256 + 80] = 1;
     assert_eq!(expect_err(&bytes), DataError::CorruptSection);
+}
+
+#[test]
+fn compact_fixed_strides_and_legacy_padding() {
+    // Compact fixed strides are exactly the record payload (a multiple of 8):
+    // encoding 1 (derived 72 B, stored 144 B), encoding 3 (96 B) and
+    // encoding 5 MDA (24 B records with 64-aligned time tags after a zero gap).
+    for stored in [false, true] {
+        let payload = 3 * 3 * 8 * if stored { 2 } else { 1 };
+        let bytes = build_enc1_with_stride(stored, -82, 0, payload);
+        let container = Container::parse(&bytes, Verify::Payload).expect("compact enc1");
+        let bank = container
+            .section(0)
+            .expect("section")
+            .numeric_bank()
+            .expect("bank");
+        assert_eq!(bank.record_stride() as usize, payload);
+        let record = bank.uniform_record(1).expect("record 1");
+        assert_eq!(record.position().get(0), Some(100.0));
+        if stored {
+            assert_eq!(record.velocity().expect("velocity").get(0), Some(50.0));
+        }
+        // Legacy 64-byte-padded stride with a zero tail stays accepted.
+        let padded = align(payload, 64);
+        let legacy = build_enc1_with_stride(stored, -82, 0, padded);
+        let container = Container::parse(&legacy, Verify::Payload).expect("padded enc1");
+        let bank = container
+            .section(0)
+            .expect("section")
+            .numeric_bank()
+            .expect("bank");
+        assert_eq!(bank.record_stride() as usize, padded);
+        assert_eq!(
+            bank.uniform_record(1).expect("record").position().get(0),
+            Some(100.0)
+        );
+        // Legacy non-zero tail is rejected.
+        let mut bad_tail = legacy.clone();
+        bad_tail[BANK_BASE + 256 + payload] = 1;
+        assert_eq!(expect_err(&bad_tail), DataError::CorruptSection);
+        // Non-multiple-of-8 stride is rejected.
+        let mut bad_align = build_enc1_with_stride(stored, -82, 0, payload);
+        w32(&mut bad_align, BANK_BASE + 96, (payload + 1) as u32);
+        assert_eq!(expect_err(&bad_align), DataError::CorruptSection);
+        // Stride shorter than the payload is rejected.
+        let mut short = build_enc1_with_stride(stored, -82, 0, payload);
+        w32(&mut short, BANK_BASE + 96, (payload - 8) as u32);
+        assert_eq!(expect_err(&short), DataError::CorruptSection);
+    }
+
+    let payload3 = 3 * 4 * 8;
+    let bytes3 = build_enc3_with_stride(false, payload3);
+    let container = Container::parse(&bytes3, Verify::Payload).expect("compact enc3");
+    let bank = container
+        .section(0)
+        .expect("section")
+        .numeric_bank()
+        .expect("bank");
+    assert_eq!(bank.record_stride() as usize, payload3);
+    assert_eq!(bank.velocity_record(1).expect("record").get(0), Some(100.0));
+    let legacy3 = build_enc3_with_stride(false, align(payload3, 64));
+    let container = Container::parse(&legacy3, Verify::Payload).expect("padded enc3");
+    assert_eq!(
+        container
+            .section(0)
+            .expect("section")
+            .numeric_bank()
+            .expect("bank")
+            .record_stride() as usize,
+        align(payload3, 64)
+    );
+    let mut bad_tail3 = legacy3.clone();
+    bad_tail3[BANK_BASE + 256 + payload3] = 1;
+    assert_eq!(expect_err(&bad_tail3), DataError::CorruptSection);
+    let mut bad_align3 = build_enc3_with_stride(false, payload3);
+    w32(&mut bad_align3, BANK_BASE + 96, (payload3 + 4) as u32);
+    assert_eq!(expect_err(&bad_align3), DataError::CorruptSection);
+    let mut short3 = build_enc3_with_stride(false, payload3);
+    w32(&mut short3, BANK_BASE + 96, (payload3 - 8) as u32);
+    assert_eq!(expect_err(&short3), DataError::CorruptSection);
+
+    let payload5 = 3 * 8;
+    let bytes5 = build_enc5_with_stride(payload5);
+    let container = Container::parse(&bytes5, Verify::Payload).expect("compact MDA");
+    let bank = container
+        .section(0)
+        .expect("section")
+        .numeric_bank()
+        .expect("bank");
+    assert_eq!(bank.record_stride() as usize, payload5);
+    assert_eq!(bank.mda_record(1).expect("record").get(2), Some(12.0));
+    assert_eq!(bank.time_tags().expect("tags").get(1), Some(20.0));
+    let legacy5 = build_enc5_with_stride(align(payload5, 64));
+    let container = Container::parse(&legacy5, Verify::Payload).expect("padded MDA");
+    assert_eq!(
+        container
+            .section(0)
+            .expect("section")
+            .numeric_bank()
+            .expect("bank")
+            .record_stride() as usize,
+        align(payload5, 64)
+    );
+    let mut bad_tail5 = legacy5.clone();
+    bad_tail5[BANK_BASE + 256 + payload5] = 1;
+    assert_eq!(expect_err(&bad_tail5), DataError::CorruptSection);
+    let mut bad_align5 = build_enc5_with_stride(payload5);
+    w32(&mut bad_align5, BANK_BASE + 96, (payload5 + 2) as u32);
+    assert_eq!(expect_err(&bad_align5), DataError::CorruptSection);
+    let mut short5 = build_enc5_with_stride(payload5);
+    w32(&mut short5, BANK_BASE + 96, 0);
+    assert_eq!(expect_err(&short5), DataError::CorruptSection);
 }
 
 #[test]
