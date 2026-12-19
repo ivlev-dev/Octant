@@ -1,28 +1,36 @@
-//! Parser and validator for the `.octant` container format v4.
+//! Parser and validator for the `.octant` container format v5.
+//!
+//! Format v5 keeps the v4 header (128 B), section table (128 B records),
+//! analytical `OCTBANK4` and numerical `OCTNUM4` bank layouts unchanged and
+//! replaces the single payload SHA-256 with a chunked integrity tree: payload
+//! content `bytes[128..chunk_table_offset)` is split into 4 MiB chunks, their
+//! SHA-256 digests form the chunk table at `chunk_table_offset`, and the header
+//! stores a domain-separated root digest over the chunk digests. The layout is
+//! documented in `docs/container.md` and the v5 contract.
 //!
 //! The parser works on an arbitrary byte slice and is allocation-free on the
 //! sequential path (all builds, including `no_std`, and with the `parallel`
-//! feature for containers below the parallel threshold). With the `std` and
-//! `parallel` features, containers of at least 2 MiB with at least two sections
-//! validate their independent per-section checks on a rayon pool; that path
-//! allocates a small result vector (and the rayon pool's worker threads on
-//! first use), while the cross-section ordering/ownership checks and the error
-//! priority stay sequential and deterministic. All multi-byte fields are
-//! little-endian and decoded with `from_le_bytes` on unaligned slices, so
-//! ordinary scalar parsing requires no pointer casts. The only pointer
-//! reinterpretation is in the three checked zero-copy helpers
-//! [`F64Array::as_slice`], [`I16Array::as_slice`] and [`U16Array::as_slice`],
-//! each of which requires native little-endian, a whole number of elements and
-//! the target alignment and otherwise returns `None`.
+//! feature for single-chunk containers). With the `std` and `parallel`
+//! features, containers of at least 2 MiB with at least two sections validate
+//! their independent per-section checks on a rayon pool, and payload
+//! verification hashes independent chunks concurrently; those paths allocate
+//! small result vectors (and the rayon pool's worker threads on first use),
+//! while cross-section ordering/ownership checks and error priority stay
+//! sequential and deterministic. All multi-byte fields are little-endian and
+//! decoded with `from_le_bytes` on unaligned slices, so ordinary scalar parsing
+//! requires no pointer casts. The only pointer reinterpretation is in the three
+//! checked zero-copy helpers [`F64Array::as_slice`], [`I16Array::as_slice`] and
+//! [`U16Array::as_slice`], each of which requires native little-endian, a whole
+//! number of elements and the target alignment and otherwise returns `None`.
 //!
-//! Only `format_version = 4` with a 128-byte header, 128-byte sections and
-//! `term_schema = 8` is supported:
+//! Only `format_version = 5` with a 128-byte header, 128-byte sections,
+//! `term_schema = 8` and header flags bit 2 (`CHUNKED_SHA256`) is supported:
 //!  * `bank_kind = 1`: the 192-byte [`Schema6Bank`] header (`OCTBANK4`,
 //!    `bank_version = 4`) for analytical trigonometric series;
 //!  * `bank_kind = 2`: the 256-byte [`NumericBank`] header (`OCTNUM4`,
 //!    `bank_version = 4`) for numerical ephemeris encodings 1..=7.
 //!
-//! Legacy container versions v1..v3, old term schemas and older bank revisions
+//! Legacy container versions v1..v4, old term schemas and older bank revisions
 //! are rejected. The full byte layout is documented in
 //! [docs/container.md](../../../docs/container.md).
 //!
@@ -46,7 +54,7 @@
 //! Numerical banks store km/km/s (or encoding-specific scaled units) over TDB
 //! seconds past J2000.
 
-use crate::checksum::sha256;
+use crate::checksum::{CHUNK_DIGEST_LEN, CHUNK_SIZE, RootHasher, sha256};
 use crate::error::DataError;
 use crate::ids::{
     BankKind, BankMode, CoordinateSystem, NumericEncoding, SeriesKind, TermSchema, TimeScale,
@@ -58,14 +66,18 @@ use crate::numeric::{NumericBank, parse_numeric_bank};
 /// Container magic bytes.
 pub const MAGIC: [u8; 8] = *b"OCTANT\0\0";
 
-/// Container format version 4 (128-byte header and section records).
-pub const FORMAT_VERSION_V4: u16 = 4;
+/// Container format version 5 (128-byte header, section records and chunked
+/// SHA-256 integrity).
+pub const FORMAT_VERSION_V5: u16 = 5;
 
-/// Legacy alias for [`FORMAT_VERSION_V4`] kept for source compatibility.
-pub const FORMAT_VERSION_V3: u16 = FORMAT_VERSION_V4;
+/// Legacy alias for [`FORMAT_VERSION_V5`] kept for source compatibility.
+pub const FORMAT_VERSION_V4: u16 = FORMAT_VERSION_V5;
+
+/// Legacy alias for [`FORMAT_VERSION_V5`] kept for source compatibility.
+pub const FORMAT_VERSION_V3: u16 = FORMAT_VERSION_V5;
 
 /// Newest format version understood by this crate.
-pub const LATEST_FORMAT_VERSION: u16 = FORMAT_VERSION_V4;
+pub const LATEST_FORMAT_VERSION: u16 = FORMAT_VERSION_V5;
 
 /// Size of the fixed header in bytes.
 pub const HEADER_LEN: usize = 128;
@@ -82,8 +94,12 @@ pub const HEADER_FLAG_METADATA: u32 = 1 << 0;
 /// Header flag bit 1: an optional container index (`OCTIDX1`) is present.
 pub const HEADER_FLAG_INDEX: u32 = 1 << 1;
 
-/// All header flag bits defined by format v4.
-pub const HEADER_FLAGS_KNOWN: u32 = HEADER_FLAG_METADATA | HEADER_FLAG_INDEX;
+/// Header flag bit 2: chunked SHA-256 integrity (required in format v5).
+pub const HEADER_FLAG_CHUNKED_SHA256: u32 = 1 << 2;
+
+/// All header flag bits defined by format v5.
+pub const HEADER_FLAGS_KNOWN: u32 =
+    HEADER_FLAG_METADATA | HEADER_FLAG_INDEX | HEADER_FLAG_CHUNKED_SHA256;
 
 /// Section flag bit 0: `body_id` is a canonical alias for `target`.
 pub const SECTION_FLAG_BODY_ID_ALIAS: u32 = 1 << 0;
@@ -224,9 +240,9 @@ pub const COORDINATE_OFFSET: usize = 11;
 
 /// How thoroughly [`Container::parse`] validates the input.
 ///
-/// Both modes validate the header, section table, extension fields and every
-/// bank structurally. They differ only in whether the payload SHA-256
-/// digest stored in the header is recomputed.
+/// Both modes validate the header, chunk-table layout, section table,
+/// extension fields and every bank structurally. They differ only in whether
+/// every chunk digest and the root digest stored in the header are recomputed.
 ///
 /// The enum is `#[non_exhaustive]` to allow stricter verification modes in the
 /// future.
@@ -242,13 +258,14 @@ pub const COORDINATE_OFFSET: usize = 11;
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verify {
-    /// Validate all structural invariants but skip the payload digest.
+    /// Validate all structural invariants but skip chunk/root hashing.
     ///
     /// Use when the caller verified the whole file by another means (for
     /// example an external `SHA256SUMS` check) or during controlled fixture
     /// construction.
     HeaderOnly,
-    /// Validate structure and compare the payload SHA-256 with the header.
+    /// Validate structure, hash every payload chunk and compare each chunk
+    /// digest with the chunk table and the derived root with the header.
     ///
     /// A mismatch is reported as
     /// [`DataError::ChecksumMismatch`](crate::DataError::ChecksumMismatch).
@@ -259,8 +276,8 @@ pub enum Verify {
 ///
 /// All offsets and lengths are absolute byte counts from the start of the file;
 /// the fields are validated by [`Container::parse`] before a `Header` is handed
-/// to the caller. `payload_sha256` covers `bytes[128..total_len]`, not the
-/// header itself.
+/// to the caller. `payload_sha256` is the root digest of the chunked SHA-256
+/// tree over content `bytes[128..chunk_table_offset)`.
 ///
 /// # Example
 ///
@@ -272,11 +289,11 @@ pub enum Verify {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
-    /// Container format version (always `4`).
+    /// Container format version (always `5`).
     pub format_version: u16,
     /// Size of one section record in bytes (128).
     pub section_len: usize,
-    /// Feature flags (bit 0: metadata, bit 1: index).
+    /// Feature flags (bit 0: metadata, bit 1: index, bit 2: chunked SHA-256).
     pub flags: u32,
     /// Informational theory identifier.
     pub theory_id: u16,
@@ -288,7 +305,7 @@ pub struct Header {
     pub section_table_len: u64,
     /// Number of sections.
     pub section_count: u32,
-    /// SHA-256 of `bytes[128..total_len]`.
+    /// Root SHA-256 digest over the chunk digests (chunked integrity tree).
     pub payload_sha256: [u8; 32],
     /// Offset of optional metadata, or zero.
     pub metadata_offset: u64,
@@ -298,6 +315,8 @@ pub struct Header {
     pub index_offset: u64,
     /// Length of the optional index blob in bytes, or zero.
     pub index_len: u64,
+    /// Absolute offset of the chunk digest table (>= 128, 64-byte aligned).
+    pub chunk_table_offset: u64,
 }
 
 impl Header {
@@ -311,6 +330,19 @@ impl Header {
     #[must_use]
     pub const fn has_index(&self) -> bool {
         self.index_len != 0
+    }
+
+    /// Returns the length of hashed content `bytes[128..chunk_table_offset)`.
+    #[must_use]
+    pub const fn hashed_len(&self) -> u64 {
+        // Validated headers always have chunk_table_offset > 128.
+        self.chunk_table_offset.saturating_sub(HEADER_LEN as u64)
+    }
+
+    /// Returns the number of 4 MiB chunks covering the content.
+    #[must_use]
+    pub const fn chunk_count(&self) -> u64 {
+        self.hashed_len().div_ceil(CHUNK_SIZE as u64)
     }
 }
 
@@ -792,7 +824,7 @@ impl<'a> Container<'a> {
     /// per-section checks on a rayon pool; cross-section checks stay sequential
     /// and errors are reported in table order exactly as in the sequential
     /// path. On that same path [`Verify::Payload`] overlaps the sequential
-    /// payload SHA-256 with structural validation; structural errors still take
+    /// payload chunk/root verification with structural validation; structural errors still take
     /// priority over [`DataError::ChecksumMismatch`], exactly as in the
     /// sequential path.
     ///
@@ -816,28 +848,22 @@ impl<'a> Container<'a> {
         let header = Header::parse(bytes)?;
         let container = Self { bytes, header };
 
-        // For large payloads the checksum (one sequential SHA-256 stream) is
-        // overlapped with the parallel structural validation on the same rayon
-        // pool. Validation errors still take priority over a checksum mismatch,
-        // matching the sequential order exactly.
+        // For large payloads payload verification is overlapped with the
+        // parallel structural validation on the same rayon pool. Validation
+        // errors still take priority over a checksum mismatch, matching the
+        // sequential order exactly.
         #[cfg(all(feature = "std", feature = "parallel"))]
         if verify == Verify::Payload && container.parallel_validation_enabled() {
             ensure_parallel_pool();
-            let payload = bytes.get(HEADER_LEN..).ok_or(DataError::InvalidHeader)?;
-            let (actual, validation) = rayon::join(
-                || sha256(payload),
+            let (verification, validation) = rayon::join(
+                || verify_payload_digest(bytes, &header),
                 || {
                     container.validate_sections()?;
                     container.validate_index()
                 },
             );
             validation?;
-            if actual != header.payload_sha256 {
-                return Err(DataError::ChecksumMismatch {
-                    expected: header.payload_sha256,
-                    actual,
-                });
-            }
+            verification?;
             return Ok(container);
         }
 
@@ -845,17 +871,27 @@ impl<'a> Container<'a> {
         container.validate_index()?;
 
         if verify == Verify::Payload {
-            let payload = bytes.get(HEADER_LEN..).ok_or(DataError::InvalidHeader)?;
-            let actual = sha256(payload);
-            if actual != header.payload_sha256 {
-                return Err(DataError::ChecksumMismatch {
-                    expected: header.payload_sha256,
-                    actual,
-                });
-            }
+            verify_payload_digest(bytes, &header)?;
         }
 
         Ok(container)
+    }
+
+    /// Verifies the chunk digest table and root digest of this container.
+    ///
+    /// Structural validation has already been performed by
+    /// [`Container::parse`]; this checks every 4 MiB chunk against the stored
+    /// chunk table and recomputes the root digest stored in the header. With
+    /// the `std` and `parallel` features containers with more than one chunk
+    /// are hashed concurrently on a rayon pool; single-chunk and sequential
+    /// paths allocate nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataError::ChecksumMismatch`] when a chunk digest or the root
+    /// digest does not match.
+    pub fn verify_payload(&self) -> Result<(), DataError> {
+        verify_payload_digest(self.bytes, &self.header)
     }
 
     /// Returns the decoded and validated header.
@@ -1089,7 +1125,7 @@ impl<'a> Container<'a> {
         )
         .map_err(|_| DataError::InvalidHeader)?;
 
-        let terms_end = self.header.total_len;
+        let terms_end = self.header.chunk_table_offset;
 
         if terms_start > terms_end {
             return Err(DataError::SectionOverlap);
@@ -1171,16 +1207,18 @@ impl<'a> Container<'a> {
         let end = last_term_end.max(metadata_end).max(index_end);
         let tail = self
             .header
-            .total_len
+            .chunk_table_offset
             .checked_sub(end)
             .ok_or(DataError::InvalidHeader)?;
         if tail >= 64 {
             return Err(DataError::InvalidHeader);
         }
         let start = usize::try_from(end).map_err(|_| DataError::InvalidHeader)?;
+        let content_end = usize::try_from(self.header.chunk_table_offset)
+            .map_err(|_| DataError::InvalidHeader)?;
         if self
             .bytes
-            .get(start..)
+            .get(start..content_end)
             .is_none_or(|bytes| bytes.iter().any(|byte| *byte != 0))
         {
             return Err(DataError::InvalidHeader);
@@ -1495,6 +1533,95 @@ impl<'a> Container<'a> {
 
         Ok(section_term_end)
     }
+}
+
+/// Verifies every payload chunk and the chunk-tree root against the header.
+///
+/// Callers must have validated the header first, so all offsets below are in
+/// bounds and aligned; bounds checks are still performed defensively.
+fn verify_payload_digest(bytes: &[u8], header: &Header) -> Result<(), DataError> {
+    let hashed_len = header.hashed_len();
+    let count = usize::try_from(header.chunk_count()).map_err(|_| DataError::InvalidHeader)?;
+    let table_start =
+        usize::try_from(header.chunk_table_offset).map_err(|_| DataError::InvalidHeader)?;
+    let content_end = table_start;
+    let table_end = table_start
+        .checked_add(
+            count
+                .checked_mul(CHUNK_DIGEST_LEN)
+                .ok_or(DataError::InvalidHeader)?,
+        )
+        .ok_or(DataError::InvalidHeader)?;
+    let table = bytes
+        .get(table_start..table_end)
+        .ok_or(DataError::InvalidHeader)?;
+    let content = bytes
+        .get(HEADER_LEN..content_end)
+        .ok_or(DataError::InvalidHeader)?;
+
+    #[cfg(all(feature = "std", feature = "parallel"))]
+    if count > 1 {
+        use rayon::prelude::*;
+        ensure_parallel_pool();
+        // Hash chunks concurrently, then check digests and fold the root in
+        // chunk order so errors and results are deterministic.
+        let digests: Vec<[u8; CHUNK_DIGEST_LEN]> = (0..count)
+            .into_par_iter()
+            .map(|index| {
+                let start = index * CHUNK_SIZE;
+                let end = (start + CHUNK_SIZE).min(content.len());
+                sha256(&content[start..end])
+            })
+            .collect();
+        let mut root = RootHasher::new(hashed_len, count as u64);
+        for (index, actual) in digests.iter().enumerate() {
+            let expected = table[index * CHUNK_DIGEST_LEN..(index + 1) * CHUNK_DIGEST_LEN]
+                .try_into()
+                .map_err(|_| DataError::InvalidHeader)?;
+            if *actual != expected {
+                return Err(DataError::ChecksumMismatch {
+                    expected,
+                    actual: *actual,
+                });
+            }
+            root.update_digest(actual);
+        }
+        let actual_root = root.finish();
+        if actual_root != header.payload_sha256 {
+            return Err(DataError::ChecksumMismatch {
+                expected: header.payload_sha256,
+                actual: actual_root,
+            });
+        }
+        return Ok(());
+    }
+
+    // Sequential path: stream the root digest and never allocate. A single
+    // chunk container (all small analytical files) is covered here too.
+    let mut root = RootHasher::new(hashed_len, count as u64);
+    for index in 0..count {
+        let start = index
+            .checked_mul(CHUNK_SIZE)
+            .ok_or(DataError::InvalidHeader)?;
+        let end = start.saturating_add(CHUNK_SIZE).min(content.len());
+        let slice = content.get(start..end).ok_or(DataError::InvalidHeader)?;
+        let actual = sha256(slice);
+        let expected = table[index * CHUNK_DIGEST_LEN..(index + 1) * CHUNK_DIGEST_LEN]
+            .try_into()
+            .map_err(|_| DataError::InvalidHeader)?;
+        if actual != expected {
+            return Err(DataError::ChecksumMismatch { expected, actual });
+        }
+        root.update_digest(&actual);
+    }
+    let actual_root = root.finish();
+    if actual_root != header.payload_sha256 {
+        return Err(DataError::ChecksumMismatch {
+            expected: header.payload_sha256,
+            actual: actual_root,
+        });
+    }
+    Ok(())
 }
 
 fn non_finite(section: &Section<'_>) -> DataError {
@@ -3582,7 +3709,7 @@ impl Header {
         }
 
         let format_version = read_u16(bytes, 8).ok_or(DataError::InvalidHeader)?;
-        if format_version != FORMAT_VERSION_V4 {
+        if format_version != FORMAT_VERSION_V5 {
             return Err(DataError::UnsupportedVersion {
                 found: format_version,
                 supported: LATEST_FORMAT_VERSION,
@@ -3597,10 +3724,10 @@ impl Header {
         }
 
         let flags = read_u32(bytes, 16).ok_or(DataError::InvalidHeader)?;
-        if flags & !HEADER_FLAGS_KNOWN != 0 {
+        if flags & !HEADER_FLAGS_KNOWN != 0 || flags & HEADER_FLAG_CHUNKED_SHA256 == 0 {
             return Err(DataError::InvalidHeader);
         }
-        // theory_id is informational in v4; the reserved u16 must be zero.
+        // theory_id is informational in v5; the reserved u16 must be zero.
         let theory_id = read_u16(bytes, 20).ok_or(DataError::InvalidHeader)?;
         if read_u16(bytes, 22) != Some(0) {
             return Err(DataError::InvalidHeader);
@@ -3659,7 +3786,40 @@ impl Header {
         let metadata_len = read_u64(bytes, 96).ok_or(DataError::InvalidHeader)?;
         let index_offset = read_u64(bytes, 104).ok_or(DataError::InvalidHeader)?;
         let index_len = read_u64(bytes, 112).ok_or(DataError::InvalidHeader)?;
-        if read_u64(bytes, 120) != Some(0) {
+        let chunk_table_offset = read_u64(bytes, 120).ok_or(DataError::InvalidHeader)?;
+        if chunk_table_offset % 64 != 0 {
+            return Err(DataError::Unaligned);
+        }
+        if chunk_table_offset < HEADER_LEN as u64 + 1 || chunk_table_offset > total_len {
+            return Err(DataError::InvalidHeader);
+        }
+        let hashed_len = chunk_table_offset - HEADER_LEN as u64;
+        let chunk_count = hashed_len.div_ceil(CHUNK_SIZE as u64);
+        if chunk_count == 0 {
+            return Err(DataError::InvalidHeader);
+        }
+        let chunk_table_len = chunk_count
+            .checked_mul(CHUNK_DIGEST_LEN as u64)
+            .ok_or(DataError::InvalidHeader)?;
+        let chunk_table_end = chunk_table_offset
+            .checked_add(chunk_table_len)
+            .ok_or(DataError::InvalidHeader)?;
+        let expected_total = align64(chunk_table_end).ok_or(DataError::InvalidHeader)?;
+        if expected_total != total_len {
+            return Err(DataError::InvalidHeader);
+        }
+        if table_end > chunk_table_offset {
+            return Err(DataError::InvalidHeader);
+        }
+        // The trailing alignment padding after the chunk table must be zero.
+        let pad_start = usize::try_from(chunk_table_end).map_err(|_| DataError::InvalidHeader)?;
+        let pad_end = usize::try_from(total_len).map_err(|_| DataError::InvalidHeader)?;
+        if bytes
+            .get(pad_start..pad_end)
+            .ok_or(DataError::InvalidHeader)?
+            .iter()
+            .any(|byte| *byte != 0)
+        {
             return Err(DataError::InvalidHeader);
         }
         if (metadata_offset == 0) != (metadata_len == 0)
@@ -3672,7 +3832,7 @@ impl Header {
         let metadata_end = validate_special_region(
             bytes,
             table_end,
-            total_len,
+            chunk_table_offset,
             metadata_offset,
             metadata_len,
             "metadata",
@@ -3680,7 +3840,7 @@ impl Header {
         let index_end = validate_special_region(
             bytes,
             table_end,
-            total_len,
+            chunk_table_offset,
             index_offset,
             index_len,
             "index",
@@ -3707,8 +3867,13 @@ impl Header {
             metadata_len,
             index_offset,
             index_len,
+            chunk_table_offset,
         })
     }
+}
+
+fn align64(value: u64) -> Option<u64> {
+    value.checked_add(63).map(|rounded| rounded & !63)
 }
 
 fn validate_special_region(
@@ -3861,6 +4026,33 @@ mod tests {
         bytes[base + 71] = TimeUnit::Millennium.id();
     }
 
+    fn seal_v5(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
+        let hashed_len = chunk_table_offset as u64 - HEADER_LEN as u64;
+        let mut digests = Vec::new();
+        let mut start = HEADER_LEN;
+        while start < chunk_table_offset {
+            let end = (start + CHUNK_SIZE).min(chunk_table_offset);
+            digests.push(sha256(&bytes[start..end]));
+            start = end;
+        }
+        let total_len = (chunk_table_offset + digests.len() * CHUNK_DIGEST_LEN).div_ceil(64) * 64;
+        bytes.resize(total_len, 0);
+        for (index, digest) in digests.iter().enumerate() {
+            let base = chunk_table_offset + index * CHUNK_DIGEST_LEN;
+            bytes[base..base + CHUNK_DIGEST_LEN].copy_from_slice(digest);
+        }
+        let mut root = RootHasher::new(hashed_len, digests.len() as u64);
+        for digest in &digests {
+            root.update_digest(digest);
+        }
+        let root = root.finish();
+        bytes[56..88].copy_from_slice(&root);
+        write_u64(bytes, 24, total_len as u64);
+        write_u64(bytes, 120, chunk_table_offset as u64);
+        let flags = read_u32(bytes, 16).expect("flags") | HEADER_FLAG_CHUNKED_SHA256;
+        write_u32(bytes, 16, flags);
+    }
+
     fn build_with(theory: u16, sections: &[TestSection], metadata: &[u8]) -> Vec<u8> {
         let table_len = SECTION_LEN * sections.len();
         let mut cursor = HEADER_LEN + table_len;
@@ -3913,8 +4105,7 @@ mod tests {
             bytes[metadata_offset..metadata_offset + metadata.len()].copy_from_slice(metadata);
         }
 
-        let digest = sha256(&bytes[HEADER_LEN..]);
-        bytes[56..88].copy_from_slice(&digest);
+        seal_v5(&mut bytes, total_len);
         bytes
     }
 
@@ -3984,8 +4175,7 @@ mod tests {
             bytes[metadata_offset..metadata_offset + metadata.len()].copy_from_slice(metadata);
         }
 
-        let digest = sha256(&bytes[HEADER_LEN..]);
-        bytes[56..88].copy_from_slice(&digest);
+        seal_v5(&mut bytes, total_len);
         bytes
     }
 
@@ -4783,12 +4973,13 @@ mod tests {
 
     #[test]
     fn rejects_old_format_versions() {
-        for version in [1_u16, 2, 3, 5, 99] {
+        for version in [1_u16, 2, 3, 4, 99] {
             let mut bytes = build(1, &[one_section()]);
             write_u16(&mut bytes, 8, version);
             assert!(matches!(
                 Container::parse(&bytes, Verify::HeaderOnly),
-                Err(DataError::UnsupportedVersion { found, .. }) if found == version
+                Err(DataError::UnsupportedVersion { found, supported })
+                    if found == version && supported == LATEST_FORMAT_VERSION
             ));
         }
     }
@@ -4822,5 +5013,111 @@ mod tests {
             Container::parse(&build(1, &[section]), Verify::HeaderOnly),
             Err(DataError::NonFiniteTerm { .. })
         ));
+    }
+
+    #[test]
+    fn multi_chunk_payload_verifies_and_detects_corruption() {
+        let metadata = vec![b'm'; CHUNK_SIZE + 123];
+        let bytes = build_with(1, &[one_section()], &metadata);
+        let header = *Container::parse(&bytes, Verify::HeaderOnly)
+            .expect("header")
+            .header();
+        assert_eq!(header.chunk_count(), 2);
+        assert_eq!(
+            header.hashed_len(),
+            header.chunk_table_offset - HEADER_LEN as u64
+        );
+        let container = Container::parse(&bytes, Verify::Payload).expect("payload");
+        container.verify_payload().expect("explicit verify");
+        assert_eq!(
+            Container::parse(&bytes, Verify::HeaderOnly)
+                .expect("header")
+                .header()
+                .chunk_count(),
+            2
+        );
+
+        let table_offset = header.chunk_table_offset as usize;
+        // Content corruption in the second chunk.
+        let mut bad = bytes.clone();
+        bad[HEADER_LEN + CHUNK_SIZE] ^= 0x01;
+        assert!(Container::parse(&bad, Verify::HeaderOnly).is_ok());
+        assert!(matches!(
+            Container::parse(&bad, Verify::Payload),
+            Err(DataError::ChecksumMismatch { .. })
+        ));
+        // Chunk table corruption.
+        let mut bad = bytes.clone();
+        bad[table_offset + 32] ^= 0x01;
+        assert!(Container::parse(&bad, Verify::HeaderOnly).is_ok());
+        assert!(matches!(
+            Container::parse(&bad, Verify::Payload),
+            Err(DataError::ChecksumMismatch { .. })
+        ));
+        // Root digest corruption.
+        let mut bad = bytes.clone();
+        bad[56] ^= 0x01;
+        assert!(matches!(
+            Container::parse(&bad, Verify::Payload),
+            Err(DataError::ChecksumMismatch { .. })
+        ));
+        // Header flags must request chunked SHA-256.
+        let mut bad = bytes.clone();
+        let flags = read_u32(&bad, 16).expect("flags") & !HEADER_FLAG_CHUNKED_SHA256;
+        write_u32(&mut bad, 16, flags);
+        assert_eq!(
+            Container::parse(&bad, Verify::HeaderOnly).unwrap_err(),
+            DataError::InvalidHeader
+        );
+        // Chunk table offset must be 64-aligned, > 128 and satisfy the total
+        // length relation.
+        let mut bad = bytes.clone();
+        write_u64(&mut bad, 120, header.chunk_table_offset + 1);
+        assert_eq!(
+            Container::parse(&bad, Verify::HeaderOnly).unwrap_err(),
+            DataError::Unaligned
+        );
+        let mut bad = bytes.clone();
+        write_u64(&mut bad, 120, header.chunk_table_offset + 64);
+        assert_eq!(
+            Container::parse(&bad, Verify::HeaderOnly).unwrap_err(),
+            DataError::InvalidHeader
+        );
+        let mut bad = bytes.clone();
+        write_u64(&mut bad, 120, HEADER_LEN as u64);
+        assert_eq!(
+            Container::parse(&bad, Verify::HeaderOnly).unwrap_err(),
+            DataError::InvalidHeader
+        );
+        // Wrong chunk count implied by chunk_table_offset (with matching total
+        // length) breaks the chunk table layout.
+        let mut bad = bytes.clone();
+        let wrong_offset = header.chunk_table_offset + 64;
+        write_u64(&mut bad, 120, wrong_offset);
+        assert_eq!(
+            Container::parse(&bad, Verify::HeaderOnly).unwrap_err(),
+            DataError::InvalidHeader
+        );
+    }
+
+    #[test]
+    fn single_chunk_trailing_padding_must_be_zero() {
+        let bytes = build(1, &[one_section()]);
+        let header = *Container::parse(&bytes, Verify::HeaderOnly)
+            .expect("header")
+            .header();
+        assert_eq!(header.chunk_count(), 1);
+        assert_eq!(header.total_len as usize, bytes.len());
+        let mut bad = bytes.clone();
+        let last = bad.len() - 1;
+        bad[last] = 1;
+        assert_eq!(
+            Container::parse(&bad, Verify::HeaderOnly).unwrap_err(),
+            DataError::InvalidHeader
+        );
+        assert_eq!(
+            Container::parse(&bad, Verify::Payload).unwrap_err(),
+            DataError::InvalidHeader
+        );
     }
 }

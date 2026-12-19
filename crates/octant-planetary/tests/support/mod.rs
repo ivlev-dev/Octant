@@ -21,7 +21,8 @@ use octant_data::ids::{
 };
 use octant_data::{
     ANALYTICAL_BANK_MAGIC, BANK_FLAG_INTERLEAVED_SC, BANK_FLAG_LINEAR, BANK_FLAG_SHARED_TABLE,
-    BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_S, FORMAT_VERSION_V4, SCHEMA6_BANK_VERSION, sha256,
+    BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_S, CHUNK_SIZE, FORMAT_VERSION_V5, HEADER_FLAG_CHUNKED_SHA256,
+    ROOT_DOMAIN, SCHEMA6_BANK_VERSION, sha256,
 };
 
 /// Analytical bank header length (192 bytes).
@@ -189,15 +190,15 @@ pub fn build_with_layout(
         offsets.push((cursor, length, args_offset, arguments));
         cursor += length;
     }
-    let total = align(cursor, 64);
-    let mut bytes = vec![0_u8; total];
+    let content_len = align(cursor, 64);
+    let mut bytes = vec![0_u8; content_len];
 
     bytes[0..8].copy_from_slice(b"OCTANT\0\0");
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V4);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
     write_u16(&mut bytes, 10, HEADER as u16);
     write_u32(&mut bytes, 12, 0x0102_0304);
     write_u16(&mut bytes, 20, theory_id);
-    write_u64(&mut bytes, 24, total as u64);
+    write_u64(&mut bytes, 24, content_len as u64);
     write_u64(&mut bytes, 32, HEADER as u64);
     write_u64(&mut bytes, 40, (SECTION * sections.len()) as u64);
     write_u32(&mut bytes, 48, sections.len() as u32);
@@ -262,8 +263,7 @@ pub fn build_with_layout(
         );
     }
 
-    let digest = sha256(&bytes[HEADER..]);
-    bytes[56..88].copy_from_slice(&digest);
+    seal_v5(&mut bytes, content_len);
     bytes
 }
 
@@ -377,6 +377,46 @@ fn write_bank6(
 
 fn align(value: usize, alignment: usize) -> usize {
     value.div_ceil(alignment) * alignment
+}
+
+fn chunk_digests_v5(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
+    let mut digests = Vec::new();
+    let mut start = 128usize;
+    while start < chunk_table_offset {
+        let end = (start + CHUNK_SIZE).min(chunk_table_offset);
+        digests.push(sha256(&bytes[start..end]));
+        start = end;
+    }
+    digests
+}
+
+fn root_digest_v5(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
+    let mut data = Vec::new();
+    data.extend_from_slice(ROOT_DOMAIN);
+    data.extend_from_slice(&(CHUNK_SIZE as u64).to_le_bytes());
+    data.extend_from_slice(&hashed_len.to_le_bytes());
+    data.extend_from_slice(&(digests.len() as u64).to_le_bytes());
+    for digest in digests {
+        data.extend_from_slice(digest);
+    }
+    sha256(&data)
+}
+
+fn seal_v5(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
+    let hashed_len = chunk_table_offset as u64 - 128u64;
+    let digests = chunk_digests_v5(bytes, chunk_table_offset);
+    let total_len = (chunk_table_offset + digests.len() * 32).div_ceil(64) * 64;
+    bytes.resize(total_len, 0);
+    for (index, digest) in digests.iter().enumerate() {
+        let base = chunk_table_offset + index * 32;
+        bytes[base..base + 32].copy_from_slice(digest);
+    }
+    let root = root_digest_v5(hashed_len, &digests);
+    bytes[56..88].copy_from_slice(&root);
+    write_u64(bytes, 24, total_len as u64);
+    write_u64(bytes, 120, chunk_table_offset as u64);
+    let flags = u32::from_le_bytes(bytes[16..20].try_into().expect("flags"));
+    write_u32(bytes, 16, flags | HEADER_FLAG_CHUNKED_SHA256);
 }
 
 fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {

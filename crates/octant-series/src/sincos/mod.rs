@@ -300,6 +300,56 @@ impl Default for FourDateTrig {
     }
 }
 
+/// A `u16` term-index plane whose entries have been checked against a trig
+/// table length once.
+///
+/// A token can only be created by [`KernelSet::validate_term_indices`], which
+/// scans the whole index slice against the supplied table length. The
+/// prevalidated single-date term-sum methods skip that scan on every call but
+/// still require the `trig` table to hold at least
+/// [`ValidatedTermIndices::table_len`] rows, so an out-of-bounds access stays
+/// impossible and the public API remains safe.
+///
+/// The token borrows the index plane and is `Copy`, so a dataset can keep one
+/// per section and reuse it for every evaluation. An empty index plane records
+/// a required table length of zero and can be evaluated against an empty trig
+/// table.
+#[derive(Clone, Copy, Debug)]
+pub struct ValidatedTermIndices<'a> {
+    index: &'a [u16],
+    table_len: usize,
+}
+
+impl<'a> ValidatedTermIndices<'a> {
+    /// The validated `u16` index plane.
+    #[must_use]
+    pub const fn as_slice(&self) -> &'a [u16] {
+        self.index
+    }
+
+    /// Number of indexed terms.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    /// Whether the index plane has no terms.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    /// Minimum number of rows the trig table must have for these indices.
+    ///
+    /// This is the table length passed to
+    /// [`KernelSet::validate_term_indices`], capped at `65_536` because every
+    /// `u16` index is below that bound; it is zero for an empty plane.
+    #[must_use]
+    pub const fn table_len(&self) -> usize {
+        self.table_len
+    }
+}
+
 /// A resolved `sin`/`cos` implementation.
 ///
 /// Cheap to copy (a strategy tag and five function pointers); hold one per
@@ -742,6 +792,47 @@ impl KernelSet {
         portable::sum_terms_4dates_pairs(pairs, index, trig)
     }
 
+    /// Checks every `u16` index against `table_len` once and returns a token
+    /// for the prevalidated single-date term-sum methods.
+    ///
+    /// Returns `None` if any index is not below `table_len`. A `table_len` of
+    /// `65_536` or more accepts every `u16`; the token records the capped
+    /// required table length (`min(table_len, 65_536)`), which the term-sum
+    /// methods check against the actual trig table length. An empty index
+    /// plane always succeeds and requires zero trig rows.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_series::KernelSet;
+    ///
+    /// let indices = [0_u16, 2, 1];
+    /// assert!(KernelSet::validate_term_indices(&indices, 3).is_some());
+    /// assert!(KernelSet::validate_term_indices(&indices, 2).is_none());
+    /// ```
+    #[must_use]
+    pub fn validate_term_indices<'a>(
+        index: &'a [u16],
+        table_len: usize,
+    ) -> Option<ValidatedTermIndices<'a>> {
+        if index.is_empty() {
+            return Some(ValidatedTermIndices {
+                index,
+                table_len: 0,
+            });
+        }
+        const U16_LIMIT: usize = 1 << 16;
+        let capped = table_len.min(U16_LIMIT);
+        if capped == U16_LIMIT || index.iter().all(|&value| usize::from(value) < capped) {
+            Some(ValidatedTermIndices {
+                index,
+                table_len: capped,
+            })
+        } else {
+            None
+        }
+    }
+
     /// Sums a shared linear term bank at one date from separate `S`/`C`
     /// planes using `u16` argument indices.
     ///
@@ -918,6 +1009,231 @@ impl KernelSet {
         #[cfg(all(feature = "simd", target_arch = "x86_64"))]
         {
             if let Some(result) = x86::sum_terms_1date_cosine(self.strategy, cosine, index, trig) {
+                return result;
+            }
+        }
+        let _ = self;
+        portable::sum_terms_1date_cosine(cosine, index, trig)
+    }
+
+    /// Sums a shared linear term bank at one date from separate `S`/`C`
+    /// planes using prevalidated `u16` argument indices.
+    ///
+    /// Same arithmetic and four-lane grouping as
+    /// [`KernelSet::sum_terms_1date_u16`], but the index plane is not scanned
+    /// for out-of-range values again: [`ValidatedTermIndices`] was produced by
+    /// [`KernelSet::validate_term_indices`], which already proved every index
+    /// is below the token's table length. The call still verifies the plane
+    /// lengths and that `trig` holds at least
+    /// [`ValidatedTermIndices::table_len`] rows.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `sine.len()`, `cosine.len()` and `indices.len()` differ, or
+    /// if `trig.len() < indices.table_len()`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_series::{KernelSet, Strategy};
+    ///
+    /// let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    /// let indices = KernelSet::validate_term_indices(&[0_u16], 1).expect("in range");
+    /// let trig = [[0.0_f64.sin(), 0.0_f64.cos()]];
+    /// let sum = kernel.sum_terms_1date_u16_prevalidated(&[2.0], &[1.0], &indices, &trig);
+    /// assert_eq!(sum, 1.0);
+    /// ```
+    #[inline]
+    #[must_use]
+    pub fn sum_terms_1date_u16_prevalidated(
+        self,
+        sine: &[f64],
+        cosine: &[f64],
+        indices: &ValidatedTermIndices<'_>,
+        trig: &[[f64; 2]],
+    ) -> f64 {
+        assert_eq!(
+            sine.len(),
+            cosine.len(),
+            "sine and cosine planes must have the same length"
+        );
+        assert_eq!(
+            sine.len(),
+            indices.len(),
+            "index plane must have the same length as the amplitudes"
+        );
+        assert!(
+            trig.len() >= indices.table_len(),
+            "trig table is shorter than the validated argument table"
+        );
+        let index = indices.as_slice();
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        {
+            if let Some(result) =
+                x86::sum_terms_1date_u16_prevalidated(self.strategy, sine, cosine, index, trig)
+            {
+                return result;
+            }
+        }
+        let _ = self;
+        portable::sum_terms_1date_u16(sine, cosine, index, trig)
+    }
+
+    /// Sums a shared linear term bank at one date from interleaved `[S, C]`
+    /// pairs using prevalidated `u16` argument indices.
+    ///
+    /// Same arithmetic and four-lane grouping as
+    /// [`KernelSet::sum_terms_1date_pairs`]; see
+    /// [`KernelSet::sum_terms_1date_u16_prevalidated`] for the validation
+    /// contract.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pairs.len() != indices.len() * 2`, or if
+    /// `trig.len() < indices.table_len()`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_series::{KernelSet, Strategy};
+    ///
+    /// let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    /// let indices = KernelSet::validate_term_indices(&[0_u16], 1).expect("in range");
+    /// let trig = [[0.0_f64.sin(), 0.0_f64.cos()]];
+    /// let sum = kernel.sum_terms_1date_pairs_prevalidated(&[2.0, 1.0], &indices, &trig);
+    /// assert_eq!(sum, 1.0);
+    /// ```
+    #[inline]
+    #[must_use]
+    pub fn sum_terms_1date_pairs_prevalidated(
+        self,
+        pairs: &[f64],
+        indices: &ValidatedTermIndices<'_>,
+        trig: &[[f64; 2]],
+    ) -> f64 {
+        assert_eq!(
+            pairs.len(),
+            indices.len() * 2,
+            "pairs must hold one (sin, cos) pair per term"
+        );
+        assert!(
+            trig.len() >= indices.table_len(),
+            "trig table is shorter than the validated argument table"
+        );
+        let index = indices.as_slice();
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        {
+            if let Some(result) =
+                x86::sum_terms_1date_pairs_prevalidated(self.strategy, pairs, index, trig)
+            {
+                return result;
+            }
+        }
+        let _ = self;
+        portable::sum_terms_1date_pairs(pairs, index, trig)
+    }
+
+    /// Sums a shared sine-only term bank (`ZERO_C`) at one date using
+    /// prevalidated `u16` argument indices.
+    ///
+    /// Same arithmetic and four-lane grouping as
+    /// [`KernelSet::sum_terms_1date_sine`]; see
+    /// [`KernelSet::sum_terms_1date_u16_prevalidated`] for the validation
+    /// contract.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `sine.len() != indices.len()`, or if
+    /// `trig.len() < indices.table_len()`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_series::{KernelSet, Strategy};
+    ///
+    /// let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    /// let indices = KernelSet::validate_term_indices(&[0_u16], 1).expect("in range");
+    /// let trig = [[0.5_f64.sin(), 0.5_f64.cos()]];
+    /// let sum = kernel.sum_terms_1date_sine_prevalidated(&[2.0], &indices, &trig);
+    /// assert_eq!(sum, 2.0 * 0.5_f64.sin());
+    /// ```
+    #[inline]
+    #[must_use]
+    pub fn sum_terms_1date_sine_prevalidated(
+        self,
+        sine: &[f64],
+        indices: &ValidatedTermIndices<'_>,
+        trig: &[[f64; 2]],
+    ) -> f64 {
+        assert_eq!(
+            sine.len(),
+            indices.len(),
+            "index plane must have the same length as the sine plane"
+        );
+        assert!(
+            trig.len() >= indices.table_len(),
+            "trig table is shorter than the validated argument table"
+        );
+        let index = indices.as_slice();
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        {
+            if let Some(result) =
+                x86::sum_terms_1date_sine_prevalidated(self.strategy, sine, index, trig)
+            {
+                return result;
+            }
+        }
+        let _ = self;
+        portable::sum_terms_1date_sine(sine, index, trig)
+    }
+
+    /// Sums a shared cosine-only term bank (`ZERO_S`) at one date using
+    /// prevalidated `u16` argument indices.
+    ///
+    /// Same arithmetic and four-lane grouping as
+    /// [`KernelSet::sum_terms_1date_cosine`]; see
+    /// [`KernelSet::sum_terms_1date_u16_prevalidated`] for the validation
+    /// contract.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `cosine.len() != indices.len()`, or if
+    /// `trig.len() < indices.table_len()`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_series::{KernelSet, Strategy};
+    ///
+    /// let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    /// let indices = KernelSet::validate_term_indices(&[0_u16], 1).expect("in range");
+    /// let trig = [[0.0_f64.sin(), 0.0_f64.cos()]];
+    /// let sum = kernel.sum_terms_1date_cosine_prevalidated(&[2.0], &indices, &trig);
+    /// assert_eq!(sum, 2.0);
+    /// ```
+    #[inline]
+    #[must_use]
+    pub fn sum_terms_1date_cosine_prevalidated(
+        self,
+        cosine: &[f64],
+        indices: &ValidatedTermIndices<'_>,
+        trig: &[[f64; 2]],
+    ) -> f64 {
+        assert_eq!(
+            cosine.len(),
+            indices.len(),
+            "index plane must have the same length as the cosine plane"
+        );
+        assert!(
+            trig.len() >= indices.table_len(),
+            "trig table is shorter than the validated argument table"
+        );
+        let index = indices.as_slice();
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        {
+            if let Some(result) =
+                x86::sum_terms_1date_cosine_prevalidated(self.strategy, cosine, index, trig)
+            {
                 return result;
             }
         }

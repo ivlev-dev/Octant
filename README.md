@@ -1,8 +1,8 @@
 # Octant
 
 Analytical and numerical ephemerides in Rust, built around a single
-self-describing `.octant` container format v4 (universal schema, 128-byte
-header and sections). The workspace contains:
+self-describing `.octant` container format v5 (universal schema, 128-byte
+header and sections, chunked SHA-256 integrity). The workspace contains:
 
 - **VSOP87 A–E** (`octant-vsop87`, v0.1): heliocentric and barycentric
   positions plus analytic velocities, AU and radians;
@@ -19,33 +19,69 @@ header and sections). The workspace contains:
   features) and zero-allocation on the evaluation path.
 
 The library does not ship data inside Rust crates. Data is installed
-separately (the `octant-data-v4.tar.zst` release archive, or the vendored tree
+separately (the `octant-data-v5.tar.zst` release archive, or the vendored tree
 during development) and is memory-mapped read-only, checksum-verified and
 path-restricted.
 
 ## Status
 
-- Universal v4 container (`format_version = 4`, `term_schema = 8`): 128-byte
+- Universal v5 container (`format_version = 5`, `term_schema = 8`): 128-byte
   header, 128-byte section records sorted by
   `(body_id, target, center, frame_scheme, frame_id, coordinate, series_id, alpha)`,
-  optional metadata JSON and optional `OCTIDX1` graph index. Analytical
-  `OCTBANK4` (`bank_version = 4`) preserves the former schema-6 revision-3 bank
-  layout/flags/planes (VSOP87/ELP/planetary binary payloads unchanged); numerical
-  `OCTNUM4` (`bank_version = 4`) stores SPK-style Chebyshev, tabular, MDA,
-  Kepler and elements banks. Old v1..v3 containers and `OCTBANK3`/`OCTCHEB1`
-  banks are rejected with typed errors.
-- VSOP87/ELP2000-82B/planetary analytical data migrated to v4 (sizes grew only
-  by section records: VSOP87 5 307 712 B; ELP82B 1 135 552 B; planetary total
-  115 402 560 B). JPL DE containers are converted locally from NAIF SPK; none
-  are committed or bundled. Fixed numerical records (`OCTNUM4` encodings 1/3/5)
-  use compact exact-payload strides (8-byte aligned, no per-record padding;
-  legacy 64-byte-padded zero-tail strides remain accepted), shrinking the
-  converted JPL set from 6 278 667 328 B to 5 912 367 104 B (−366 300 224 B,
-  −5.834%; `de441` 3 374 421 632 → 3 130 220 992 B, `de440` 122 155 008 →
-  113 315 648 B, `de440s` 33 328 640 → 30 917 760 B) with bit-identical
-  coefficients and states. Analytical `File::dataset()` now parses the
-  container once in `Payload` mode (`from_container`), caching the `Ok`/`Err`
-  outcome in `OnceLock`.
+  optional metadata JSON and optional `OCTIDX1` graph index. Header flag bit 2
+  `CHUNKED_SHA256` is required; bytes `120..128` hold `chunk_table_offset`;
+  content `bytes[128..chunk_table_offset)` is hashed in 4 MiB chunks, their
+  32-byte SHA-256 digests form the chunk table at the end of content (then zero
+  pad to 64 bytes), and `payload_sha256` is the domain-separated root
+  (`b"OCTANT-V5-CHUNKED-SHA256"` ‖ `u64 LE CHUNK_SIZE` ‖ `u64 LE hashed_len` ‖
+  `u64 LE chunk_count` ‖ digests). `Verify::Payload` checks every chunk and the
+  root; with `std` + `parallel` multi-chunk hashing runs on rayon with
+  deterministic chunk-order/structural-error priority, single-chunk/no_std
+  stays allocation-free. `sha2 = "=0.10.9"` provides runtime SHA-NI (~1 409
+  MB/s). Analytical `OCTBANK4` (`bank_version = 4`) preserves the schema-6
+  revision-3 bank layout/flags/planes; numerical `OCTNUM4` (`bank_version = 4`)
+  stores SPK-style Chebyshev, tabular, MDA, Kepler and elements banks. Bank
+  layouts and v4 content are unchanged. Old v1..v4 containers and
+  `OCTBANK3`/`OCTCHEB1` banks are rejected with typed errors
+  (`UnsupportedVersion { found, supported: 5 }`); there is no dual-reader.
+  `cargo xtask spk rewrap-v5 --in <v4> --out <v5>` rewraps v4 losslessly.
+- VSOP87/ELP2000-82B data are v5: VSOP87 **5 308 032 B** (A 1 083 776,
+  B 897 600, C 1 202 752, D 815 680, E 1 308 224; +320 B vs v4, +64 B/file) and
+  ELP82B **1 135 616 B** (+64 B); content bytes are byte-identical to v4
+  (which kept the same bank payload). Planetary fetch-only containers use the
+  same v5 layout (measured v4 sizes: VSOP2013 52 411 520 B, VSOP2010
+  50 777 280 B, TOP2013 6 752 320 B, TOP2010 5 461 440 B; reconvert for v5).
+  JPL DE containers are converted locally from NAIF SPK; none are committed or
+  bundled. Fixed numerical records (`OCTNUM4` encodings 1/3/5) use compact
+  exact-payload strides (8-byte aligned, no per-record padding; legacy
+  64-byte-padded zero-tail strides remain accepted), shrinking converted
+  content from 6 278 667 328 B to 5 912 367 104 B (−366 300 224 B, −5.834%;
+  `de441` content 3 130 220 992 B, v5 with 747 chunks **3 130 244 928 B**
+  (+23 936 B); `de440` 113 315 648 B, `de440s` 30 917 760 B content) with
+  bit-identical coefficients and states; v5 adds 32 B per 4 MiB chunk plus
+  padding. Analytical `File::dataset()` parses the container once in `Payload`
+  mode (`from_container`), caching the `Ok`/`Err` outcome in `OnceLock`;
+  `File::ephemeris()` does the same for numerical containers.
+- Y3 prevalidated indices: `octant-series` exposes `ValidatedTermIndices`
+  (created only by `KernelSet::validate_term_indices`, cap 65 536) and four
+  safe `sum_terms_1date_*_prevalidated` kernels; `octant-planetary` validates
+  each section index plane once at load and skips the per-call scan. Paired
+  single-date planetary median +1.98% (15/16 positive; Mercury `state_with`
+  +3.43%), System 1-date Seq +3.56% / Auto +3.87%, instructions −1.27–1.45%,
+  outputs bit-identical; no new `unsafe`.
+- Performance (current v5 load/conversion, paired ratios on a noisy host,
+  release): DE441 `Container::parse Payload` 2254.6 → 832.1 ms (**2.71×**);
+  isolated single-thread 2520 ms → 8-thread 557 ms (**4.53×**, 4 threads
+  754 ms); DE441 `Ephemeris::from_bytes` 2200.4 → 788.6 ms, `File::open_path+
+  ephemeris` 2305.3 → 852.0 ms, deferred `verify_payload` 2195.5 → 880.1 ms;
+  `HeaderOnly` 245.7 → 254.4 ms (~1.04× noise). DE440 `Payload` 81.6 → 28.4 ms
+  (2.88×), DE440s `Payload` 24.5 → 11.9 ms (2.05×), `open+ephemeris` 24.5 →
+  10.2 ms (2.39×); VSOP2013 dataset 42.47 → 26.19 ms (1.62×, 13 chunks),
+  TOP2010 4.70 → 3.66 ms (1.28×); VSOP87A/ELP ~1.0× (single chunk, +32–64 B).
+  `cargo xtask spk convert` with SHA-NI + chunked hashing: DE440s 0.691 →
+  0.129 s (**5.35×**), DE440 1.832 → 0.290 s (6.32×), DE441 44.414 → 6.318 s
+  (**7.03×**), RSS ~3.26 GB (mapped input); `rewrap-v5` DE441 9.04 s.
+  Historical baseline below (v4-era measurements on the same noisy host).
 - Performance: vs the pre-optimization baseline `a8f1cbf` (noisy host,
   loadavg 12–20; ratios, not clean absolutes), `de440s` single state improved
   8.5×/9.5× (min/median, 1621/2127 → 191/223 ns), or 4.8×/4.7× with
@@ -75,16 +111,16 @@ path-restricted.
 | Crate | Role |
 |---|---|
 | `octant-core` | Time (`JulianDate<Tdb>`), coordinates, frames, core errors. `no_std`, no dependencies. |
-| `octant-data` | `.octant` v4 container, `DataStore`/`DataRoot`/`MmapStore`, SHA-256, path security, optional `parallel` validation for large containers. |
-| `octant-series` | Shared `sin`/`cos` and Chebyshev kernels: AVX2 256-bit primary, SSE4.1/scalar fallback, runtime dispatch; `chebyshev_eval_4dates`/`chebyshev_eval_4queries`; single-date `KernelSet::sum_terms_1date_*` term sums. |
+| `octant-data` | `.octant` v5 container, `DataStore`/`DataRoot`/`MmapStore`, chunked SHA-256 (chunk table + root, SHA-NI via `sha2`), path security, optional `parallel` validation/chunk hashing for large containers. |
+| `octant-series` | Shared `sin`/`cos` and Chebyshev kernels: AVX2 256-bit primary, SSE4.1/scalar fallback, runtime dispatch; `chebyshev_eval_4dates`/`chebyshev_eval_4queries`; single-date `KernelSet::sum_terms_1date_*` term sums; `ValidatedTermIndices` and `*_prevalidated` variants. |
 | `octant-vsop87` | VSOP87 A–E semantics and evaluator, per-variant features. |
 | `octant-elp2000` | ELP2000-82B lunar theory evaluator (geocentric J2000). |
 | `octant-planetary` | VSOP2013/2010 and TOP2013/2010 planetary theories (heliocentric J2000). |
-| `octant-spk` | Generic numerical v4 `OCTNUM4` reader/evaluator: 7 encodings, precomputed/cached graph paths, batches and `Workspace` caches (path, tabular/MDA brackets, Hermite plan, MDA records), const-generic SIMD, `no_std`/`libm`; `forbid(unsafe_code)`. |
+| `octant-spk` | Generic numerical v5 `OCTNUM4` reader/evaluator: 7 encodings, precomputed/cached graph paths, batches and `Workspace` caches (path, tabular/MDA brackets, Hermite plan, MDA records), const-generic SIMD, `no_std`/`libm`; `forbid(unsafe_code)`. |
 | `octant-jpl` | JPL DE facade over `octant-spk`: `Body`, AU/AU-day and km/km-s states, coverage/segments, `File`; feature `jpl` in the facade (optional). |
 | `octant` | Facade that re-exports the stable API (`spk` and `jpl` features off by default). |
 | `octant-tests` | Cross-crate integration tests and benchmarks. |
-| `xtask` | Standalone data converter/checker (`convert`, `elp82b`, `planetary`, `spk`, `jpl` alias for `spk`), not published. |
+| `xtask` | Standalone data converter/checker (`convert`, `elp82b`, `planetary`, `spk` with `convert`/`rewrap-v5`, `jpl` alias for `spk`), pinned `sha2`/SHA-NI, not published. |
 
 ## Build
 
@@ -103,8 +139,8 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 In a checkout the generated analytical containers are already present:
 
 ```bash
-cargo xtask check            # VSOP87 v4 containers
-cargo xtask elp82b check     # ELP2000-82B v4 container
+cargo xtask check            # VSOP87 v5 containers
+cargo xtask elp82b check     # ELP2000-82B v5 container
 
 # VSOP87 in this checkout
 export OCTANT_DATA_DIR="$PWD/data/vsop87/octant"
@@ -115,9 +151,9 @@ export OCTANT_ELP82B_FILE="$PWD/data/elp82b/octant/elp82b.octant"
 ```
 
 The VSOP87 files are `data/vsop87/octant/vsop87a.octant` … `vsop87e.octant`
-(v4, `OCTBANK4` linear per-term banks with `ZERO_S`; 5 307 712 B total); the
-Moon is `data/elp82b/octant/elp82b.octant` (v4, `OCTBANK4`: 3 multi-argument +
-33 linear sections, 37 872 terms, 1 135 552 B).
+(v5, `OCTBANK4` linear per-term banks with `ZERO_S`; 5 308 032 B total); the
+Moon is `data/elp82b/octant/elp82b.octant` (v5, `OCTBANK4`: 3 multi-argument +
+33 linear sections, 37 872 terms, 1 135 616 B).
 
 The planetary data are **not vendored** (IMCCE conditions of use). Fetch and
 convert them into a scratch directory:
@@ -132,7 +168,7 @@ export OCTANT_PLANETARY_FILE=/tmp/octant-planetary-out/vsop2013.octant
 ```
 
 JPL DE / SPK kernels are **fetch-only** (never committed, archived or bundled).
-Fetch from NAIF and convert to a v4 numerical container:
+Fetch from NAIF and convert to a v5 numerical container:
 
 ```bash
 ./scripts/fetch-jpl-ephemeris.sh --dest /tmp/jpl-kernels --de440s
@@ -169,18 +205,20 @@ To install the release archive:
 
 ```bash
 mkdir -p "$HOME/.local/share/octant"
-tar --zstd -xf octant-data-v4.tar.zst -C "$HOME/.local/share/octant"
+tar --zstd -xf octant-data-v5.tar.zst -C "$HOME/.local/share/octant"
 (cd "$HOME/.local/share/octant" && sha256sum -c SHA256SUMS)
 export OCTANT_DATA_DIR="$HOME/.local/share/octant"
 ```
 
-The current archive is **2 975 571 bytes** with SHA-256
-`31be48aa7ba380491eefcef1c376101141c5c0110cbf08a509eaa7871d1bea14`; the `v4`
+The current archive is **2 974 922 bytes** with SHA-256
+`e3909c30120cb1320d13e9b72101fcd40feeee5e435fb4607f0573578463e1ee`; the `v5`
 suffix is the container `format_version`. Its 13 files contain six containers
-(`vsop87a.octant` … `vsop87e.octant`, `elp82b.octant`; all v4/OCTBANK4), two
-theory manifests, the merged `manifest.toml` index, `NOTICE`, both `PROVENANCE`
-files and `SHA256SUMS`. It never contains VSOP2013/VSOP2010/TOP2013/TOP2010 or
-JPL DE data.
+(`vsop87a.octant` … `vsop87e.octant`, sizes 1 083 776 / 897 600 / 1 202 752 /
+815 680 / 1 308 224 B, and `elp82b.octant` 1 135 616 B; all v5/OCTBANK4), two
+theory manifests (`format_version = 5`, `container = "v5"`), the merged
+`manifest.toml` index, `NOTICE`, both `PROVENANCE` files and `SHA256SUMS`. It
+never contains VSOP2013/VSOP2010/TOP2013/TOP2010 or JPL DE data; the v4 archive
+is superseded and removed.
 
 `OCTANT_DATA_DIR` must contain `vsop87a.octant` … `vsop87e.octant`; add
 `elp82b.octant` (and, if converted, the planetary/numerical containers) there.
@@ -195,12 +233,12 @@ Analytical loaders cap files at 128 MiB; numerical loaders default to 16 GiB
 Regenerate and verify the data (requires the vendored raw files):
 
 ```bash
-cargo xtask convert          # writes v4 data/vsop87/octant/
-cargo xtask elp82b convert   # writes v4 data/elp82b/octant/
+cargo xtask convert          # writes v5 data/vsop87/octant/
+cargo xtask elp82b convert   # writes v5 data/elp82b/octant/
 cargo xtask check            # VSOP87 hashes + byte-for-byte reproducibility
 cargo xtask elp82b check     # ELP2000-82B hashes + reproducibility
-./scripts/package-data.sh    # builds and verifies dist/octant-data-v4.tar.zst
-./scripts/verify-data.sh     # independent archive audit
+./scripts/package-data.sh    # builds and verifies dist/octant-data-v5.tar.zst
+./scripts/verify-data.sh     # independent archive audit (chunk table/root, sizes, manifests)
 ```
 
 ## Usage
@@ -292,12 +330,20 @@ kernels (AVX2/SSE4.1/portable, bit-identical to scalar). Pass a reusable
 and grew ~3–4 KB with the new caches. A cold one-shot Tabular call without
 `Workspace` is ~1.45× faster, with `Workspace` ~8× (window cache).
 
-v4 analytical regression vs the master baseline `6b6d58b` (dual-harness, quiet
+Y3 prevalidated indices (current planetary single-date): `ValidatedTermIndices`
+skips the per-call index scan after one load-time validation; paired medians
+15/16 positive, median **+1.98%** (geomean +2.18%; Mercury `state_with`
+1219.1 → 1178.7 µs +3.43%, Jupiter 1393.3 → 1380.4 µs +0.93%, EMB 1249.6 →
+1184.9 µs +5.46%; System 1-date `Sequential` 5.170 → 4.992 ms +3.56%,
+`Auto` 5.141 → 4.950 ms +3.87%), instructions −1.27–1.45%, batch 4/64/512 and
+other theories in noise, all output hashes bit-identical.
+
+Historical v4 analytical regression vs the master baseline `6b6d58b` (dual-harness, quiet
 run, min of 9 bursts; same-machine ratios) stays within noise for existing
 theories and `System`/load time (0.90–1.06); parse-header on VSOP grows +2–5 %
 because of the 128-byte sections. Committed file sizes grew +0.03–0.22 %.
 
-JPL compute/SIMD (O1, baseline before X1–X3: `a8f1cbf`, release, taskset, 9
+JPL compute/SIMD (historical O1 baseline before X1–X3: `a8f1cbf`, release, taskset, 9
 alternating rounds on a noisy host with loadavg 12–20 — ratios/order, not clean
 absolutes):
 `de440s` single state 1621/2127 → 191/223 ns (8.5×/9.5×), with Workspace
@@ -312,7 +358,7 @@ real containers: worst absolute difference 9.54e-7 km (`de440s`/`de440`),
 relative ≤ 1.75e-13 (Tabular), `sat393`/`ison` exact, `juno` 1.78e-15;
 analytical instruction counters unchanged.
 
-Load/conversion (O2, baseline before X1–X3, same loaded-host caveat): chunked
+Load/conversion (historical v4-era O2, baseline before X1–X3, same loaded-host caveat; current v5 numbers are in Status above and `docs/benchmarks.md` Y2): chunked
 parallel numeric
 validation (≥ 1 MiB banks, > 1 worker, only inside the already-parallel
 container path) cut `c2013a1` 30.4 → 13.6 ms and `sat480` 36.1 → 15.2 ms;

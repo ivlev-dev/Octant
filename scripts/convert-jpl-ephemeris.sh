@@ -3,7 +3,7 @@
 # Full download + conversion helper for the JPL DE planetary ephemerides.
 #
 # Converts DE440s / DE440 / DE441 (and optionally DE442s/DE442) from NAIF SPK
-# `.bsp` files into Octant v4 `.octant` containers outside the repository,
+# `.bsp` files into Octant v5 `.octant` containers outside the repository,
 # defaulting to `~/.cache/jpl-kernels` (raw SPK) and `~/.cache/jpl-converted`
 # (containers). Multi-part DE441 inputs are merged into a single container.
 #

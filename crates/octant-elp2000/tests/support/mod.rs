@@ -15,8 +15,9 @@ use octant_data::ids::{
 use octant_data::{
     ANALYTICAL_BANK_MAGIC, BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS, BANK_FLAG_LINEAR,
     BANK_FLAG_MULTI_ARG, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B,
-    BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S, ENDIANNESS_MARKER, FORMAT_VERSION_V4,
-    HEADER_LEN, MAGIC, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN, sha256,
+    BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S, CHUNK_SIZE, ENDIANNESS_MARKER,
+    FORMAT_VERSION_V5, HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, MAGIC, ROOT_DOMAIN,
+    SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN, sha256,
 };
 use octant_elp2000::FRAME;
 
@@ -47,6 +48,46 @@ fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
 
 fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn chunk_digests_v5(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
+    let mut digests = Vec::new();
+    let mut start = HEADER_LEN;
+    while start < chunk_table_offset {
+        let end = (start + CHUNK_SIZE).min(chunk_table_offset);
+        digests.push(sha256(&bytes[start..end]));
+        start = end;
+    }
+    digests
+}
+
+fn root_digest_v5(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
+    let mut data = Vec::new();
+    data.extend_from_slice(ROOT_DOMAIN);
+    data.extend_from_slice(&(CHUNK_SIZE as u64).to_le_bytes());
+    data.extend_from_slice(&hashed_len.to_le_bytes());
+    data.extend_from_slice(&(digests.len() as u64).to_le_bytes());
+    for digest in digests {
+        data.extend_from_slice(digest);
+    }
+    sha256(&data)
+}
+
+fn seal_v5(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
+    let hashed_len = chunk_table_offset as u64 - HEADER_LEN as u64;
+    let digests = chunk_digests_v5(bytes, chunk_table_offset);
+    let total_len = (chunk_table_offset + digests.len() * 32).div_ceil(64) * 64;
+    bytes.resize(total_len, 0);
+    for (index, digest) in digests.iter().enumerate() {
+        let base = chunk_table_offset + index * 32;
+        bytes[base..base + 32].copy_from_slice(digest);
+    }
+    let root = root_digest_v5(hashed_len, &digests);
+    bytes[56..88].copy_from_slice(&root);
+    write_u64(bytes, 24, total_len as u64);
+    write_u64(bytes, 120, chunk_table_offset as u64);
+    let flags = u32::from_le_bytes(bytes[16..20].try_into().expect("flags"));
+    write_u32(bytes, 16, flags | HEADER_FLAG_CHUNKED_SHA256);
 }
 
 fn write_f64(bytes: &mut [u8], offset: usize, value: f64) {
@@ -256,15 +297,15 @@ pub fn build(mut sections: Vec<SectionSpec>, validity: (f64, f64)) -> Vec<u8> {
         offsets.push(cursor);
         cursor += section.payload.len();
     }
-    let total_len = align64(cursor);
-    let mut bytes = vec![0_u8; total_len];
+    let content_len = align64(cursor);
+    let mut bytes = vec![0_u8; content_len];
 
     bytes[..8].copy_from_slice(&MAGIC);
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V4);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
     write_u16(&mut bytes, 10, HEADER_LEN as u16);
     bytes[12..16].copy_from_slice(&ENDIANNESS_MARKER.to_le_bytes());
     write_u16(&mut bytes, 20, theory_id::ELP2000_82B);
-    write_u64(&mut bytes, 24, total_len as u64);
+    write_u64(&mut bytes, 24, content_len as u64);
     write_u64(&mut bytes, 32, HEADER_LEN as u64);
     write_u64(&mut bytes, 40, table_len as u64);
     bytes[48..52].copy_from_slice(&(sections.len() as u32).to_le_bytes());
@@ -304,7 +345,6 @@ pub fn build(mut sections: Vec<SectionSpec>, validity: (f64, f64)) -> Vec<u8> {
             .copy_from_slice(&section.payload);
     }
 
-    let digest = sha256(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&digest);
+    seal_v5(&mut bytes, content_len);
     bytes
 }

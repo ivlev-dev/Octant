@@ -1,4 +1,4 @@
-//! `cargo xtask spk` — streaming DAF/SPK → Octant v4 converter and tools.
+//! `cargo xtask spk` — streaming DAF/SPK → Octant v5 converter and tools.
 //!
 //! `jpl` is retained as an alias of `spk`; `cargo xtask jpl convert` behaves
 //! identically to `cargo xtask spk convert`.
@@ -15,7 +15,9 @@ const USAGE: &str = "\
 usage: cargo xtask spk <command> [options]
 
 commands:
-  convert                 stream one or more DAF/SPK files into a v4 .octant
+  convert                 stream one or more DAF/SPK files into a v5 .octant
+  rewrap-v5 --in <v4> --out <v5>
+                          losslessly rewrap a v4 .octant container into v5
   inspect <file|dir>...   print DAF summaries/names of SPK files
   dump <file.octant>      print the sections and numeric banks of a container
 
@@ -51,6 +53,7 @@ pub fn run_cli(arguments: &[String]) -> Result<String, String> {
     match command {
         "-h" | "--help" => Ok(USAGE.to_string()),
         "convert" => run_convert(&arguments[1..]),
+        "rewrap-v5" => run_rewrap_v5(&arguments[1..]),
         "inspect" => run_inspect(&arguments[1..]),
         "dump" => run_dump(&arguments[1..]),
         other => Err(format!("unknown spk command '{other}'\n\n{USAGE}")),
@@ -128,6 +131,46 @@ fn run_convert(arguments: &[String]) -> Result<String, String> {
     }
     let output = output.ok_or_else(|| "--out <file.octant> is required".to_string())?;
     convert::convert(&raw, &output, &fixed_frames, skip_frames)
+}
+
+fn run_rewrap_v5(arguments: &[String]) -> Result<String, String> {
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "-h" | "--help" => return Ok(USAGE.to_string()),
+            "--in" => {
+                index += 1;
+                let value = arguments
+                    .get(index)
+                    .ok_or_else(|| "--in requires a path".to_string())?;
+                if input.is_some() {
+                    return Err("--in was given more than once".to_string());
+                }
+                input = Some(PathBuf::from(value));
+            }
+            "--out" => {
+                index += 1;
+                let value = arguments
+                    .get(index)
+                    .ok_or_else(|| "--out requires a path".to_string())?;
+                if output.is_some() {
+                    return Err("--out was given more than once".to_string());
+                }
+                output = Some(PathBuf::from(value));
+            }
+            other => {
+                return Err(format!(
+                    "unknown spk rewrap-v5 argument '{other}'\n\n{USAGE}"
+                ));
+            }
+        }
+        index += 1;
+    }
+    let input = input.ok_or_else(|| "rewrap-v5 requires --in <v4.octant>".to_string())?;
+    let output = output.ok_or_else(|| "rewrap-v5 requires --out <v5.octant>".to_string())?;
+    convert::rewrap_v4_to_v5(&input, &output)
 }
 
 fn run_inspect(arguments: &[String]) -> Result<String, String> {

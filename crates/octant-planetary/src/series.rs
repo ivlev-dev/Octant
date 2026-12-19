@@ -21,9 +21,13 @@
 //! * [`Strategy::Shared`] evaluates `sin`/`cos` once per **distinct argument**
 //!   and gathers the value for every term. With the AVX2 kernel the arguments
 //!   are processed four at a time. The single-date section sum uses the
-//!   `KernelSet::sum_terms_1date_*` kernels (SIMD on x86-64, portable
-//!   otherwise) with the same four-lane term grouping and fold order as the
-//!   byte-decoding fallback, so every path is bit-identical.
+//!   `KernelSet::sum_terms_1date_*` prevalidated kernels (SIMD on x86-64,
+//!   portable otherwise) with the same four-lane term grouping and fold order
+//!   as the byte-decoding fallback, so every path is bit-identical. The
+//!   index plane is validated once in [`SectionData::new`] against the body's
+//!   shared argument count, which lets the native little-endian path skip the
+//!   per-call max scan; the evaluation invariant is that `trig` holds
+//!   `arguments.len()` rows, checked by the kernel in O(1).
 //! * [`Strategy::Dense`] evaluates four **consecutive terms** per call, walking
 //!   the term order and gathering the argument of each. It is the
 //!   diagnostic/reference path: it is about 3x slower than `Shared`.
@@ -50,7 +54,7 @@ use octant_data::{DataError, F64Array, U16Array};
 
 use crate::eval::{Elements, normalise};
 use crate::theory::Body;
-use octant_series::{FourDateTrig, KernelSet};
+use octant_series::{FourDateTrig, KernelSet, ValidatedTermIndices};
 
 /// Number of terms evaluated per sine/cosine call.
 pub(crate) const LANES: usize = 4;
@@ -99,6 +103,10 @@ pub(crate) struct SectionData<'a> {
     zero_s: bool,
     /// Whether `C` is a logical all-zero plane.
     zero_c: bool,
+    /// The index plane prevalidated against the body's argument table once at
+    /// load time. Present only when [`U16Array::as_slice`] yields a native
+    /// little-endian slice; byte-decoding fallbacks stay on the checked path.
+    validated: Option<ValidatedTermIndices<'a>>,
 }
 
 impl<'a> SectionData<'a> {
@@ -109,14 +117,15 @@ impl<'a> SectionData<'a> {
     pub(crate) fn new(
         coordinate: u8,
         alpha: u8,
-        count: usize,
         index: U16Array<'a>,
         sine: F64Array<'a>,
         cosine: F64Array<'a>,
         pair: Option<F64Array<'a>>,
+        argument_count: usize,
     ) -> Result<Self, DataError> {
+        let count = index.len();
         let pair_len = count.checked_mul(2).ok_or(DataError::InvalidSection)?;
-        if index.len() != count || sine.len() != count || cosine.len() != count {
+        if sine.len() != count || cosine.len() != count {
             return Err(DataError::InvalidSection);
         }
         if let Some(pair) = pair {
@@ -124,6 +133,24 @@ impl<'a> SectionData<'a> {
                 return Err(DataError::InvalidSection);
             }
         }
+        // Validate the index plane once against the body's shared argument
+        // table. Native slices get a token that the single-date kernels reuse
+        // without re-scanning; unaligned/big-endian byte fallbacks are still
+        // checked here and keep decoding safely on every evaluation.
+        let validated = if let Some(slice) = index.as_slice() {
+            Some(
+                KernelSet::validate_term_indices(slice, argument_count)
+                    .ok_or(DataError::InvalidIndex)?,
+            )
+        } else {
+            if !index
+                .iter()
+                .all(|value| usize::from(value) < argument_count)
+            {
+                return Err(DataError::InvalidIndex);
+            }
+            None
+        };
         let zero_s = sine.is_zero();
         let zero_c = cosine.is_zero();
         Ok(Self {
@@ -136,6 +163,7 @@ impl<'a> SectionData<'a> {
             pair,
             zero_s,
             zero_c,
+            validated,
         })
     }
 
@@ -147,16 +175,22 @@ impl<'a> SectionData<'a> {
 
     /// Sums this section at one date with the shared argument table.
     ///
-    /// `trig` holds one interleaved `(sin, cos)` pair per distinct argument.
-    /// Native little-endian planes take the `KernelSet` fast path (SIMD or
-    /// portable, with the same four-lane grouping and fold order); the
-    /// byte-decoding fallback keeps the same grouping and fold order, so all
-    /// paths are bit-identical.
+    /// `trig` holds one interleaved `(sin, cos)` pair per distinct argument
+    /// (at least `arguments.len()` rows). Native little-endian planes take the
+    /// `KernelSet` prevalidated fast path (SIMD or portable, with the same
+    /// four-lane grouping and fold order); the token was validated once at
+    /// load time, so the single-date path does not rescan the index plane.
+    /// Unaligned/big-endian byte-decoding fallbacks keep the same grouping
+    /// and fold order, so all paths are bit-identical.
     pub(crate) fn sum_terms(&self, trig: &[[f64; 2]], kernel: KernelSet) -> f64 {
         let count = self.count;
         if let Some(pair) = self.pair {
-            if let (Some(pairs), Some(index)) = (pair.as_slice(), self.index.as_slice()) {
-                return kernel.sum_terms_1date_pairs(&pairs[..count * 2], &index[..count], trig);
+            if let (Some(pairs), Some(indices)) = (pair.as_slice(), self.validated) {
+                return kernel.sum_terms_1date_pairs_prevalidated(
+                    &pairs[..count * 2],
+                    &indices,
+                    trig,
+                );
             }
             return sum_terms_planes_pairs(pair, self.index, count, trig);
         }
@@ -164,26 +198,28 @@ impl<'a> SectionData<'a> {
             return 0.0;
         }
         if self.zero_s {
-            if let (Some(cosine), Some(index)) = (self.cosine.as_slice(), self.index.as_slice()) {
-                return kernel.sum_terms_1date_cosine(&cosine[..count], &index[..count], trig);
+            if let (Some(cosine), Some(indices)) = (self.cosine.as_slice(), self.validated) {
+                return kernel.sum_terms_1date_cosine_prevalidated(
+                    &cosine[..count],
+                    &indices,
+                    trig,
+                );
             }
             return sum_terms_planes_cosine(self.cosine, self.index, count, trig);
         }
         if self.zero_c {
-            if let (Some(sine), Some(index)) = (self.sine.as_slice(), self.index.as_slice()) {
-                return kernel.sum_terms_1date_sine(&sine[..count], &index[..count], trig);
+            if let (Some(sine), Some(indices)) = (self.sine.as_slice(), self.validated) {
+                return kernel.sum_terms_1date_sine_prevalidated(&sine[..count], &indices, trig);
             }
             return sum_terms_planes_sine(self.sine, self.index, count, trig);
         }
-        if let (Some(sine), Some(cosine), Some(index)) = (
-            self.sine.as_slice(),
-            self.cosine.as_slice(),
-            self.index.as_slice(),
-        ) {
-            return kernel.sum_terms_1date_u16(
+        if let (Some(sine), Some(cosine), Some(indices)) =
+            (self.sine.as_slice(), self.cosine.as_slice(), self.validated)
+        {
+            return kernel.sum_terms_1date_u16_prevalidated(
                 &sine[..count],
                 &cosine[..count],
-                &index[..count],
+                &indices,
                 trig,
             );
         }

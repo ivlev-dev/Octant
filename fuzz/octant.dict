@@ -1,6 +1,6 @@
 # libFuzzer dictionary for `.octant` containers.
 #
-# The parser accepts exactly one layout: `format_version = 4`,
+# The parser accepts exactly one layout: `format_version = 5`,
 # `term_schema = 8`, 128-byte section records, analytical `OCTBANK4` banks
 # (`bank_version = 4`) and numerical `OCTNUM4` banks (`bank_version = 4`).
 # Tokens are kept short on purpose: libFuzzer inserts them into mutated inputs
@@ -10,12 +10,14 @@
 "OCTBANK4"
 "OCTNUM4\x00"
 "OCTIDX1\x00"
-"\x04\x00"      # format_version 4 / bank_version 4
+"\x04\x00"      # bank_version 4
+"\x05\x00"      # format_version 5
 "\x08\x00"      # term_schema 8
 "\x01\x00"      # time_unit 1 (millennium) / bank_mode 1 (linear shared)
 "\x02\x00"      # time_unit 2 (century) / bank_mode 2 (linear per-term)
 "\x03\x00"      # time_unit 3 (TDB seconds) / bank_mode 3 (multi-arg)
 "\x04\x03\x02\x01"  # endianness marker 0x01020304
+"\x04\x00\x00\x00"  # header flags CHUNKED_SHA256 (bit 2)
 "\x80\x00\x00\x00\x00\x00\x00\x00"  # header_len 128 / section_len 128
 "\x00\x01\x00\x00\x00\x00\x00\x00"  # numeric header_len 256
 "\x01\x00\x00\x00\x00\x00\x00\x00"  # bank flags LINEAR (1 << 0)

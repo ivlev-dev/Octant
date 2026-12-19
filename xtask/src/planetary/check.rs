@@ -106,9 +106,6 @@ pub fn run(
                 theory.built.term_count()
             ));
         }
-        if view.header.payload_sha256 != sha256::hash(&committed[writer::HEADER_LEN..]) {
-            return Err(format!("{}: payload digest mismatch", path.display()));
-        }
         if view.header.payload_sha256 != theory.built.payload_sha256 {
             return Err(format!(
                 "{}: payload digest differs from the build",

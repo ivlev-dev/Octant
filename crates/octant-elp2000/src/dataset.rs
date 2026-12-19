@@ -1,6 +1,6 @@
 //! Validated ELP2000-82B dataset and its public evaluation API.
 //!
-//! The container is a `format_version = 4` file whose 36 sections use
+//! The container is a `format_version = 5` file whose 36 sections use
 //! `term_schema = 8` and `OCTBANK4` (`bank_version = 4`): `theory_id = 10`,
 //! `frame = 4` (geocentric
 //! ecliptic J2000), `coordinate_system = 2` (LBR), `units = 4` (arcsec,
@@ -23,7 +23,7 @@ use octant_data::ids::{
     body_id, param_set, theory_id,
 };
 use octant_data::{
-    Container, DataError, DataStore, FORMAT_VERSION_V4, SCHEMA6_BANK_VERSION, Schema6View, Verify,
+    Container, DataError, DataStore, FORMAT_VERSION_V5, SCHEMA6_BANK_VERSION, Schema6View, Verify,
 };
 use octant_series::{KernelSet, LIMIT};
 
@@ -266,10 +266,10 @@ impl<'a> Elp82b<'a> {
 
     fn build(container: Container<'a>) -> Result<Self, DataError> {
         let header = container.header();
-        if header.format_version != FORMAT_VERSION_V4 {
+        if header.format_version != FORMAT_VERSION_V5 {
             return Err(DataError::UnsupportedVersion {
                 found: header.format_version,
-                supported: FORMAT_VERSION_V4,
+                supported: FORMAT_VERSION_V5,
             });
         }
         if header.theory_id != THEORY_ID {

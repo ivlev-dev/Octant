@@ -25,9 +25,12 @@
 //!   [`KernelSet::sum_terms_1date_pairs`],
 //!   [`KernelSet::sum_terms_1date_sine`] and
 //!   [`KernelSet::sum_terms_1date_cosine`] consume a table of interleaved
-//!   `(sin, cos)` pairs with the same four-lane grouping and fold order. A
-//!   kernel set is cheap to copy and should be resolved once per dataset or
-//!   theory, not per call.
+//!   `(sin, cos)` pairs with the same four-lane grouping and fold order. Their
+//!   `*_prevalidated` variants take a [`ValidatedTermIndices`] token created by
+//!   [`KernelSet::validate_term_indices`], which checks the whole `u16` index
+//!   plane once, and skip that scan on every later call while still verifying
+//!   the trig table length. A kernel set is cheap to copy and should be
+//!   resolved once per dataset or theory, not per call.
 //! * The free functions [`sin_cos`], [`sin_cos2`] and [`sin_cos4`] always use
 //!   the portable scalar polynomial; they do not consult the CPU or any feature.
 //! * [`reference_sin_cos`] uses the platform (`std`), `libm` or the portable
@@ -88,10 +91,11 @@
 //! from [`Strategy::kernels`] and [`KernelSet::of`]. The safe batch/bank and
 //! term-sum methods (`KernelSet::linear_phase`, `KernelSet::sin_cos_batch`,
 //! `KernelSet::multi_arg_phase`, `KernelSet::sum_terms_4dates*` and
-//! `KernelSet::sum_terms_1date_*`) panic on mismatched slice lengths, an
-//! inconsistent bank, or an argument index that does not address the trig
-//! table; all other public functions are panic-free for finite inputs and for
-//! `NaN` input as documented.
+//! `KernelSet::sum_terms_1date_*`, including the `*_prevalidated` forms) panic
+//! on mismatched slice lengths, an inconsistent bank, a trig table shorter
+//! than the prevalidated token requires, or an argument index that does not
+//! address the trig table; all other public functions are panic-free for
+//! finite inputs and for `NaN` input as documented.
 //!
 //! # `unsafe`
 //!
@@ -177,5 +181,6 @@ pub use sincos::chebyshev::{
     chebyshev_eval_4queries_state_with, chebyshev_eval_4queries_with, prefetch,
 };
 pub use sincos::{
-    FourDateTrig, KernelSet, LIMIT, Strategy, reference_sin_cos, sin_cos, sin_cos2, sin_cos4,
+    FourDateTrig, KernelSet, LIMIT, Strategy, ValidatedTermIndices, reference_sin_cos, sin_cos,
+    sin_cos2, sin_cos4,
 };

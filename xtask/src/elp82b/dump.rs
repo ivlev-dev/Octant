@@ -17,8 +17,12 @@ pub fn run(path: &Path, terms_section: Option<usize>) -> Result<String, String> 
     out.push_str(&format!("total_len: {}\n", view.header.total_len));
     out.push_str(&format!("sections: {}\n", view.header.section_count));
     out.push_str(&format!(
-        "payload_sha256: {}\n",
+        "payload_root_sha256: {}\n",
         crate::sha256::to_hex(&view.header.payload_sha256)
+    ));
+    out.push_str(&format!(
+        "chunk_table_offset: {} chunks: {}\n",
+        view.header.chunk_table_offset, view.header.chunk_count
     ));
     if let Some(first) = view.sections.first() {
         out.push_str(&format!(
@@ -127,9 +131,9 @@ fn kind_name(kind: u8) -> &'static str {
 
 fn layout_name(layout: BankLayout) -> &'static str {
     match layout {
-        BankLayout::LinearShared => "v4-shared",
-        BankLayout::LinearPerTerm => "v4-linear",
-        BankLayout::MultiArg => "v4-multi",
-        BankLayout::Numeric => "v4-numeric",
+        BankLayout::LinearShared => "v5-shared",
+        BankLayout::LinearPerTerm => "v5-linear",
+        BankLayout::MultiArg => "v5-multi",
+        BankLayout::Numeric => "v5-numeric",
     }
 }

@@ -7,7 +7,7 @@
 //! cannot hide.
 
 use octant_data::{
-    Container, FORMAT_VERSION_V4, HEADER_LEN, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION,
+    Container, FORMAT_VERSION_V5, HEADER_LEN, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION,
     SECTION_LEN, Schema6View, Verify,
 };
 use octant_tests::{Variant, a, b, c, d, e, load_bytes};
@@ -76,7 +76,7 @@ fn section_metadata_is_explicit_and_consistent() {
         let bytes = load_bytes(expected.variant);
         let container =
             Container::parse(&bytes, Verify::Payload).expect("container parses with checksum");
-        assert_eq!(container.header().format_version, FORMAT_VERSION_V4);
+        assert_eq!(container.header().format_version, FORMAT_VERSION_V5);
         assert_eq!(container.header().theory_id, expected.theory_id);
         assert_eq!(container.section_count(), expected.section_count);
         assert_eq!(container.header().total_len as usize, bytes.len());

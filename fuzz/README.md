@@ -10,10 +10,11 @@ slice, an infinite loop) or a way to make the evaluator consume non-finite
 coefficients. These targets exist to keep that boundary honest.
 
 Nothing here changes the parser. `crates/**` is untouched. The only accepted
-wire format is `format_version = 4`, `term_schema = 8` with 128-byte header and
+wire format is `format_version = 5`, `term_schema = 8` with 128-byte header and
 section records, analytical `OCTBANK4` banks (`bank_version = 4`), numerical
 `OCTNUM4` banks (`bank_version = 4`) and an optional `OCTIDX1` container index;
-there are no legacy schema-1/3/5/6 targets or seeds.
+there are no legacy schema-1/3/5/6 targets or seeds and legacy container versions
+v1..v4 are rejected (`UnsupportedVersion { found, supported: 5 }`).
 
 ## Layout
 
@@ -23,8 +24,8 @@ fuzz/
 ├── octant.dict                libFuzzer dictionary: magics, versions, flags
 ├── fuzz_targets/
 │   ├── common.rs              parse + walk every accessor, edit-script helper
-│   ├── container.rs           arbitrary bytes, current v4 layout
-│   ├── container_v4.rs        edit script over elp82b.octant (v4)
+│   ├── container.rs           arbitrary bytes, current v5 layout
+│   ├── container_v4.rs        edit script over elp82b.octant (v5)
 │   └── theories.rs            Planetary/Elp82b/Dataset::from_bytes caches
 ├── scripts/make-corpus.py     deterministic prefix corpus generator
 ├── fuzz_like/                 standalone harness used when cargo-fuzz is absent
@@ -36,26 +37,26 @@ fuzz/
 | Input class | Target | Boundary exercised |
 |---|---|---|
 | arbitrary bytes | `container` | magic, format version, endianness, truncation |
-| ELP82B prefix / field edits | `container_v4`, `container` | 128-byte section records, `OCTBANK4` v4 header, zero/interleaved planes, calibration/period/linear planes, `u16` indices, payload SHA |
+| ELP82B prefix / field edits | `container_v4`, `container` | 128-byte section records, `OCTBANK4` bank header (bank_version 4), zero/interleaved planes, calibration/period/linear planes, `u16` indices, chunked SHA-256 table/root |
 | theory caches | `theories` | `Planetary::from_bytes`, `Elp82b::from_bytes`, VSOP87 `Dataset::from_bytes`: section caches, shared argument tables, kernel bounds |
 | every truncation | corpus prefixes + `edit_seed` | short reads, mmap length changes, `total_len` mismatch |
 | optional index | `synthetic/planetary-shared-index.octant` | `OCTIDX1` pair/edge tables, section references, index bounds |
 | numerical banks | `synthetic/numeric-*.octant` | all `OCTNUM4` encodings 1..7 (stored/derived velocity, normalized velocity, Lagrange/Lagrange18/Hermite/split-Hermite grids and block indexes, MDA, Kepler uniform/nonuniform, Elements 12/17), compact exact-payload fixed record strides (legacy 64-byte padded zero-tail strides covered by unit tests), record accessors and flags |
-| unsupported legacy ids | `container` | `format_version != 4`, `term_schema != 8` and `bank_version != 4` are rejected with a typed error |
+| unsupported legacy ids | `container` | `format_version != 5`, `term_schema != 8` and `bank_version != 4` are rejected with a typed error |
 
 The corpus generator writes prefixes at every structural boundary: 0..128 and
 the header fields, the end of the section table, every bank start/header/end,
 the last byte and every 8 KiB. Prefix seeds are intentionally invalid; the
 property is that they produce a typed `DataError`, never a panic.
 
-The committed `vsop87a..e.octant` and `elp82b.octant` v4 files are the real
+The committed `vsop87a..e.octant` and `elp82b.octant` v5 files are the real
 seeds. `make-corpus.py` generates the synthetic analytic shared-table layout
 (with and without `OCTIDX1` index) and compact synthetic `OCTNUM4` seeds for
 every encoding, flag family and index variant (encodings 1/3/5 use exact
 compact payload strides and 64-byte-aligned banks; legacy padded zero-tail
 strides are covered by the unit tests in `octant-data`). The full
-corpus contains **1 065 seeds (~13 MB)**; it stays in the low double-digit
-megabytes. The synthetic containers contain no real ephemeris
+corpus contains **1 185 seeds** (including the v5 chunk table/root boundaries;
+~13 MB); it stays in the low double-digit megabytes. The synthetic containers contain no real ephemeris
 values; they exist because the IMCCE planetary containers and JPL DE kernels
 are fetch-only and cannot be committed. No synthetic legacy containers are
 generated: schema-1/3/5/6 inputs would only exercise the rejection path.
@@ -94,7 +95,7 @@ deterministic mutation schedule derived from file content, so a failure is
 reproducible from the same tree:
 
 ```bash
-./fuzz/run-fuzz-like.sh 200     # 200 mutations per valid seed
+./fuzz/run-fuzz-like.sh 200     # 200 mutations per valid seed (100 OK reported)
 ```
 
 It checks:
@@ -112,7 +113,7 @@ absence of bugs.
 
 ## Seeds and reproducibility
 
-`fuzz/scripts/make-corpus.py` copies the committed v4 containers byte-for-byte,
+`fuzz/scripts/make-corpus.py` copies the committed v5 containers byte-for-byte,
 builds the synthetic shared-table and numeric seeds described above, and
 generates prefixes for all of them. The real
 VSOP2013/VSOP2010/TOP2013/TOP2010 and JPL DE series are **not** used: they are

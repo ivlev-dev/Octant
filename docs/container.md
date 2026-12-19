@@ -1,7 +1,11 @@
-# `.octant` container format (v4, universal)
+# `.octant` container format (v5, universal)
 
-Status: the shipped format is `format_version = 4` with `term_schema = 8`
-(`Universal`). A container has a 128-byte header, 128-byte section records
+Status: the shipped format is `format_version = 5` with `term_schema = 8`
+(`Universal`). Format v5 keeps the v4 128-byte header, 128-byte section
+records and bank layouts byte-for-byte, adds a required chunked SHA-256
+integrity tree (`CHUNK_SIZE = 4 MiB`, 32-byte chunk digests and a
+domain-separated root in `payload_sha256`), and rejects every legacy
+version v1..v4. A container has a 128-byte header, 128-byte section records
 and exactly one layout per section:
 
 - `bank_kind = 1` (**analytical**): a 192-byte `OCTBANK4` bank
@@ -15,10 +19,11 @@ and exactly one layout per section:
   (8/9/12/13/18/19-expanded), MDA (1/21), Kepler (5) and elements (15/17).
   Converted JPL DE and other SPK kernels use this bank kind.
 
-Older containers (`format_version` 1..3, old term schemas and `OCTBANK3` /
-`OCTCHEB1`) are rejected: `DataError::UnsupportedVersion { found, supported: 4 }`,
+Older containers are rejected: v1..v4, old term schemas and `OCTBANK3` /
+`OCTCHEB1` fail with `DataError::UnsupportedVersion { found, supported: 5 }`,
 `DataError::UnsupportedTermSchema`, `DataError::UnsupportedBankVersion` or
-`DataError::UnsupportedNumericEncoding`. There is no legacy fallback reader.
+`DataError::UnsupportedNumericEncoding`. There is no legacy fallback reader
+and no dual-reader for v4.
 
 The container is a self-describing, little-endian, memory-map-friendly binary
 file. One file represents one theory or ephemeris family and contains many
@@ -39,10 +44,10 @@ has a separate audited `#[allow(unsafe_code)]` in `xtask/src/spk/mmap.rs`.
 | Offset | Size | Field | Value / meaning |
 |---:|---:|---|---|
 | 0 | 8 | `magic` | `OCTANT\0\0` |
-| 8 | 2 | `format_version` | `4` |
+| 8 | 2 | `format_version` | `5` |
 | 10 | 2 | `header_len` | `128` |
 | 12 | 4 | `endianness` | `0x01020304` |
-| 16 | 4 | `flags` | bit 0 metadata present, bit 1 index present; other bits zero |
+| 16 | 4 | `flags` | bit 0 metadata present, bit 1 index present, bit 2 `CHUNKED_SHA256` (required); other bits zero |
 | 20 | 2 | `theory_id` | informational (not enforced by the generic parser) |
 | 22 | 2 | reserved | zero |
 | 24 | 8 | `total_len` | complete file length, multiple of 64 |
@@ -50,27 +55,74 @@ has a separate audited `#[allow(unsafe_code)]` in `xtask/src/spk/mmap.rs`.
 | 40 | 8 | `section_table_len` | `128 * section_count` |
 | 48 | 4 | `section_count` | `> 0` |
 | 52 | 4 | reserved | zero |
-| 56 | 32 | `payload_sha256` | SHA-256 of `bytes[128..total_len]` |
+| 56 | 32 | `payload_sha256` | root SHA-256 over the chunk-digest table (§1.1) |
 | 88 | 8 | `metadata_offset` | absolute; `0` if absent |
 | 96 | 8 | `metadata_len` | `0` if absent |
 | 104 | 8 | `index_offset` | absolute; `0` if absent (`OCTIDX1`) |
 | 112 | 8 | `index_len` | `0` if absent |
-| 120 | 8 | reserved | zero |
+| 120 | 8 | `chunk_table_offset` | absolute start of the chunk digest table (§1.1) |
 
 Invariants:
 
 - `header_len == 128`, `section_table_offset == 128`,
   `section_table_len == 128 * section_count`, `section_count > 0`;
 - `total_len == bytes.len()`, `total_len % 64 == 0`; any other
-  `format_version` is rejected with `UnsupportedVersion`;
+  `format_version` is rejected with `UnsupportedVersion { found, supported: 5 }`;
+- `flags` has bit 2 (`CHUNKED_SHA256`) set and no unknown bits; bit 0/1 agree
+  with metadata/index lengths;
+- `chunk_table_offset % 64 == 0`, `128 < chunk_table_offset <= total_len`;
+  `hashed_len = chunk_table_offset - 128`, `chunk_count = ceil(hashed_len /
+  CHUNK_SIZE) > 0`, and `total_len == align64(chunk_table_offset +
+  32 * chunk_count)`; trailing alignment padding is zero and `< 64` bytes;
 - `(metadata_offset == 0) == (metadata_len == 0)`, the same rule for the index,
   and both flags in `flags` agree with the lengths;
 - metadata and index regions are 8-byte aligned, start after the section table
-  and end within `total_len`; they must not overlap each other;
-- every section bank is 64-byte aligned and lies inside the payload; the tail
-  after the last bank/metadata/index region is zero and shorter than 64 bytes;
-- `payload_sha256` covers the section table, banks, metadata and index, not the
-  header. The external `SHA256SUMS` covers the whole file.
+  and end at or before `chunk_table_offset` (they are inside the hashed
+  content); they must not overlap each other;
+- every section bank is 64-byte aligned and lies inside the content
+  `bytes[128..chunk_table_offset)`; the chunk table is followed only by zero
+  padding to the 64-byte boundary;
+- `payload_sha256` is the root over the chunk digests of the content (section
+  table, banks, metadata and index), not a plain SHA-256 of `bytes[128..]`.
+  The external `SHA256SUMS` covers the whole file.
+
+### 1.1 Chunked SHA-256 integrity (`CHUNKED_SHA256`)
+
+`CHUNK_SIZE = 4 MiB` (`4 194 304` bytes), `CHUNK_DIGEST_LEN = 32` bytes.
+
+- **Content:** `bytes[128..chunk_table_offset)`, length `hashed_len > 0`.
+- **Chunks:** content is split into `chunk_count = ceil(hashed_len / CHUNK_SIZE)`
+  consecutive chunks; every chunk except the last is exactly `CHUNK_SIZE` bytes.
+- **Chunk table:** at `chunk_table_offset` immediately after the content,
+  `chunk_count × 32` bytes: the standard SHA-256 digest of each chunk in order.
+  It is followed by zero padding to `total_len =
+  align64(chunk_table_offset + 32 * chunk_count)`.
+- **Root digest (`payload_sha256`):** standard SHA-256 of the byte string
+  `b"OCTANT-V5-CHUNKED-SHA256"` (24 bytes, no NUL) ‖ `u64 LE CHUNK_SIZE` ‖
+  `u64 LE hashed_len` ‖ `u64 LE chunk_count` ‖ every 32-byte chunk digest in
+  order.
+- **Validation:** `Container::parse` always validates the header, chunk table
+  placement/size, trailing zero padding, structural layout and offsets inside
+  the content (metadata/index and every bank must end at or before
+  `chunk_table_offset`). With `Verify::Payload` it recomputes every chunk digest
+  (chunks are hashed in parallel on rayon when `std` + `parallel` and
+  `chunk_count > 1`), compares each against the table in chunk order and then
+  checks the root; any chunk or root mismatch is
+  `DataError::ChecksumMismatch { expected, actual }`. With `std` + `parallel`
+  `Verify::Payload` also overlaps hashing with structural validation on the
+  same pool, and a structural error still wins over `ChecksumMismatch`;
+  error selection stays deterministic. Chunk verification allocates only on
+  the multi-chunk parallel path (a `Vec` of per-chunk digests); the sequential
+  path (all `no_std`, default `std`, single-chunk and fuzz inputs) is
+  allocation-free. `Verify::HeaderOnly` never hashes; `Container::verify_payload()`
+  runs the same check later.
+- **Why v5:** the single whole-payload SHA-256 was sequential and could not use
+  multiple cores on multi-GB containers. Content bytes of every bank are
+  unchanged from v4; only the header integrity fields/flag, chunk table and
+  trailing alignment are new. A v4 container is not accepted; use
+  `cargo xtask spk rewrap-v5 --in <v4.octant> --out <v5.octant>` for a
+  streaming lossless v4→v5 rewrap (verifies the old v4 payload SHA-256 and
+  copies the content byte-for-byte).
 
 ## 2. Section table (128 bytes per section)
 
@@ -270,7 +322,8 @@ same body must reference the exact same `(args_off, args_count)`.
 plane size follows from the counts (`m` is `i16`, `coefs`/`partials` are
 `f64`, layout `m[j*count + i]` / `coefs[j*count + i]`). The bank is padded to a
 64-byte boundary with fewer than 64 zero bytes; non-zero padding is rejected.
-There is no per-bank checksum: `payload_sha256` covers the whole payload.
+There is no per-bank checksum: the outer v5 chunk tree (`payload_sha256`
+root over all 4 MiB chunk digests) covers the whole payload.
 
 Typed views: `Section::schema6_bank()` → `Schema6Bank` →
 `Schema6View::{Linear(LinearView), MultiArg(MultiArgView)}`,
@@ -426,7 +479,8 @@ Encodings 1..=6 evaluate without `libm`.
 ## 5. Optional container index `OCTIDX1`
 
 The index blob is referenced by header `index_offset`/`index_len` and header
-flag bit 1; it is covered by `payload_sha256`. Layout:
+flag bit 1; it lies inside the hashed content and is covered by the v5 chunk
+tree. Layout:
 
 - 64-byte header: `OCTIDX1\0` magic (8), version `1` (u16 at 8), header length
   `64` (u16 at 10), reserved 0 (u32 at 12), `pair_count` (u32 at 16),
@@ -467,8 +521,9 @@ requires it. Analytical containers do not currently write metadata; their
 ## 7. SPK conversion, frames and provenance
 
 `cargo xtask spk convert --raw <spk|dir>... --out <file.octant>` (alias
-`cargo xtask jpl convert`) streams one or more DAF/SPK files into a v4 numerics
-container:
+`cargo xtask jpl convert`) streams one or more DAF/SPK files into a v5 numerics
+container; `cargo xtask spk rewrap-v5 --in <v4.octant> --out <v5.octant>`
+losslessly rewraps an existing v4 container:
 
 - DAF/SPK reader supports little- and big-endian files (`ND=2, NI=6`), SPK types
   1, 2, 3, 5, 8, 9, 12, 13, 14, 15, 17, 18, 19, 20, 21; mixed types in one
@@ -480,12 +535,20 @@ container:
   for compatible layouts/uniform grids (`BTreeMap`, O(n log n)), with later
   inputs having higher priority; overlap resolution follows SPICE kernel
   precedence and half-open record intervals (equal adjacent endpoints allowed).
-  Output is written to a temporary file with incremental SHA-256 and atomically
-  renamed; RAM is O(banks + small buffers), independent of the multi-GB input
-  size. DE441 (3 130 220 992 B compact container from two ~3.3 GB SPK parts,
-  16 sections; 3 374 421 632 B in the earlier 64-byte-padded layout) converts
-  with MaxRSS ~3.2–3.3 GB (including mapped input pages); timing depends on
-  host load (O2 ~51 s on a loaded host; X1 paired 137.72 → 122.45 s).
+  Output is written to a temporary file with incremental chunked SHA-256
+  (per 4 MiB chunk, SHA-NI via pinned `sha2 = "=0.10.9"`) and atomically
+  renamed; the streaming `PayloadWriter` hashes each 4 MiB chunk in one pass
+  while writing (no extra pass), then appends the chunk table, zero padding and
+  root digest. Input SHA-256 is computed in background scoped threads. RAM is
+  O(banks + small buffers), independent of the multi-GB input size. DE441
+  (v5 container with the same 3 130 220 992 B content as the v4 compact
+  layout, plus 747 chunks × 32 B + padding = +23 936 B, 16 sections; 3 374 421 632 B
+  in the earlier 64-byte-padded layout) converts with MaxRSS ~3.26 GB
+  (including mapped input pages). With SHA-NI and chunked hashing the `spk
+  convert` command now takes 6.318 s for DE441 (from 44.414 s, 7.03×),
+  0.290 s for DE440 (1.832 → 0.290 s, 6.32×) and 0.129 s for DE440s
+  (0.691 → 0.129 s, 5.35×); `rewrap-v5` takes 9.04 s for DE441 and less for the
+  smaller kernels (see `benchmarks.md`).
 - Frames accepted: NAIF `1` (identity), `17` ECLIPJ2000 (X rotation
   `84 381.448″`), `1 900 017` ECLIPJ2000_DE405 (X rotation `84 381.412″`) and
   user `--fixed-frame ID:identity|rotx|roty|rotz:ARCSEC`; rotations are applied
@@ -502,10 +565,13 @@ container:
 
 `Container::parse(bytes, verify)` validates, in order:
 
-1. minimum length 128, magic, `format_version = 4`, endianness marker,
-   `header_len = 128`, header flags/reserved fields, `total_len`,
-   `section_table` bounds/offsets, `section_count > 0`, metadata/index
-   presence/alignment/overlap/tail padding;
+1. minimum length 128, magic, `format_version = 5`, endianness marker,
+   `header_len = 128`, header flags (bit 2 `CHUNKED_SHA256` required, unknown
+   bits zero) and reserved fields, `total_len % 64 == 0`, `chunk_table_offset`
+   alignment/bounds, `chunk_count`/`total_len` relation and zero trailing
+   padding, `section_table` bounds/offsets, `section_count > 0`,
+   metadata/index presence/alignment/overlap/containment within the content
+   (`< chunk_table_offset`);
 2. each section: enums, `body_id`, frame scheme/id, coordinate bound, alpha,
    finite ordered validity, `term_count > 0`, 64-byte aligned `term_offset` and
    multiple-of-64 `term_len`, payload bounds/overlap; analytical extension
@@ -520,8 +586,13 @@ container:
 4. sorted strictly increasing section keys, per-body analytical consistency
    (frame/coordinate/units/time scale/validity), table-order term ranges
    disjoint, index blob validation;
-5. payload SHA-256 when `Verify::Payload` (mismatch →
-   `DataError::ChecksumMismatch { expected, actual }`).
+5. chunk tree when `Verify::Payload`: every 4 MiB chunk digest against the
+   chunk table and the domain-separated root against `payload_sha256`
+   (mismatch → `DataError::ChecksumMismatch { expected, actual }`). On `std` +
+   `parallel` with more than one chunk, chunks are hashed concurrently on
+   rayon, then digests and the root are checked/folded in chunk order and
+   structural validation runs in parallel via `rayon::join`; structural errors
+   win over checksum errors, matching the sequential order.
 
 All arithmetic is checked (`checked_add`, `checked_mul`, `try_from`), slices
 are accessed through `get(..)`, and malformed input produces a typed
@@ -557,37 +628,45 @@ only with more than one worker); a failure reports the lowest failing byte
 offset as `CorruptSection`, deterministically matching sequential priority.
 Small, sequential, `no_std` and fuzz inputs keep the allocation-free
 sequential loop; `all_finite_slice` stays an auto-vectorisable 8-element
-check. `Verify::Payload` overlaps the payload SHA-256 with structural
-validation via `rayon::join`; a structural error still wins over
-`ChecksumMismatch`. The parallel path allocates a small per-section result
-vector (`~42 KiB` for VSOP2013), a bounded chunk result (`≤ 4 × threads`), and
-initializes the global rayon pool on first use (physical cores unless
-`RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` or an application pool is present);
-`Container` itself owns no heap storage. The small VSOP87/ELP82B containers
-stay below 2 MiB and on the sequential path.
+check. `Verify::Payload` overlaps chunk hashing with structural validation via
+`rayon::join`; a structural error still wins over `ChecksumMismatch`. Chunk
+verification itself hashes multi-chunk payloads concurrently (results reduced
+in chunk order, deterministic); single-chunk and sequential builds hash in
+order without allocation. On that path the payload hasher is the pinned `sha2`
+crate (`=0.10.9`, runtime SHA-NI on x86/x86-64, portable fallback; no `asm`
+feature). The parallel path allocates a small per-section result vector
+(`~42 KiB` for VSOP2013), a bounded chunk result (`≤ 4 × threads`), per-chunk
+digests for multi-chunk verification, and initializes the global rayon pool on
+first use (physical cores unless `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` or an
+application pool is present); `Container` itself owns no heap storage. The
+small VSOP87/ELP82B containers stay below 2 MiB and on the sequential path
+(one 4 MiB chunk each, +32 B chunk table +32 B padding = +64 B per file).
 
 ## 9. Shipped analytical instances
 
 ### VSOP87
 
-- `format_version = 4`, `term_schema = 8`, `OCTBANK4` (`bank_version = 4`),
+- `format_version = 5`, `term_schema = 8`, `OCTBANK4` (`bank_version = 4`),
   `bank_kind = 1`, `time_unit = 1`, `bank_mode = 2`
   (`LINEAR|PER_TERM_PHI|ZERO_S`): three stored `f64` planes (`C`, `phi0`,
   `phi1`); `S` is a logical zero plane with no bytes. Section `kind = 2`,
   `alpha = 0..=5`, `series_id = 0`.
 - Term mapping: `S = 0` (omitted by `ZERO_S`), `C = A` (recomputed
   `sqrt(S² + K²)`), `phi0 = B`, `phi1 = C`.
-- 726 sections, 208 823 terms, **5 307 712 bytes** total (+11 456 B vs v3
-  due to 16-byte-larger section records; bank payload unchanged).
+- 726 sections, 208 823 terms, **5 308 032 bytes** total (v4 was 5 307 712 B;
+  +320 B = +64 B per file for one 32-byte chunk digest, 32-byte zero pad and
+  header fields). Content bytes `bytes[128..chunk_table_offset)` are unchanged
+  from the v4 layout; v4 itself was +11 456 B vs v3 due to 16-byte-larger
+  section records).
 
-| file | sections | terms | bytes |
-|---|---:|---:|---:|
-| `vsop87a.octant` | 154 | 42 520 | 1 083 712 |
-| `vsop87b.octant` | 135 | 35 080 | 897 536 |
-| `vsop87c.octant` | 143 | 47 766 | 1 202 688 |
-| `vsop87d.octant` | 140 | 31 577 | 815 616 |
-| `vsop87e.octant` | 154 | 51 880 | 1 308 160 |
-| **total** | **726** | **208 823** | **5 307 712** |
+| file | sections | terms | bytes (v5) | SHA-256 |
+|---|---:|---:|---:|---|
+| `vsop87a.octant` | 154 | 42 520 | 1 083 776 | `4acbdcf053c4b188e362368e6c6229dcedf320c32627e93f4ec0b5fa9ee9f4ea` |
+| `vsop87b.octant` | 135 | 35 080 | 897 600 | `664d1b50b44ec4c1f2231e509c576a3d01312750e802edbc4de8e54b92ea2abe` |
+| `vsop87c.octant` | 143 | 47 766 | 1 202 752 | `f89a5c81e87bab4f293d0af01d333d30080ef0d156d68c3b5c96afdb241471e5` |
+| `vsop87d.octant` | 140 | 31 577 | 815 680 | `c0842b643f3053509c21c8fa1ebde074204af289ceffc060b27f25af96d631c7` |
+| `vsop87e.octant` | 154 | 51 880 | 1 308 224 | `c3659faf6f89f446c0a03a10f54ebd690aefe485448632c29f1e589e2c52b5d5` |
+| **total** | **726** | **208 823** | **5 308 032** | |
 
 ### ELP2000-82B
 
@@ -604,8 +683,10 @@ stay below 2 MiB and on the sequential path.
   `C = 0`, `phi0 = B + Σ m_j*c_j0`, `phi1 = Σ m_j*c_j1`; `arg_count` 4–11,
   `coef_count = 0`, `arg_max_power = 1`, no calibration/period).
 - 36 sections, 37 872 terms (2 645 multi-argument, 35 227 linear),
-  **1 135 552 bytes**; payload SHA-256
-  `b6be0780752e69158683e091fe6aacf8e21d34dc84511e6a4bc3c762dc511f2f`.
+  **1 135 616 bytes** (v4 was 1 135 552 B, +64 B); file SHA-256
+  `2a0278556c35ecac86fb679c733735a21a4fe45beaa9c2319dfa0d1c43440ae0`;
+  payload root SHA-256
+  `6c35f1dbceed55a874deee455005da49f358a1006f3212fa91fa569e589efd59`.
 
 ### Planetary theories (fetch-only)
 
@@ -614,7 +695,9 @@ table and `OCTBANK4` bank (`time_unit = 1`, `bank_mode = 1`
 `LINEAR|SHARED_TABLE`): one deduplicated `(φ0, φ1)` table per body, terms
 stably sorted by argument index, `u16` indices. 27 all-zero-sine sections use
 `ZERO_S` (cosine plane + index, 10 B/term); the other 1 910 use
-`INTERLEAVED_SC` (`[S_i, C_i]` pairs + index, 18 B/term). Measured v4 sizes:
+`INTERLEAVED_SC` (`[S_i, C_i]` pairs + index, 18 B/term). Measured v4 sizes
+(the converter now writes v5: the same content plus one 32-byte digest per
+4 MiB chunk and padding to 64 bytes; reconvert fetch-only containers):
 
 | file | terms | distinct args | sections | bytes |
 |---|---:|---:|---:|---:|
@@ -629,7 +712,7 @@ The 27 `ZERO_S` sections are 8 (VSOP2013), 7 (VSOP2010), 6 (TOP2013) and 6
 
 ### JPL DE numerical containers (fetch-only)
 
-`cargo xtask spk convert` writes one `OCTNUM4` bank per merged
+`cargo xtask spk convert` writes v5 containers with one `OCTNUM4` bank per merged
 `(target, center)` pair, usually encoding 1 (`ChebUniformFixed`, SPK types
 2/3), with `body_id` canonical or `0`, `target`/`center` NAIF ids, XYZ km/km/s
 in ICRF/J2000 equatorial, TDB seconds past J2000. Data are not committed or
@@ -638,19 +721,28 @@ accuracy and converted sizes.
 
 ## 10. Compatibility notes
 
-- One container format exists (`format_version = 4`, `term_schema = 8`); v1..v3
-  containers and old `OCTBANK3`/`OCTCHEB1` banks are rejected with typed errors.
-  There is no legacy fallback reader.
+- One container format exists (`format_version = 5`, `term_schema = 8`); v1..v4
+  containers and old `OCTBANK3`/`OCTCHEB1` banks are rejected with typed errors
+  (`UnsupportedVersion { found, supported: 5 }` for v1..v4). There is no legacy
+  fallback reader and no dual-reader.
+- v5 keeps the v4 128-byte header and section records and the `OCTBANK4` /
+  `OCTNUM4` bank layouts, magic and `bank_version = 4` byte-for-byte; content
+  `bytes[128..chunk_table_offset)` is byte-identical to v4. It replaces the
+  payload SHA-256 with the chunk-table/root tree, sets header flag bit 2, uses
+  bytes `120..128` for `chunk_table_offset` and appends the chunk table plus
+  zero padding; every container grows by `32 * chunk_count + padding`
+  (+64 B for a single-chunk analytical file, +23 936 B for DE441).
 - The analytical bank payload layout, flags and planes are identical to the
   former schema-6 revision 3; the container header/section record grew to
-  128 bytes and gained `target`, `center`, `frame_scheme`, `frame_id`,
+  128 bytes in v4 and gained `target`, `center`, `frame_scheme`, `frame_id`,
   `bank_kind`, `series_id: u32`, `flags`, `index_*` and `bank_mode: u16`
-  (`term_size` was removed).
+  (`term_size` was removed); v5 does not change the section record.
 - The section sort key is
   `(body_id, target, center, frame_scheme, frame_id, coordinate, series_id, alpha)`.
   Single-series analytical callers that used `find(body, coordinate, alpha)`
   still work (`series_id = 0`); use `find_series`/`find_key` for explicit
   series/target/center.
-- The archive name `octant-data-v4.tar.zst` refers to the container
-  `format_version = 4`, `term_schema = 8`; the analytical archive still
-  contains only VSOP87 and ELP2000-82B containers.
+- The archive name `octant-data-v5.tar.zst` refers to the container
+  `format_version = 5`, `term_schema = 8`; the analytical archive still
+  contains only VSOP87 and ELP2000-82B containers. The former
+  `octant-data-v4.tar.zst` archive is superseded and removed.

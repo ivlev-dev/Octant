@@ -1,8 +1,9 @@
 # Octant threat model
 
-Status: applies to the current workspace — universal `.octant` container v4
-(`format_version = 4`, `term_schema = 8`, analytical `OCTBANK4` and numerical
-`OCTNUM4`, `bank_version = 4`), data archive **v4** (`octant-data-v4.tar.zst`),
+Status: applies to the current workspace — universal `.octant` container v5
+(`format_version = 5`, `term_schema = 8`, chunked SHA-256 with 4 MiB chunks and
+domain-separated root, analytical `OCTBANK4` and numerical `OCTNUM4`,
+`bank_version = 4`), data archive **v5** (`octant-data-v5.tar.zst`),
 VSOP87 A–E, ELP2000-82B, fetch-only VSOP2013/VSOP2010/TOP2013/TOP2010, and the
 fetch-only JPL DE/SPK numerical path (`octant-spk` + `octant-jpl`). Container
 and archive formats are specified in [`docs/container.md`](docs/container.md)
@@ -20,8 +21,8 @@ authentication, no user database and no privileged daemon.
 | Ephemeris coefficients | wrong values silently produce wrong positions | `data/**/octant/*.octant`, release archive, locally converted SPK containers |
 | Container parser | memory safety and availability for any caller | `crates/octant-data/src/{container,numeric,index}.rs` |
 | File loader | path confinement, symlink and race handling | `crates/octant-data/src/{store,path,mmap}.rs` |
-| Payload digest | detects corruption and tampering, not forgery | container header, `SHA256SUMS` |
-| Release archive | the artifact users actually install | `dist/octant-data-v4.tar.zst` |
+| Payload digest | detects corruption and tampering, not forgery | container header (chunk-table root), chunk table, `SHA256SUMS` |
+| Release archive | the artifact users actually install | `dist/octant-data-v5.tar.zst` |
 | License boundary | VSOP/TOP and NAIF/JPL data must not be redistributed | `NOTICE`, `docs/licenses.md`, packaging scripts |
 | SPK converter | reads untrusted multi-GB binary SPK files; atomic output | `xtask/src/spk/{daf,convert,mmap}.rs` |
 | Build reproducibility | a rebuilt archive must be byte-identical | `scripts/package-data.sh`, `xtask` |
@@ -54,7 +55,9 @@ Adversaries **in scope**:
 - A malicious or buggy container: every header field, section record, bank
   offset, descriptor, time tag, block index and coefficient is attacker-controlled.
 - A malicious or malformed SPK/DAF input to the converter (bad summary
-  directory, endianness, type tail, truncated words, non-finite values).
+  directory, endianness, type tail, truncated words, non-finite values), or a
+  malformed v4 input passed to `spk rewrap-v5` (must fail with typed errors,
+  validate the old payload SHA-256 and never write outside `--out`).
 - A path-injection attempt through the public API or `OCTANT_*_FILE`
   environment variables: `..`, absolute paths, separators, symlinks, odd
   extensions.
@@ -176,14 +179,30 @@ optional index).
 **Impact.** Wrong ephemeris values, or a parser error. Wrong values are worse
 than a crash because they are silent.
 
-**Mitigation.** Every container carries `payload_sha256` over `bytes[128..]`;
-`Container::parse(Verify::Payload)` recomputes it. The whole file digest is in
-the external `SHA256SUMS`; the release archive ships one and
-`scripts/verify-data.sh` re-checks every entry plus the payload digest inside
-each container. The data pipeline (`cargo xtask check`, `cargo xtask elp82b
-check`) rebuilds containers and compares them byte-for-byte with the committed
-files. The SPK converter hashes its inputs into metadata and writes output via a
-temporary file + atomic rename with incremental payload SHA-256.
+**Mitigation.** Every v5 container carries a chunked integrity tree: content
+`bytes[128..chunk_table_offset)` is split into 4 MiB chunks, the header's
+`chunk_table_offset` points at a table of `chunk_count × 32`-byte SHA-256
+digests, the header flag `CHUNKED_SHA256` is required, and header
+`payload_sha256` is the domain-separated root (`b"OCTANT-V5-CHUNKED-SHA256"` ‖
+u64 LE `CHUNK_SIZE` ‖ u64 LE `hashed_len` ‖ u64 LE `chunk_count` ‖ digests).
+`Container::parse(Verify::Payload)` recomputes every chunk digest, compares
+each to the table in order and checks the root; any mismatch is
+`DataError::ChecksumMismatch { expected, actual }`. With `std` + `parallel`
+and `chunk_count > 1`, chunks hash concurrently on rayon, then checks/fold run
+in chunk order with deterministic errors; structural validation is awaited in
+parallel and a structural error always wins over `ChecksumMismatch`. Single
+chunk/`no_std`/sequential stays allocation-free. `Verify::HeaderOnly` never
+hashes, and `Container::verify_payload()`/`File::verify_payload()` perform the
+same check later. SHA-256 uses pinned `sha2 = "=0.10.9"` with runtime SHA-NI
+on x86/x86-64 (portable fallback, no `asm`). The whole file digest is in the
+external `SHA256SUMS`; the release archive ships one and
+`scripts/verify-data.sh` re-checks every entry plus chunk table, root and
+padding inside each container. The data pipeline (`cargo xtask check`,
+`cargo xtask elp82b check`) rebuilds containers and compares them byte-for-byte
+with the committed files. The SPK converter hashes inputs into metadata in
+background scoped threads and writes output via a temporary file + atomic
+rename with streaming per-chunk SHA-256 in `PayloadWriter`; `rewrap-v5`
+validates the old v4 payload SHA-256 before writing v5.
 
 Analytical `File::dataset()` performs one `Payload` parse/validation on the
 first call and builds the dataset from that same container; `OnceLock` caches
@@ -235,9 +254,12 @@ failing byte offset (`CorruptSection`) deterministically.
 
 **Mitigation.** The sequential parser/validation path is `no_std`,
 allocation-free and contains no `unsafe`, and validates in the order documented
-in `docs/container.md` §8: magic, version (`4`), endianness, header length,
-header flags/reserved fields, `total_len == bytes.len()` and `% 64 == 0`,
-section-table bounds, metadata/index presence/alignment/overlap/tail padding;
+in `docs/container.md` §8: magic, version (`5`), endianness, header length,
+header flags/reserved fields (`CHUNKED_SHA256` required, unknown bits zero),
+`total_len == bytes.len()` and `% 64 == 0`, `chunk_table_offset` alignment and
+bounds, `hashed_len`/`chunk_count`/`total_len` relation and zero trailing
+padding, section-table bounds, metadata/index presence/alignment/overlap and
+containment before `chunk_table_offset`;
 per-section enums, frame scheme/id, coordinate bound, alpha, finite ordered
 validity, `term_count > 0`, 64-byte aligned offsets/multiple-of-64 lengths,
 payload bounds/overlap, extension fields; analytical bank layout/planes/
@@ -247,8 +269,9 @@ non-zero, multiple of 8, `>= payload`; compact exact-payload or legacy
 64-byte-padded with every tail byte `[payload..stride)` zero)/descriptor table/
 ascending time tags/block-index maxima/aux parameters/SoA planes/finiteness;
 sorted strictly increasing section keys, per-body analytical consistency,
-cross-section range disjointness, optional `OCTIDX1` index structure; payload
-digest; tail padding zero and `< 64` bytes.
+cross-section range disjointness, optional `OCTIDX1` index structure; chunk
+table/root verification when `Verify::Payload`; trailing chunk-table padding
+zero and `< 64` bytes.
 
 With `std` and the optional `parallel` feature, containers of at least 2 MiB
 with at least two sections run the independent per-section checks (analytical
@@ -261,10 +284,12 @@ validated in chunks across the pool (including the per-record tail check for
 legacy padded strides); the failing chunk with the lowest byte offset is
 selected, returning `CorruptSection` deterministically with the same
 kind/priority as the sequential loop. Small inputs, sequential/`no_std`/fuzz
-builds keep the allocation-free loop. On that path the payload SHA-256 is
-computed concurrently with structural validation, but validation is still
-awaited first, so a structural error wins over `ChecksumMismatch`. The parallel
-path allocates one bounded per-section result vector, a bounded chunk result
+builds keep the allocation-free loop. On that path the chunked payload SHA-256
+is computed concurrently with structural validation (multi-chunk payloads hash
+4 MiB chunks concurrently, checking/folding in chunk order deterministically),
+but validation is still awaited first, so a structural error wins over
+`ChecksumMismatch`. The parallel path allocates one bounded per-section result
+vector, per-chunk digests for multi-chunk verification, a bounded chunk result
 (≤ 4 × threads) and may initialize the global rayon pool (physical-core sized,
 respecting `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS`); it performs no unchecked
 arithmetic and adds no `unsafe`.
@@ -278,12 +303,14 @@ three audited `as_slice` zero-copy helpers (T-06/T-11), not parser logic.
 The SPK converter parses untrusted DAF/SPK files with checked bounds, integer/
 finite validation, typed error strings (`UnsupportedSpkType`,
 `UnsupportedDynamicFrame`, `UnsupportedFrameRotation`, invalid directory/tail),
-and writes only to the requested `--out` path. Input SHA-256 is computed in
-background scoped threads over the read-only mmap; the output pipeline hands
-fixed 4 MiB staging buffers to a dedicated writer/hasher thread (bounded
-channels, no new `unsafe`), producing a byte-identical stream and digest.
-Numeric-bank validation in the parallel container path (including the chunked
-numeric path) preserves deterministic lowest-offset error reporting.
+and writes only to the requested `--out` path. Input SHA-256 (`sha2`/SHA-NI) is
+computed in background scoped threads over the read-only mmap; the output
+pipeline hands fixed 4 MiB staging buffers to a dedicated writer/hasher thread
+(bounded channels, no new `unsafe`), which hashes each 4 MiB chunk in one pass
+and then writes the chunk table/pad/root, producing a deterministic stream.
+`rewrap-v5` validates the old v4 header/payload SHA-256 and requires regular
+files. Numeric-bank validation in the parallel container path (including the
+chunked numeric path) preserves deterministic lowest-offset error reporting.
 
 **Residual.** Validation is hand-written. A missing check is a bug; the fuzz
 targets and the deterministic `fuzz_like` harness exist to find it. Coverage is
@@ -361,7 +388,7 @@ inputs are a correctness concern, not a memory-safety one.
 
 ### T-08 — Archive tampering and authenticity
 
-**Scenario.** A user downloads `octant-data-v4.tar.zst` from a mirror that
+**Scenario.** A user downloads `octant-data-v5.tar.zst` from a mirror that
 serves a modified archive and a matching `SHA256SUMS`.
 
 **Impact.** Arbitrary coefficients, or extra files such as fetch-only VSOP2013
@@ -370,14 +397,17 @@ or JPL DE containers.
 **Mitigation.** The archive is deterministic and its contents are allowlisted:
 `scripts/verify-data.sh` rejects any member outside the expected thirteen,
 checks metadata (mode 0644, uid/gid 0, mtime 0), verifies `SHA256SUMS` inside
-the archive, validates every container header (`format_version = 4`,
-128-byte sections, `term_schema = 8`, `OCTBANK4` with `bank_version = 4`, known
-flags `0x1FFF`, zero/interleaved offset invariants, `u16` indices), the exact
-container sizes and the merged/index `manifest.toml` against the archived bytes.
-The packaging script refuses to include planetary or JPL data. The archive bit
-pattern is reproducible, so independent rebuilds can be compared out of band;
-the current artifact is `octant-data-v4.tar.zst` (**2 975 571 B**, SHA-256
-`31be48aa7ba380491eefcef1c376101141c5c0110cbf08a509eaa7871d1bea14`).
+the archive, validates every container header (`format_version = 5`, required
+`CHUNKED_SHA256` flag bit 2, `chunk_table_offset`, 128-byte sections,
+`term_schema = 8`, `OCTBANK4` with `bank_version = 4`, known flags `0x1FFF`,
+zero/interleaved offset invariants, `u16` indices), the chunk table, every
+4 MiB chunk digest, the domain-separated root and zero trailing padding, the
+exact container sizes and the merged/theory `manifest.toml` v5 fields against
+the archived bytes. The packaging script refuses to include planetary or JPL
+data. The archive bit pattern is reproducible, so independent rebuilds can be
+compared out of band; the current artifact is `octant-data-v5.tar.zst`
+(**2 974 922 B**, SHA-256
+`e3909c30120cb1320d13e9b72101fcd40feeee5e435fb4607f0573578463e1ee`).
 
 **Residual.** There is no signature or transparency log. A mirror that controls
 both files defeats the checksum. Downstreams should pin the archive SHA-256 in
@@ -457,10 +487,16 @@ sites are exempt, each with a SAFETY comment. The library inventory is exactly
    `sin`/`cos`, Chebyshev and single-date term-sum intrinsics behind runtime
    feature detection, with scalar, portable and reference/libm fallbacks.
    `sincos/chebyshev.rs` and all `KernelSet::sum_terms_1date_*` safe wrappers
-   use safe code only; the wrappers check slice lengths and validate every
+   use safe code only; checked wrappers verify slice lengths and validate every
    `u16` argument index against the trig table (AVX2/SSE4.1 vector maximum)
-   before any pointer load, and out-of-range indices panic without an
-   out-of-bounds read. The rejected gather/prefetch variants were not added.
+   before any pointer load. The Y3 prevalidated wrappers take a
+   `ValidatedTermIndices` token whose private fields can only be created by
+   `KernelSet::validate_term_indices(index, table_len)` (all indices <
+   `table_len`, cap 65 536); they still check slice lengths and
+   `trig.len() >= table_len` in O(1), so out-of-range indices panic without an
+   out-of-bounds read on both checked and prevalidated paths. `const CHECK:
+   bool` selects the vector check only at compile time; no new `unsafe` or
+   `allow` was added. The rejected gather/prefetch variants were not added.
 
 `octant-data` and `octant-series` keep `#![deny(unsafe_code)]` with the
 allowlist; every other crate — including `octant-spk`, `octant-jpl`,
@@ -499,9 +535,11 @@ The sequential `octant-data` parser is `no_std` and allocation-free; with `std`
 `section_count` plus a bounded chunk result (≤ 4 × threads), and may initialize
 the global rayon pool. `copy-fallback` allocates exactly the checked file size.
 The SPK converter writes streamed output with bounded buffers (4 MiB staging
-buffers, bounded channels, output worker) and one scoped hashing thread per
-input; its peak RSS is dominated by the mmap'ed input pages, not by a
-full in-memory copy.
+buffers, bounded channels, output worker hashing chunks in one pass) and one
+scoped hashing thread per input; its peak RSS is dominated by the mmap'ed input
+pages, not by a full in-memory copy (`rewrap-v5` streams with ~7.6 MB RSS).
+The parallel v5 chunk hasher allocates only per-chunk digests; single-chunk,
+`no_std` and non-parallel builds stay allocation-free.
 
 **Residual.** A multi-GB valid container can still take noticeable time to
 validate/evaluate (and SHA-256 costs ~seconds at GB/s rates). Extraction of an
@@ -515,19 +553,23 @@ by design; callers with tighter requirements should use a lower limit via
 ### T-13 — Version confusion and downgrade
 
 **Scenario.** An old or relabelled container is interpreted with the wrong
-header/section/bank layout: `format_version` 1..3 with 112-byte sections and
-`OCTBANK3`/`OCTCHEB1`, a bank with `bank_version` other than 4, an unknown
-numeric encoding, or a future version fed to an old reader.
+header/section/bank layout: `format_version` 1..4 with the old plain payload
+SHA-256 (no chunk table), `OCTBANK3`/`OCTCHEB1`, a bank with `bank_version`
+other than 4, a missing `CHUNKED_SHA256` flag, a shifted `chunk_table_offset`,
+an unknown numeric encoding, or a future version fed to an old reader.
 
 **Impact.** Misparsed sections, wrong coefficients or a crash.
 
-**Mitigation.** Only `format_version = 4` (128-byte sections),
+**Mitigation.** Only `format_version = 5` (128-byte header/sections, required
+`CHUNKED_SHA256` flag bit 2, valid `chunk_table_offset`/chunk table/padding),
 `term_schema = 8`, `bank_kind` 1/2 and `bank_version = 4` are accepted; any
-other value is rejected with `UnsupportedVersion { found, supported: 4 }`,
-`UnsupportedTermSchema`, `UnsupportedBankKind`, `UnsupportedBankVersion` or
-`UnsupportedNumericEncoding`. Relabelling also breaks the required
-`section_table_len = 128 * section_count` and bank magic checks (`OCTBANK4` /
-`OCTNUM4`). There is no legacy fallback reader.
+other value is rejected with `UnsupportedVersion { found, supported: 5 }`,
+`UnsupportedTermSchema`, `UnsupportedBankKind`, `UnsupportedBankVersion`,
+`InvalidHeader` or `UnsupportedNumericEncoding`. Relabelling also breaks the
+required `section_table_len = 128 * section_count`, `chunk_count`/`total_len`
+relation, chunk table/root checks and bank magic checks (`OCTBANK4`/`OCTNUM4`).
+There is no legacy fallback reader and no v4 dual-reader; `rewrap-v5` is the
+explicit offline conversion path.
 
 **Residual.** A future schema added without bumping `format_version` would be
 read as an unknown schema and rejected (`UnsupportedTermSchema`), not guessed.
@@ -562,12 +604,15 @@ These must remain true; a change that breaks one needs a threat-model update:
 2. No crate `unsafe` outside the three inventoried files and five allow
    attributes (`mmap.rs` 1, `container.rs` 3 `as_slice` helpers, `sincos/x86.rs`
    1); `xtask` has exactly one separate allow in `xtask/src/spk/mmap.rs`.
+   Prevalidated index tokens (Y3) are safe code and cannot be forged outside
+   `KernelSet::validate_term_indices`.
 3. `DataRoot::open` accepts only the allowlisted names; `open_path` stays inside
    the canonical root and rejects symlinks/reparse points. Explicit
    `OCTANT_*_FILE` paths require `OCTANT_DATA_DIR`, resolve through it, and are
    rejected outside the root (`PathNotAllowed`/`SymlinkNotAllowed`).
-4. Every accepted container has a verified `payload_sha256` when the caller uses
-   `Verify::Payload`; the archive verifier always checks it.
+4. Every accepted container has a verified chunk table and root
+   (`payload_sha256`) when the caller uses `Verify::Payload`; the archive
+   verifier always checks every 4 MiB chunk digest and the root.
 5. All stored `f64` values in a validated container (analytical and numerical)
    are finite.
 6. Release archives contain exactly the allowlisted files; never VSOP2013,
@@ -590,7 +635,7 @@ These must remain true; a change that breaks one needs a threat-model update:
 | Numerical encodings/graph tests | `cargo test -p octant-spk`, `cargo test -p octant-jpl` |
 | SPK converter tests | `cargo test -p xtask` (and `octant-spk --test writer_roundtrip`) |
 | Fuzzing (fallback) | `./fuzz/run-fuzz-like.sh 200` |
-| Fuzzing (coverage-guided) | `cargo +nightly fuzz run container_v4` (see `fuzz/README.md`) |
+| Fuzzing (coverage-guided) | `cargo +nightly fuzz run container_v4` (see `fuzz/README.md`; 1 185 v5 seeds) |
 | Path confinement | unit tests in `crates/octant-data/src/path.rs` and `store.rs` |
 | Unsafe audit | `.github/workflows/ci.yml` `unsafe-audit` |
 
@@ -598,8 +643,8 @@ These must remain true; a change that breaks one needs a threat-model update:
 
 Revisit this document when any of the following changes:
 
-- the container format, term schema, analytical/numeric bank layouts or index
-  blob;
+- the container format, chunked SHA-256 tree/domain/chunk size, term schema,
+  analytical/numeric bank layouts or index blob;
 - the loader's path resolution, mmap, copy-fallback or size-limit logic;
 - the data archive contents or packaging script;
 - the `unsafe` inventory (`octant-data` mmap/as_slice, `octant-series`, `xtask`

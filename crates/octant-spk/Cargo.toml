@@ -30,3 +30,6 @@ parallel = ["std", "octant-data/parallel"]
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+sha2 = "=0.10.9"

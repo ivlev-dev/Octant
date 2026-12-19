@@ -93,6 +93,15 @@
 //! six coordinates and several time powers: measured reuse is 7.96x for
 //! VSOP2013 and 12.36x for TOP2010. The bank keeps that deduplicated table and
 //! the per-term `u16` index in the file, so the loader reads both zero-copy;
+//! At load time `Planetary::build` validates every section's index plane once
+//! against the body's shared argument count and, for native little-endian
+//! aligned planes, stores a [`octant_series::ValidatedTermIndices`] token next
+//! to the section. Single-date shared evaluation passes that token to the
+//! prevalidated `KernelSet::sum_terms_1date_*` kernels, so the hot path does
+//! not rescan all indices on every call; the kernels still check in O(1) that
+//! the trig table has the validated number of rows (the [`Workspace`] is sized
+//! from `ArgumentTable::len`). Unaligned or big-endian byte fallbacks keep the
+//! checked decoding path.
 //! amplitudes may live in one interleaved `[S, C]` pair plane or in separate
 //! `S`/`C` planes, and an all-zero `S` or `C` plane is a logical zero with no
 //! stored bytes. `time_unit = 1` fixes `t` as Julian millennia.

@@ -38,11 +38,112 @@ Data environments: `OCTANT_PLANETARY_DIR` (default
 for `system`), `OCTANT_PLANETARY_DATA` (raw `.ctl`, default
 `/tmp/octant-planetary-data`), `OCTANT_SYSTEM_BENCH_ROUNDS`.
 `octant-spk`/`octant-jpl` real-kernel checks take `OCTANT_JPL_DE440S`; converted
-containers live outside the repository (compact local cache
-`~/.cache/jpl-converted-compact`; 64-byte-padded v4 comparison outputs in
-`~/.cache/jpl-converted-v4pad`).
+containers live outside the repository. Current v5 caches:
+`~/.cache/jpl-converted-v5` (15 files; content and states bit-for-bit identical
+to v4 compact) and `~/.cache/v5-planetary`; the v4 compact and 64-byte-padded
+comparison outputs (`~/.cache/jpl-converted-compact`,
+`~/.cache/jpl-converted-v4pad`) are historical baselines.
 
-## Universal v4 regression (analytical)
+## Y2 — container v5 (chunked SHA-256) and SHA-NI converter (current)
+
+Release, paired runs on the noisy development host (ratios/order, not clean
+absolutes; host load varied). Format v5 keeps the section/bank content
+byte-for-byte and replaces the whole-payload SHA-256 with a 4 MiB chunk tree
+(chunk table after content, domain-separated root in `payload_sha256`).
+`Container::parse(Verify::Payload)` hashes chunks concurrently on rayon when
+`std` + `parallel` and `chunk_count > 1`; single-chunk, `no_std` and
+no-`parallel` builds stay sequential and allocation-free. SHA-256 now comes
+from pinned `sha2 = "=0.10.9"` with runtime SHA-NI (measured ~1 409 MB/s on
+this host; portable fallback otherwise, no `asm` feature).
+
+Load (`v4` baseline → `v5`, all paired, release; `HeaderOnly` and state
+evaluation are in noise / no regression):
+
+| Case | v4 (ms) | v5 (ms) | Ratio |
+|---|---:|---:|---:|
+| DE441 `Container::parse` `Payload` | 2254.6 | 832.1 | **2.71×** |
+| DE441 `Ephemeris::from_bytes` | 2200.4 | 788.6 | 2.79× |
+| DE441 `File::open_path`+`ephemeris` | 2305.3 | 852.0 | 2.71× |
+| DE441 deferred `verify_payload` | 2195.5 | 880.1 | 2.49× |
+| DE441 `HeaderOnly` | 245.7 | 254.4 | ~1.04× (noise) |
+| DE440 `parse Payload` | 81.6 | 28.4 | 2.88× |
+| DE440 `File::open+ephemeris` | 84.2 | 33.0 | 2.55× |
+| DE440s `parse Payload` | 24.5 | 11.9 | 2.05× |
+| DE440s `File::open+ephemeris` | 24.5 | 10.2 | 2.39× |
+| DE440s deferred `verify_payload` | 25.0 | 11.2 | 2.23× |
+| VSOP2013 dataset `Payload` | 42.47 | 26.19 | 1.62× (13 chunks) |
+| TOP2010 dataset `Payload` | 4.70 | 3.66 | 1.28× |
+| VSOP87A/ELP82B dataset `Payload` | — | — | ~1.0× (single chunk, +32–64 B) |
+
+Chunk scaling isolated on DE441: single-thread `Payload` ~2520 ms → 8-rayon
+~557 ms (**4.53×**), 4 threads ~754 ms; the paired 2.71× includes structural
+validation and file I/O outside hashing. DE441 content is 3 130 220 992 B;
+v5 adds 747 chunks × 32 B + padding = **+23 936 B** (3 130 244 928 B).
+VSOP87 files each gain +64 B; ELP82B +64 B; archived analytical content bytes
+are unchanged.
+
+Converter (`cargo xtask spk convert`, SHA-NI + streaming per-chunk hashing in
+`PayloadWriter`; no extra pass; input SHA-256 in background scoped threads;
+deterministic output SHA):
+
+| Input | Before | After | Speed-up |
+|---|---:|---:|---:|
+| `de440s` | 0.691 s | 0.129 s | 5.35× |
+| `de440` | 1.832 s | 0.290 s | 6.32× |
+| `de441` | 44.414 s | 6.318 s | 7.03× |
+
+DE441 MaxRSS ~3.26 GB (mapped input pages). `cargo xtask spk rewrap-v5 --in
+<v4.octant> --out <v5.octant>` (streaming, validates old v4 payload SHA-256,
+copies content byte-for-byte, writes chunk table/root): planetary 0.02–0.14 s,
+`de440s` 0.08 s, `de440` 0.44 s, `sat441` 1.9 s, `jup365` 3.6 s, `de441`
+9.04 s, RSS ~7.6 MB. Rewrapped provenance metadata may retain the old v4
+`format_version` string (informational only). The fuzz corpus now has 1 185
+seeds (v5 chunk tables included); `fuzz_like` 100 OK.
+
+## Y3 — prevalidated term indices (current planetary single-date numbers)
+
+`octant-series` exposes `ValidatedTermIndices<'a>` (private fields; created
+only by `KernelSet::validate_term_indices(index, table_len) -> Option<...>`,
+all indices `< table_len`, cap 65 536). The four safe
+`sum_terms_1date_{u16,pairs,sine,cosine}_prevalidated` methods check plane
+lengths and `trig.len() >= table_len` in O(1) and skip the whole-plane index
+scan; the checked `sum_terms_1date_*` APIs remain. x86 kernels use
+`const CHECK: bool` for checked vs prevalidated paths; no new `unsafe`/allows
+(3 files / 5 allows in the workspace + 1 xtask allow). `octant-planetary`
+validates `SectionData` indices once at load (native slice → token;
+unaligned/big-endian byte fallback stays checked) and `sum_terms` uses the
+prevalidated kernels; `Dataset::build`/`arguments` keep the invariant
+`trig.len() == ArgumentTable::len()`; `forbid(unsafe_code)` is unchanged.
+
+Single Jupiter `state_with` profile: `validate_indices_u16_avx2` was **6.59%**
+of cycles and is eliminated; `sum_terms` 66.5% → 73%, `batch_avx2` 11.7% →
+14.2%, `elements_at` 12.8% → 10.5%; instructions −1.27–1.45% on single-state.
+Paired medians (release, same noisy host, ratios/small deltas):
+planetary single-date 15/16 scenarios positive, median **+1.98%**, geometric
+mean +2.18%:
+
+| Scenario | Before (µs) | After (µs) | Delta |
+|---|---:|---:|---:|
+| Mercury `state_with` | 1219.1 | 1178.7 | +3.43% |
+| Mercury `state_batch1` | — | — | +3.53% |
+| Jupiter `state_with` | 1393.3 | 1380.4 | +0.93% |
+| Jupiter `state_batch1` | — | — | +3.79% |
+| Mars (`state_with`/`batch1`) | — | — | +0.7–2.3% |
+| EMB `state_with` | 1249.6 | 1184.9 | +5.46% |
+| EMB `elements_with` | — | — | −1.14% (noise) |
+| System 1-date `Sequential` | 5.170 ms | 4.992 ms | +3.56% |
+| System 1-date `Auto` | 5.141 ms | 4.950 ms | +3.87% |
+
+Batch 4/64/512, VSOP87, ELP2000 and System 64/1000 show Δinstructions 0% and
+wall deltas within noise (±5%). Output hashes base vs current are
+**bit-identical** across VSOP2013/TOP2013/VSOP87A/ELP, batch and System.
+`Dense` (`elements_dense`/`dense_sum`) deliberately stays scalar/reference: a
+new gather-kernel API would be needed for a meaningful win and bit-identical
+risk is not worth it; `elements_at`/`fill_trig_planes` are unchanged (no cheap
+caching without a new SIMD output format); batch 4 and parallel paths are
+untouched.
+
+## Universal v4 regression (analytical; historical baseline before v5)
 
 Baseline: master `6b6d58b` (before the universal v4 migration) vs the current
 v4 tree, dual-harness measurement, quiet run, minimum of 9 bursts, nanoseconds.
@@ -191,10 +292,12 @@ about **1.45× faster**; with `Workspace` it is ~**8×** (window cache). The
 `Workspace` struct grew by ~3–4 KB, and const-generic specialization increased
 code size and compile time.
 
-## O2 — loading and converter optimization
+## O2 — loading and converter optimization (v4-era baseline before Y2)
 
-Baseline before X1–X3. Same caveat: paired median measurements on the loaded
-host; treat ratios as order-of-magnitude signals, not clean absolutes.
+Baseline before X1–X3, measured on v4 containers. **Superseded as the current
+load/converter numbers by Y2 (v5 + SHA-NI) above**; kept as history. Same
+caveat: paired median measurements on the loaded host; treat ratios as
+order-of-magnitude signals, not clean absolutes.
 
 What changed:
 
@@ -241,11 +344,12 @@ Notes:
 - Tests: workspace + `xtask` 94 + `fuzz_like` 100 + `no_std` + rustdoc are green;
   committed data/archive sizes do not change.
 
-## X1 — compact exact-payload fixed numeric records
+## X1 — compact exact-payload fixed numeric records (v4 layout; content unchanged in v5)
 
 Caveat: these incremental measurements were taken on the same **noisy host**
 (loadavg varied during runs), so read the ratios and the byte counts as the
-facts; absolute timings are indicative only.
+facts; absolute timings are indicative only. These are v4 numbers; v5 keeps the
+same content bytes and adds chunk tables (see Y2).
 
 What changed (`OCTNUM4`, fixed encodings 1 `ChebUniformFixed`, 3
 `ChebVelocity`, 5 `MDA`):
@@ -311,11 +415,12 @@ Conversion and loading (paired runs, noisy host; ratios / min where noted):
 Rejected: 16- or 32-byte record alignment would reintroduce padding and give
 back 55–100+ MB of the savings without a proven need.
 
-## X2 — single-parse analytical loading and archive check
+## X2 — single-parse analytical loading and archive check (v4-era; archive now v5)
 
 Caveat: release build, paired runs on a noisy host; ratios in the table are
 median pair ratios, min values in ms are base → after. Header-only and compute
-rows are within noise.
+rows are within noise. The archive noted below was the v4-era artifact; the
+current archive is `octant-data-v5.tar.zst` (see Y2 and `data.md`).
 
 What changed:
 
@@ -352,18 +457,22 @@ What changed:
 `verify_payload`, `from_bytes` and state computation did not regress (within
 noise).
 
-Release archive: `dist/octant-data-v4.tar.zst` is unchanged at **2 975 571 B**,
-SHA-256 `31be48aa7ba380491eefcef1c376101141c5c0110cbf08a509eaa7871d1bea14`
-(13 files). `zstd -19 -T1` is already optimal: `-22` gave no gain,
-`--ultra -22 --long=27` saved only 803 B (−0.027%) at ~38 s and a 128 MiB
-window, and reordering files was worse; the parameters were kept.
-`scripts/verify-data.sh` passes and `cargo xtask check` / `cargo xtask elp82b
-check` remain byte-for-byte reproducible.
+Historical v4 release archive at the time of X2:
+`dist/octant-data-v4.tar.zst` was **2 975 571 B**, SHA-256
+`31be48aa7ba380491eefcef1c376101141c5c0110cbf08a509eaa7871d1bea14`
+(13 files). It is superseded and removed; the current v5 archive is
+`dist/octant-data-v5.tar.zst` — **2 974 922 B**, SHA-256
+`e3909c30120cb1320d13e9b72101fcd40feeee5e435fb4607f0573578463e1ee`
+(13 files; see Y2 and `docs/data.md`). `scripts/verify-data.sh` passes and
+`cargo xtask check` / `cargo xtask elp82b check` remain byte-for-byte
+reproducible.
 
-## X3 — SIMD single-date term sum for planetary theories
+## X3 — SIMD single-date term sum for planetary theories (before Y3)
 
 Caveat: same noisy host; profile/instruction counts and the bit-for-bit hashes
-are deterministic, while wall timings are read as ratios.
+are deterministic, while wall timings are read as ratios. Y3 (above) builds on
+this single-date path by prevalidating index planes; the X3 absolute timings
+below are the pre-Y3 baseline.
 
 What changed:
 

@@ -7,7 +7,123 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Universal `.octant` v4 and numerical SPK/JPL ephemerides (breaking)
+### Container v5 (chunked SHA-256), SHA-NI converter, prevalidated indices (breaking)
+
+#### Added
+
+- **Container v5** (`format_version = 5`, `term_schema = 8`): header
+  128 B and section 128 B records are unchanged in layout; `OCTBANK4` /
+  `OCTNUM4` (`bank_version = 4`) bank bytes, flags and planes are unchanged
+  from v4 and content `bytes[128..chunk_table_offset)` is byte-identical.
+  Header flag bit 2 `CHUNKED_SHA256` is now required; header bytes `120..128`
+  hold `chunk_table_offset`; content is split into `CHUNK_SIZE = 4 MiB`
+  chunks, `chunk_count = ceil(hashed_len / CHUNK_SIZE)` 32-byte SHA-256
+  digests form the chunk table at `chunk_table_offset` followed by zero
+  padding to `total_len = align64(chunk_table_offset + 32 * chunk_count)`.
+  `payload_sha256` is now the root
+  `SHA-256(b"OCTANT-V5-CHUNKED-SHA256" || u64 LE CHUNK_SIZE || u64 LE
+  hashed_len || u64 LE chunk_count || chunk digests)`. The parser validates
+  version/flag/offset/lengths/padding/content bounds; `Verify::Payload`
+  checks every chunk digest and the root (`ChecksumMismatch { expected,
+  actual }`) and, with `std` + `parallel` and `chunk_count > 1`, hashes
+  chunks concurrently on rayon with deterministic chunk-order checking and
+  structural-error priority; single-chunk/`no_std`/no-`parallel` stays
+  allocation-free sequential. `Verify::HeaderOnly` never hashes;
+  `Container::verify_payload()` and the `File` verification caches remain.
+- **SHA-NI everywhere in `xtask`:** the hand-written software SHA-256 is
+  replaced by pinned `sha2 = "=0.10.9"` (runtime SHA-NI on x86/x86-64,
+  ~1 409 MB/s on the development host; portable fallback; no `asm` feature).
+  The streaming `PayloadWriter` hashes every 4 MiB chunk in one pass while
+  writing (no extra pass), then writes the chunk table/pad/root; input
+  SHA-256 runs in background scoped threads.
+- **`cargo xtask spk rewrap-v5 --in <v4.octant> --out <v5.octant>`:**
+  streaming lossless v4→v5 rewrap; validates the old v4 payload SHA-256,
+  copies content byte-for-byte and writes the v5 header/chunk table/root
+  (RSS ~7.6 MB; DE441 9.04 s, `de440` 0.44 s, `de440s` 0.08 s, `sat441` 1.9 s,
+  `jup365` 3.6 s, planetary 0.02–0.14 s). Rewrapped provenance metadata may
+  still carry the old informational v4 `format_version` string.
+- **Y3 prevalidated term indices:** `octant-series` exposes
+  `ValidatedTermIndices<'a>` (private fields; created only by
+  `KernelSet::validate_term_indices(index: &[u16], table_len: usize) ->
+  Option<ValidatedTermIndices>)`, which checks every index `< table_len`
+  (cap 65 536; accessors `as_slice`/`len`/`is_empty`/`table_len`). Four safe
+  `sum_terms_1date_{u16,pairs,sine,cosine}_prevalidated` methods check plane
+  lengths and `trig.len() >= table_len` in O(1) and skip the per-call index
+  scan; checked `sum_terms_1date_*` methods stay, and x86 kernels use
+  `const CHECK: bool`. No new `unsafe`/allows (workspace 3 files / 5 allows,
+  `xtask/src/spk/mmap.rs` 1). `octant-planetary` validates each
+  `SectionData` index plane once at load (native LE slice → token;
+  unaligned/big-endian byte fallback keeps the checked path), `sum_terms`
+  uses the prevalidated kernels, and `Dataset::build`/`arguments` keep the
+  invariant `trig.len() == ArgumentTable::len()`; `forbid(unsafe_code)`
+  preserved.
+
+#### Changed (breaking)
+
+- **Breaking:** only `format_version = 5` with header flag
+  `CHUNKED_SHA256` is accepted; v1..v4 containers are rejected with
+  `DataError::UnsupportedVersion { found, supported: 5 }`. There is no
+  dual-reader for v4. `FORMAT_VERSION_V5`/`LATEST_FORMAT_VERSION = 5` are
+  exported; `FORMAT_VERSION_V4`/`V3` remain only as legacy source-compat
+  aliases of 5.
+- **Committed analytical data regenerated to v5** (same content bytes):
+  VSOP87 total **5 308 032 B** (A 1 083 776, B 897 600, C 1 202 752,
+  D 815 680, E 1 308 224; +320 B over v4) and ELP82B **1 135 616 B**
+  (+64 B). Release archive is now `dist/octant-data-v5.tar.zst`:
+  **2 974 922 B**, SHA-256
+  `e3909c30120cb1320d13e9b72101fcd40feeee5e435fb4607f0573578463e1ee`
+  (13 files; v4 archive removed). Manifests are v5 (`format_version = 5`,
+  `container = "v5"`, v5 `term_layout`, `bank_version = 4`,
+  `term_schema = 8`); caches `~/.cache/v5-planetary` and
+  `~/.cache/jpl-converted-v5` (15 files; content/states bit-for-bit equal to
+  v4). `package-data.sh`/`verify-data.sh` verify v5 headers, chunk table,
+  root, padding, exact sizes and manifests; `check-crate-contents.sh` updated
+  to v5.
+- **Fuzz:** `make-corpus.py` generates v5 chunked sealing/chunk-table seeds:
+  **1 185 seeds**; `fuzz_like` 100 OK; `octant.dict` covers `format_version
+  5`/flag bit 2; CI artifact is `octant-data-v5`.
+- **Converter/output data:** converted JPL v5 files keep compact exact-payload
+  content (same as v4 compact, 5 912 367 104 content bytes across 15 files)
+  and add one 32-byte digest per 4 MiB chunk plus padding: DE441 content
+  3 130 220 992 B → **3 130 244 928 B** (+23 936 B, 747 chunks). Fetch-only
+  planetary containers must be reconverted to v5 (v4 measured sizes: VSOP2013
+  52 411 520 B, VSOP2010 50 777 280 B, TOP2013 6 752 320 B, TOP2010
+  5 461 440 B).
+
+#### Performance (Y2/Y3; noisy host, ratios/order)
+
+- **Y2 load (v4→v5, paired release):** DE441 `Container::parse Payload`
+  2254.6 → 832.1 ms (**2.71×**; isolated 1T 2520 ms → 8T 557 ms = **4.53×**,
+  4T 754 ms); `Ephemeris::from_bytes` 2200.4 → 788.6 ms; `File::open_path+
+  ephemeris` 2305.3 → 852.0 ms; deferred `verify_payload` 2195.5 → 880.1 ms;
+  `HeaderOnly` 245.7 → 254.4 ms (~1.04× noise). DE440 `Payload` 81.6 →
+  28.4 ms (2.88×), `File::open+ephemeris` 84.2 → 33.0 ms; DE440s `Payload`
+  24.5 → 11.9 ms (2.05×), `open+ephemeris` 24.5 → 10.2 ms (2.39×), deferred
+  verify 25.0 → 11.2 ms; VSOP2013 dataset 42.47 → 26.19 ms (1.62×, 13 chunks),
+  TOP2010 4.70 → 3.66 ms (1.28×); VSOP87A/ELP ~1.0× (single chunk, +32–64 B);
+  HeaderOnly/state without regressions.
+- **Y2 converter (`xtask spk convert` with SHA-NI + chunked hashing):**
+  `de440s` 0.691 → 0.129 s (**5.35×**), `de440` 1.832 → 0.290 s (6.32×),
+  `de441` 44.414 → 6.318 s (**7.03×**), MaxRSS ~3.26 GB (mapped input),
+  deterministic output SHA.
+- **Y3 prevalidated indices:** single Jupiter `state_with` profile:
+  `validate_indices_u16_avx2` 6.59% cycles → gone; `sum_terms` 66.5→73%,
+  `batch_avx2` 11.7→14.2%, `elements_at` 12.8→10.5%; instructions
+  −1.27–1.45%. Paired medians: planetary single-date 15/16 positive, median
+  **+1.98%**, geomean +2.18% (Mercury `state_with` 1219.1 → 1178.7 µs
+  +3.43%, `state_batch1` +3.53%; Jupiter 1393.3 → 1380.4 µs +0.93%,
+  `state_batch1` +3.79%; Mars +0.7–2.3%; EMB 1249.6 → 1184.9 µs +5.46%,
+  `elements_with` −1.14% noise); System 1-date `Sequential` 5.170 → 4.992 ms
+  (+3.56%), `Auto` 5.141 → 4.950 ms (+3.87%); batch 4/64/512, VSOP87, ELP,
+  System 64/1000 Δinstructions 0% (noise ±5%); output hashes base/current
+  bit-identical. `Dense` (`elements_dense`/`dense_sum`) kept scalar/reference;
+  `elements_at`/`fill_trig_planes` unchanged; batch4/parallel untouched.
+- Documentation updated for v5/Y2/Y3: `docs/container.md`, `docs/data.md`,
+  `docs/jpl.md`, `docs/benchmarks.md`, `docs/developers.md`,
+  `docs/architecture.md`, `docs/licences`/`docs/licenses.md`, `NOTICE`,
+  `README.md`, `THREAT_MODEL.md`, `SECURITY.md`, `fuzz/README.md`.
+
+### Historical: universal `.octant` v4 and numerical SPK/JPL ephemerides (superseded by v5)
 
 #### Added
 
@@ -188,7 +304,7 @@ rounds); ratios are the signal, absolutes are indicative. Full tables in
   VSOP2013 0.778 (159.355 → 130.010 ms). Release archive remains
   2 975 571 B / SHA-256
   `31be48aa7ba380491eefcef1c376101141c5c0110cbf08a509eaa7871d1bea14`
-  (13 files); `zstd -19 -T1` confirmed optimal (`-22` no gain,
+  (13 files; historical v4 artifact superseded by v5); `zstd -19 -T1` confirmed optimal (`-22` no gain,
   `--ultra -22 --long=27` only −803 B / −0.027% at ~38 s and 128 MiB window,
   file reorder worse). `verify-data.sh`, `cargo xtask check` and `cargo xtask
   elp82b check` pass byte-for-byte.
@@ -230,10 +346,12 @@ rounds); ratios are the signal, absolutes are indicative. Full tables in
 - **Breaking:** analytical container data commit regenerated for v4 (bank
   payloads unchanged; section table 16 B/section larger):
   VSOP87 total 5 307 712 B (A 1 083 712, B 897 536, C 1 202 688, D 815 616,
-  E 1 308 160), ELP82B 1 135 552 B. Release archive is now
+  E 1 308 160), ELP82B 1 135 552 B (historical v4 sizes; v5 = +64 B/file).
+  Release archive was
   `dist/octant-data-v4.tar.zst`: **2 975 571 B**, SHA-256
   `31be48aa7ba380491eefcef1c376101141c5c0110cbf08a509eaa7871d1bea14`
-  (13 files, v4/OCTBANK4). v3 archive removed.
+  (13 files, v4/OCTBANK4; historical — superseded and removed in v5). v3
+  archive removed.
 - Fetch-only planetary v4 containers: VSOP2013 52 411 520 B, VSOP2010
   50 777 280 B, TOP2013 6 752 320 B, TOP2010 5 461 440 B (total 115 402 560 B,
   +31 104 B).

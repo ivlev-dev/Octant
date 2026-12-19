@@ -3,14 +3,15 @@
 #
 #   ./scripts/verify-data.sh [--quiet] [archive]
 #
-# Default archive: dist/octant-data-v4.tar.zst.
+# Default archive: dist/octant-data-v5.tar.zst.
 #
 # Checks performed:
 #
 #   1. the tar stream is well formed and decompresses cleanly;
 #   2. the member set is exactly the expected one: five VSOP87 containers and
-#      elp82b.octant (all `format_version = 4`, `term_schema = 8`, 128-byte
-#      sections, analytical `OCTBANK4` banks with `bank_version = 4`),
+#      elp82b.octant (all `format_version = 5`, `term_schema = 8`, 128-byte
+#      sections, analytical `OCTBANK4` banks with `bank_version = 4`, chunked
+#      SHA-256 table/root),
 #      NOTICE, both PROVENANCE files, the two theory manifests, the merged
 #      `manifest.toml` index and SHA256SUMS; no fetch-only
 #      VSOP2013/VSOP2010/TOP2013/TOP2010 data;
@@ -18,19 +19,19 @@
 #      0644, uid/gid 0, mtime 0 and empty owner names (deterministic archive);
 #   4. every digest in SHA256SUMS matches the archived bytes, and SHA256SUMS
 #      lists exactly the nine payload files (six containers, three manifests);
-#   5. every `.octant` file has a valid v4 header: magic, `format_version = 4`,
-#      128-byte header and section records, endianness marker, 64-byte total
-#      length, section-table bounds, metadata/index offset invariants, theory
-#      identifier and the payload SHA-256; every section record declares
+#   5. every `.octant` file has a valid v5 header: magic, `format_version = 5`,
+#      128-byte header and section records, endianness marker, flags bit 2,
+#      4 MiB chunk table/root digests, zero trailing padding, bounds, theory
+#      identifier and the full chunked payload SHA-256; every section record declares
 #      `term_schema = 8`, sorted keys and analytical-only fields, and every
 #      `OCTBANK4` bank has `bank_version = 4`, a matching `bank_len`, a known
 #      flag set (`BANK_FLAGS_KNOWN = 0x1FFF`), valid zero/interleaved offset
 #      invariants, 64-byte aligned planes, `u16` argument indices in range and
 #      zero trailing padding;
-#   6. the container sizes match the committed v4 layout (VSOP87 5 307 712 B
-#      across five files, ELP82B 1 135 552 B) and the merged `manifest.toml` /
+#   6. the container sizes match the committed v5 layout (VSOP87 5 308 032 B
+#      across five files, ELP82B 1 135 616 B) and the merged `manifest.toml` /
 #      theory manifests agree with the archived files (names, sizes, digests,
-#      theory ids, `format_version = 4`, `bank_version = 4`, `term_schema = 8`,
+#      theory ids, `format_version = 5`, `bank_version = 4`, `term_schema = 8`,
 #      `term_layout`);
 #   7. the archive file itself is reported with its SHA-256.
 #
@@ -50,7 +51,7 @@ for argument in "$@"; do
     case "$argument" in
         --quiet | -q) quiet=1 ;;
         -h | --help)
-            echo "Verify a packaged Octant data archive (default: dist/octant-data-v4.tar.zst)."
+            echo "Verify a packaged Octant data archive (default: dist/octant-data-v5.tar.zst)."
             echo
             echo "usage: $0 [--quiet] [archive]"
             echo
@@ -72,7 +73,7 @@ for argument in "$@"; do
     esac
 done
 
-archive="${archive:-dist/octant-data-v4.tar.zst}"
+archive="${archive:-dist/octant-data-v5.tar.zst}"
 
 for tool in python3 zstd sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || {
@@ -111,12 +112,12 @@ SUMS = "SHA256SUMS"
 VSOP = [f"vsop87{letter}.octant" for letter in "abcde"]
 CONTAINERS = set(VSOP) | {"elp82b.octant"}
 DATASETS = {
-    "vsop87a.octant": ("VSOP87A", 1, 1083712),
-    "vsop87b.octant": ("VSOP87B", 2, 897536),
-    "vsop87c.octant": ("VSOP87C", 3, 1202688),
-    "vsop87d.octant": ("VSOP87D", 4, 815616),
-    "vsop87e.octant": ("VSOP87E", 5, 1308160),
-    "elp82b.octant": ("ELP2000-82B", 10, 1135552),
+    "vsop87a.octant": ("VSOP87A", 1, 1083776),
+    "vsop87b.octant": ("VSOP87B", 2, 897600),
+    "vsop87c.octant": ("VSOP87C", 3, 1202752),
+    "vsop87d.octant": ("VSOP87D", 4, 815680),
+    "vsop87e.octant": ("VSOP87E", 5, 1308224),
+    "elp82b.octant": ("ELP2000-82B", 10, 1135616),
 }
 EXPECTED = {NOTICE, SUMS, MERGED} | PROVENANCE | MANIFESTS | CONTAINERS
 FORBIDDEN = ("vsop2013", "vsop2010", "top2013", "top2010")
@@ -124,13 +125,17 @@ FORBIDDEN = ("vsop2013", "vsop2010", "top2013", "top2010")
 HEADER_LEN = 128
 MAGIC = b"OCTANT\x00\x00"
 ENDIANNESS = 0x01020304
-FORMAT_VERSION = 4
+FORMAT_VERSION = 5
 SECTION_LEN = 128
 TERM_SCHEMA = 8
 BANK_HEADER_LEN = 192
 BANK_VERSION = 4
 BANK_MAGIC = b"OCTBANK4"
 BANK_FLAGS_KNOWN = 0x1FFF
+CHUNK_SIZE = 4 * 1024 * 1024
+CHUNK_DIGEST_LEN = 32
+ROOT_DOMAIN = b"OCTANT-V5-CHUNKED-SHA256"
+HEADER_FLAG_CHUNKED = 1 << 2
 
 FLAG_LINEAR = 1 << 0
 FLAG_MULTI_ARG = 1 << 1
@@ -213,7 +218,7 @@ def check_container(name, data):
     (metadata_len,) = struct.unpack_from("<Q", data, 96)
     (index_offset,) = struct.unpack_from("<Q", data, 104)
     (index_len,) = struct.unpack_from("<Q", data, 112)
-    (reserved120,) = struct.unpack_from("<Q", data, 120)
+    (chunk_table_offset,) = struct.unpack_from("<Q", data, 120)
 
     if version != FORMAT_VERSION:
         fail(f"{name}: format_version {version}, expected {FORMAT_VERSION}")
@@ -221,10 +226,12 @@ def check_container(name, data):
         fail(f"{name}: header_len is {header_len}, expected {HEADER_LEN}")
     if endianness != ENDIANNESS:
         fail(f"{name}: bad endianness marker 0x{endianness:08x}")
-    if reserved16 != 0 or reserved52 != 0 or reserved120 != 0:
+    if reserved16 != 0 or reserved52 != 0:
         fail(f"{name}: reserved header fields are not zero")
-    if flags & ~0x3:
-        fail(f"{name}: reserved header flag bits are set: 0x{flags:08x}")
+    if flags & ~0x7:
+        fail(f"{name}: unknown header flag bits are set: 0x{flags:08x}")
+    if not flags & HEADER_FLAG_CHUNKED:
+        fail(f"{name}: chunked SHA-256 flag bit 2 is not set")
     if table_offset != HEADER_LEN:
         fail(f"{name}: section table offset {table_offset}")
     if total_len != len(data):
@@ -236,8 +243,17 @@ def check_container(name, data):
     if table_len != SECTION_LEN * section_count:
         fail(f"{name}: section table length {table_len} does not match {section_count} sections")
     terms_start = HEADER_LEN + table_len
-    if terms_start > total_len:
-        fail(f"{name}: section table runs past the file")
+    if chunk_table_offset % 64 != 0 or chunk_table_offset <= HEADER_LEN or chunk_table_offset > total_len:
+        fail(f"{name}: invalid chunk_table_offset {chunk_table_offset}")
+    if terms_start > chunk_table_offset:
+        fail(f"{name}: section table runs past the content region")
+    hashed_len = chunk_table_offset - HEADER_LEN
+    chunk_count = (hashed_len + CHUNK_SIZE - 1) // CHUNK_SIZE
+    chunk_table_end = chunk_table_offset + chunk_count * CHUNK_DIGEST_LEN
+    if (chunk_table_end + 63) // 64 * 64 != total_len:
+        fail(f"{name}: total_len {total_len} does not equal align64(chunk_table_end)")
+    if any(data[chunk_table_end:total_len]):
+        fail(f"{name}: trailing chunk-table padding is not zero")
 
     optional = []
     if metadata_len == 0:
@@ -248,8 +264,8 @@ def check_container(name, data):
             fail(f"{name}: metadata present but flag bit 0 is clear")
         if metadata_offset % 8 != 0 or metadata_offset < terms_start:
             fail(f"{name}: metadata is not 8-aligned after the terms")
-        if metadata_offset + metadata_len > total_len:
-            fail(f"{name}: metadata runs past total_len")
+        if metadata_offset + metadata_len > chunk_table_offset:
+            fail(f"{name}: metadata runs past chunk_table_offset")
         optional.append(("metadata", metadata_offset, metadata_offset + metadata_len))
     if index_len == 0:
         if index_offset != 0 or flags & 2:
@@ -259,20 +275,34 @@ def check_container(name, data):
             fail(f"{name}: index present but flag bit 1 is clear")
         if index_offset % 8 != 0 or index_offset < terms_start:
             fail(f"{name}: index is not 8-aligned after the terms")
-        if index_offset + index_len > total_len:
-            fail(f"{name}: index runs past total_len")
+        if index_offset + index_len > chunk_table_offset:
+            fail(f"{name}: index runs past chunk_table_offset")
         optional.append(("index", index_offset, index_offset + index_len))
     optional.sort(key=lambda item: item[1])
     for (label_a, _, end_a), (label_b, start_b, _) in zip(optional, optional[1:]):
         if end_a > start_b:
             fail(f"{name}: {label_a} overlaps {label_b}")
-    terms_end = optional[0][1] if optional else total_len
+    terms_end = optional[0][1] if optional else chunk_table_offset
     if terms_end < terms_start:
         fail(f"{name}: terms region is empty")
 
-    actual = sha256(data[HEADER_LEN:total_len])
+    digests = []
+    for index in range(chunk_count):
+        start = HEADER_LEN + index * CHUNK_SIZE
+        end = min(start + CHUNK_SIZE, chunk_table_offset)
+        digest = hashlib.sha256(data[start:end]).digest()
+        base = chunk_table_offset + index * CHUNK_DIGEST_LEN
+        stored = data[base:base + CHUNK_DIGEST_LEN]
+        if stored != digest:
+            fail(f"{name}: chunk {index} SHA-256 does not match the chunk table")
+        digests.append(digest)
+    root_input = bytearray(ROOT_DOMAIN)
+    root_input.extend(struct.pack("<QQQ", CHUNK_SIZE, hashed_len, chunk_count))
+    for digest in digests:
+        root_input.extend(digest)
+    actual = hashlib.sha256(root_input).hexdigest()
     if actual != payload_digest.hex():
-        fail(f"{name}: payload SHA-256 {actual} does not match header")
+        fail(f"{name}: root SHA-256 {actual} does not match header")
 
     theory, expected_theory_id, expected_size = DATASETS[name]
     if theory_id != expected_theory_id:
@@ -773,10 +803,10 @@ for manifest in sorted(MANIFESTS):
         fail(f"{manifest}: bank_version is not {BANK_VERSION}")
 
     if manifest == "manifest-vsop87.toml":
-        if theory_manifest.get("container") != "v4":
-            fail(f"{manifest}: container is not v4")
-        if theory_manifest.get("term_layout") != "octant-v4-linear-per-term":
-            fail(f"{manifest}: term_layout is not octant-v4-linear-per-term")
+        if theory_manifest.get("container") != "v5":
+            fail(f"{manifest}: container is not v5")
+        if theory_manifest.get("term_layout") != "octant-v5-linear-per-term":
+            fail(f"{manifest}: term_layout is not octant-v5-linear-per-term")
         entries = theory_manifest.get("dataset")
         if not isinstance(entries, list) or len(entries) != len(VSOP):
             fail(f"{manifest}: expected one dataset per VSOP87 variant")
@@ -806,10 +836,10 @@ for manifest in sorted(MANIFESTS):
         if listed_files != set(VSOP):
             fail(f"{manifest}: dataset set does not match the VSOP87 containers")
     else:
-        if theory_manifest.get("container") != "v4":
-            fail(f"{manifest}: container is not v4")
-        if theory_manifest.get("term_layout") != "octant-v4-analytical":
-            fail(f"{manifest}: term_layout is not octant-v4-analytical")
+        if theory_manifest.get("container") != "v5":
+            fail(f"{manifest}: container is not v5")
+        if theory_manifest.get("term_layout") != "octant-v5-analytical":
+            fail(f"{manifest}: term_layout is not octant-v5-analytical")
         if theory_manifest.get("theory") != "ELP2000-82B":
             fail(f"{manifest}: theory is not ELP2000-82B")
         if theory_manifest.get("file") != "elp82b.octant":
@@ -835,8 +865,8 @@ if index.get("format_version") != FORMAT_VERSION:
     fail(f"{MERGED}: format_version is not {FORMAT_VERSION}")
 if index.get("term_schema") != TERM_SCHEMA:
     fail(f"{MERGED}: term_schema is not {TERM_SCHEMA}")
-if index.get("term_layout") != "octant-v4":
-    fail(f"{MERGED}: term_layout is not octant-v4")
+if index.get("term_layout") != "octant-v5":
+    fail(f"{MERGED}: term_layout is not octant-v5")
 if index.get("bank_version") != BANK_VERSION:
     fail(f"{MERGED}: bank_version is not {BANK_VERSION}")
 if index.get("archive") != os.path.basename(archive_path):
@@ -884,7 +914,7 @@ archive_size = len(open(archive_path, "rb").read())
 if not quiet:
     print(f"  payload: {sum(sizes.values())} bytes across {len(sizes)} files")
     print(f"  archive: {archive_size} bytes, sha256 {sha256(open(archive_path, 'rb').read())}")
-print(f"ok: {archive_path} is a valid Octant data archive v4 ({len(sizes)} files, {archive_size} bytes)")
+print(f"ok: {archive_path} is a valid Octant data archive v5 ({len(sizes)} files, {archive_size} bytes)")
 PY
 
 if [[ "$quiet" != 1 ]]; then

@@ -237,7 +237,7 @@ pub fn run(config: &Config) -> Result<String, String> {
     )?;
 
     let mut report = String::new();
-    report.push_str("vsop87 octant v4 data (shipped containers):\n");
+    report.push_str("vsop87 octant v5 data (shipped containers):\n");
     report.push_str(&format!(
         "  layout: linear per-term, term_schema {}  bank_mode {BANK_MODE}  time_unit {TIME_UNIT}\n",
         container4::TERM_SCHEMA
@@ -306,7 +306,7 @@ mod tests {
         assert_eq!(output.variants.len(), 5);
         for variant in &output.variants {
             let view = container4::parse(&variant.built.bytes).expect("parse");
-            assert_eq!(view.header.format_version, 4);
+            assert_eq!(view.header.format_version, 5);
             for section in &view.sections {
                 assert_eq!(section.layout, BankLayout::LinearPerTerm);
                 assert_eq!(
@@ -319,14 +319,14 @@ mod tests {
                 assert_eq!(section.term_len % 64, 0);
             }
         }
-        assert!(output.manifest.contains("format_version = 4\n"));
-        assert!(output.manifest.contains("container = \"v4\"\n"));
+        assert!(output.manifest.contains("format_version = 5\n"));
+        assert!(output.manifest.contains("container = \"v5\"\n"));
         assert!(output.manifest.contains("term_schema = 8\n"));
         assert!(output.manifest.contains("bank_version = 4\n"));
         assert!(
             output
                 .manifest
-                .contains("term_layout = \"octant-v4-linear-per-term\"\n")
+                .contains("term_layout = \"octant-v5-linear-per-term\"\n")
         );
     }
 }

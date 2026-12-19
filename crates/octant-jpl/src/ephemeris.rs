@@ -15,7 +15,7 @@ pub const THEORY_ID: u16 = 12;
 /// `term_schema` of universal v4 containers.
 pub const TERM_SCHEMA: u16 = 8;
 /// Container format version accepted by this crate.
-pub const FORMAT_VERSION: u16 = 4;
+pub const FORMAT_VERSION: u16 = 5;
 /// Default file name inside `OCTANT_DATA_DIR`.
 pub const FILE_NAME: &str = "jpl_de.octant";
 /// Environment variable selecting an explicit container inside

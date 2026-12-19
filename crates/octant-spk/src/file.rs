@@ -1,4 +1,4 @@
-//! `std`-only file loader for numerical v4 containers.
+//! `std`-only file loader for numerical v5 containers.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;

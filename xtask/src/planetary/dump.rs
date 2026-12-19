@@ -28,8 +28,12 @@ pub fn run(path: &Path, terms: Option<usize>) -> Result<String, String> {
     let terms_total: u64 = view.sections.iter().map(|section| section.term_count).sum();
     out.push_str(&format!("terms          {terms_total}\n"));
     out.push_str(&format!(
-        "payload sha256 {}\n",
+        "payload root sha256 {}\n",
         crate::sha256::to_hex(&view.header.payload_sha256)
+    ));
+    out.push_str(&format!(
+        "chunk table offset {} chunks {}\n",
+        view.header.chunk_table_offset, view.header.chunk_count
     ));
     let layout = writer::detect_layout(&bytes)?;
     out.push_str(&format!(

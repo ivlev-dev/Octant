@@ -1,4 +1,4 @@
-//! Generic numerical v4 ephemeris reader, graph resolver and batch evaluator.
+//! Generic numerical v5 ephemeris reader, graph resolver and batch evaluator.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -12,7 +12,7 @@ use octant_data::ids::{
     BankKind, CoordinateSystem, FRAME_ICRF_EQUATORIAL_J2000, FRAME_SCHEME_OCTANT, NumericEncoding,
     TermSchema, TimeScale, TimeUnit, Units,
 };
-use octant_data::{Container, DataError, DataStore, SECTION_FLAG_PREFERRED, Verify, sha256};
+use octant_data::{Container, DataError, DataStore, SECTION_FLAG_PREFERRED, Verify};
 
 use crate::error::EvalError;
 #[cfg(feature = "std")]
@@ -219,9 +219,9 @@ struct PathEntry {
     len: u16,
 }
 
-/// A validated, borrowed numerical v4 container.
+/// A validated, borrowed numerical v5 container.
 ///
-/// The reader accepts `format_version = 4` containers whose sections are all
+/// The reader accepts `format_version = 5` containers whose sections are all
 /// numerical (`bank_kind = 2`), use XYZ coordinates in km and TDB seconds past
 /// J2000, and are expressed in the canonical ICRF/J2000 equatorial frame
 /// (`frame_scheme = 0`, `frame_id = 5`). Analytical sections and any other
@@ -668,13 +668,7 @@ impl<'a> Ephemeris<'a> {
         if self.payload_verified() {
             return Ok(());
         }
-        let bytes = self.container.bytes();
-        let payload = bytes.get(128..).ok_or(DataError::InvalidHeader)?;
-        let actual = sha256(payload);
-        let expected = self.container.header().payload_sha256;
-        if actual != expected {
-            return Err(DataError::ChecksumMismatch { expected, actual });
-        }
+        self.container.verify_payload()?;
         self.verified.store(true, Ordering::Relaxed);
         Ok(())
     }

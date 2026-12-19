@@ -1,4 +1,4 @@
-//! Streaming DAF/SPK → Octant v4 `OCTNUM4` converter.
+//! Streaming DAF/SPK → Octant v5 `OCTNUM4` converter.
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -1875,10 +1875,10 @@ fn build_metadata(
     skipped: &[(i32, i32, i32)],
 ) -> String {
     let mut out = String::new();
-    out.push_str("{\"format\":\"octant-v4/numeric\",\"generator\":\"octant xtask spk convert\",");
+    out.push_str("{\"format\":\"octant-v5/numeric\",\"generator\":\"octant xtask spk convert\",");
     let _ = write!(
         out,
-        "\"container\":\"v4\",\"format_version\":{},\"term_schema\":{},\"theory_id\":{THEORY_ID},\
+        "\"container\":\"v5\",\"format_version\":{},\"term_schema\":{},\"theory_id\":{THEORY_ID},\
          \"bank_magic\":\"OCTNUM4\",\"bank_version\":{},\"frame\":\"ICRF/J2000 equatorial\",\
          \"frame_scheme\":{FRAME_SCHEME_OCTANT},\"frame_id\":{FRAME_ICRF_J2000},\
          \"units\":\"km, km/s\",\"time_scale\":\"TDB\",\"input_segments\":{summary_count},\
@@ -1960,14 +1960,15 @@ const OUTPUT_BUFFER_BYTES: usize = 4 << 20;
 
 /// Pipelined payload writer: the producing thread formats container bytes
 /// into 4 MiB staging buffers while a dedicated worker writes them to the file
-/// and updates the incremental SHA-256. The digest is a sequential chain over
-/// the payload, so hashing can never be parallelised; this pipeline overlaps
-/// that chain with the converter's record formatting/read work instead, and
-/// keeps an identical byte stream and digest.
+/// and computes the SHA-256 of every 4 MiB payload chunk (SHA-NI accelerated
+/// through `sha2`) in one streaming pass. No extra pass over the payload is
+/// needed; the converter later appends the chunk table and root digest.
+type OutputWorkerResult = Result<(File, Vec<[u8; 32]>, u64), String>;
+
 struct PayloadWriter {
     sender: Option<SyncSender<Vec<u8>>>,
     recycler: Receiver<Vec<u8>>,
-    worker: Option<std::thread::JoinHandle<Result<(File, Sha256), String>>>,
+    worker: Option<std::thread::JoinHandle<OutputWorkerResult>>,
     buffer: Vec<u8>,
     pos: u64,
 }
@@ -1978,21 +1979,40 @@ impl PayloadWriter {
         let (recycler_tx, recycler) = sync_channel::<Vec<u8>>(4);
         let worker = std::thread::Builder::new()
             .name("octant-output-hash".to_string())
-            .spawn(move || -> Result<(File, Sha256), String> {
+            .spawn(move || -> Result<(File, Vec<[u8; 32]>, u64), String> {
                 let mut file = file;
-                let mut hasher = Sha256::new();
+                let mut chunk_hasher = Sha256::new();
+                let mut chunk_filled = 0usize;
+                let mut digests: Vec<[u8; 32]> = Vec::new();
+                let mut hashed_len = 0u64;
                 while let Ok(mut buffer) = receiver.recv() {
-                    hasher.update(&buffer);
                     file.write_all(&buffer)
                         .map_err(|error| format!("write output: {error}"))?;
+                    let mut data: &[u8] = &buffer;
+                    while !data.is_empty() {
+                        let space = container4::CHUNK_SIZE - chunk_filled;
+                        let take = space.min(data.len());
+                        chunk_hasher.update(&data[..take]);
+                        chunk_filled += take;
+                        hashed_len += take as u64;
+                        data = &data[take..];
+                        if chunk_filled == container4::CHUNK_SIZE {
+                            digests
+                                .push(std::mem::replace(&mut chunk_hasher, Sha256::new()).finish());
+                            chunk_filled = 0;
+                        }
+                    }
                     buffer.clear();
                     // Never block returning a spare buffer: the producer may
                     // already be joining this worker at the end of the stream.
                     let _ = recycler_tx.try_send(buffer);
                 }
+                if chunk_filled > 0 {
+                    digests.push(chunk_hasher.finish());
+                }
                 file.flush()
                     .map_err(|error| format!("write output: {error}"))?;
-                Ok((file, hasher))
+                Ok((file, digests, hashed_len))
             })
             .map_err(|error| format!("cannot start output writer: {error}"))?;
         Ok(Self {
@@ -2086,18 +2106,17 @@ impl PayloadWriter {
     }
 
     /// Flushes the last buffer, stops the worker and returns the file (with
-    /// the payload written) plus the payload SHA-256 digest.
-    fn finish(mut self) -> Result<(File, [u8; 32]), String> {
+    /// the payload written) plus the ordered chunk digests and content length.
+    fn finish(mut self) -> Result<(File, Vec<[u8; 32]>, u64), String> {
         self.flush_buffer()?;
         self.sender.take();
         let worker = self
             .worker
             .take()
             .ok_or_else(|| "output writer is finished".to_string())?;
-        let (file, hasher) = worker
+        worker
             .join()
-            .map_err(|_| "output writer thread panicked".to_string())??;
-        Ok((file, hasher.finish()))
+            .map_err(|_| "output writer thread panicked".to_string())?
     }
 }
 
@@ -2735,15 +2754,49 @@ pub fn convert(
             writer.write(metadata.as_bytes())?;
         }
         writer.pad_to(total_len as u64)?;
-        let (mut file, payload_sha) = writer.finish()?;
-        let header = container4::encode_header_v4(
+        let (mut file, chunk_digests, hashed_len) = writer.finish()?;
+        let chunk_table_offset = total_len as u64;
+        let expected_hashed = chunk_table_offset
+            .checked_sub(128)
+            .ok_or("content length underflow")?;
+        if hashed_len != expected_hashed || chunk_digests.is_empty() {
+            return Err(format!(
+                "internal: hashed {hashed_len} content bytes, expected {expected_hashed}"
+            ));
+        }
+        let chunk_count = chunk_digests.len() as u64;
+        if chunk_count != container4::chunk_count_for(hashed_len) {
+            return Err("internal: chunk digest count mismatch".to_string());
+        }
+        let payload_sha = container4::root_digest(hashed_len, &chunk_digests);
+        let chunk_table_end = chunk_table_offset
+            .checked_add(chunk_count * container4::CHUNK_DIGEST_LEN as u64)
+            .ok_or("chunk table end overflow")?;
+        let final_total_len = chunk_table_end
+            .checked_add(63)
+            .map(|value| value & !63)
+            .ok_or("container length overflow")?;
+        let mut table = Vec::with_capacity(chunk_digests.len() * container4::CHUNK_DIGEST_LEN);
+        for digest in &chunk_digests {
+            table.extend_from_slice(digest);
+        }
+        file.write_all(&table)
+            .map_err(|error| format!("cannot write chunk table {}: {error}", temp.display()))?;
+        let pad = usize::try_from(final_total_len - chunk_table_end)
+            .map_err(|_| "padding length overflow")?;
+        if pad > 0 {
+            file.write_all(&vec![0_u8; pad])
+                .map_err(|error| format!("cannot write padding {}: {error}", temp.display()))?;
+        }
+        let header = container4::encode_header_v5(
             THEORY_ID,
             banks.len() as u32,
-            total_len as u64,
+            final_total_len,
             metadata_offset_u64,
             metadata_len,
             0,
             0,
+            chunk_table_offset,
             payload_sha,
         );
         file.flush()
@@ -2761,14 +2814,18 @@ pub fn convert(
         })?;
 
         let mut report = String::new();
-        let _ = writeln!(report, "SPK v4 container written: {}", output.display());
+        let _ = writeln!(report, "SPK v5 container written: {}", output.display());
         let _ = writeln!(
             report,
-            "  format_version=4 term_schema=8 theory_id={THEORY_ID} sections={} sources={}",
+            "  format_version=5 term_schema=8 theory_id={THEORY_ID} sections={} sources={}",
             banks.len(),
             inputs.len()
         );
-        let _ = writeln!(report, "  bytes: {total_len}");
+        let _ = writeln!(report, "  bytes: {final_total_len}");
+        let _ = writeln!(
+            report,
+            "  chunk_table_offset: {chunk_table_offset}, chunk_count: {chunk_count}"
+        );
         let _ = writeln!(report, "  payload_sha256: {}", sha256::to_hex(&payload_sha));
         if !skipped.is_empty() {
             let _ = writeln!(
@@ -2804,4 +2861,244 @@ pub fn convert(
         }
         Ok(report)
     })
+}
+
+/// Rewraps a legacy format-version-4 `.octant` container into format v5
+/// without changing any content byte.
+///
+/// The v4 content `bytes[128..old_total_len)` becomes the v5 content
+/// `[128..chunk_table_offset)` unchanged; a chunk digest table and zero
+/// alignment padding are appended, and the header is updated (version 5,
+/// chunk flag bit 2, `chunk_table_offset`, total length and root digest).
+/// The old v4 payload SHA-256 is verified first. The input is memory-mapped
+/// and processed in chunks so multi-GB containers use bounded memory.
+pub fn rewrap_v4_to_v5(input: &Path, output: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+
+    let mut source =
+        File::open(input).map_err(|error| format!("cannot open {}: {error}", input.display()))?;
+    let metadata = source
+        .metadata()
+        .map_err(|error| format!("cannot stat {}: {error}", input.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("{}: not a regular file", input.display()));
+    }
+    let file_len = metadata.len();
+    if file_len < 128 {
+        return Err(format!(
+            "{}: truncated v4 container ({file_len} bytes)",
+            input.display()
+        ));
+    }
+    let mut bytes = [0_u8; 128];
+    source
+        .read_exact(&mut bytes)
+        .map_err(|error| format!("{}: cannot read header: {error}", input.display()))?;
+    let bytes: &[u8] = &bytes;
+    if &bytes[..8] != b"OCTANT\0\0" {
+        return Err(format!("{}: invalid container magic", input.display()));
+    }
+    let version = container4::read_u16(bytes, 8).ok_or("truncated header")?;
+    if version != 4 {
+        return Err(format!(
+            "{}: expected format_version 4, found {version}",
+            input.display()
+        ));
+    }
+    if container4::read_u16(bytes, 10) != Some(128) {
+        return Err(format!("{}: unexpected header length", input.display()));
+    }
+    if container4::read_u32(bytes, 12) != Some(container4::ENDIANNESS_MARKER) {
+        return Err(format!(
+            "{}: unsupported endianness marker",
+            input.display()
+        ));
+    }
+    if bytes[22..24].iter().any(|&byte| byte != 0) {
+        return Err(format!(
+            "{}: non-zero reserved header bytes",
+            input.display()
+        ));
+    }
+    let flags = container4::read_u32(bytes, 16).ok_or("truncated header")?;
+    if flags & !(container4::HEADER_FLAG_METADATA | container4::HEADER_FLAG_INDEX) != 0 {
+        return Err(format!(
+            "{}: unexpected v4 flags {flags:#x}",
+            input.display()
+        ));
+    }
+    if container4::read_u64(bytes, 120) != Some(0) {
+        return Err(format!(
+            "{}: v4 reserved header word is not zero",
+            input.display()
+        ));
+    }
+    let total_len = container4::read_u64(bytes, 24).ok_or("truncated header")?;
+    if total_len != file_len {
+        return Err(format!(
+            "{}: total_len {total_len} does not match file size {file_len}",
+            input.display()
+        ));
+    }
+    if total_len % 64 != 0 {
+        return Err(format!(
+            "{}: total_len {total_len} is not 64-aligned",
+            input.display()
+        ));
+    }
+    if container4::read_u64(bytes, 32) != Some(128) {
+        return Err(format!(
+            "{}: section_table_offset is not 128",
+            input.display()
+        ));
+    }
+    let table_len = container4::read_u64(bytes, 40).ok_or("truncated header")?;
+    let section_count = container4::read_u32(bytes, 48).ok_or("truncated header")?;
+    if container4::read_u32(bytes, 52) != Some(0) || section_count == 0 {
+        return Err(format!("{}: invalid section table header", input.display()));
+    }
+    if table_len != u64::from(section_count) * container4::SECTION_LEN as u64 {
+        return Err(format!(
+            "{}: section table length mismatch",
+            input.display()
+        ));
+    }
+    let metadata_offset = container4::read_u64(bytes, 88).ok_or("truncated header")?;
+    let metadata_len = container4::read_u64(bytes, 96).ok_or("truncated header")?;
+    let index_offset = container4::read_u64(bytes, 104).ok_or("truncated header")?;
+    let index_len = container4::read_u64(bytes, 112).ok_or("truncated header")?;
+    if (metadata_offset == 0) != (metadata_len == 0)
+        || (flags & container4::HEADER_FLAG_METADATA != 0) != (metadata_len != 0)
+        || (index_offset == 0) != (index_len == 0)
+        || (flags & container4::HEADER_FLAG_INDEX != 0) != (index_len != 0)
+    {
+        return Err(format!(
+            "{}: metadata/index flag or offset mismatch",
+            input.display()
+        ));
+    }
+    let table_end = 128_u64 + table_len;
+    for (name, offset, len, align) in [
+        ("metadata", metadata_offset, metadata_len, 8_u64),
+        ("index", index_offset, index_len, 64_u64),
+    ] {
+        if len == 0 {
+            continue;
+        }
+        let end = offset.checked_add(len).ok_or("special region overflow")?;
+        if offset % align != 0 || offset < table_end || end > total_len {
+            return Err(format!(
+                "{}: {name} range is invalid or outside the payload",
+                input.display()
+            ));
+        }
+    }
+    if metadata_len != 0 && index_len != 0 {
+        let metadata_end = metadata_offset + metadata_len;
+        let index_end = index_offset + index_len;
+        if metadata_offset < index_end && index_offset < metadata_end {
+            return Err(format!("{}: metadata and index overlap", input.display()));
+        }
+    }
+
+    let mut stored = [0_u8; 32];
+    stored.copy_from_slice(&bytes[56..88]);
+    let hashed_len = total_len - 128;
+    let chunk_count = container4::chunk_count_for(hashed_len);
+    if chunk_count == 0 {
+        return Err(format!("{}: empty payload", input.display()));
+    }
+    let chunk_table_offset = total_len;
+    let chunk_table_end = chunk_table_offset
+        .checked_add(chunk_count * container4::CHUNK_DIGEST_LEN as u64)
+        .ok_or("chunk table end overflow")?;
+    let new_total_len = chunk_table_end
+        .checked_add(63)
+        .map(|value| value & !63)
+        .ok_or("container length overflow")?;
+
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        }
+    }
+    let temp = output.with_extension(format!("tmp{}", std::process::id()));
+    let mut digests: Vec<[u8; 32]> = Vec::with_capacity(chunk_count as usize);
+    let result = (|| -> Result<(), String> {
+        let mut file = File::create(&temp)
+            .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
+        file.write_all(&[0_u8; 128])
+            .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
+        let mut old_hasher = Sha256::new();
+        let mut buffer = vec![0_u8; container4::CHUNK_SIZE];
+        let mut remaining = hashed_len;
+        while remaining > 0 {
+            let take = remaining.min(container4::CHUNK_SIZE as u64) as usize;
+            source
+                .read_exact(&mut buffer[..take])
+                .map_err(|error| format!("cannot read {}: {error}", input.display()))?;
+            old_hasher.update(&buffer[..take]);
+            digests.push(sha256::hash(&buffer[..take]));
+            file.write_all(&buffer[..take])
+                .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
+            remaining -= take as u64;
+        }
+        if old_hasher.finish() != stored {
+            return Err(format!(
+                "{}: v4 payload SHA-256 mismatch (header {})",
+                input.display(),
+                sha256::to_hex(&stored)
+            ));
+        }
+        let root = container4::root_digest(hashed_len, &digests);
+        let mut header = [0_u8; 128];
+        header.copy_from_slice(bytes);
+        header[8..10].copy_from_slice(&5_u16.to_le_bytes());
+        header[16..20]
+            .copy_from_slice(&(flags | container4::HEADER_FLAG_CHUNKED_SHA256).to_le_bytes());
+        header[24..32].copy_from_slice(&new_total_len.to_le_bytes());
+        header[56..88].copy_from_slice(&root);
+        header[120..128].copy_from_slice(&chunk_table_offset.to_le_bytes());
+        let mut table = Vec::with_capacity(digests.len() * container4::CHUNK_DIGEST_LEN);
+        for digest in &digests {
+            table.extend_from_slice(digest);
+        }
+        file.write_all(&table)
+            .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
+        let pad = usize::try_from(new_total_len - chunk_table_end)
+            .map_err(|_| "padding length overflow")?;
+        if pad > 0 {
+            file.write_all(&vec![0_u8; pad])
+                .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| format!("cannot seek {}: {error}", temp.display()))?;
+        file.write_all(&header)
+            .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
+        file.flush()
+            .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("cannot sync {}: {error}", temp.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    fs::rename(&temp, output).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        format!("cannot rename {}: {error}", output.display())
+    })?;
+
+    let root = container4::root_digest(hashed_len, &digests);
+    let mut report = String::new();
+    let _ = writeln!(report, "rewrapped v4 -> v5: {}", output.display());
+    let _ = writeln!(
+        report,
+        "  content: {hashed_len} bytes, chunks: {chunk_count}, chunk_table_offset: {chunk_table_offset}"
+    );
+    let _ = writeln!(report, "  total_bytes: {new_total_len}");
+    let _ = writeln!(report, "  payload_root_sha256: {}", sha256::to_hex(&root));
+    Ok(report)
 }

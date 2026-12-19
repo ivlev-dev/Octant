@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use octant_data::{
-    Container, DataError, DataRoot, FORMAT_VERSION_V4, HEADER_LEN, LoadError, SECTION_LEN, Verify,
-    sha256,
+    CHUNK_SIZE, Container, DataError, DataRoot, FORMAT_VERSION_V5, HEADER_LEN, LoadError,
+    ROOT_DOMAIN, SECTION_LEN, Verify, sha256,
 };
 use octant_tests::{Variant, a, data_root as bundled_root, load_bytes};
 
@@ -59,8 +59,28 @@ fn first_plane_offset(bytes: &[u8], field: usize) -> usize {
 }
 
 fn refresh_checksum(bytes: &mut [u8]) {
-    let digest = sha256(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&digest);
+    let chunk_table_offset = read_u64(bytes, 120) as usize;
+    let mut digests = Vec::new();
+    let mut start = HEADER_LEN;
+    while start < chunk_table_offset {
+        let end = (start + CHUNK_SIZE).min(chunk_table_offset);
+        digests.push(sha256(&bytes[start..end]));
+        start = end;
+    }
+    for (index, digest) in digests.iter().enumerate() {
+        let base = chunk_table_offset + index * 32;
+        bytes[base..base + 32].copy_from_slice(digest);
+    }
+    let mut data = Vec::new();
+    data.extend_from_slice(ROOT_DOMAIN);
+    data.extend_from_slice(&(CHUNK_SIZE as u64).to_le_bytes());
+    data.extend_from_slice(&((chunk_table_offset - HEADER_LEN) as u64).to_le_bytes());
+    data.extend_from_slice(&(digests.len() as u64).to_le_bytes());
+    for digest in &digests {
+        data.extend_from_slice(digest);
+    }
+    let root = sha256(&data);
+    bytes[56..88].copy_from_slice(&root);
 }
 
 fn parse(bytes: &[u8]) -> Result<a::Dataset<'_>, DataError> {
@@ -113,14 +133,14 @@ fn bad_header_fields_are_rejected() {
     assert!(matches!(expect_error(&bytes), DataError::InvalidMagic));
 
     // Older revisions (v1..v3) are rejected up front.
-    for found in [1_u16, 2, 3] {
+    for found in [1_u16, 2, 3, 4] {
         let mut bytes = valid.clone();
         set_u16(&mut bytes, 8, found);
         assert!(matches!(
             expect_error(&bytes),
             DataError::UnsupportedVersion {
                 found: f,
-                supported: FORMAT_VERSION_V4
+                supported: FORMAT_VERSION_V5
             } if f == found
         ));
     }

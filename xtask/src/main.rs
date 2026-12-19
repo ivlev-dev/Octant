@@ -7,10 +7,10 @@
 //! - `dump`    — inspect a generated container;
 //! - `elp82b`  — ELP2000-82B converter;
 //! - `planetary` — VSOP2013/2010 and TOP2013/2010 converters;
-//! - `spk`       — streaming NAIF DAF/SPK → v4 `.octant` (`jpl` is an alias).
+//! - `spk`       — streaming NAIF DAF/SPK → v5 `.octant` (`jpl` is an alias).
 //!
-//! The tool is dependency-free and deliberately independent from the library
-//! crates so it can run before they exist.
+//! The tool is deliberately independent from the library crates so it can run
+//! before they exist.
 
 #![deny(unsafe_code)]
 
@@ -36,13 +36,13 @@ const USAGE: &str = "\
 usage: cargo xtask <command> [options]
 
 commands:
-  convert                 convert raw VSOP87 data into v4 containers
+  convert                 convert raw VSOP87 data into v5 containers
   check                   verify raw hashes and byte-for-byte reproducibility
   dump <file.octant>      print the header and section table
   elp82b <command>        ELP2000-82B converter (convert, check, convert6, check6, dump)
   planetary <command>     VSOP/TOP converter (convert, check, dump)
-  vsop87 <command>        VSOP87 octant v4 converter (convert6, check6)
-  spk <command>           streaming DAF/SPK → v4 converter (convert, inspect, dump)
+  vsop87 <command>        VSOP87 octant v5 converter (convert6, check6)
+  spk <command>           streaming DAF/SPK → v5 converter (convert, rewrap-v5, inspect, dump)
   jpl <command>           alias of spk (convert)
 
 options:
@@ -182,8 +182,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn usage_mentions_v4_commands() {
-        assert!(USAGE.contains("v4"));
+    fn usage_mentions_v5_commands() {
+        assert!(USAGE.contains("v5"));
         assert!(USAGE.contains("planetary"));
         assert!(USAGE.contains("vsop87"));
         assert!(USAGE.contains("elp82b"));

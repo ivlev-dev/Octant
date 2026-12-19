@@ -1654,7 +1654,7 @@ unsafe fn accumulate2_1date_sse41(
 
 /// Single-date sum from separate `S`/`C` `f64` planes with `u16` indices.
 #[target_feature(enable = "avx2")]
-unsafe fn sum_terms_1date_avx2_u16(
+unsafe fn sum_terms_1date_avx2_u16<const CHECK: bool>(
     sine: &[f64],
     cosine: &[f64],
     index: &[u16],
@@ -1670,7 +1670,9 @@ unsafe fn sum_terms_1date_avx2_u16(
         let ip = index.as_ptr();
         let trigp = trig.as_ptr().cast::<f64>();
         let tlen = trig.len();
-        validate_indices_u16_avx2(index, tlen);
+        if CHECK {
+            validate_indices_u16_avx2(index, tlen);
+        }
         let mut acc = _mm256_setzero_pd();
         let mut term = 0;
         while term + 4 <= count {
@@ -1703,7 +1705,7 @@ unsafe fn sum_terms_1date_avx2_u16(
 
 /// Single-date sum from separate `S`/`C` `f64` planes with `u16` indices.
 #[target_feature(enable = "sse4.1")]
-unsafe fn sum_terms_1date_sse41_u16(
+unsafe fn sum_terms_1date_sse41_u16<const CHECK: bool>(
     sine: &[f64],
     cosine: &[f64],
     index: &[u16],
@@ -1719,7 +1721,9 @@ unsafe fn sum_terms_1date_sse41_u16(
         let ip = index.as_ptr();
         let trigp = trig.as_ptr().cast::<f64>();
         let tlen = trig.len();
-        validate_indices_u16_sse41(index, tlen);
+        if CHECK {
+            validate_indices_u16_sse41(index, tlen);
+        }
         let mut acc01 = _mm_setzero_pd();
         let mut acc23 = _mm_setzero_pd();
         let mut term = 0;
@@ -1758,7 +1762,11 @@ unsafe fn sum_terms_1date_sse41_u16(
 
 /// Single-date sum from an interleaved `[S, C]` pair plane.
 #[target_feature(enable = "avx2")]
-unsafe fn sum_terms_1date_avx2_pairs(pairs: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
+unsafe fn sum_terms_1date_avx2_pairs<const CHECK: bool>(
+    pairs: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> f64 {
     // SAFETY: `avx2` is guaranteed by this function's contract; the safe wrapper
     // checked the pair and index lengths, the loop keeps every plane load inside
     // them, and each trig access is bounds-checked before the raw load.
@@ -1768,7 +1776,9 @@ unsafe fn sum_terms_1date_avx2_pairs(pairs: &[f64], index: &[u16], trig: &[[f64;
         let ip = index.as_ptr();
         let trigp = trig.as_ptr().cast::<f64>();
         let tlen = trig.len();
-        validate_indices_u16_avx2(index, tlen);
+        if CHECK {
+            validate_indices_u16_avx2(index, tlen);
+        }
         let mut acc = _mm256_setzero_pd();
         let mut term = 0;
         while term + 4 <= count {
@@ -1815,7 +1825,11 @@ unsafe fn sum_terms_1date_avx2_pairs(pairs: &[f64], index: &[u16], trig: &[[f64;
 
 /// Single-date sum from an interleaved `[S, C]` pair plane.
 #[target_feature(enable = "sse4.1")]
-unsafe fn sum_terms_1date_sse41_pairs(pairs: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
+unsafe fn sum_terms_1date_sse41_pairs<const CHECK: bool>(
+    pairs: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> f64 {
     // SAFETY: `sse4.1` is guaranteed by this function's contract; the safe
     // wrapper checked the pair and index lengths, the loop keeps every plane
     // load inside them, and each trig access is bounds-checked before the raw
@@ -1826,7 +1840,9 @@ unsafe fn sum_terms_1date_sse41_pairs(pairs: &[f64], index: &[u16], trig: &[[f64
         let ip = index.as_ptr();
         let trigp = trig.as_ptr().cast::<f64>();
         let tlen = trig.len();
-        validate_indices_u16_sse41(index, tlen);
+        if CHECK {
+            validate_indices_u16_sse41(index, tlen);
+        }
         let mut acc01 = _mm_setzero_pd();
         let mut acc23 = _mm_setzero_pd();
         let mut term = 0;
@@ -1872,7 +1888,11 @@ unsafe fn sum_terms_1date_sse41_pairs(pairs: &[f64], index: &[u16], trig: &[[f64
 
 /// Single-date sine-only sum (`ZERO_C` bank).
 #[target_feature(enable = "avx2")]
-unsafe fn sum_terms_1date_avx2_sine(sine: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
+unsafe fn sum_terms_1date_avx2_sine<const CHECK: bool>(
+    sine: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> f64 {
     // SAFETY: `avx2` is guaranteed by this function's contract; the safe wrapper
     // checked the plane lengths, the loop keeps every plane load inside them,
     // and each trig access is bounds-checked before the raw load.
@@ -1882,7 +1902,9 @@ unsafe fn sum_terms_1date_avx2_sine(sine: &[f64], index: &[u16], trig: &[[f64; 2
         let ip = index.as_ptr();
         let trigp = trig.as_ptr().cast::<f64>();
         let tlen = trig.len();
-        validate_indices_u16_avx2(index, tlen);
+        if CHECK {
+            validate_indices_u16_avx2(index, tlen);
+        }
         let mut acc = _mm256_setzero_pd();
         let mut term = 0;
         while term + 4 <= count {
@@ -1913,7 +1935,11 @@ unsafe fn sum_terms_1date_avx2_sine(sine: &[f64], index: &[u16], trig: &[[f64; 2
 
 /// Single-date sine-only sum (`ZERO_C` bank).
 #[target_feature(enable = "sse4.1")]
-unsafe fn sum_terms_1date_sse41_sine(sine: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
+unsafe fn sum_terms_1date_sse41_sine<const CHECK: bool>(
+    sine: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> f64 {
     // SAFETY: `sse4.1` is guaranteed by this function's contract; the safe
     // wrapper checked the plane lengths, the loop keeps every plane load inside
     // them, and each trig access is bounds-checked before the raw load.
@@ -1923,7 +1949,9 @@ unsafe fn sum_terms_1date_sse41_sine(sine: &[f64], index: &[u16], trig: &[[f64; 
         let ip = index.as_ptr();
         let trigp = trig.as_ptr().cast::<f64>();
         let tlen = trig.len();
-        validate_indices_u16_sse41(index, tlen);
+        if CHECK {
+            validate_indices_u16_sse41(index, tlen);
+        }
         let mut acc01 = _mm_setzero_pd();
         let mut acc23 = _mm_setzero_pd();
         let mut term = 0;
@@ -1959,7 +1987,11 @@ unsafe fn sum_terms_1date_sse41_sine(sine: &[f64], index: &[u16], trig: &[[f64; 
 
 /// Single-date cosine-only sum (`ZERO_S` bank).
 #[target_feature(enable = "avx2")]
-unsafe fn sum_terms_1date_avx2_cosine(cosine: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
+unsafe fn sum_terms_1date_avx2_cosine<const CHECK: bool>(
+    cosine: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> f64 {
     // SAFETY: `avx2` is guaranteed by this function's contract; the safe wrapper
     // checked the plane lengths, the loop keeps every plane load inside them,
     // and each trig access is bounds-checked before the raw load.
@@ -1969,7 +2001,9 @@ unsafe fn sum_terms_1date_avx2_cosine(cosine: &[f64], index: &[u16], trig: &[[f6
         let ip = index.as_ptr();
         let trigp = trig.as_ptr().cast::<f64>();
         let tlen = trig.len();
-        validate_indices_u16_avx2(index, tlen);
+        if CHECK {
+            validate_indices_u16_avx2(index, tlen);
+        }
         let mut acc = _mm256_setzero_pd();
         let mut term = 0;
         while term + 4 <= count {
@@ -2000,7 +2034,11 @@ unsafe fn sum_terms_1date_avx2_cosine(cosine: &[f64], index: &[u16], trig: &[[f6
 
 /// Single-date cosine-only sum (`ZERO_S` bank).
 #[target_feature(enable = "sse4.1")]
-unsafe fn sum_terms_1date_sse41_cosine(cosine: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
+unsafe fn sum_terms_1date_sse41_cosine<const CHECK: bool>(
+    cosine: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> f64 {
     // SAFETY: `sse4.1` is guaranteed by this function's contract; the safe
     // wrapper checked the plane lengths, the loop keeps every plane load inside
     // them, and each trig access is bounds-checked before the raw load.
@@ -2010,7 +2048,9 @@ unsafe fn sum_terms_1date_sse41_cosine(cosine: &[f64], index: &[u16], trig: &[[f
         let ip = index.as_ptr();
         let trigp = trig.as_ptr().cast::<f64>();
         let tlen = trig.len();
-        validate_indices_u16_sse41(index, tlen);
+        if CHECK {
+            validate_indices_u16_sse41(index, tlen);
+        }
         let mut acc01 = _mm_setzero_pd();
         let mut acc23 = _mm_setzero_pd();
         let mut term = 0;
@@ -2056,12 +2096,12 @@ pub(super) fn sum_terms_1date_u16(
         Strategy::Avx2 if avx2_available() => {
             // SAFETY: `avx2` is available, confirmed above, and the safe wrapper
             // in `KernelSet::sum_terms_1date_u16` checked the plane lengths.
-            Some(unsafe { sum_terms_1date_avx2_u16(sine, cosine, index, trig) })
+            Some(unsafe { sum_terms_1date_avx2_u16::<true>(sine, cosine, index, trig) })
         }
         Strategy::Sse41 if sse41_available() => {
             // SAFETY: `sse4.1` is available, confirmed above, and the safe
             // wrapper checked the plane lengths.
-            Some(unsafe { sum_terms_1date_sse41_u16(sine, cosine, index, trig) })
+            Some(unsafe { sum_terms_1date_sse41_u16::<true>(sine, cosine, index, trig) })
         }
         _ => None,
     }
@@ -2078,12 +2118,12 @@ pub(super) fn sum_terms_1date_pairs(
         Strategy::Avx2 if avx2_available() => {
             // SAFETY: `avx2` is available, confirmed above, and the safe wrapper
             // in `KernelSet::sum_terms_1date_pairs` checked the plane lengths.
-            Some(unsafe { sum_terms_1date_avx2_pairs(pairs, index, trig) })
+            Some(unsafe { sum_terms_1date_avx2_pairs::<true>(pairs, index, trig) })
         }
         Strategy::Sse41 if sse41_available() => {
             // SAFETY: `sse4.1` is available, confirmed above, and the safe
             // wrapper checked the plane lengths.
-            Some(unsafe { sum_terms_1date_sse41_pairs(pairs, index, trig) })
+            Some(unsafe { sum_terms_1date_sse41_pairs::<true>(pairs, index, trig) })
         }
         _ => None,
     }
@@ -2100,12 +2140,12 @@ pub(super) fn sum_terms_1date_sine(
         Strategy::Avx2 if avx2_available() => {
             // SAFETY: `avx2` is available, confirmed above, and the safe wrapper
             // in `KernelSet::sum_terms_1date_sine` checked the plane lengths.
-            Some(unsafe { sum_terms_1date_avx2_sine(sine, index, trig) })
+            Some(unsafe { sum_terms_1date_avx2_sine::<true>(sine, index, trig) })
         }
         Strategy::Sse41 if sse41_available() => {
             // SAFETY: `sse4.1` is available, confirmed above, and the safe
             // wrapper checked the plane lengths.
-            Some(unsafe { sum_terms_1date_sse41_sine(sine, index, trig) })
+            Some(unsafe { sum_terms_1date_sse41_sine::<true>(sine, index, trig) })
         }
         _ => None,
     }
@@ -2122,12 +2162,113 @@ pub(super) fn sum_terms_1date_cosine(
         Strategy::Avx2 if avx2_available() => {
             // SAFETY: `avx2` is available, confirmed above, and the safe wrapper
             // in `KernelSet::sum_terms_1date_cosine` checked the plane lengths.
-            Some(unsafe { sum_terms_1date_avx2_cosine(cosine, index, trig) })
+            Some(unsafe { sum_terms_1date_avx2_cosine::<true>(cosine, index, trig) })
         }
         Strategy::Sse41 if sse41_available() => {
             // SAFETY: `sse4.1` is available, confirmed above, and the safe
             // wrapper checked the plane lengths.
-            Some(unsafe { sum_terms_1date_sse41_cosine(cosine, index, trig) })
+            Some(unsafe { sum_terms_1date_sse41_cosine::<true>(cosine, index, trig) })
+        }
+        _ => None,
+    }
+}
+
+/// Runs the prevalidated single-date separate-plane term sum with `strategy`.
+///
+/// The caller (`KernelSet::sum_terms_1date_u16_prevalidated`) checked that the
+/// index plane was validated and that `trig` is at least as long as the
+/// validated table length, so the kernel skips its whole-plane index scan.
+pub(super) fn sum_terms_1date_u16_prevalidated(
+    strategy: Strategy,
+    sine: &[f64],
+    cosine: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> Option<f64> {
+    match strategy {
+        Strategy::Avx2 if avx2_available() => {
+            // SAFETY: `avx2` is available, confirmed above; the safe wrapper
+            // checked the plane lengths and the prevalidated token guarantees
+            // every index is below `trig.len()`.
+            Some(unsafe { sum_terms_1date_avx2_u16::<false>(sine, cosine, index, trig) })
+        }
+        Strategy::Sse41 if sse41_available() => {
+            // SAFETY: `sse4.1` is available, confirmed above; the safe wrapper
+            // checked the plane lengths and the prevalidated token guarantees
+            // every index is below `trig.len()`.
+            Some(unsafe { sum_terms_1date_sse41_u16::<false>(sine, cosine, index, trig) })
+        }
+        _ => None,
+    }
+}
+
+/// Runs the prevalidated single-date pair-plane term sum with `strategy`.
+pub(super) fn sum_terms_1date_pairs_prevalidated(
+    strategy: Strategy,
+    pairs: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> Option<f64> {
+    match strategy {
+        Strategy::Avx2 if avx2_available() => {
+            // SAFETY: `avx2` is available, confirmed above; the safe wrapper
+            // checked the pair/index lengths and the prevalidated token
+            // guarantees every index is below `trig.len()`.
+            Some(unsafe { sum_terms_1date_avx2_pairs::<false>(pairs, index, trig) })
+        }
+        Strategy::Sse41 if sse41_available() => {
+            // SAFETY: `sse4.1` is available, confirmed above; the safe wrapper
+            // checked the pair/index lengths and the prevalidated token
+            // guarantees every index is below `trig.len()`.
+            Some(unsafe { sum_terms_1date_sse41_pairs::<false>(pairs, index, trig) })
+        }
+        _ => None,
+    }
+}
+
+/// Runs the prevalidated single-date sine-only term sum with `strategy`.
+pub(super) fn sum_terms_1date_sine_prevalidated(
+    strategy: Strategy,
+    sine: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> Option<f64> {
+    match strategy {
+        Strategy::Avx2 if avx2_available() => {
+            // SAFETY: `avx2` is available, confirmed above; the safe wrapper
+            // checked the plane lengths and the prevalidated token guarantees
+            // every index is below `trig.len()`.
+            Some(unsafe { sum_terms_1date_avx2_sine::<false>(sine, index, trig) })
+        }
+        Strategy::Sse41 if sse41_available() => {
+            // SAFETY: `sse4.1` is available, confirmed above; the safe wrapper
+            // checked the plane lengths and the prevalidated token guarantees
+            // every index is below `trig.len()`.
+            Some(unsafe { sum_terms_1date_sse41_sine::<false>(sine, index, trig) })
+        }
+        _ => None,
+    }
+}
+
+/// Runs the prevalidated single-date cosine-only term sum with `strategy`.
+pub(super) fn sum_terms_1date_cosine_prevalidated(
+    strategy: Strategy,
+    cosine: &[f64],
+    index: &[u16],
+    trig: &[[f64; 2]],
+) -> Option<f64> {
+    match strategy {
+        Strategy::Avx2 if avx2_available() => {
+            // SAFETY: `avx2` is available, confirmed above; the safe wrapper
+            // checked the plane lengths and the prevalidated token guarantees
+            // every index is below `trig.len()`.
+            Some(unsafe { sum_terms_1date_avx2_cosine::<false>(cosine, index, trig) })
+        }
+        Strategy::Sse41 if sse41_available() => {
+            // SAFETY: `sse4.1` is available, confirmed above; the safe wrapper
+            // checked the plane lengths and the prevalidated token guarantees
+            // every index is below `trig.len()`.
+            Some(unsafe { sum_terms_1date_sse41_cosine::<false>(cosine, index, trig) })
         }
         _ => None,
     }

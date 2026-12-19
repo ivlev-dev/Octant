@@ -41,7 +41,7 @@ pub fn run(config: &crate::elp82b::Config) -> Result<String, String> {
     let output = convert6::build_outputs(&config.raw_dir)?;
     let rebuilt = convert6::build_outputs(&config.raw_dir)?;
     if rebuilt.built.bytes != output.built.bytes {
-        return Err("v4 conversion is not deterministic".to_string());
+        return Err("v5 conversion is not deterministic".to_string());
     }
 
     verify_output_directory(

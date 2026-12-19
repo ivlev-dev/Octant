@@ -13,3 +13,4 @@ description = "Build automation for the Octant data containers"
 
 [dependencies]
 memmap2 = "=0.9.12"
+sha2 = "=0.10.9"

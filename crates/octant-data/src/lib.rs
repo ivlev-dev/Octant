@@ -1,4 +1,4 @@
-//! Unified `.octant` container format (v4) and read-only data loaders.
+//! Unified `.octant` container format (v5) and read-only data loaders.
 //!
 //! `octant-data` owns the on-disk wire format described in
 //! [docs/container.md](../../../docs/container.md) and the platform layer used
@@ -34,7 +34,7 @@
 //!   symlinks, non-regular files and oversized files before opening a file
 //!   read-only.
 //!
-//! The data model mirrors the container format. Sections are sorted by the v4
+//! The data model mirrors the container format. Sections are sorted by the v5
 //! key `(body_id, target, center, frame_scheme, frame_id, coordinate,
 //! series_id, alpha)` and either point at an analytical bank (`bank_kind = 1`,
 //! [`Schema6Bank`] with [`LinearView`] or [`MultiArgView`]) or at a numerical
@@ -45,7 +45,7 @@
 //!
 //! [`Container::parse`] rejects, with a [`DataError`]:
 //!
-//! * wrong magic, any format version other than `4`, endianness marker or
+//! * wrong magic, any format version other than `5`, endianness marker or
 //!   header length;
 //! * truncated input, offsets/lengths not aligned to their required boundary
 //!   (64 bytes for banks/planes, 8 bytes for metadata/index), overlapping
@@ -63,13 +63,14 @@
 //! * invalid validity windows, non-finite analytical terms, non-finite
 //!   numerical data, `target == center` or a missing coordinate component;
 //! * a malformed optional `OCTIDX1` index (bounds, ordering, references,
-//!   padding) or a payload SHA-256 mismatch when [`Verify::Payload`] is
-//!   requested.
+//!   padding), malformed chunk table/offset/padding, or a chunk/root SHA-256
+//!   mismatch when [`Verify::Payload`] is requested.
 //!
-//! Only `format_version = 4` with 128-byte header and sections and
-//! `term_schema = 8` is accepted. Legacy v1..v3 containers are rejected with
-//! [`DataError::UnsupportedVersion`] (`supported: 4`); old term schemas are
-//! rejected with [`DataError::UnsupportedTermSchema`].
+//! Only `format_version = 5` with 128-byte header and sections, the required
+//! chunked SHA-256 header flag and `term_schema = 8` is accepted. Legacy
+//! v1..v4 containers are rejected with [`DataError::UnsupportedVersion`]
+//! (`supported: 5`); old term schemas are rejected with
+//! [`DataError::UnsupportedTermSchema`].
 //!
 //! # Errors
 //!
@@ -87,7 +88,7 @@
 //! | `std` | yes | enables `DataRoot`, `LoadError`, `DataRoot::open`, `parallel` and the file loaders |
 //! | `mmap` | yes | enables `MmapStore`, `DataRoot::open` and read-only `memmap2` mappings; requires `std` |
 //! | `copy-fallback` | no | enables `CopyStore` and `DataRoot::open_copy`; requires `std` |
-//! | `parallel` | no | validate the independent per-section checks of containers ≥ 2 MiB with ≥ 2 sections on a rayon pool; requires `std` |
+//! | `parallel` | no | validate independent per-section checks of containers ≥ 2 MiB with ≥ 2 sections and hash multi-chunk payloads on a rayon pool; requires `std` |
 //!
 //! With default features disabled the crate is `#![no_std]` and
 //! allocation-free: [`Container`], [`Header`], [`Section`], the typed array
@@ -224,20 +225,21 @@ mod path;
 #[cfg(feature = "std")]
 mod store;
 
-pub use checksum::{sha256, verify_sha256};
+pub use checksum::{CHUNK_DIGEST_LEN, CHUNK_SIZE, ROOT_DOMAIN, sha256, verify_sha256};
 pub use container::{
     ANALYTICAL_BANK_MAGIC, ANALYTICAL_BANK_VERSION, BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS,
     BANK_FLAG_HAS_PERIOD, BANK_FLAG_INTERLEAVED_SC, BANK_FLAG_LINEAR, BANK_FLAG_MULTI_ARG,
     BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE, BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B,
     BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S, BANK_FLAGS_KNOWN, COORDINATE_OFFSET,
     Calibration, Container, ENDIANNESS_MARKER, F64Array, F64Iter, FORMAT_VERSION_V3,
-    FORMAT_VERSION_V4, HEADER_FLAG_INDEX, HEADER_FLAG_METADATA, HEADER_FLAGS_KNOWN, HEADER_LEN,
-    Header, I16Array, I16Iter, LATEST_FORMAT_VERSION, LinearIter, LinearTerm, LinearView, MAGIC,
-    MAX_ARGUMENTS, MAX_CALIBRATION_PARAMS, MAX_COEFFICIENTS, MAX_SHARED_ARGUMENTS, MultiArgIter,
-    MultiArgTerm, MultiArgView, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION,
-    SECTION_FLAG_BODY_ID_ALIAS, SECTION_FLAG_PREFERRED, SECTION_FLAGS_KNOWN, SECTION_LEN,
-    SECTION_LEN_V2, SHARED_ARGUMENT_LEN, SHARED_BANK_MAGIC, Schema6Bank, Schema6View, Section,
-    Sections, SharedTable, TermView, U16Array, U16Iter, Verify,
+    FORMAT_VERSION_V4, FORMAT_VERSION_V5, HEADER_FLAG_CHUNKED_SHA256, HEADER_FLAG_INDEX,
+    HEADER_FLAG_METADATA, HEADER_FLAGS_KNOWN, HEADER_LEN, Header, I16Array, I16Iter,
+    LATEST_FORMAT_VERSION, LinearIter, LinearTerm, LinearView, MAGIC, MAX_ARGUMENTS,
+    MAX_CALIBRATION_PARAMS, MAX_COEFFICIENTS, MAX_SHARED_ARGUMENTS, MultiArgIter, MultiArgTerm,
+    MultiArgView, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_FLAG_BODY_ID_ALIAS,
+    SECTION_FLAG_PREFERRED, SECTION_FLAGS_KNOWN, SECTION_LEN, SECTION_LEN_V2, SHARED_ARGUMENT_LEN,
+    SHARED_BANK_MAGIC, Schema6Bank, Schema6View, Section, Sections, SharedTable, TermView,
+    U16Array, U16Iter, Verify,
 };
 pub use error::DataError;
 pub use index::{

@@ -227,10 +227,10 @@ fn converts_type2_type3_le_be_and_deterministic() {
         assert!(report.contains("sections=2"));
         let data = std::fs::read(&out).unwrap();
         assert_eq!(&data[..8], b"OCTANT\0\0");
-        assert_eq!(container4::read_u16(&data, 8), Some(4));
+        assert_eq!(container4::read_u16(&data, 8), Some(5));
         assert_eq!(container4::read_u16(&data, 10), Some(128));
         let view = container4::parse(&data).unwrap();
-        assert_eq!(view.header.format_version, 4);
+        assert_eq!(view.header.format_version, 5);
         assert_eq!(view.sections.len(), 2);
         assert!(data.len() % 64 == 0);
         assert_eq!(container4::read_u64(&data, 32), Some(128));
@@ -641,7 +641,7 @@ fn converts_all_supported_spk_types() {
     // dump works for every section (all encodings).
     for index in 0..view.sections.len() {
         let dump = crate::dump::run(&out, Some(index)).unwrap();
-        assert!(dump.contains("format_version: 4"));
+        assert!(dump.contains("format_version: 5"));
     }
     // Negative spacecraft target is preserved.
     let neg = type2_segment(
@@ -874,7 +874,7 @@ fn cli_convert_handles_directories_and_inspect() {
     assert!(inspect.contains("target"));
     assert!(inspect.contains("seg-1-2"));
     let dump = super::run_cli(&["dump".to_string(), out.to_string_lossy().into_owned()]).unwrap();
-    assert!(dump.contains("format_version: 4"));
+    assert!(dump.contains("format_version: 5"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -925,5 +925,115 @@ fn real_de440s_optional_smoke() {
     let view = container4::parse(&data).unwrap();
     assert_eq!(view.sections.len(), 14);
     assert!(data.len() > 30_000_000);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn minimal_v5_container(metadata: &str) -> Vec<u8> {
+    use crate::container4::{
+        BANK_MODE_LINEAR_PER_TERM, BankData, LinearTerm, SectionInput, SectionSpec,
+        TIME_UNIT_MILLENNIUM, build,
+    };
+    let terms = [LinearTerm {
+        s: 1.0,
+        c: -2.0,
+        phi0: 0.5,
+        phi1: 1.5,
+    }];
+    let spec = SectionSpec {
+        body_id: 1,
+        frame: 1,
+        coordinate_system: 1,
+        units: 1,
+        time_scale: 1,
+        kind: 2,
+        alpha: 0,
+        coordinate: 1,
+        validity_start: 2_400_000.0,
+        validity_end: 2_500_000.0,
+        series_id: 0,
+        time_unit: TIME_UNIT_MILLENNIUM,
+        bank_mode: BANK_MODE_LINEAR_PER_TERM,
+        arg_count: 0,
+        coef_count: 0,
+        arg_set: 0,
+        param_set: 0,
+        arg_ids: [0; 17],
+        arg_max_power: 0,
+        cal_kind: 0,
+        cal_count: 0,
+        cal_param_ids: [0; 8],
+        has_period: false,
+    };
+    let input = SectionInput {
+        spec: &spec,
+        bank: BankData::LinearPerTerm { terms: &terms },
+    };
+    build(1, metadata, &[input]).expect("build v5").bytes
+}
+
+/// Converts a v5 container fixture into the equivalent v4 container (content
+/// bytes unchanged) so rewrap-v5 can be tested byte-for-byte.
+fn downgrade_v5_to_v4(v5: &[u8]) -> Vec<u8> {
+    let chunk_table_offset = container4::read_u64(v5, 120).unwrap() as usize;
+    let mut v4 = v5[..chunk_table_offset].to_vec();
+    v4[8..10].copy_from_slice(&4_u16.to_le_bytes());
+    let flags = container4::read_u32(&v4, 16).unwrap() & !container4::HEADER_FLAG_CHUNKED_SHA256;
+    v4[16..20].copy_from_slice(&flags.to_le_bytes());
+    v4[24..32].copy_from_slice(&(chunk_table_offset as u64).to_le_bytes());
+    v4[120..128].copy_from_slice(&0_u64.to_le_bytes());
+    let digest = crate::sha256::hash(&v4[128..]);
+    v4[56..88].copy_from_slice(&digest);
+    v4
+}
+
+#[test]
+fn rewrap_v4_to_v5_is_lossless_and_deterministic() {
+    let dir = temp_dir("rewrap");
+    for metadata in ["", r#"{"citation":"rewrap"}"#] {
+        let v5 = minimal_v5_container(metadata);
+        let v4 = downgrade_v5_to_v4(&v5);
+        let input = dir.join("in-v4.octant");
+        let output = dir.join("out-v5.octant");
+        std::fs::write(&input, &v4).unwrap();
+        let report = convert::rewrap_v4_to_v5(&input, &output).unwrap();
+        assert!(report.contains("v4 -> v5"));
+        let rewrapped = std::fs::read(&output).unwrap();
+        assert_eq!(rewrapped, v5, "rewrap must be byte-identical to v5 build");
+        assert_eq!(
+            container4::parse(&rewrapped).unwrap().header.format_version,
+            5
+        );
+        // Re-run to the same output: deterministic bytes.
+        convert::rewrap_v4_to_v5(&input, &output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), v5);
+        // CLI path.
+        let cli = super::run_cli(&[
+            "rewrap-v5".to_string(),
+            "--in".to_string(),
+            input.to_string_lossy().into_owned(),
+            "--out".to_string(),
+            output.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert!(cli.contains("rewrapped v4 -> v5"));
+    }
+    // Multi-chunk content (> 4 MiB) crosses chunk boundaries losslessly.
+    let metadata = "x".repeat(4 * 1024 * 1024 + 123);
+    let v5 = minimal_v5_container(&metadata);
+    let view = container4::parse(&v5).unwrap();
+    assert_eq!(view.header.chunk_count, 2);
+    let v4 = downgrade_v5_to_v4(&v5);
+    let input = dir.join("big-v4.octant");
+    let output = dir.join("big-v5.octant");
+    std::fs::write(&input, &v4).unwrap();
+    convert::rewrap_v4_to_v5(&input, &output).unwrap();
+    assert_eq!(std::fs::read(&output).unwrap(), v5);
+    // Corrupt v4 payload is rejected before writing output.
+    let mut bad = v4.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 0x55;
+    std::fs::write(&input, &bad).unwrap();
+    let error = convert::rewrap_v4_to_v5(&input, &output).unwrap_err();
+    assert!(error.contains("v4 payload SHA-256 mismatch"), "{error}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

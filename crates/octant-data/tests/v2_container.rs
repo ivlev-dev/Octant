@@ -1,18 +1,19 @@
-//! Container-level tests for the unified `.octant` format v4.
+//! Container-level tests for the unified `.octant` format v5.
 //!
-//! Fixtures are built byte by byte with `format_version = 4`,
-//! `term_schema = 8`, 128-byte sections and analytical `OCTBANK4` banks.
-//! Legacy versions v1..v3, old term schemas and old bank revisions are
-//! rejected. Optional metadata and `OCTIDX1` index validation is covered.
+//! Fixtures are built byte by byte with `format_version = 5`,
+//! `term_schema = 8`, 128-byte sections, analytical `OCTBANK4` banks and the
+//! chunked SHA-256 table/root. Legacy versions v1..v4, old term schemas and
+//! old bank revisions are rejected. Optional metadata and `OCTIDX1` index
+//! validation is covered.
 
 use std::path::{Path, PathBuf};
 
 use octant_data::ids::{BankKind, BankMode, SeriesKind, TermSchema, TimeUnit, theory_id};
 use octant_data::{
-    BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, Container, DataError, FORMAT_VERSION_V4, HEADER_LEN,
-    INDEX_EDGE_LEN, INDEX_HEADER_LEN, INDEX_MAGIC, INDEX_PAIR_LEN, INDEX_VERSION,
-    SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN, SHARED_BANK_MAGIC, Schema6View,
-    TermView, Verify,
+    BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, CHUNK_SIZE, Container, DataError, FORMAT_VERSION_V5,
+    HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, INDEX_EDGE_LEN, INDEX_HEADER_LEN, INDEX_MAGIC,
+    INDEX_PAIR_LEN, INDEX_VERSION, ROOT_DOMAIN, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION,
+    SECTION_LEN, SHARED_BANK_MAGIC, Schema6View, TermView, Verify,
 };
 
 const BODY_MERCURY: u16 = 1;
@@ -150,6 +151,59 @@ fn linear_per_term_bank(terms: &[(f64, f64, f64, f64)]) -> Vec<u8> {
     bytes
 }
 
+fn chunk_digests(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
+    let mut digests = Vec::new();
+    let mut start = HEADER_LEN;
+    while start < chunk_table_offset {
+        let end = (start + CHUNK_SIZE).min(chunk_table_offset);
+        digests.push(octant_data::sha256(&bytes[start..end]));
+        start = end;
+    }
+    digests
+}
+
+fn root_digest(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
+    let mut data = Vec::new();
+    data.extend_from_slice(ROOT_DOMAIN);
+    data.extend_from_slice(&(CHUNK_SIZE as u64).to_le_bytes());
+    data.extend_from_slice(&hashed_len.to_le_bytes());
+    data.extend_from_slice(&(digests.len() as u64).to_le_bytes());
+    for digest in digests {
+        data.extend_from_slice(digest);
+    }
+    octant_data::sha256(&data)
+}
+
+fn seal_v5(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
+    let hashed_len = chunk_table_offset as u64 - HEADER_LEN as u64;
+    let digests = chunk_digests(bytes, chunk_table_offset);
+    let table_len = digests.len() * 32;
+    let total_len = align(chunk_table_offset + table_len, 64);
+    bytes.resize(total_len, 0);
+    for (index, digest) in digests.iter().enumerate() {
+        let base = chunk_table_offset + index * 32;
+        bytes[base..base + 32].copy_from_slice(digest);
+    }
+    let root = root_digest(hashed_len, &digests);
+    bytes[56..88].copy_from_slice(&root);
+    write_u64(bytes, 24, total_len as u64);
+    write_u64(bytes, 120, chunk_table_offset as u64);
+    let flags = u32::from_le_bytes(bytes[16..20].try_into().expect("flags"));
+    write_u32(bytes, 16, flags | HEADER_FLAG_CHUNKED_SHA256);
+}
+
+fn recompute_v5_digests(bytes: &mut [u8]) {
+    let chunk_table_offset = u64::from_le_bytes(bytes[120..128].try_into().expect("chunk offset"));
+    let chunk_table_offset = usize::try_from(chunk_table_offset).expect("chunk offset fits");
+    let digests = chunk_digests(bytes, chunk_table_offset);
+    for (index, digest) in digests.iter().enumerate() {
+        let base = chunk_table_offset + index * 32;
+        bytes[base..base + 32].copy_from_slice(digest);
+    }
+    let root = root_digest(chunk_table_offset as u64 - HEADER_LEN as u64, &digests);
+    bytes[56..88].copy_from_slice(&root);
+}
+
 fn build_with_order(sections: &[SectionSpec], metadata: &[u8], sort: bool) -> Vec<u8> {
     let mut sorted = sections.to_vec();
     if sort {
@@ -183,9 +237,10 @@ fn build_with_order(sections: &[SectionSpec], metadata: &[u8], sort: bool) -> Ve
         (offset, metadata.len(), align(offset + metadata.len(), 64))
     };
 
-    let mut bytes = vec![0_u8; total_len];
+    let content_len = total_len;
+    let mut bytes = vec![0_u8; content_len];
     bytes[..8].copy_from_slice(&octant_data::MAGIC);
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V4);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
     write_u16(&mut bytes, 10, HEADER_LEN as u16);
     write_u32(&mut bytes, 12, octant_data::ENDIANNESS_MARKER);
     write_u32(&mut bytes, 16, u32::from(!metadata.is_empty()));
@@ -228,8 +283,7 @@ fn build_with_order(sections: &[SectionSpec], metadata: &[u8], sort: bool) -> Ve
         bytes[metadata_offset..metadata_offset + metadata.len()].copy_from_slice(metadata);
     }
 
-    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&digest);
+    seal_v5(&mut bytes, content_len);
     bytes
 }
 
@@ -238,8 +292,7 @@ fn build(sections: &[SectionSpec], metadata: &[u8]) -> Vec<u8> {
 }
 
 fn repatch_digest(bytes: &mut [u8]) {
-    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&digest);
+    recompute_v5_digests(bytes);
 }
 
 fn attach_index(
@@ -289,31 +342,32 @@ fn attach_index(
         write_i32(&mut index, base + 4, center);
         write_u32(&mut index, base + 8, pair_index);
     }
-    let old_len = bytes.len();
-    let index_offset = align(old_len, 8);
-    let total_len = align(index_offset + index.len(), 64);
-    bytes.resize(total_len, 0);
+    let old_chunk_offset =
+        u64::from_le_bytes(bytes[120..128].try_into().expect("chunk offset")) as usize;
+    let index_offset = align(old_chunk_offset, 8);
+    let content_len = align(index_offset + index.len(), 64);
+    bytes.truncate(old_chunk_offset);
+    bytes.resize(content_len, 0);
     bytes[index_offset..index_offset + index.len()].copy_from_slice(&index);
     write_u64(bytes, 104, index_offset as u64);
     write_u64(bytes, 112, index.len() as u64);
     let flags = u32::from_le_bytes(bytes[16..20].try_into().expect("flags"));
     write_u32(bytes, 16, flags | 2);
-    write_u64(bytes, 24, total_len as u64);
-    repatch_digest(bytes);
+    seal_v5(bytes, content_len);
 }
 
 #[test]
 fn header_dispatches_on_version() {
     let bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
-    let container = Container::parse(&bytes, Verify::Payload).expect("v4 container");
-    assert_eq!(container.header().format_version, FORMAT_VERSION_V4);
+    let container = Container::parse(&bytes, Verify::Payload).expect("v5 container");
+    assert_eq!(container.header().format_version, FORMAT_VERSION_V5);
     assert_eq!(container.header().section_len, SECTION_LEN);
     assert_eq!(container.header().theory_id, theory_id::ELP2000_82B);
     assert!(container.find_series(BODY_MERCURY, 1, 0, 0).is_some());
 }
 
 #[test]
-fn parses_analytical_v4_bank() {
+fn parses_analytical_v5_bank() {
     let bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
     let container = Container::parse(&bytes, Verify::Payload).expect("v4 container");
     let section = container.section(0).expect("section");
@@ -372,13 +426,13 @@ fn checksum_is_enforced() {
 
 #[test]
 fn unsupported_versions_are_rejected() {
-    for version in [1_u16, 2, 3, 99] {
+    for version in [1_u16, 2, 3, 4, 99] {
         let mut bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
         write_u16(&mut bytes, 8, version);
         assert!(matches!(
             Container::parse(&bytes, Verify::HeaderOnly),
             Err(DataError::UnsupportedVersion { found, supported })
-                if found == version && supported == FORMAT_VERSION_V4
+                if found == version && supported == FORMAT_VERSION_V5
         ));
     }
 }
@@ -509,8 +563,30 @@ fn rejects_bad_flags_and_reserved_header_words() {
         DataError::InvalidHeader
     );
 
+    // Missing the required chunked-SHA-256 flag bit.
     let mut bytes = base.clone();
-    write_u32(&mut bytes, 16, 2);
+    write_u32(&mut bytes, 16, 0);
+    assert_eq!(
+        Container::parse(&bytes, Verify::HeaderOnly).unwrap_err(),
+        DataError::InvalidHeader
+    );
+
+    let mut bytes = base.clone();
+    write_u32(&mut bytes, 16, 4 | (1 << 7));
+    assert_eq!(
+        Container::parse(&bytes, Verify::HeaderOnly).unwrap_err(),
+        DataError::InvalidHeader
+    );
+
+    // Metadata flag set without metadata, index flag set without index.
+    let mut bytes = base.clone();
+    write_u32(&mut bytes, 16, 4 | 1);
+    assert_eq!(
+        Container::parse(&bytes, Verify::HeaderOnly).unwrap_err(),
+        DataError::InvalidHeader
+    );
+    let mut bytes = base.clone();
+    write_u32(&mut bytes, 16, 4 | 2);
     assert_eq!(
         Container::parse(&bytes, Verify::HeaderOnly).unwrap_err(),
         DataError::InvalidHeader
@@ -629,7 +705,7 @@ fn data_path(relative: &str) -> PathBuf {
 }
 
 #[test]
-fn real_vsop87_v4_containers_parse_when_present() {
+fn real_vsop87_v5_containers_parse_when_present() {
     let dir = data_path("vsop87/octant");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         skip_or_fail(format!("{} is absent", dir.display()));
@@ -650,17 +726,17 @@ fn real_vsop87_v4_containers_parse_when_present() {
                 .try_into()
                 .expect("version slice"),
         );
-        if version != FORMAT_VERSION_V4 {
+        if version != FORMAT_VERSION_V5 {
             assert!(matches!(
                 Container::parse(&bytes, Verify::Payload),
                 Err(DataError::UnsupportedVersion { found, supported })
-                    if found == version && supported == FORMAT_VERSION_V4
+                    if found == version && supported == FORMAT_VERSION_V5
             ));
             legacy += 1;
             continue;
         }
-        let container = Container::parse(&bytes, Verify::Payload).expect("valid v4 container");
-        assert_eq!(container.header().format_version, FORMAT_VERSION_V4);
+        let container = Container::parse(&bytes, Verify::Payload).expect("valid v5 container");
+        assert_eq!(container.header().format_version, FORMAT_VERSION_V5);
         for section in container.sections() {
             assert_eq!(section.term_schema, TermSchema::Universal.id());
             assert_eq!(section.bank_kind, BankKind::Analytical.id());
@@ -688,11 +764,11 @@ fn real_elp_container_parses_when_present() {
             .try_into()
             .expect("version slice"),
     );
-    if version != FORMAT_VERSION_V4 {
+    if version != FORMAT_VERSION_V5 {
         return;
     }
-    let container = Container::parse(&bytes, Verify::Payload).expect("valid v4 container");
-    assert_eq!(container.header().format_version, FORMAT_VERSION_V4);
+    let container = Container::parse(&bytes, Verify::Payload).expect("valid v5 container");
+    assert_eq!(container.header().format_version, FORMAT_VERSION_V5);
     for section in container.sections() {
         let bank = section.schema6_bank().expect("analytical bank");
         assert_eq!(bank.revision(), SCHEMA6_BANK_VERSION);

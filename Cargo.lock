@@ -346,6 +346,7 @@ dependencies = [
  "octant-core",
  "octant-data",
  "octant-series",
+ "sha2",
 ]
 
 [[package]]

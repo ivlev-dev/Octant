@@ -5,12 +5,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use octant_data::ids::{BankKind, NumericEncoding, SeriesKind, TermSchema, TimeUnit};
 use octant_data::{
-    Container, DataError, ENDIANNESS_MARKER, FORMAT_VERSION_V4, HEADER_LEN, MAGIC,
-    NUMERIC_BANK_HEADER_LEN, NUMERIC_BANK_MAGIC, NUMERIC_BANK_VERSION, NUMERIC_DESCRIPTOR_LEN,
-    NUMERIC_FLAG_DERIVED_VELOCITY, NUMERIC_FLAG_HAS_BLOCK_INDEX, NUMERIC_FLAG_LAGRANGE,
-    NUMERIC_FLAG_LAGRANGE18, NUMERIC_FLAG_NORMALIZED_KM, NUMERIC_FLAG_SPLIT_HERMITE,
-    NUMERIC_FLAG_STORED_VELOCITY, NUMERIC_FLAG_UNIFORM_GRID, NUMERIC_FLAG_VELOCITY_ONLY,
-    SECTION_LEN, TermView, Verify,
+    CHUNK_SIZE, Container, DataError, ENDIANNESS_MARKER, FORMAT_VERSION_V5,
+    HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, MAGIC, NUMERIC_BANK_HEADER_LEN, NUMERIC_BANK_MAGIC,
+    NUMERIC_BANK_VERSION, NUMERIC_DESCRIPTOR_LEN, NUMERIC_FLAG_DERIVED_VELOCITY,
+    NUMERIC_FLAG_HAS_BLOCK_INDEX, NUMERIC_FLAG_LAGRANGE, NUMERIC_FLAG_LAGRANGE18,
+    NUMERIC_FLAG_NORMALIZED_KM, NUMERIC_FLAG_SPLIT_HERMITE, NUMERIC_FLAG_STORED_VELOCITY,
+    NUMERIC_FLAG_UNIFORM_GRID, NUMERIC_FLAG_VELOCITY_ONLY, ROOT_DOMAIN, SECTION_LEN, TermView,
+    Verify,
 };
 
 const SECTION_BASE: usize = HEADER_LEN;
@@ -31,6 +32,46 @@ fn w64(bytes: &mut [u8], offset: usize, value: u64) {
 fn wf64(bytes: &mut [u8], offset: usize, value: f64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
+fn chunk_digests(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
+    let mut digests = Vec::new();
+    let mut start = HEADER_LEN;
+    while start < chunk_table_offset {
+        let end = (start + CHUNK_SIZE).min(chunk_table_offset);
+        digests.push(octant_data::sha256(&bytes[start..end]));
+        start = end;
+    }
+    digests
+}
+
+fn root_digest(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
+    let mut data = Vec::new();
+    data.extend_from_slice(ROOT_DOMAIN);
+    data.extend_from_slice(&(CHUNK_SIZE as u64).to_le_bytes());
+    data.extend_from_slice(&hashed_len.to_le_bytes());
+    data.extend_from_slice(&(digests.len() as u64).to_le_bytes());
+    for digest in digests {
+        data.extend_from_slice(digest);
+    }
+    octant_data::sha256(&data)
+}
+
+fn seal_v5(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
+    let hashed_len = chunk_table_offset as u64 - HEADER_LEN as u64;
+    let digests = chunk_digests(bytes, chunk_table_offset);
+    let total_len = align(chunk_table_offset + digests.len() * 32, 64);
+    bytes.resize(total_len, 0);
+    for (index, digest) in digests.iter().enumerate() {
+        let base = chunk_table_offset + index * 32;
+        bytes[base..base + 32].copy_from_slice(digest);
+    }
+    let root = root_digest(hashed_len, &digests);
+    bytes[56..88].copy_from_slice(&root);
+    w64(bytes, 24, total_len as u64);
+    w64(bytes, 120, chunk_table_offset as u64);
+    let flags = u32::from_le_bytes(bytes[16..20].try_into().expect("flags"));
+    w32(bytes, 16, flags | HEADER_FLAG_CHUNKED_SHA256);
+}
+
 fn align(value: usize, alignment: usize) -> usize {
     value.div_ceil(alignment) * alignment
 }
@@ -134,14 +175,15 @@ fn write_bank(fields: &BankFields) -> Vec<u8> {
 }
 
 fn container_from_bank(bank: &[u8], fields: &BankFields) -> Vec<u8> {
-    let total_len = align(BANK_BASE + bank.len(), 64);
-    let mut bytes = vec![0_u8; total_len];
+    let content_len = align(BANK_BASE + bank.len(), 64);
+    let mut bytes = vec![0_u8; content_len];
     bytes[..8].copy_from_slice(&MAGIC);
-    w16(&mut bytes, 8, FORMAT_VERSION_V4);
+    w16(&mut bytes, 8, FORMAT_VERSION_V5);
+    w32(&mut bytes, 16, HEADER_FLAG_CHUNKED_SHA256);
     w16(&mut bytes, 10, HEADER_LEN as u16);
     w32(&mut bytes, 12, ENDIANNESS_MARKER);
     w16(&mut bytes, 20, 12);
-    w64(&mut bytes, 24, total_len as u64);
+    w64(&mut bytes, 24, content_len as u64);
     w64(&mut bytes, 32, HEADER_LEN as u64);
     w64(&mut bytes, 40, SECTION_LEN as u64);
     w32(&mut bytes, 48, 1);
@@ -171,8 +213,7 @@ fn container_from_bank(bank: &[u8], fields: &BankFields) -> Vec<u8> {
     let bank_len = bank.len() as u64;
     w64(&mut bank, 32, bank_len);
     bytes[BANK_BASE..BANK_BASE + bank.len()].copy_from_slice(&bank);
-    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&digest);
+    seal_v5(&mut bytes, content_len);
     bytes
 }
 
@@ -1360,13 +1401,14 @@ fn numeric_sections_allow_negative_ids_overlap_and_frames() {
     let table_len = 2 * SECTION_LEN;
     let first_off = align(HEADER_LEN + table_len, 64);
     let second_off = align(first_off + bank.len(), 64);
-    let total_len = align(second_off + bank.len(), 64);
-    let mut bytes = vec![0_u8; total_len];
+    let content_len = align(second_off + bank.len(), 64);
+    let mut bytes = vec![0_u8; content_len];
     bytes[..8].copy_from_slice(&MAGIC);
-    w16(&mut bytes, 8, FORMAT_VERSION_V4);
+    w16(&mut bytes, 8, FORMAT_VERSION_V5);
     w16(&mut bytes, 10, HEADER_LEN as u16);
     w32(&mut bytes, 12, ENDIANNESS_MARKER);
-    w64(&mut bytes, 24, total_len as u64);
+    w32(&mut bytes, 16, HEADER_FLAG_CHUNKED_SHA256);
+    w64(&mut bytes, 24, content_len as u64);
     w64(&mut bytes, 32, HEADER_LEN as u64);
     w64(&mut bytes, 40, table_len as u64);
     w32(&mut bytes, 48, 2);
@@ -1389,8 +1431,7 @@ fn numeric_sections_allow_negative_ids_overlap_and_frames() {
         w32(&mut bytes, base + 64, series);
         bytes[offset..offset + bank.len()].copy_from_slice(&bank);
     }
-    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&digest);
+    seal_v5(&mut bytes, content_len);
     let container =
         Container::parse(&bytes, Verify::Payload).expect("valid overlapping numeric sections");
     assert_eq!(container.section_count(), 2);
@@ -1453,15 +1494,16 @@ fn parallel_numeric_chunks_validate_and_report_corruption() {
     let table_len = 2 * SECTION_LEN;
     let first_off = align(HEADER_LEN + table_len, 64);
     let second_off = align(first_off + bank.len(), 64);
-    let total_len = align(second_off + bank.len(), 64);
-    assert!(total_len >= 2 * 1024 * 1024);
-    let mut bytes = vec![0_u8; total_len];
+    let content_len = align(second_off + bank.len(), 64);
+    assert!(content_len >= 2 * 1024 * 1024);
+    let mut bytes = vec![0_u8; content_len];
     bytes[..8].copy_from_slice(&MAGIC);
-    w16(&mut bytes, 8, FORMAT_VERSION_V4);
+    w16(&mut bytes, 8, FORMAT_VERSION_V5);
     w16(&mut bytes, 10, HEADER_LEN as u16);
     w32(&mut bytes, 12, ENDIANNESS_MARKER);
+    w32(&mut bytes, 16, HEADER_FLAG_CHUNKED_SHA256);
     w16(&mut bytes, 20, 12);
-    w64(&mut bytes, 24, total_len as u64);
+    w64(&mut bytes, 24, content_len as u64);
     w64(&mut bytes, 32, HEADER_LEN as u64);
     w64(&mut bytes, 40, table_len as u64);
     w32(&mut bytes, 48, 2);
@@ -1476,8 +1518,7 @@ fn parallel_numeric_chunks_validate_and_report_corruption() {
         w32(&mut bytes, base + 64, index as u32);
         bytes[offset..offset + bank.len()].copy_from_slice(&bank);
     }
-    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&digest);
+    seal_v5(&mut bytes, content_len);
 
     let header = Container::parse(&bytes, Verify::HeaderOnly).expect("large header");
     assert_eq!(header.section_count(), 2);

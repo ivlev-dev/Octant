@@ -61,11 +61,11 @@ const USAGE: &str = "\
 usage: cargo xtask elp82b <command> [options]
 
 commands:
-  convert                 build elp82b.octant + manifest.toml + SHA256SUMS (octant v4)
-  check                   verify raw hashes and byte-for-byte reproducibility (octant v4)
+  convert                 build elp82b.octant + manifest.toml + SHA256SUMS (octant v5)
+  check                   verify raw hashes and byte-for-byte reproducibility (octant v5)
   convert6                alias of convert
   check6                  alias of check
-  dump [file.octant]      print the v4 header, sections and optional terms
+  dump [file.octant]      print the v5 header, sections and optional terms
 
 options:
   --root <dir>            repository root (default: .)

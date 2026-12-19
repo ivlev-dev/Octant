@@ -378,8 +378,29 @@ fn nonzero_explicit_sine_plane_is_rejected() {
     .expect("sine offset");
     let mut mutated = bytes;
     mutated[base + sine] = 1;
-    let digest = octant_data::sha256(&mutated[octant_data::HEADER_LEN..]);
-    mutated[56..88].copy_from_slice(&digest);
+    let __header_len = octant_data::HEADER_LEN;
+    {
+        let bytes = &mut mutated;
+        let offset = u64::from_le_bytes(bytes[120..128].try_into().expect("chunk table")) as usize;
+        let digests: Vec<[u8; 32]> = bytes[__header_len..offset]
+            .chunks(octant_data::CHUNK_SIZE)
+            .map(octant_data::sha256)
+            .collect();
+        for (index, digest) in digests.iter().enumerate() {
+            let base = offset + index * 32;
+            bytes[base..base + 32].copy_from_slice(digest);
+        }
+        let mut root = Vec::new();
+        root.extend_from_slice(octant_data::ROOT_DOMAIN);
+        root.extend_from_slice(&(octant_data::CHUNK_SIZE as u64).to_le_bytes());
+        root.extend_from_slice(&((offset - __header_len) as u64).to_le_bytes());
+        root.extend_from_slice(&(digests.len() as u64).to_le_bytes());
+        for digest in &digests {
+            root.extend_from_slice(digest);
+        }
+        let digest = octant_data::sha256(&root);
+        bytes[56..88].copy_from_slice(&digest);
+    }
 
     let spec = crate::dataset::TheorySpec {
         theory_id: 1,

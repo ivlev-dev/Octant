@@ -81,8 +81,9 @@
 //!
 //! # Container layout
 //!
-//! Every variant is a format-version-4 container (`format_version = 4`,
-//! `term_schema = 8`) whose sections use the universal analytical `OCTBANK4`
+//! Every variant is a format-version-5 container (`format_version = 5`,
+//! `term_schema = 8`, chunked SHA-256) whose sections use the universal
+//! analytical `OCTBANK4`
 //! bank (`bank_version = 4`, the schema-6 revision-3 payload layout).
 //! Each section is a linear per-term bank with `S = 0` (normally a `ZERO_S`
 //! plane with no bytes; a `ZERO_C` bank likewise omits a logically zero cosine

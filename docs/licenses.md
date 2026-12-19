@@ -25,10 +25,11 @@ responsible for their own assessment.
 | VSOP87 Fortran sources | upstream archive only | unclear | **No** |
 | Third-party crates | `Cargo.lock` | their own licenses (all permissive today) | via crates.io, not vendored |
 
-The archive produced by `scripts/package-data.sh` (`octant-data-v4.tar.zst`)
-contains six v4 analytical containers (VSOP87 and ELP2000-82B), three manifests
-(`manifest-vsop87.toml`, `manifest-elp82b.toml` and the merged `manifest.toml`
-index), both provenance files, `NOTICE` and `SHA256SUMS`. It never contains
+The archive produced by `scripts/package-data.sh` (`octant-data-v5.tar.zst`)
+contains six v5 analytical containers (VSOP87 and ELP2000-82B; same coefficients
+as v4 with chunked SHA-256 tables), three manifests (`manifest-vsop87.toml`,
+`manifest-elp82b.toml` and the merged `manifest.toml` index, all v5), both
+provenance files, `NOTICE` and `SHA256SUMS`. It never contains
 planetary VSOP2013/VSOP2010/TOP2013/TOP2010 data or JPL/NAIF SPK/DE data.
 
 ## 1. Software
@@ -153,7 +154,8 @@ repository, any published crate or any release archive.
 ## 6. Generated containers
 
 `data/vsop87/octant/*.octant` and `data/elp82b/octant/elp82b.octant` are
-byte-for-byte reproducible v4 conversions of the raw series (see
+byte-for-byte reproducible v5 conversions of the raw series (chunked SHA-256;
+same coefficients as v4; see
 `docs/container.md`). They contain the same numerical coefficients as the source
 data and therefore carry the **same attribution and the same risk acceptance**
 as the raw files. They are not relicensed under MIT/Apache-2.0.

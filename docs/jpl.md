@@ -1,10 +1,10 @@
 # JPL numerical ephemerides (`octant-spk` + `octant-jpl`)
 
 Octant provides two crates for numerical JPL DE / SPK ephemerides in the
-universal v4 `.octant` container:
+universal v5 `.octant` container (chunked SHA-256 integrity):
 
 - **`octant-spk`** — a generic, `#![no_std]`-capable reader and evaluator for
-  numerical `OCTNUM4` banks: arbitrary `Target(i32)`/`Center(i32)` graph
+  numerical `OCTNUM4` banks (v5 container): arbitrary `Target(i32)`/`Center(i32)` graph
   resolution (forward and reverse edges, priorities, intervals), all seven
   numeric encodings, batch evaluation and SIMD Chebyshev kernels. It does not
   know about DE bodies or AU units.
@@ -16,8 +16,9 @@ universal v4 `.octant` container:
   `features = ["jpl"]` pulls in `octant-spk`).
 
 The kernels are **not bundled** with any crate or release archive. Download
-them from NAIF into a scratch directory and convert locally to a v4 container;
-the converted containers are also not committed. Nothing in this document
+them from NAIF into a scratch directory and convert locally to a v5 container;
+existing v4 compact containers can be rewrapped losslessly with `rewrap-v5`.
+The converted containers are also not committed. Nothing in this document
 changes the redistribution terms of the kernels; see [`licenses.md`](licenses.md)
 and `NOTICE`.
 
@@ -85,6 +86,10 @@ cargo xtask spk convert \
   --raw /tmp/jpl-kernels/de441_part-1.bsp /tmp/jpl-kernels/de441_part-2.bsp \
   --out /tmp/jpl-out/de441.octant
 
+# Losslessly rewrap an existing v4 `.octant` container to v5 (streaming;
+# verifies the old v4 payload SHA-256, copies content byte-for-byte):
+cargo xtask spk rewrap-v5 --in /tmp/jpl-out-v4/de441.octant --out /tmp/jpl-out/de441.octant
+
 # Full download + conversion helper (defaults ~/.cache/jpl-kernels and ~/.cache/jpl-converted):
 scripts/convert-jpl-ephemeris.sh --de440s --de440 --de441
 
@@ -130,16 +135,24 @@ loader:
 - Output is written sequentially to a temporary file with incremental SHA-256
   and atomically renamed. RAM is O(banks + small buffers), independent of the
   input size. Input SHA-256 digests are computed in background scoped threads
-  concurrently with parsing/planning, and the output payload is formatted into
-  4 MiB staging buffers while a dedicated worker writes and hashes it
-  (producer/consumer pipeline); the output is byte-identical to the previous
-  path. The compact DE441 container is 3 130 220 992 B (3.13 GB; 16 sections)
-  versus 3 374 421 632 B in the previous 64-byte-padded layout. The O2
-  baseline converted DE441 in ~51 s on a loaded host (paired median; earlier
-  40.3 s on a quiet host, baseline ~71 s in the same loaded run); compact
-  conversion in a later paired run on the noisy host was not slower
-  (137.72 → 122.45 s, RSS ~3.26 GB including mapped input pages; see X1 in
-  [`benchmarks.md`](benchmarks.md#x1--compact-exact-payload-fixed-numeric-records)).
+  concurrently with parsing/planning. The streaming `PayloadWriter` formats
+  content into 4 MiB staging buffers while a dedicated worker writes them and
+  hashes every 4 MiB chunk in one pass (no extra pass), then appends the chunk
+  table, zero padding and the domain-separated root digest. SHA-256 uses the
+  pinned `sha2 = "=0.10.9"` with runtime SHA-NI (~1 409 MB/s on the development
+  host). The DE441 v5 container keeps the 3 130 220 992 B content (16 sections)
+  and adds 747 chunks × 32 B + padding = **3 130 244 928 B** (+23 936 B; v4
+  compact content versus 3 374 421 632 B in the earlier 64-byte-padded layout).
+  With SHA-NI and chunking, `spk convert` measures 0.129 s for DE440s
+  (5.35×), 0.290 s for DE440 (6.32×) and 6.318 s for DE441 (7.03×; output
+  byte-identical across repetitions and deterministic) at MaxRSS
+  ~3.26 GB including mapped input pages. `rewrap-v5` (verifies the old v4
+  payload SHA-256, copies content, writes v5 table/root) takes 0.02–0.14 s for
+  planetary-sized analytical files, 0.08 s `de440s`, 0.44 s `de440`, 1.9 s
+  `sat441`, 3.6 s `jup365`, 9.04 s `de441`, with RSS ~7.6 MB. Rewrapped
+  provenance metadata may still contain the old informational `format_version`
+  string; the evaluator never reads it. See Y2 in
+  [`benchmarks.md`](benchmarks.md#y2--container-v5-chunked-sha-256-and-sha-ni-converter-current).
 - Each output section gets `series_id = 0, 1, …` per `(body_id, target, center)`
   (this is how e.g. a comet with 36 149 SPK segments becomes 3 banks).
 - Source names, byte counts, SHA-256 digests, `skipped` segments, original
@@ -170,7 +183,10 @@ The converter does not silently relabel an unsupported frame.
 See [`container.md`](container.md#4-numerical-bank-octnum4-bank_kind--2) for the
 byte-level `OCTNUM4` specification. Summary:
 
-- `format_version = 4`, `term_schema = 8`, `theory_id = 12`, 128-byte sections,
+- `format_version = 5`, `term_schema = 8`, `theory_id = 12`, 128-byte header
+  and sections, required `CHUNKED_SHA256` header flag bit 2, `chunk_table_offset`
+  at bytes `120..128`, chunk table/root in `payload_sha256`; bank bytes are
+  unchanged from v4 (`OCTNUM4`, `bank_version = 4`),
   `bank_kind = 2`, `kind` 4..8 depending on the encoding, `coordinate_system = 1`
   (XYZ), `coordinate = 1` (full state vector), `units = 3` (km + rad),
   `time_scale = 1` (TDB), `time_unit = 3` (TDB seconds past J2000), `alpha = 0`,
@@ -337,8 +353,8 @@ have dedicated segments.
   **16 GiB** (`DEFAULT_MAX_FILE_SIZE_NUMERIC`; the analytical loaders keep the
   128 MiB `DEFAULT_MAX_FILE_SIZE`). `OCTANT_MAX_FILE_SIZE` (bytes) overrides
   the limit for both.
-- Default `open*`/`open_from_env` verify the payload SHA-256
-  (`Verify::Payload`); `*_with_verify(Verify::HeaderOnly)` skips only the digest
+- Default `open*`/`open_from_env` verify the chunked payload tree
+  (`Verify::Payload`: every chunk digest and root); `*_with_verify(Verify::HeaderOnly)` skips only the digest
   (structural validation, path confinement and mmap/stat checks remain) and
   leaves `verify_payload()` for a later check. `File::ephemeris()` parses and
   validates once (`Ephemeris::from_container`) and caches the successful `Ok`
@@ -361,12 +377,17 @@ default.
 ## 5. Validation and security
 
 `octant-data` validates both `OCTBANK4` and `OCTNUM4` banks before any
-evaluation: header/length/version/flags, offsets and alignment, record strides
+evaluation: v5 header (`format_version = 5`, `CHUNKED_SHA256` flag,
+`chunk_table_offset`, chunk count/total length relation, zero trailing
+padding), offsets and alignment, record strides
 (compact exact-payload `f64`-aligned records for encodings 1/3/5, with legacy
 64-byte-padded zero-tail strides still accepted), descriptor tables, time tags,
 block indexes, auxiliary parameters, SoA planes,
 finiteness of every `f64`, zero gaps/padding, section ordering and index blob
-structure. Numerical sections additionally require canonical frame, XYZ,
+structure. Content ends at or before `chunk_table_offset`; `Verify::Payload`
+recomputes every 4 MiB chunk digest and the domain-separated root (multi-chunk
+payloads hash concurrently on rayon when `parallel` is enabled, with chunk
+order and structural-error priority preserved). Numerical sections additionally require canonical frame, XYZ,
 km/km-s, TDB seconds, `bank_mode = encoding`, `target != center` and zero
 analytical extension fields. Parallel validation (`std` + `parallel`) applies
 to containers ≥ 2 MiB with ≥ 2 sections, including numerical banks. When a
@@ -382,18 +403,27 @@ matching sequential priority. No new
 `#[allow(unsafe_code)]` attributes (`octant-data/src/mmap.rs`,
 `octant-data/src/container.rs`, `octant-series/src/sincos/x86.rs`); `xtask`
 has one separate audited allow in `xtask/src/spk/mmap.rs` for mapping inputs.
+The prevalidated index tokens added in Y3 live in safe code (`octant-series`:
+`ValidatedTermIndices` is a private-field borrow created only by
+`KernelSet::validate_term_indices`; `octant-planetary` stores one per section
+for native little-endian planes and keeps checked byte paths for
+unaligned/big-endian data). No `unsafe` or `allow` was added.
 See [`../THREAT_MODEL.md`](../THREAT_MODEL.md).
 
 ## 6. Converted data and verification
 
-Converted JPL containers are kept in `~/.cache/jpl-converted-compact/` (not
-committed: 15 files, 5 912 367 104 bytes); the previous 64-byte-padded v4
-outputs are kept for comparison in `~/.cache/jpl-converted-v4pad/`
-(6 278 667 328 bytes). The raw-kernel cache `~/.cache/jpl-kernels/` carries
-`SHA256SUMS.jpl` (17 lines: one comment plus 16 SHA-256 entries). Compact
-fixed records (encodings 1/3/5, exact payload stride) save 366 300 224 bytes
-(~5.8%) across the set with bit-identical coefficients and states.
-Representative sizes (compact layout):
+Converted v5 JPL containers are kept in `~/.cache/jpl-converted-v5/` (not
+committed: 15 files); their content and evaluated states are bit-for-bit
+identical to the v4 compact set (`~/.cache/jpl-converted-compact/`, content
+5 912 367 104 bytes) while each v5 file adds one 32-byte digest per 4 MiB chunk
+plus alignment padding (DE441 +23 936 B for 747 chunks; 3 130 220 992 B content
+→ 3 130 244 928 B). The earlier 64-byte-padded v4 outputs are kept for
+comparison in `~/.cache/jpl-converted-v4pad/` (6 278 667 328 bytes). The
+raw-kernel cache `~/.cache/jpl-kernels/` carries `SHA256SUMS.jpl` (17 lines:
+one comment plus 16 SHA-256 entries). Compact fixed records (encodings 1/3/5,
+exact payload stride) saved 366 300 224 bytes (~5.8%) across the set with
+bit-identical coefficients and states. Representative content sizes (compact
+layout; v5 adds the small chunk table per table below):
 
 | Container | Bytes | Notes |
 |---|---:|---|
@@ -413,9 +443,10 @@ Representative sizes (compact layout):
 | `sat441.octant` | 658 084 096 | satellite |
 | `jup365.octant` | 1 155 885 504 | Jovian satellite |
 
-Total: 15 files, 5 912 367 104 bytes compact (6 278 667 328 bytes padded;
-−366 300 224 B, −5.834%; in the local cache, none shipped). Full old→new table
-and per-kernel percentages are in
+Total: 15 files, 5 912 367 104 content bytes compact (6 278 667 328 bytes
+padded; −366 300 224 B, −5.834%; v5 adds chunk tables: DE441 3 130 244 928 B,
+i.e. +23 936 B for 747 chunks; in the local cache, none shipped). Full
+old→new table and per-kernel percentages are in
 [`benchmarks.md`](benchmarks.md#x1--compact-exact-payload-fixed-numeric-records).
 
 Accuracy checks against JPL Horizons and official reference grids:
@@ -440,10 +471,85 @@ Accuracy checks against JPL Horizons and official reference grids:
 The compute/SIMD work (O1) is measured against commit `a8f1cbf`; the
 load/converter work (O2) against the same baseline. X1–X3 are incremental
 changes measured against the post-O2 tree; X2 also covers the analytical
-loaders, and X3 the planetary single-date kernel (see `benchmarks.md`). The
+loaders, X3 the planetary single-date kernel, Y2 the v5 container/SHA-NI
+rewrite and Y3 the prevalidated index tokens (see `benchmarks.md`). The
 measurement host was noisy (loadavg 12–20, later varying), so read ratios and
 order of magnitude rather than clean absolutes. Full tables and methodology are
 in [`benchmarks.md`](benchmarks.md#o1--numerical-evaluationsimd-optimization).
+
+### Y2 — container v5 and SHA-NI (current loading numbers)
+
+Release, paired, noisy host (ratios/order, not clean absolutes; isolated
+single-thread DE441 2520 ms vs 8-thread 557 ms = 4.53×):
+
+| Case | v4 (ms) | v5 (ms) | Ratio |
+|---|---:|---:|---:|
+| DE441 `Container::parse` `Payload` | 2254.6 | 832.1 | **2.71×** (8 threads) |
+| DE441 `Ephemeris::from_bytes` | 2200.4 | 788.6 | 2.79× |
+| DE441 `File::open_path` + `ephemeris` | 2305.3 | 852.0 | 2.71× |
+| DE441 deferred `verify_payload` | 2195.5 | 880.1 | 2.49× |
+| DE441 `HeaderOnly` | 245.7 | 254.4 | ~1.04× (noise) |
+| DE440 `parse Payload` | 81.6 | 28.4 | 2.88× |
+| DE440 `File::open+ephemeris` | 84.2 | 33.0 | 2.55× |
+| DE440s `parse Payload` | 24.5 | 11.9 | 2.05× |
+| DE440s `File::open+ephemeris` | 24.5 | 10.2 | 2.39× |
+| DE440s deferred `verify_payload` | 25.0 | 11.2 | 2.23× |
+| VSOP2013 dataset `Payload` | 42.47 | 26.19 | 1.62× (13 chunks) |
+| TOP2010 dataset `Payload` | 4.70 | 3.66 | 1.28× |
+| VSOP87A/ELP82B dataset `Payload` | — | — | ~1.0× (single chunk, +32–64 B) |
+
+`HeaderOnly` and state evaluation show no regression; VSOP87/ELP single-chunk
+payloads only add the 32-byte digest + padding. Chunk verification (`Verify::Payload`)
+hashes chunks concurrently with rayon when `std` + `parallel` and
+`chunk_count > 1`; single-chunk/no_std/no-parallel stays sequential and
+allocation-free. SHA-256 runs through pinned `sha2 = "=0.10.9"` with runtime
+SHA-NI (~1 409 MB/s on this host; no `asm` feature).
+
+Converter (`cargo xtask spk convert`, SHA-NI + chunked hashing):
+
+| Input | Before | After | Speed-up |
+|---|---:|---:|---:|
+| `de440s` | 0.691 s | 0.129 s | 5.35× |
+| `de440` | 1.832 s | 0.290 s | 6.32× |
+| `de441` | 44.414 s | 6.318 s | 7.03× |
+
+Output SHA/digests are deterministic and stream-identical; DE441 MaxRSS ~3.26 GB
+(mapped input). `rewrap-v5` (v4→v5 lossless, validates old SHA): planetary
+0.02–0.14 s, `de440s` 0.08 s, `de440` 0.44 s, `sat441` 1.9 s, `jup365` 3.6 s,
+`de441` 9.04 s, RSS ~7.6 MB.
+
+### Y3 — prevalidated term indices
+
+`octant-series` adds the public `ValidatedTermIndices<'a>` token (private
+fields; created only by `KernelSet::validate_term_indices(index: &[u16],
+table_len) -> Option<ValidatedTermIndices>`; all indices must be `< table_len`,
+table length capped at 65 536; accessors `as_slice`/`len`/`is_empty`/
+`table_len`). Four safe `sum_terms_1date_{u16,pairs,sine,cosine}_prevalidated`
+methods take the token, check plane lengths and `trig.len() >= table_len` in
+O(1), and run the SIMD/portable kernels without rescanning the index plane.
+The checked `sum_terms_1date_*` methods remain; x86 kernels carry a
+`const CHECK: bool` generic so the checked path validates vector-wise and the
+prevalidated path skips it, with no new `unsafe`/allows. `octant-planetary`
+validates each `SectionData` index plane once at load (`SectionData::new`:
+native LE slice → token; unaligned/big-endian byte fallback keeps the checked
+decoding path), `sum_terms` uses the prevalidated kernels, and `Dataset::build`/
+`arguments` document the invariant `trig.len() == ArgumentTable::len()`.
+`forbid(unsafe_code)` stays in force. Single Jupiter `state_with` profile:
+`validate_indices_u16_avx2` was 6.59% of cycles and is gone; `sum_terms`
+66.5% → 73%, `batch_avx2` 11.7% → 14.2%, `elements_at` 12.8% → 10.5%; total
+instructions −1.27–1.45% on single-state. Paired medians (noisy host):
+planetary single-date 15/16 scenarios positive, median **+1.98%**, geometric
+mean +2.18% (Mercury `state_with` 1219.1 → 1178.7 µs +3.43%, `state_batch1`
++3.53%; Jupiter `state_with` 1393.3 → 1380.4 µs +0.93%, `state_batch1` +3.79%;
+Mars +0.7–2.3%; EMB `state_with` 1249.6 → 1184.9 µs +5.46%, `elements_with`
+−1.14% noise); System 1-date `Sequential` 5.170 → 4.992 ms (+3.56%), `Auto`
+5.141 → 4.950 ms (+3.87%); batch 4/64/512, VSOP87, ELP2000, System 64/1000
+have Δinstructions 0% (noise ±5%); output hashes base/current are bit-identical
+for VSOP2013/TOP2013/VSOP87A/ELP/batch/System. `Dense` (`elements_dense`/
+`dense_sum`) stays scalar/reference: without a new gather-kernel API the gain
+is negligible and the bit-identical risk is real; `elements_at`/`fill_trig_planes`
+are unchanged (no cheap cache without a new SIMD output format); batch 4 and
+parallel paths are untouched.
 
 - Uniform fixed Chebyshev banks use O(1) record indexing via a zero-copy
   `ChebFast` view (precomputed offsets/step/inverse radius/records).
@@ -504,8 +610,9 @@ in [`benchmarks.md`](benchmarks.md#o1--numerical-evaluationsimd-optimization).
   134.598 → 88.993 ms (0.669), `TOP2013` 17.462 → 11.848 ms (0.700),
   `VSOP2010` 77.999 → 55.560 ms (0.725), `VSOP87A` 2.492 → 2.086 ms (0.746),
   `ELP82B` 1.805 → 1.600 ms (0.907); `HeaderOnly` in noise; `dataset()` twice
-  VSOP2013 159.355 → 130.010 ms. Release archive unchanged at 2 975 571 B
-  (`zstd -19 -T1` already optimal).
+  VSOP2013 159.355 → 130.010 ms. Historical v4-era archive was 2 975 571 B
+  (`zstd -19 -T1` already optimal); the current v5 archive is 2 974 922 B
+  (SHA-256 `e3909c30…78463e1ee`).
 - Planetary single-date SIMD term sums (X3): safe `KernelSet::sum_terms_1date_*`
   methods, bit-identical to scalar, AVX2/SSE4.1/portable fallbacks, vector
   index validation. Jupiter state instructions 10.476B → 5.469B (−47.8%);

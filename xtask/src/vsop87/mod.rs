@@ -43,7 +43,7 @@ const USAGE: &str = "\
 usage: cargo xtask vsop87 <command> [options]
 
 commands:
-  convert6                build five octant v4 containers + manifest + SHA256SUMS
+  convert6                build five octant v5 containers + manifest + SHA256SUMS
   check6                  verify raw hashes, rebuild, compare byte-for-byte and check terms
 
 options:

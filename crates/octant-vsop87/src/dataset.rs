@@ -16,7 +16,7 @@
 use octant_core::{JulianDate, Tdb};
 use octant_data::ids::{BankMode, SeriesKind, TermSchema, TimeUnit};
 use octant_data::{
-    Container, DataError, DataStore, FORMAT_VERSION_V4, SCHEMA6_BANK_VERSION, Schema6View, Verify,
+    Container, DataError, DataStore, FORMAT_VERSION_V5, SCHEMA6_BANK_VERSION, Schema6View, Verify,
 };
 use octant_series::KernelSet;
 
@@ -70,10 +70,10 @@ where
 
 pub(crate) fn validate(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataError> {
     let header = container.header();
-    if header.format_version != FORMAT_VERSION_V4 {
+    if header.format_version != FORMAT_VERSION_V5 {
         return Err(DataError::UnsupportedVersion {
             found: header.format_version,
-            supported: FORMAT_VERSION_V4,
+            supported: FORMAT_VERSION_V5,
         });
     }
     if header.theory_id != spec.theory_id {
@@ -384,8 +384,9 @@ pub(crate) mod fixture {
     use octant_data::ids::TermSchema;
     use octant_data::{
         ANALYTICAL_BANK_MAGIC, BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_ZERO_C,
-        BANK_FLAG_ZERO_S, ENDIANNESS_MARKER, FORMAT_VERSION_V4, HEADER_LEN, MAGIC,
-        SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN, sha256,
+        BANK_FLAG_ZERO_S, CHUNK_SIZE, ENDIANNESS_MARKER, FORMAT_VERSION_V5,
+        HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, MAGIC, ROOT_DOMAIN, SCHEMA6_BANK_HEADER_LEN,
+        SCHEMA6_BANK_VERSION, SECTION_LEN, sha256,
     };
 
     /// One synthetic section.
@@ -454,6 +455,46 @@ pub(crate) mod fixture {
             }
         }
         sections
+    }
+
+    fn chunk_digests_v5(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
+        let mut digests = Vec::new();
+        let mut start = HEADER_LEN;
+        while start < chunk_table_offset {
+            let end = (start + CHUNK_SIZE).min(chunk_table_offset);
+            digests.push(sha256(&bytes[start..end]));
+            start = end;
+        }
+        digests
+    }
+
+    fn root_digest_v5(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
+        let mut data = Vec::new();
+        data.extend_from_slice(ROOT_DOMAIN);
+        data.extend_from_slice(&(CHUNK_SIZE as u64).to_le_bytes());
+        data.extend_from_slice(&hashed_len.to_le_bytes());
+        data.extend_from_slice(&(digests.len() as u64).to_le_bytes());
+        for digest in digests {
+            data.extend_from_slice(digest);
+        }
+        sha256(&data)
+    }
+
+    fn seal_v5(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
+        let hashed_len = chunk_table_offset as u64 - HEADER_LEN as u64;
+        let digests = chunk_digests_v5(bytes, chunk_table_offset);
+        let total_len = (chunk_table_offset + digests.len() * 32).div_ceil(64) * 64;
+        bytes.resize(total_len, 0);
+        for (index, digest) in digests.iter().enumerate() {
+            let base = chunk_table_offset + index * 32;
+            bytes[base..base + 32].copy_from_slice(digest);
+        }
+        let root = root_digest_v5(hashed_len, &digests);
+        bytes[56..88].copy_from_slice(&root);
+        write_u64(bytes, 24, total_len as u64);
+        write_u64(bytes, 120, chunk_table_offset as u64);
+        let flags = u32::from_le_bytes(bytes[16..20].try_into().expect("flags"));
+        write_u32(bytes, 16, flags | HEADER_FLAG_CHUNKED_SHA256);
     }
 
     fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {
@@ -555,15 +596,15 @@ pub(crate) mod fixture {
             cursor += payload.len();
             banks.push(payload);
         }
-        let total_len = align64(cursor);
-        let mut bytes = vec![0_u8; total_len];
+        let content_len = align64(cursor);
+        let mut bytes = vec![0_u8; content_len];
 
         bytes[..8].copy_from_slice(&MAGIC);
-        write_u16(&mut bytes, 8, FORMAT_VERSION_V4);
+        write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
         write_u16(&mut bytes, 10, HEADER_LEN as u16);
         write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
         write_u16(&mut bytes, 20, theory_id);
-        write_u64(&mut bytes, 24, total_len as u64);
+        write_u64(&mut bytes, 24, content_len as u64);
         write_u64(&mut bytes, 32, HEADER_LEN as u64);
         write_u64(&mut bytes, 40, table_len as u64);
         write_u32(&mut bytes, 48, sections.len() as u32);
@@ -594,8 +635,7 @@ pub(crate) mod fixture {
             bytes[offsets[index]..offsets[index] + payload.len()].copy_from_slice(payload);
         }
 
-        let digest = sha256(&bytes[HEADER_LEN..]);
-        bytes[56..88].copy_from_slice(&digest);
+        seal_v5(&mut bytes, content_len);
         bytes
     }
 }

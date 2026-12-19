@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Generate deterministic seed corpora for the Octant v4 container fuzzers.
+"""Generate deterministic seed corpora for the Octant v5 container fuzzers.
 
 Usage:
     fuzz/scripts/make-corpus.py [--out DIR]
 
 Default output: fuzz/corpus/{vsop87,elp82b,synthetic}.
 
-The real seeds are copied byte-for-byte from the committed v4 containers (five
+The real seeds are copied byte-for-byte from the committed v5 containers (five
 VSOP87 variants and ELP2000-82B), with prefixes at every structural boundary.
-The `synthetic` group contains compact hand-built v4 containers that contain no
+The `synthetic` group contains compact hand-built v5 containers that contain no
 real ephemeris values:
 
 * `planetary-shared.octant` — the fetch-only planetary layout: linear-shared
@@ -23,8 +23,9 @@ real ephemeris values:
   flag and record accessor.
 
 The IMCCE planetary containers are licence-restricted and must never be
-committed, even as fuzz seeds. The parser accepts only `format_version = 4`,
-`term_schema = 8` and bank version 4, so no legacy fixtures are generated.
+committed, even as fuzz seeds. The parser accepts only `format_version = 5`,
+`term_schema = 8`, bank version 4 and the v5 chunked SHA-256 table/root, so
+no legacy fixtures are generated.
 """
 
 from __future__ import annotations
@@ -40,7 +41,11 @@ HEADER_LEN = 128
 SECTION_LEN = 128
 BANK_HEADER_LEN = 192
 NUMERIC_HEADER_LEN = 256
-FORMAT_VERSION = 4
+FORMAT_VERSION = 5
+CHUNK_SIZE = 4 * 1024 * 1024
+CHUNK_DIGEST_LEN = 32
+ROOT_DOMAIN = b"OCTANT-V5-CHUNKED-SHA256"
+HEADER_FLAG_CHUNKED = 4
 TERM_SCHEMA = 8
 BANK_VERSION = 4
 NUMERIC_BANK_VERSION = 4
@@ -83,6 +88,41 @@ def pad64(buf: bytearray) -> None:
     buf.extend(bytes((-len(buf)) % 64))
 
 
+def chunk_root(hashed_len: int, digests: list[bytes]) -> bytes:
+    root = bytearray(ROOT_DOMAIN)
+    root.extend(struct.pack("<QQQ", CHUNK_SIZE, hashed_len, len(digests)))
+    for digest in digests:
+        root.extend(digest)
+    return hashlib.sha256(root).digest()
+
+
+def seal_v5(buf: bytearray) -> bytes:
+    """Appends the v5 chunk table and padding, patching header fields."""
+    content_len = len(buf)
+    if content_len <= HEADER_LEN or content_len % 64 != 0:
+        raise ValueError("content length must be 64-aligned and non-empty")
+    hashed_len = content_len - HEADER_LEN
+    digests = [
+        hashlib.sha256(bytes(buf[HEADER_LEN + start:HEADER_LEN + end])).digest()
+        for start, end in (
+            (i, min(i + CHUNK_SIZE, hashed_len))
+            for i in range(0, hashed_len, CHUNK_SIZE)
+        )
+    ]
+    table_end = content_len + len(digests) * CHUNK_DIGEST_LEN
+    total_len = align(table_end, 64)
+    struct.pack_into("<Q", buf, 120, content_len)
+    struct.pack_into("<Q", buf, 24, total_len)
+    flags = struct.unpack_from("<I", buf, 16)[0] | HEADER_FLAG_CHUNKED
+    struct.pack_into("<I", buf, 16, flags)
+    root = chunk_root(hashed_len, digests)
+    buf[56:88] = root
+    for digest in digests:
+        buf.extend(digest)
+    buf.extend(bytes(total_len - len(buf)))
+    return bytes(buf)
+
+
 def boundaries(container: bytes) -> list[int]:
     """Structural offsets where a truncation is interesting."""
     if len(container) < HEADER_LEN:
@@ -92,12 +132,24 @@ def boundaries(container: bytes) -> list[int]:
 
     offsets = {
         0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 15, 16, 20, 22, 24, 32, 40, 48,
-        52, 56, 64, 88, 96, 104, 112, 120, 127, 128, 129,
+        52, 56, 64, 88, 96, 104, 112, 120, 124, 127, 128, 129,
         HEADER_LEN + 1, HEADER_LEN + SECTION_LEN - 1, HEADER_LEN + SECTION_LEN,
         HEADER_LEN + SECTION_LEN + 1,
         table_end - 1, table_end, table_end + 1,
         len(container) - 2, len(container) - 1, len(container),
     }
+    if len(container) >= HEADER_LEN:
+        chunk_table_offset = struct.unpack_from("<Q", container, 120)[0]
+        if 0 < chunk_table_offset <= len(container):
+            for offset in (
+                chunk_table_offset - 1,
+                chunk_table_offset,
+                chunk_table_offset + 1,
+                chunk_table_offset + 31,
+                chunk_table_offset + 32,
+                len(container) - 32,
+            ):
+                offsets.add(offset)
     for index in range(section_count):
         base = HEADER_LEN + index * SECTION_LEN
         if base + SECTION_LEN > len(container):
@@ -206,7 +258,7 @@ def attach_index(
     pairs: list[tuple[int, int, int, int, int, int]],
     edges: list[tuple[int, int, int]],
 ) -> bytes:
-    """Append a valid `OCTIDX1` index blob to a complete v4 container."""
+    """Append a valid `OCTIDX1` index blob to a complete v5 container."""
     pairs_offset = 0 if not pairs else align(64, 8)
     pairs_len = len(pairs) * 32
     edges_offset = 0 if not edges else align(64 + pairs_len, 8)
@@ -227,17 +279,16 @@ def attach_index(
         base = edges_offset + i * 16
         struct.pack_into("<iiII", index, base, target, center, pair_index, 0)
 
-    bytes_out = bytearray(container)
+    old_chunk_offset = struct.unpack_from("<Q", container, 120)[0]
+    bytes_out = bytearray(container[:old_chunk_offset])
     index_offset = align(len(bytes_out), 8)
-    total_len = align(index_offset + len(index), 64)
-    bytes_out.extend(bytes(total_len - len(bytes_out)))
+    content_len = align(index_offset + len(index), 64)
+    bytes_out.extend(bytes(content_len - len(bytes_out)))
     bytes_out[index_offset:index_offset + len(index)] = index
     struct.pack_into("<QQ", bytes_out, 104, index_offset, len(index))
     flags = struct.unpack_from("<I", bytes_out, 16)[0]
     struct.pack_into("<I", bytes_out, 16, flags | 2)
-    struct.pack_into("<Q", bytes_out, 24, total_len)
-    bytes_out[56:88] = hashlib.sha256(bytes_out[HEADER_LEN:]).digest()
-    return bytes(bytes_out)
+    return seal_v5(bytes_out)
 
 
 def write_section_header(
@@ -392,8 +443,7 @@ def synthetic_shared_container(with_index: bool = False) -> bytes:
         )
         container[offsets[index]:offsets[index] + len(bank)] = bank
 
-    container[56:88] = hashlib.sha256(container[HEADER_LEN:]).digest()
-    result = bytes(container)
+    result = seal_v5(container)
     if with_index:
         result = attach_index(result, [(0, 0, 0, len(section_specs), 0, 1)], [(0, 0, 0)])
     return result
@@ -485,8 +535,7 @@ def container_from_numeric_bank(bank: bytearray, *, encoding: int, record_count:
         units=3,  # KmRad
     )
     container[HEADER_LEN + SECTION_LEN:HEADER_LEN + SECTION_LEN + len(bank)] = bank
-    container[56:88] = hashlib.sha256(container[HEADER_LEN:]).digest()
-    return bytes(container)
+    return seal_v5(container)
 
 
 def build_enc1(stored: bool) -> bytes:

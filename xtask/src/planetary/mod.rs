@@ -58,7 +58,7 @@ options:
   --terms <index>         dump all terms of one section (dump only)
   -h, --help              print this help
 
-`convert` writes the only supported layout: the unified octant v4
+`convert` writes the only supported layout: the unified octant v5
 `OCTBANK4` bank (`bank_version = 4`), a 192-byte header with one shared
 phi0/phi1 table per body, an interleaved S/C pair plane when both are present
 and u16 argument indices. Zero planes are omitted with ZERO_* flags. Terms are

@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use octant_data::{
     Container, F64Array, I16Array, NumericBank, Schema6View, TermView, U16Array, Verify,
-    FORMAT_VERSION_V4, NUMERIC_BANK_VERSION, SCHEMA6_BANK_VERSION,
+    FORMAT_VERSION_V5, NUMERIC_BANK_VERSION, SCHEMA6_BANK_VERSION,
 };
 
 /// A seed file and its bytes.
@@ -78,7 +78,7 @@ fn main() {
         } else {
             match Container::parse(&seed.bytes, Verify::Payload) {
                 Ok(container) => {
-                    assert_eq!(container.header().format_version, FORMAT_VERSION_V4);
+                    assert_eq!(container.header().format_version, FORMAT_VERSION_V5);
                     payload_parses += 1;
                     walk_container(&container);
                 }

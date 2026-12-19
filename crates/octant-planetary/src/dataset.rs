@@ -1,6 +1,6 @@
 //! The validated planetary dataset and its evaluation API.
 //!
-//! A container is a format-version-4 file with one `term_schema = 8`
+//! A container is a format-version-5 file with one `term_schema = 8`
 //! universal analytical (`OCTBANK4`, `bank_version = 4`) section per
 //! `(body, coordinate, alpha)`: `theory_id` 6..9, `frame = 1` (heliocentric
 //! ecliptic J2000), `coordinate_system = 3` (elliptic elements),
@@ -24,7 +24,7 @@ use octant_data::ids::{
     BankMode, CoordinateSystem, TermSchema, TimeScale, TimeUnit, Units, arg_set, param_set,
 };
 use octant_data::{
-    Container, DataError, DataStore, F64Array, FORMAT_VERSION_V4, MAX_SHARED_ARGUMENTS,
+    Container, DataError, DataStore, F64Array, FORMAT_VERSION_V5, MAX_SHARED_ARGUMENTS,
     SCHEMA6_BANK_VERSION, Schema6View, Verify,
 };
 use octant_series::{FourDateTrig, KernelSet};
@@ -362,10 +362,10 @@ impl<'a> Planetary<'a> {
 
     fn build(container: Container<'a>) -> Result<Self, DataError> {
         let format_version = container.header().format_version;
-        if format_version != FORMAT_VERSION_V4 {
+        if format_version != FORMAT_VERSION_V5 {
             return Err(DataError::UnsupportedVersion {
                 found: format_version,
-                supported: FORMAT_VERSION_V4,
+                supported: FORMAT_VERSION_V5,
             });
         }
         let theory =
@@ -468,14 +468,17 @@ impl<'a> Planetary<'a> {
                 None
             };
             let terms = view.len();
+            if index.len() != terms {
+                return Err(DataError::InvalidSection);
+            }
             data.sections.push(SectionData::new(
                 section.coordinate,
                 section.alpha,
-                terms,
                 index,
                 view.sine_plane(),
                 view.cosine_plane(),
                 pair,
+                arguments,
             )?);
         }
         let time_unit = time_unit.ok_or(DataError::InvalidSection)?;

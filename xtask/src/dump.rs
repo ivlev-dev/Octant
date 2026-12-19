@@ -1,4 +1,4 @@
-//! `dump`: print the v4 header, section table and terms/records of a `.octant`.
+//! `dump`: print the v5 header, section table and terms/records of a `.octant`.
 
 use std::fs;
 use std::path::Path;
@@ -27,8 +27,12 @@ pub fn run(path: &Path, terms_section: Option<usize>) -> Result<String, String> 
     out.push_str(&format!("total_len: {}\n", view.header.total_len));
     out.push_str(&format!("sections: {}\n", view.header.section_count));
     out.push_str(&format!(
-        "payload_sha256: {}\n",
+        "payload_root_sha256: {}\n",
         crate::sha256::to_hex(&view.header.payload_sha256)
+    ));
+    out.push_str(&format!(
+        "chunk_table_offset: {} chunks: {}\n",
+        view.header.chunk_table_offset, view.header.chunk_count
     ));
     out.push_str(&format!(
         "metadata: offset={} len={}\n",
@@ -310,7 +314,7 @@ mod tests {
         std::fs::write(&path, &built.bytes).expect("write fixture");
         let output = run(&path, Some(0)).expect("dump");
         let _ = std::fs::remove_file(&path);
-        assert!(output.contains("format_version: 4\n"));
+        assert!(output.contains("format_version: 5\n"));
         assert!(output.contains("linear terms of section 0"));
         assert!(output.contains("0.00000000000e0"));
         assert!(output.contains("1.25000000000e0"));

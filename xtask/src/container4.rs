@@ -1,4 +1,4 @@
-//! Shared `.octant` v4 container machinery (analytical `OCTBANK4`, numeric `OCTNUM4`).
+//! Shared `.octant` v5 container machinery (analytical `OCTBANK4`, numeric `OCTNUM4`).
 //!
 //! The module owns the wire format of universal `.octant` v4 containers so that
 //! every converter (VSOP87, VSOP/TOP, ELP and SPK) writes the same header,
@@ -6,7 +6,7 @@
 //! banks and checksums. The layout is specified in `docs/container.md`:
 //!
 //! ```text
-//! header        128 B, format_version = 4, term_schema = 8 (Universal)
+//! header        128 B, format_version = 5, term_schema = 8 (Universal)
 //! section table 128 B * N
 //! banks         64-byte aligned:
 //!               - OCTBANK4 (bank_version = 4): analytical linear/multi-arg
@@ -14,10 +14,12 @@
 //!               - OCTNUM4 (bank_version = 4): numeric Chebyshev / tabular /
 //!                 MDA / Kepler / Elements banks with 256-byte headers
 //! index         optional OCTIDX1 binary pair/edge index, 64-byte aligned
-//! metadata      optional UTF-8 JSON, 8-byte aligned, last
+//! metadata      optional UTF-8 JSON, 8-byte aligned, inside content
+//! chunk table   32 B * ceil(content_len / 4 MiB), at chunk_table_offset (64-aligned)
+//! padding       zero to 64-byte total_len
 //! ```
 //!
-//! Only `format_version = 4` / `term_schema = 8` is written and accepted. The
+//! Only `format_version = 5` / `term_schema = 8` is written and accepted. The
 //! writer is deterministic: the same inputs always produce the same bytes.
 
 use crate::sha256;
@@ -25,7 +27,22 @@ use crate::sha256;
 /// Container magic.
 pub const MAGIC: [u8; 8] = *b"OCTANT\0\0";
 /// Container format version written by this module.
-pub const FORMAT_VERSION: u16 = 4;
+pub const FORMAT_VERSION: u16 = 5;
+/// Size of one hashed payload chunk in bytes (4 MiB).
+pub const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+/// Size of one chunk digest in bytes.
+pub const CHUNK_DIGEST_LEN: usize = 32;
+/// Domain separator of the v5 chunk-digest root.
+pub const ROOT_DOMAIN: &[u8; 24] = b"OCTANT-V5-CHUNKED-SHA256";
+/// Header flag: metadata blob present.
+pub const HEADER_FLAG_METADATA: u32 = 1 << 0;
+/// Header flag: `OCTIDX1` index present.
+pub const HEADER_FLAG_INDEX: u32 = 1 << 1;
+/// Header flag: chunked SHA-256 integrity (required in v5).
+pub const HEADER_FLAG_CHUNKED_SHA256: u32 = 1 << 2;
+/// All header flag bits defined by v5.
+pub const HEADER_FLAGS_KNOWN: u32 =
+    HEADER_FLAG_METADATA | HEADER_FLAG_INDEX | HEADER_FLAG_CHUNKED_SHA256;
 /// Header length.
 pub const HEADER_LEN: usize = 128;
 /// Section record length.
@@ -322,7 +339,7 @@ pub struct BuiltContainer {
     pub sections: Vec<SectionInfo>,
     /// SHA-256 of the complete file.
     pub file_sha256: [u8; 32],
-    /// SHA-256 of the payload (`bytes[128..]`).
+    /// Root SHA-256 over the chunk digests (stored in the header).
     pub payload_sha256: [u8; 32],
 }
 
@@ -394,6 +411,67 @@ pub struct BodySummary {
     pub validity_start: f64,
     /// Validity end.
     pub validity_end: f64,
+}
+
+/// Number of 4 MiB chunks covering `hashed_len` content bytes.
+#[must_use]
+pub fn chunk_count_for(hashed_len: u64) -> u64 {
+    hashed_len.div_ceil(CHUNK_SIZE as u64)
+}
+
+/// Computes SHA-256 digests of contiguous content in 4 MiB chunks.
+#[must_use]
+pub fn chunk_digests(content: &[u8]) -> Vec<[u8; 32]> {
+    content.chunks(CHUNK_SIZE).map(sha256::hash).collect()
+}
+
+/// Computes the v5 root digest over ordered chunk digests.
+#[must_use]
+pub fn root_digest(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
+    let mut hasher = sha256::Sha256::new();
+    hasher.update(ROOT_DOMAIN);
+    hasher.update(&(CHUNK_SIZE as u64).to_le_bytes());
+    hasher.update(&hashed_len.to_le_bytes());
+    hasher.update(&(digests.len() as u64).to_le_bytes());
+    for digest in digests {
+        hasher.update(digest);
+    }
+    hasher.finish()
+}
+
+/// Appends the chunk table and zero alignment padding to an in-memory
+/// container whose content currently ends at `bytes.len()`, then patches the
+/// header root, flags, total length and chunk-table offset.
+///
+/// Returns `(root_digest, chunk_count)`.
+pub fn seal_container_v5(bytes: &mut Vec<u8>) -> Result<([u8; 32], u64), String> {
+    let chunk_table_offset = bytes.len();
+    if chunk_table_offset < HEADER_LEN + 1 || chunk_table_offset % 64 != 0 {
+        return Err(format!(
+            "content length {chunk_table_offset} is not a valid v5 content end"
+        ));
+    }
+    let hashed_len = (chunk_table_offset - HEADER_LEN) as u64;
+    let digests = chunk_digests(&bytes[HEADER_LEN..chunk_table_offset]);
+    let count = digests.len() as u64;
+    let table_end = chunk_table_offset + digests.len() * CHUNK_DIGEST_LEN;
+    let total_len = table_end.div_ceil(64) * 64;
+    bytes.resize(total_len, 0);
+    for (index, digest) in digests.iter().enumerate() {
+        let base = chunk_table_offset + index * CHUNK_DIGEST_LEN;
+        bytes[base..base + CHUNK_DIGEST_LEN].copy_from_slice(digest);
+    }
+    let root = root_digest(hashed_len, &digests);
+    bytes[56..88].copy_from_slice(&root);
+    write_u64(bytes, 24, total_len as u64);
+    write_u64(bytes, 120, chunk_table_offset as u64);
+    let mut flags = read_u32(bytes, 16).ok_or("truncated header")?;
+    flags |= HEADER_FLAG_CHUNKED_SHA256;
+    if flags & !HEADER_FLAGS_KNOWN != 0 {
+        return Err(format!("unknown header flags {flags:#x}"));
+    }
+    write_u32(bytes, 16, flags);
+    Ok((root, count))
 }
 
 type SectionKey = (u16, i32, i32, u8, i32, u8, u32, u8);
@@ -646,8 +724,9 @@ pub fn build(
             .copy_from_slice(metadata.as_bytes());
     }
 
-    let payload_sha256 = sha256::hash(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&payload_sha256);
+    let chunk_table_offset = total_len;
+    let (payload_sha256, _chunk_count) = seal_container_v5(&mut bytes)?;
+    let _ = chunk_table_offset;
     let file_sha256 = sha256::hash(&bytes);
 
     Ok(BuiltContainer {
@@ -1083,10 +1162,10 @@ pub fn encode_section_v4(section: &SectionHeaderV4) -> [u8; SECTION_LEN] {
     out
 }
 
-/// Encodes a 128-byte v4 container header.
+/// Encodes a 128-byte v5 container header.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
-pub fn encode_header_v4(
+pub fn encode_header_v5(
     theory_id: u16,
     section_count: u32,
     total_len: u64,
@@ -1094,6 +1173,7 @@ pub fn encode_header_v4(
     metadata_len: u64,
     index_offset: u64,
     index_len: u64,
+    chunk_table_offset: u64,
     payload_sha256: [u8; 32],
 ) -> [u8; HEADER_LEN] {
     let mut out = [0_u8; HEADER_LEN];
@@ -1101,7 +1181,9 @@ pub fn encode_header_v4(
     write_u16(&mut out, 8, FORMAT_VERSION);
     write_u16(&mut out, 10, HEADER_LEN as u16);
     write_u32(&mut out, 12, ENDIANNESS_MARKER);
-    let flags = u32::from(metadata_len != 0) | (u32::from(index_len != 0) << 1);
+    let flags = HEADER_FLAG_CHUNKED_SHA256
+        | u32::from(metadata_len != 0)
+        | (u32::from(index_len != 0) << 1);
     write_u32(&mut out, 16, flags);
     write_u16(&mut out, 20, theory_id);
     write_u64(&mut out, 24, total_len);
@@ -1113,6 +1195,7 @@ pub fn encode_header_v4(
     write_u64(&mut out, 96, metadata_len);
     write_u64(&mut out, 104, index_offset);
     write_u64(&mut out, 112, index_len);
+    write_u64(&mut out, 120, chunk_table_offset);
     out
 }
 
@@ -2498,6 +2581,15 @@ fn validate_time_tags(bank: &[u8], offset: u64, count: u64) -> Result<(), String
     Ok(())
 }
 
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 fn align(value: usize, alignment: usize) -> usize {
     value.div_ceil(alignment) * alignment
 }
@@ -2567,6 +2659,10 @@ pub struct HeaderView {
     pub index_offset: u64,
     /// Index length.
     pub index_len: u64,
+    /// Absolute offset of the chunk digest table.
+    pub chunk_table_offset: u64,
+    /// Number of content chunks.
+    pub chunk_count: u64,
 }
 
 /// Parsed bank.
@@ -2774,8 +2870,11 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
         return Err("bad endianness marker".to_string());
     }
     let flags = read_u32(bytes, 16).ok_or("truncated header")?;
-    if flags & !0x3 != 0 {
+    if flags & !HEADER_FLAGS_KNOWN != 0 {
         return Err(format!("unexpected header flags {flags:#x}"));
+    }
+    if flags & HEADER_FLAG_CHUNKED_SHA256 == 0 {
+        return Err("header chunked-SHA-256 flag bit 2 is not set".to_string());
     }
     if bytes[22..24].iter().any(|&byte| byte != 0) {
         return Err("header reserved bytes are not zero".to_string());
@@ -2807,27 +2906,83 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
             "section_table_len {table_len} does not match {section_count} sections"
         ));
     }
-    if read_u64(bytes, 120) != Some(0) {
-        return Err("header reserved word at 120 is not zero".to_string());
+    let chunk_table_offset = read_u64(bytes, 120).ok_or("truncated header")?;
+    if chunk_table_offset % 64 != 0 {
+        return Err(format!(
+            "chunk_table_offset {chunk_table_offset} is not 64-aligned"
+        ));
+    }
+    if chunk_table_offset < HEADER_LEN as u64 + 1 || chunk_table_offset > total_len {
+        return Err(format!("invalid chunk_table_offset {chunk_table_offset}"));
+    }
+    let hashed_len = chunk_table_offset - HEADER_LEN as u64;
+    let chunk_count = chunk_count_for(hashed_len);
+    if chunk_count == 0 {
+        return Err("container has no chunks".to_string());
+    }
+    let chunk_table_end = chunk_table_offset
+        .checked_add(
+            chunk_count
+                .checked_mul(CHUNK_DIGEST_LEN as u64)
+                .ok_or("chunk table length overflow")?,
+        )
+        .ok_or("chunk table end overflow")?;
+    let expected_total = chunk_table_end
+        .checked_add(63)
+        .map(|v| v & !63)
+        .ok_or("container length overflow")?;
+    if expected_total != total_len {
+        return Err(format!(
+            "total_len {total_len} does not equal align64(chunk_table_end) {expected_total}"
+        ));
+    }
+    let table_end_u64 = (HEADER_LEN as u64)
+        .checked_add(table_len)
+        .ok_or("section table length overflow")?;
+    if table_end_u64 > chunk_table_offset {
+        return Err("section table extends past content".to_string());
+    }
+    let pad_start = usize::try_from(chunk_table_end).map_err(|_| "chunk table too large")?;
+    if bytes[pad_start..].iter().any(|&byte| byte != 0) {
+        return Err("non-zero trailing padding after chunk table".to_string());
     }
     let mut payload_sha256 = [0_u8; 32];
     payload_sha256.copy_from_slice(&bytes[56..88]);
-    let actual_payload = sha256::hash(&bytes[HEADER_LEN..]);
-    if payload_sha256 != actual_payload {
+    let content = &bytes[HEADER_LEN
+        ..usize::try_from(chunk_table_offset).map_err(|_| "chunk_table_offset too large")?];
+    let digests = chunk_digests(content);
+    if digests.len() as u64 != chunk_count {
+        return Err("internal chunk count mismatch".to_string());
+    }
+    let table_start =
+        usize::try_from(chunk_table_offset).map_err(|_| "chunk_table_offset too large")?;
+    for (index, digest) in digests.iter().enumerate() {
+        let base = table_start + index * CHUNK_DIGEST_LEN;
+        let stored = &bytes[base..base + CHUNK_DIGEST_LEN];
+        if stored != digest {
+            return Err(format!(
+                "chunk {index} SHA-256 mismatch: table {}, actual {}",
+                hex_bytes(stored),
+                sha256::to_hex(digest)
+            ));
+        }
+    }
+    let actual_root = root_digest(hashed_len, &digests);
+    if payload_sha256 != actual_root {
         return Err(format!(
-            "payload SHA-256 mismatch: header {}, actual {}",
+            "root SHA-256 mismatch: header {}, actual {}",
             sha256::to_hex(&payload_sha256),
-            sha256::to_hex(&actual_payload)
+            sha256::to_hex(&actual_root)
         ));
     }
     let metadata_offset = read_u64(bytes, 88).ok_or("truncated header")?;
     let metadata_len = read_u64(bytes, 96).ok_or("truncated header")?;
     let index_offset = read_u64(bytes, 104).ok_or("truncated header")?;
     let index_len = read_u64(bytes, 112).ok_or("truncated header")?;
-    if (flags & 0x1 != 0) != (metadata_len != 0) {
+    if (flags & HEADER_FLAG_METADATA != 0) != (metadata_len != 0) {
         return Err("header metadata flag disagrees with metadata_len".to_string());
     }
-    if (flags & 0x2 != 0) != (index_len != 0) {
+    if (flags & HEADER_FLAG_INDEX != 0) != (index_len != 0) {
         return Err("header index flag disagrees with index_len".to_string());
     }
     if (metadata_offset == 0) != (metadata_len == 0) {
@@ -2838,7 +2993,9 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
     }
 
     let terms_start = HEADER_LEN + usize::try_from(table_len).map_err(|_| "table too large")?;
-    let mut terms_end = bytes.len();
+    let content_end =
+        usize::try_from(chunk_table_offset).map_err(|_| "chunk_table_offset too large")?;
+    let mut terms_end = content_end;
     let mut metadata_range: Option<(usize, usize)> = None;
     if metadata_offset != 0 {
         if metadata_offset % 8 != 0 {
@@ -2848,8 +3005,8 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
         let end = start
             .checked_add(usize::try_from(metadata_len).map_err(|_| "metadata length too large")?)
             .ok_or("metadata length overflow")?;
-        if start < terms_start || end > bytes.len() {
-            return Err("metadata lies outside the payload".to_string());
+        if start < terms_start || end > content_end {
+            return Err("metadata lies outside the content".to_string());
         }
         metadata_range = Some((start, end));
         terms_end = terms_end.min(start);
@@ -2863,8 +3020,8 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
         let end = start
             .checked_add(usize::try_from(index_len).map_err(|_| "index length too large")?)
             .ok_or("index length overflow")?;
-        if start < terms_start || end > bytes.len() {
-            return Err("index lies outside the payload".to_string());
+        if start < terms_start || end > content_end {
+            return Err("index lies outside the content".to_string());
         }
         index_range = Some((start, end));
         terms_end = terms_end.min(start);
@@ -3104,6 +3261,8 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
             metadata_len,
             index_offset,
             index_len,
+            chunk_table_offset,
+            chunk_count,
         },
         sections,
     })
@@ -4431,8 +4590,14 @@ mod tests {
         );
     }
     fn reseal(bytes: &mut [u8]) {
-        let digest = crate::sha256::hash(&bytes[HEADER_LEN..]);
-        bytes[56..88].copy_from_slice(&digest);
+        let chunk_table_offset = read_u64(bytes, 120).expect("chunk_table_offset") as usize;
+        let digests = chunk_digests(&bytes[HEADER_LEN..chunk_table_offset]);
+        for (index, digest) in digests.iter().enumerate() {
+            let base = chunk_table_offset + index * CHUNK_DIGEST_LEN;
+            bytes[base..base + CHUNK_DIGEST_LEN].copy_from_slice(digest);
+        }
+        let root = root_digest((chunk_table_offset - HEADER_LEN) as u64, &digests);
+        bytes[56..88].copy_from_slice(&root);
     }
 
     fn plan_offsets(view: &SectionView) -> Vec<u64> {
@@ -4470,7 +4635,7 @@ mod tests {
             bank: BankData::LinearPerTerm { terms: &terms },
         };
         let built = build(7, "", &[input]).expect("build");
-        assert_eq!(read_u16(&built.bytes, 8), Some(4));
+        assert_eq!(read_u16(&built.bytes, 8), Some(5));
         let view = parse(&built.bytes).expect("parse");
         let offset = view.sections[0].term_offset as usize;
         assert_eq!(read_u16(&built.bytes, offset + 144), Some(4));
