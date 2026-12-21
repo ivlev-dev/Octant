@@ -134,9 +134,9 @@ macro_rules! define_vsop87_variant {
             }
 
             impl<'a> Dataset<'a> {
-                fn build(container: Container<'a>) -> Result<Self, DataError> {
+                fn build_checked(container: Container<'a>) -> Result<Self, DataError> {
                     let (bodies, max_argument) =
-                        crate::dataset::build_cache::<$body_count>(&container, &SPEC)?;
+                        crate::dataset::build_checked::<$body_count>(&container, &SPEC)?;
                     let kernel = octant_series::KernelSet::select(max_argument);
                     Ok(Self {
                         container,
@@ -188,8 +188,9 @@ macro_rules! define_vsop87_variant {
                 /// # fn main() {}
                 /// ```
                 pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
-                    let container = crate::dataset::parse(bytes, &SPEC)?;
-                    Self::build(container)
+                    let container =
+                        Container::parse(bytes, octant_data::Verify::Payload)?;
+                    Self::build_checked(container)
                 }
 
                 /// Builds a dataset from an already parsed container, applying
@@ -203,8 +204,7 @@ macro_rules! define_vsop87_variant {
                     any(feature = "mmap", feature = "copy-fallback")
                 ))]
                 pub(crate) fn from_container(container: Container<'a>) -> Result<Self, DataError> {
-                    crate::dataset::validate(&container, &SPEC)?;
-                    Self::build(container)
+                    Self::build_checked(container)
                 }
 
                 /// Parses a container with structural validation only.
@@ -220,8 +220,9 @@ macro_rules! define_vsop87_variant {
                 pub(crate) fn from_verified_bytes(
                     bytes: &'a [u8],
                 ) -> Result<Self, DataError> {
-                    let container = crate::dataset::parse_verified(bytes, &SPEC)?;
-                    Self::build(container)
+                    let container =
+                        Container::parse(bytes, octant_data::Verify::HeaderOnly)?;
+                    Self::build_checked(container)
                 }
 
                 /// Parses and validates a container from any data store.
@@ -236,8 +237,9 @@ macro_rules! define_vsop87_variant {
                 where
                     S: DataStore + ?Sized,
                 {
-                    let container = crate::dataset::parse_store(store, &SPEC)?;
-                    Self::build(container)
+                    let container =
+                        Container::parse(store.as_bytes(), octant_data::Verify::Payload)?;
+                    Self::build_checked(container)
                 }
 
                 /// Returns the underlying container view.
@@ -544,9 +546,11 @@ macro_rules! define_vsop87_variant {
                     #[cfg(feature = "parallel")]
                     {
                         use rayon::prelude::*;
-                        out.par_iter_mut()
-                            .zip(bodies.par_iter())
-                            .for_each(|(slot, body)| {
+                        if out.len() < 2 {
+                            // A single output has nothing to spread over the
+                            // pool; stay sequential and avoid the pool's job
+                            // allocation.
+                            for (slot, body) in out.iter_mut().zip(bodies) {
                                 let body_id = body.body_id();
                                 let cache = self.body_cache(body_id);
                                 let (position, velocity) = crate::dataset::state(
@@ -558,7 +562,24 @@ macro_rules! define_vsop87_variant {
                                     <$position>::new(position[0], position[1], position[2]),
                                     <$position>::new(velocity[0], velocity[1], velocity[2]),
                                 );
-                            });
+                            }
+                        } else {
+                            out.par_iter_mut()
+                                .zip(bodies.par_iter())
+                                .for_each(|(slot, body)| {
+                                    let body_id = body.body_id();
+                                    let cache = self.body_cache(body_id);
+                                    let (position, velocity) = crate::dataset::state(
+                                        self.kernel,
+                                        cache,
+                                        t,
+                                    );
+                                    *slot = State::new(
+                                        <$position>::new(position[0], position[1], position[2]),
+                                        <$position>::new(velocity[0], velocity[1], velocity[2]),
+                                    );
+                                });
+                        }
                     }
                     #[cfg(not(feature = "parallel"))]
                     for (slot, body) in out.iter_mut().zip(bodies) {

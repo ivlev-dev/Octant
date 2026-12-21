@@ -42,6 +42,20 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
+    if let Ok(dataset) = octant_elpmpp02::Elpmpp02::from_bytes(data) {
+        let _ = dataset.container();
+        let _ = dataset.variant();
+        let _ = dataset.variant_name();
+        let _ = dataset.validity();
+        let _ = dataset.series_count();
+        let _ = dataset.term_count();
+        let _ = dataset.main_terms();
+        let _ = dataset.perturbation_terms();
+        let _ = dataset.kernel_name();
+        let _ = dataset.kernel_width();
+        let _ = dataset.extrapolate();
+    }
+
     if let Ok(dataset) = octant_planetary::Planetary::from_bytes(data) {
         let _ = dataset.theory();
         let _ = dataset.time_unit();

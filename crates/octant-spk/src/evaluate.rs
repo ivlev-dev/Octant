@@ -371,7 +371,7 @@ pub(crate) fn eval_bank(
 ) -> Result<RawState, EvalError> {
     match bank.encoding() {
         NumericEncoding::ChebUniformFixed => eval_cheb_uniform_fixed(bank, et),
-        NumericEncoding::ChebTable => eval_cheb_table(bank, et),
+        NumericEncoding::ChebTable => eval_cheb_table(bank, et, workspace),
         NumericEncoding::ChebVelocity => eval_cheb_velocity(bank, et),
         NumericEncoding::Tabular => eval_tabular(bank, et, workspace),
         NumericEncoding::Mda => eval_mda(bank, et, workspace),
@@ -815,8 +815,102 @@ impl<'a> ChebFast<'a> {
     }
 }
 
-fn eval_cheb_table(bank: &NumericBank<'_>, et: f64) -> Result<RawState, EvalError> {
-    let record = find_table_record(bank, et).ok_or_else(|| out_of_range(bank, et))?;
+#[inline]
+fn clenshaw_3comp_value(coeffs: &[f64], count: usize, x: f64) -> [f64; 3] {
+    if count == 0 {
+        return [0.0; 3];
+    }
+    let two_x = 2.0 * x;
+    let mut b0 = [0.0_f64; 3];
+    let mut b1 = [0.0_f64; 3];
+    let mut b2 = [0.0_f64; 3];
+    let mut k = count - 1;
+    while k >= 1 {
+        for c in 0..3 {
+            b0[c] = two_x * b1[c] - b2[c] + coeffs[c * count + k];
+            b2[c] = b1[c];
+            b1[c] = b0[c];
+        }
+        k -= 1;
+    }
+    let mut out = [0.0_f64; 3];
+    for c in 0..3 {
+        out[c] = x * b1[c] - b2[c] + coeffs[c * count];
+    }
+    out
+}
+
+#[inline]
+fn clenshaw_3comp_state(coeffs: &[f64], count: usize, x: f64) -> ([f64; 3], [f64; 3]) {
+    if count == 0 {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    let two_x = 2.0 * x;
+    let mut b1 = [0.0_f64; 3];
+    let mut b2 = [0.0_f64; 3];
+    let mut d1 = [0.0_f64; 3];
+    let mut d2 = [0.0_f64; 3];
+    let mut k = count - 1;
+    while k >= 1 {
+        let kf = k as f64;
+        for c in 0..3 {
+            let coeff = coeffs[c * count + k];
+            let b0 = two_x * b1[c] - b2[c] + coeff;
+            b2[c] = b1[c];
+            b1[c] = b0;
+            let d0 = two_x * d1[c] - d2[c] + kf * coeff;
+            d2[c] = d1[c];
+            d1[c] = d0;
+        }
+        k -= 1;
+    }
+    let mut values = [0.0_f64; 3];
+    for c in 0..3 {
+        values[c] = x * b1[c] - b2[c] + coeffs[c * count];
+    }
+    (values, d1)
+}
+
+fn eval_cheb_table(
+    bank: &NumericBank<'_>,
+    et: f64,
+    workspace: &mut Workspace,
+) -> Result<RawState, EvalError> {
+    if !et.is_finite() || bank.record_count() == 0 {
+        return Err(out_of_range(bank, et));
+    }
+    let pointer = bank.bank_bytes().as_ptr() as usize;
+    let mut cached_record = None;
+    if let Some(cache) = workspace.cheb_table {
+        if cache.bank_ptr == pointer && cache.index < bank.record_count() {
+            if let Some(record) = bank.table_record(cache.index) {
+                let start = record.start_seconds();
+                let end = record.end_seconds();
+                if start <= et && et <= end {
+                    let first = if cache.index == 0 {
+                        true
+                    } else {
+                        bank.table_record(cache.index - 1)
+                            .is_some_and(|previous| previous.end_seconds() < et)
+                    };
+                    if first {
+                        cached_record = Some(record);
+                    }
+                }
+            }
+        }
+    }
+    let record = if let Some(record) = cached_record {
+        record
+    } else {
+        let (record, index) =
+            find_table_record_with_index(bank, et).ok_or_else(|| out_of_range(bank, et))?;
+        workspace.cheb_table = Some(crate::workspace::ChebTableCache {
+            bank_ptr: pointer,
+            index,
+        });
+        record
+    };
     let count = record.position_coefficients();
     let radius = record.radius_sec();
     let x = (et - record.midpoint_sec()) / radius;
@@ -824,12 +918,34 @@ fn eval_cheb_table(bank: &NumericBank<'_>, et: f64) -> Result<RawState, EvalErro
     let mut state = RawState::ZERO;
     if let Some(velocity_plane) = record.velocity() {
         let velocity_count = record.velocity_coefficients();
+        if let (Some(pos_values), Some(vel_values)) =
+            (position.as_slice(), velocity_plane.as_slice())
+        {
+            if let (Some(pos_coeffs), Some(vel_coeffs)) = (
+                pos_values.get(..3 * count),
+                vel_values.get(..3 * velocity_count),
+            ) {
+                state.position = clenshaw_3comp_value(pos_coeffs, count, x);
+                state.velocity = clenshaw_3comp_value(vel_coeffs, velocity_count, x);
+                return Ok(state);
+            }
+        }
         for component in 0..3 {
             state.position[component] = cheb_component(&position, component, count, x, false)?;
             state.velocity[component] =
                 cheb_component(&velocity_plane, component, velocity_count, x, false)?;
         }
     } else {
+        if let Some(pos_values) = position.as_slice() {
+            if let Some(pos_coeffs) = pos_values.get(..3 * count) {
+                let (values, derivatives) = clenshaw_3comp_state(pos_coeffs, count, x);
+                state.position = values;
+                for component in 0..3 {
+                    state.velocity[component] = derivatives[component] / radius;
+                }
+                return Ok(state);
+            }
+        }
         for component in 0..3 {
             state.position[component] = cheb_component(&position, component, count, x, false)?;
             state.velocity[component] =
@@ -839,7 +955,10 @@ fn eval_cheb_table(bank: &NumericBank<'_>, et: f64) -> Result<RawState, EvalErro
     Ok(state)
 }
 
-fn find_table_record<'a>(bank: &NumericBank<'a>, et: f64) -> Option<ChebTableRecord<'a>> {
+fn find_table_record_with_index<'a>(
+    bank: &NumericBank<'a>,
+    et: f64,
+) -> Option<(ChebTableRecord<'a>, usize)> {
     if !et.is_finite() || bank.record_count() == 0 {
         return None;
     }
@@ -850,13 +969,25 @@ fn find_table_record<'a>(bank: &NumericBank<'a>, et: f64) -> Option<ChebTableRec
         let blocks = index.len();
         let mut low = 0_usize;
         let mut high = blocks;
-        while low < high {
-            let mid = low + (high - low) / 2;
-            let block_end = index.get(mid)?;
-            if block_end < et {
-                low = mid + 1;
-            } else {
-                high = mid;
+        if let Some(values) = index.as_slice() {
+            let values = values.get(..blocks)?;
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if values[mid] < et {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+        } else {
+            while low < high {
+                let mid = low + (high - low) / 2;
+                let block_end = index.get(mid)?;
+                if block_end < et {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
             }
         }
         if low >= blocks {
@@ -880,7 +1011,7 @@ fn find_table_record<'a>(bank: &NumericBank<'a>, et: f64) -> Option<ChebTableRec
         return None;
     }
     let record = bank.table_record(low)?;
-    (record.start_seconds() <= et && et <= record.end_seconds()).then_some(record)
+    (record.start_seconds() <= et && et <= record.end_seconds()).then_some((record, low))
 }
 
 /// Exact port of SPICE CHBIGR: value and indefinite integral zero at `mid`.
@@ -968,6 +1099,364 @@ fn eval_cheb_velocity(bank: &NumericBank<'_>, et: f64) -> Result<RawState, EvalE
         state.position[component] = position_mid * pos_scale + integral * vel_scale;
     }
     Ok(state)
+}
+
+/// Three-component Clenshaw recurrence for a type 20 velocity Chebyshev record.
+///
+/// Each component holds `k` velocity coefficients and the midpoint position;
+/// the operations and their order are identical to [`chbigr`] per component,
+/// but the three independent recurrences are interleaved in one loop to hide
+/// the float division/recursion latency and avoid three separate passes.
+#[cfg(feature = "std")]
+#[inline]
+fn chbigr3(
+    record: &[f64],
+    per_component: usize,
+    s: f64,
+    radius: f64,
+) -> Result<([f64; 3], [f64; 3]), EvalError> {
+    let k = per_component
+        .checked_sub(1)
+        .ok_or(EvalError::InvalidRecord)?;
+    if k == 0 || record.len() < 3 * per_component || !(radius > 0.0) || k > MAX_COEFFICIENTS {
+        return Err(EvalError::InvalidRecord);
+    }
+    let degp = k - 1;
+    let s2 = s * 2.0;
+    let p0 = record
+        .get(..per_component)
+        .ok_or(EvalError::InvalidRecord)?;
+    let p1 = record
+        .get(per_component..2 * per_component)
+        .ok_or(EvalError::InvalidRecord)?;
+    let p2 = record
+        .get(2 * per_component..3 * per_component)
+        .ok_or(EvalError::InvalidRecord)?;
+    let planes = [p0, p1, p2];
+    let mut f0 = [0.0_f64; 3];
+    let mut f1 = [0.0_f64; 3];
+    let mut z1 = [0.0_f64; 3];
+    let mut w0 = [0.0_f64; 3];
+    let mut w1 = [0.0_f64; 3];
+    let mut a2 = [0.0_f64; 3];
+    let mut adegp1 = [0.0_f64; 3];
+    for c in 0..3 {
+        let p = planes[c];
+        let a2_c = if k >= 3 { p[0] - p[2] * 0.5 } else { p[0] };
+        let adegp1_c = if degp >= 2 {
+            p[degp - 1] * 0.5 / degp as f64
+        } else {
+            0.0
+        };
+        let adegp2_c = if degp >= 1 {
+            p[degp] * 0.5 / (degp + 1) as f64
+        } else {
+            0.0
+        };
+        f0[c] = if degp == 0 { a2_c } else { adegp2_c };
+        a2[c] = a2_c;
+        adegp1[c] = adegp1_c;
+    }
+    let mut z0 = f0;
+    macro_rules! step {
+        ($c:expr, $ai:expr, $i:expr) => {{
+            let c = $c;
+            let ai = $ai;
+            let nf = ai + (s2 * f0[c] - f1[c]);
+            f1[c] = f0[c];
+            f0[c] = nf;
+            let nz = ai - z1[c];
+            z1[c] = z0[c];
+            z0[c] = nz;
+            let nw = planes[c][$i - 1] + (s2 * w0[c] - w1[c]);
+            w1[c] = w0[c];
+            w0[c] = nw;
+        }};
+    }
+    if k >= 3 {
+        for c in 0..3 {
+            let ai = adegp1[c];
+            step!(c, ai, k);
+        }
+        let mut i = k - 1;
+        while i >= 3 {
+            let inv_scale = (i - 1) as f64;
+            for c in 0..3 {
+                let p = planes[c];
+                let ai = (p[i - 2] - p[i]) * 0.5 / inv_scale;
+                step!(c, ai, i);
+            }
+            i -= 1;
+        }
+    }
+    if k >= 2 {
+        for c in 0..3 {
+            let ai = a2[c];
+            step!(c, ai, 2);
+        }
+    }
+    let mut value = [0.0_f64; 3];
+    let mut integral = [0.0_f64; 3];
+    for c in 0..3 {
+        let c0 = z1[c];
+        integral[c] = radius * (c0 + s * f0[c] - f1[c]);
+        value[c] = planes[c][0] + (s * w0[c] - w1[c]);
+    }
+    Ok((value, integral))
+}
+
+/// Precomputed zero-copy view of a `ChebVelocity` bank (SPK type 20).
+///
+/// Converts the per-record layout into one contiguous `f64` slice and keeps
+/// the grid/scaling constants so single and batch evaluations bypass the
+/// generic `NumericBank` record views and stack coefficient copies.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChebVelocityFast<'a> {
+    coeffs: &'a [f64],
+    k: usize,
+    per_component: usize,
+    stride_f64: usize,
+    init_sec: f64,
+    step_sec: f64,
+    inv_step_sec: f64,
+    radius: f64,
+    records: usize,
+    pos_scale: f64,
+    vel_scale: f64,
+}
+
+#[cfg(feature = "std")]
+impl<'a> ChebVelocityFast<'a> {
+    pub(crate) fn from_bank(bank: &NumericBank<'a>) -> Option<Self> {
+        if bank.encoding() != NumericEncoding::ChebVelocity {
+            return None;
+        }
+        let k = usize::from(bank.pos_coeffs());
+        let records = bank.record_count();
+        let stride_bytes = bank.record_stride() as usize;
+        if k == 0
+            || k > MAX_COEFFICIENTS
+            || records == 0
+            || stride_bytes == 0
+            || stride_bytes % 8 != 0
+        {
+            return None;
+        }
+        let per_component = k + 1;
+        let payload = 3 * per_component;
+        let stride_f64 = stride_bytes / 8;
+        if stride_f64 < payload {
+            return None;
+        }
+        let step = bank.grid_step_sec();
+        let inv_step = bank.grid_inv_step_sec();
+        if !(step > 0.0) || !(inv_step > 0.0) {
+            return None;
+        }
+        let record0 = bank.velocity_record(0)?;
+        let base_slice = record0.as_slice()?;
+        let bank_bytes = bank.bank_bytes();
+        let offset = (base_slice.as_ptr() as usize).checked_sub(bank_bytes.as_ptr() as usize)?;
+        let tail = bank_bytes.get(offset..)?;
+        let coeffs = F64Array::new(tail).as_slice()?;
+        let need = (records - 1)
+            .checked_mul(stride_f64)?
+            .checked_add(payload)?;
+        if coeffs.len() < need {
+            return None;
+        }
+        let normalized = bank.has_flag(NUMERIC_FLAG_NORMALIZED_KM);
+        let (pos_scale, vel_scale) = if normalized {
+            (1.0, 1.0)
+        } else {
+            (bank.dscale(), bank.dscale() / bank.tscale())
+        };
+        Some(Self {
+            coeffs,
+            k,
+            per_component,
+            stride_f64,
+            init_sec: bank.grid_init_sec(),
+            step_sec: step,
+            inv_step_sec: inv_step,
+            radius: 0.5 * step,
+            records,
+            pos_scale,
+            vel_scale,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn uniform_index(&self, et: f64) -> Option<usize> {
+        if !et.is_finite() {
+            return None;
+        }
+        let n = self.records;
+        let init = self.init_sec;
+        let step = self.step_sec;
+        let end = init + n as f64 * step;
+        if et < init || et > end {
+            return None;
+        }
+        let ratio = (et - init) * self.inv_step_sec;
+        let mut index = ratio as i64;
+        if index < 0 {
+            index = 0;
+        }
+        if index >= n as i64 {
+            index = n as i64 - 1;
+        }
+        let mut start = init + index as f64 * step;
+        if et < start {
+            if index > 0 {
+                index -= 1;
+                start = init + index as f64 * step;
+            }
+            if et < start {
+                return self.uniform_index_slow(et);
+            }
+        } else if index + 1 < n as i64 && et >= start + step {
+            index += 1;
+            start = init + index as f64 * step;
+            if et >= start + step && index + 1 < n as i64 {
+                return self.uniform_index_slow(et);
+            }
+        }
+        let record_end = start + step;
+        if et < start || (index + 1 < n as i64 && et >= record_end) {
+            return self.uniform_index_slow(et);
+        }
+        if index + 1 == n as i64 && et > record_end {
+            return None;
+        }
+        Some(index as usize)
+    }
+
+    #[cold]
+    fn uniform_index_slow(&self, et: f64) -> Option<usize> {
+        let n = self.records;
+        let init = self.init_sec;
+        let step = self.step_sec;
+        let mut index = ((et - init) / step).floor() as i64;
+        if index < 0 {
+            index = 0;
+        }
+        if index >= n as i64 {
+            index = n as i64 - 1;
+        }
+        let start = init + index as f64 * step;
+        if et < start {
+            if index == 0 {
+                return None;
+            }
+            index -= 1;
+        } else if index + 1 < n as i64 && et >= start + step {
+            index += 1;
+        }
+        let start = init + index as f64 * step;
+        let record_end = start + step;
+        if et < start || (index + 1 < n as i64 && et >= record_end) {
+            return None;
+        }
+        if index + 1 == n as i64 && et > record_end {
+            return None;
+        }
+        Some(index as usize)
+    }
+
+    #[inline]
+    pub(crate) fn coverage_sec(&self) -> (f64, f64) {
+        (
+            self.init_sec,
+            self.init_sec + self.records as f64 * self.step_sec,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn eval(&self, et: f64) -> Result<RawState, EvalError> {
+        let index = self.uniform_index(et).ok_or(EvalError::OutOfRange {
+            target: 0,
+            center: 0,
+            start_jd: f64::NAN,
+            end_jd: f64::NAN,
+            jd: jd_from_et(et),
+        })?;
+        let start = index * self.stride_f64;
+        let record = self
+            .coeffs
+            .get(start..start + 3 * self.per_component)
+            .ok_or(EvalError::InvalidRecord)?;
+        let mid = self.init_sec + (index as f64 + 0.5) * self.step_sec;
+        let s = (et - mid) / self.radius;
+        let (value, integral) = chbigr3(record, self.per_component, s, self.radius)?;
+        let mut out = RawState::ZERO;
+        for component in 0..3 {
+            let position_mid = record[component * self.per_component + self.k];
+            out.velocity[component] = value[component] * self.vel_scale;
+            out.position[component] =
+                position_mid * self.pos_scale + integral[component] * self.vel_scale;
+        }
+        Ok(out)
+    }
+
+    #[inline]
+    pub(crate) fn eval_4(&self, ets: &[f64; 4]) -> Option<[RawState; 4]> {
+        let mut out = [RawState::ZERO; 4];
+        for lane in 0..4 {
+            out[lane] = self.eval(ets[lane]).ok()?;
+        }
+        Some(out)
+    }
+}
+
+/// Compact precomputed view of any fast Chebyshev encoding.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FastCheb<'a> {
+    /// Uniform fixed-order Chebyshev bank (encoding 1).
+    Uniform(ChebFast<'a>),
+    /// Velocity-only Chebyshev bank (encoding 3).
+    Velocity(ChebVelocityFast<'a>),
+}
+
+#[cfg(feature = "std")]
+impl<'a> FastCheb<'a> {
+    pub(crate) fn from_bank(bank: &NumericBank<'a>) -> Option<Self> {
+        if let Some(fast) = ChebFast::from_bank(bank) {
+            return Some(Self::Uniform(fast));
+        }
+        ChebVelocityFast::from_bank(bank).map(Self::Velocity)
+    }
+
+    #[inline]
+    pub(crate) fn eval(&self, et: f64) -> Result<RawState, EvalError> {
+        match self {
+            Self::Uniform(fast) => fast.eval(et),
+            Self::Velocity(fast) => fast.eval(et),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn eval_4(&self, ets: &[f64; 4]) -> Option<[RawState; 4]> {
+        match self {
+            Self::Uniform(fast) => fast.eval_4(ets),
+            Self::Velocity(fast) => fast.eval_4(ets),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn coverage_sec(&self) -> (f64, f64) {
+        match self {
+            Self::Uniform(fast) => fast.coverage_sec(),
+            Self::Velocity(fast) => fast.coverage_sec(),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_uniform(&self) -> bool {
+        matches!(self, Self::Uniform(_))
+    }
 }
 
 /// SIMD batch evaluation of four dates for one ChebUniformFixed bank.
@@ -1112,33 +1601,44 @@ fn tabular_bracket(
             }
         }
     }
+    let tag_slice = tags.as_slice();
+    let tag_at = |index: usize| -> Result<f64, EvalError> {
+        if let Some(values) = tag_slice {
+            values.get(index).copied().ok_or(EvalError::InvalidRecord)
+        } else {
+            tags.get(index).ok_or(EvalError::InvalidRecord)
+        }
+    };
     let mut low = 0_usize;
     let mut high = n;
-    while low < high {
-        let mid = low + (high - low) / 2;
-        let value = tags.get(mid).ok_or(EvalError::InvalidRecord)?;
-        if value < et {
-            low = mid + 1;
-        } else {
-            high = mid;
+    if let Some(values) = tag_slice {
+        let values = values.get(..n).ok_or(EvalError::InvalidRecord)?;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if values[mid] < et {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+    } else {
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let value = tag_at(mid)?;
+            if value < et {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
         }
     }
     let less = low;
     let (lower_bound, upper_bound) = if less == 0 {
-        (
-            f64::NEG_INFINITY,
-            tags.get(0).ok_or(EvalError::InvalidRecord)?,
-        )
+        (f64::NEG_INFINITY, tag_at(0)?)
     } else if less >= n {
-        (
-            tags.get(n - 1).ok_or(EvalError::InvalidRecord)?,
-            f64::INFINITY,
-        )
+        (tag_at(n - 1)?, f64::INFINITY)
     } else {
-        (
-            tags.get(less - 1).ok_or(EvalError::InvalidRecord)?,
-            tags.get(less).ok_or(EvalError::InvalidRecord)?,
-        )
+        (tag_at(less - 1)?, tag_at(less)?)
     };
     workspace.tabular = Some(crate::workspace::TabularBracket {
         bank_ptr: pointer,
@@ -1149,86 +1649,179 @@ fn tabular_bracket(
     Ok(less)
 }
 
-/// Lagreange interpolation on equally spaced abscissae (SPICE LGRESP).
-fn lgresp(n: usize, first: f64, step: f64, yvals: &[f64], x: f64) -> f64 {
-    if n == 0 || step == 0.0 {
-        return 0.0;
+fn fill_windows3<const CAP: usize>(
+    planes: &StatePlanes<'_>,
+    first: usize,
+    len: usize,
+    base: usize,
+    out: &mut [[f64; CAP]; 3],
+) -> Result<(), EvalError> {
+    for component in 0..3 {
+        let plane = planes
+            .plane(base + component)
+            .ok_or(EvalError::InvalidRecord)?;
+        if let Some(values) = plane.as_slice() {
+            let window = values
+                .get(first..first + len)
+                .ok_or(EvalError::InvalidRecord)?;
+            out[component][..len].copy_from_slice(window);
+        } else {
+            for slot in 0..len {
+                out[component][slot] = plane.get(first + slot).ok_or(EvalError::InvalidRecord)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fill_hermite_windows3<const CAP: usize>(
+    planes: &StatePlanes<'_>,
+    first: usize,
+    len: usize,
+    base_value: usize,
+    base_derivative: usize,
+    out: &mut [[f64; CAP]; 3],
+) -> Result<(), EvalError> {
+    for component in 0..3 {
+        let value_plane = planes
+            .plane(base_value + component)
+            .ok_or(EvalError::InvalidRecord)?;
+        let derivative_plane = planes
+            .plane(base_derivative + component)
+            .ok_or(EvalError::InvalidRecord)?;
+        if let (Some(values), Some(derivatives)) =
+            (value_plane.as_slice(), derivative_plane.as_slice())
+        {
+            let value_window = values
+                .get(first..first + len)
+                .ok_or(EvalError::InvalidRecord)?;
+            let derivative_window = derivatives
+                .get(first..first + len)
+                .ok_or(EvalError::InvalidRecord)?;
+            for slot in 0..len {
+                out[component][2 * slot] = value_window[slot];
+                out[component][2 * slot + 1] = derivative_window[slot];
+            }
+        } else {
+            for slot in 0..len {
+                out[component][2 * slot] = value_plane
+                    .get(first + slot)
+                    .ok_or(EvalError::InvalidRecord)?;
+                out[component][2 * slot + 1] = derivative_plane
+                    .get(first + slot)
+                    .ok_or(EvalError::InvalidRecord)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Three-component Lagrange interpolation on equally spaced abscissae.
+fn lgresp3<const CAP: usize>(
+    n: usize,
+    first: f64,
+    step: f64,
+    yvals: [&[f64]; 3],
+    x: f64,
+) -> [f64; 3] {
+    if n == 0 || step == 0.0 || yvals.iter().any(|values| values.len() != n) || n + 2 > CAP {
+        return [0.0; 3];
     }
     let newx = (x - first) / step + 1.0;
-    let mut work = [0.0_f64; MAX_TABULAR_WINDOW + 2];
-    work[..n].copy_from_slice(&yvals[..n]);
+    let mut work = [[0.0_f64; CAP]; 3];
+    for c in 0..3 {
+        work[c][..n].copy_from_slice(&yvals[c][..n]);
+    }
     for j in 1..n {
         let count = n - j;
         let inv_j = 1.0 / j as f64;
         for i in 1..=count {
             let c1 = (i + j) as f64 - newx;
             let c2 = newx - i as f64;
-            work[i - 1] = (c1 * work[i - 1] + c2 * work[i]) * inv_j;
+            for c in 0..3 {
+                work[c][i - 1] = (c1 * work[c][i - 1] + c2 * work[c][i]) * inv_j;
+            }
         }
     }
-    work[0]
+    [work[0][0], work[1][0], work[2][0]]
 }
 
-/// Lagrange interpolation on arbitrary nodes (SPICE LGRINT).
-fn lgrint(xvals: &[f64], yvals: &[f64], x: f64) -> f64 {
+/// Three-component Lagrange interpolation on arbitrary nodes.
+///
+/// Shares the node differences and coefficients across the three components
+/// while keeping the per-component arithmetic (including the division) in the
+/// same order as [`lgrint`].
+fn lgrint3<const CAP: usize>(xvals: &[f64], yvals: [&[f64]; 3], x: f64) -> [f64; 3] {
     let n = xvals.len();
-    if n == 0 {
-        return 0.0;
+    if n == 0 || yvals.iter().any(|values| values.len() != n) || n > CAP {
+        return [0.0; 3];
     }
-    let mut work = [0.0_f64; MAX_TABULAR_WINDOW + 2];
-    work[..n].copy_from_slice(&yvals[..n]);
+    let mut work = [[0.0_f64; CAP]; 3];
+    for c in 0..3 {
+        work[c][..n].copy_from_slice(&yvals[c][..n]);
+    }
     for j in 1..n {
         let count = n - j;
         for i in 0..count {
             let denom = xvals[i] - xvals[i + j];
             if denom == 0.0 {
-                return 0.0;
+                return [0.0; 3];
             }
             let c1 = x - xvals[i + j];
             let c2 = xvals[i] - x;
-            work[i] = (c1 * work[i] + c2 * work[i + 1]) / denom;
+            for c in 0..3 {
+                work[c][i] = (c1 * work[c][i] + c2 * work[c][i + 1]) / denom;
+            }
         }
     }
-    work[0]
+    [work[0][0], work[1][0], work[2][0]]
 }
 
-/// Nonuniform Lagrange interpolation using a cached inverse-difference plan.
-fn lgrint_planned(
+/// Three-component nonuniform Lagrange interpolation using a cached plan.
+fn lgrint_planned3(
     plan: &crate::workspace::HrmintPlan,
-    yvals: &[f64],
+    yvals: [&[f64]; 3],
     x: f64,
-) -> Result<f64, EvalError> {
+) -> Result<[f64; 3], EvalError> {
     let n = plan.len;
-    if n == 0 || yvals.len() != n {
+    if n == 0 || yvals.iter().any(|values| values.len() != n) {
         return Err(EvalError::InvalidRecord);
     }
-    let mut work = [0.0_f64; 2 * crate::workspace::MAX_CACHED_TABULAR_NODES];
-    work[..n].copy_from_slice(&yvals[..n]);
+    let mut work = [[0.0_f64; 2 * crate::workspace::MAX_CACHED_TABULAR_NODES]; 3];
+    for c in 0..3 {
+        work[c][..n].copy_from_slice(&yvals[c][..n]);
+    }
     for j in 1..n {
         let count = n - j;
         for i in 0..count {
             let inv = -plan.inv_diff[i][i + j];
             let c1 = x - plan.xs[i + j];
             let c2 = plan.xs[i] - x;
-            work[i] = (c1 * work[i] + c2 * work[i + 1]) * inv;
+            for c in 0..3 {
+                work[c][i] = (c1 * work[c][i] + c2 * work[c][i + 1]) * inv;
+            }
         }
     }
-    Ok(work[0])
+    Ok([work[0][0], work[1][0], work[2][0]])
 }
 
-/// Hermite interpolation on arbitrary nodes (SPICE HRMINT), returning
-/// `(value, derivative)`.
-fn hrmint(xvals: &[f64], yvals: &[f64], x: f64) -> Result<(f64, f64), EvalError> {
+/// Three-component Hermite interpolation on arbitrary nodes (SPICE HRMINT).
+fn hrmint3<const CAP: usize>(
+    xvals: &[f64],
+    yvals: [&[f64]; 3],
+    x: f64,
+) -> Result<[(f64, f64); 3], EvalError> {
     let n = xvals.len();
-    if n == 0 || yvals.len() != 2 * n || n > MAX_TABULAR_WINDOW {
+    if n == 0 || yvals.iter().any(|values| values.len() != 2 * n) || 2 * n + 2 > CAP {
         return Err(EvalError::InvalidRecord);
     }
     let n2 = 2 * n;
-    let mut f = [0.0_f64; 2 * MAX_TABULAR_WINDOW + 2];
-    let mut d = [0.0_f64; 2 * MAX_TABULAR_WINDOW + 2];
-    // 1-based logical indexing: f[i], d[i] for i = 1..=2n.
-    for i in 1..=n2 {
-        f[i] = yvals[i - 1];
+    let mut f = [[0.0_f64; CAP]; 3];
+    let mut d = [[0.0_f64; CAP]; 3];
+    for c in 0..3 {
+        for i in 1..=n2 {
+            f[c][i] = yvals[c][i - 1];
+        }
     }
     for i in 1..n {
         let prev = 2 * i - 1;
@@ -1240,14 +1833,20 @@ fn hrmint(xvals: &[f64], yvals: &[f64], x: f64) -> Result<(f64, f64), EvalError>
         if denom == 0.0 {
             return Err(EvalError::InvalidRecord);
         }
-        d[prev] = f[this];
-        d[this] = (f[next] - f[prev]) / denom;
-        let temp = f[this] * (x - xvals[i - 1]) + f[prev];
-        f[this] = (c1 * f[prev] + c2 * f[next]) / denom;
-        f[prev] = temp;
+        let xm = x - xvals[i - 1];
+        for c in 0..3 {
+            d[c][prev] = f[c][this];
+            d[c][this] = (f[c][next] - f[c][prev]) / denom;
+            let temp = f[c][this] * xm + f[c][prev];
+            f[c][this] = (c1 * f[c][prev] + c2 * f[c][next]) / denom;
+            f[c][prev] = temp;
+        }
     }
-    d[n2 - 1] = f[n2];
-    f[n2 - 1] = f[n2] * (x - xvals[n - 1]) + f[n2 - 1];
+    let x_last = x - xvals[n - 1];
+    for c in 0..3 {
+        d[c][n2 - 1] = f[c][n2];
+        f[c][n2 - 1] = f[c][n2] * x_last + f[c][n2 - 1];
+    }
     for j in 2..n2 {
         for i in 1..=(n2 - j) {
             let xi = (i + 1) / 2;
@@ -1258,11 +1857,13 @@ fn hrmint(xvals: &[f64], yvals: &[f64], x: f64) -> Result<(f64, f64), EvalError>
             if denom == 0.0 {
                 return Err(EvalError::InvalidRecord);
             }
-            d[i] = (c1 * d[i] + c2 * d[i + 1] + (f[i + 1] - f[i])) / denom;
-            f[i] = (c1 * f[i] + c2 * f[i + 1]) / denom;
+            for c in 0..3 {
+                d[c][i] = (c1 * d[c][i] + c2 * d[c][i + 1] + (f[c][i + 1] - f[c][i])) / denom;
+                f[c][i] = (c1 * f[c][i] + c2 * f[c][i + 1]) / denom;
+            }
         }
     }
-    Ok((f[1], d[1]))
+    Ok([(f[0][1], d[0][1]), (f[1][1], d[1][1]), (f[2][1], d[2][1])])
 }
 
 /// Builds the cached inverse-denominator plan for a small nonuniform Hermite
@@ -1304,21 +1905,23 @@ fn build_hrmint_plan(
     Ok(plan)
 }
 
-/// Nonuniform Hermite interpolation using a cached inverse-denominator plan.
-fn hrmint_planned(
+/// Three-component nonuniform Hermite interpolation using a cached plan.
+fn hrmint_planned3(
     plan: &crate::workspace::HrmintPlan,
-    yvals: &[f64],
+    yvals: [&[f64]; 3],
     x: f64,
-) -> Result<(f64, f64), EvalError> {
+) -> Result<[(f64, f64); 3], EvalError> {
     let n = plan.len;
-    if n == 0 || yvals.len() != 2 * n {
+    if n == 0 || yvals.iter().any(|values| values.len() != 2 * n) {
         return Err(EvalError::InvalidRecord);
     }
     let n2 = 2 * n;
-    let mut f = [0.0_f64; 2 * crate::workspace::MAX_CACHED_TABULAR_NODES + 2];
-    let mut d = [0.0_f64; 2 * crate::workspace::MAX_CACHED_TABULAR_NODES + 2];
-    for i in 1..=n2 {
-        f[i] = yvals[i - 1];
+    let mut f = [[0.0_f64; 2 * crate::workspace::MAX_CACHED_TABULAR_NODES + 2]; 3];
+    let mut d = [[0.0_f64; 2 * crate::workspace::MAX_CACHED_TABULAR_NODES + 2]; 3];
+    for c in 0..3 {
+        for i in 1..=n2 {
+            f[c][i] = yvals[c][i - 1];
+        }
     }
     for i in 1..n {
         let prev = 2 * i - 1;
@@ -1327,14 +1930,20 @@ fn hrmint_planned(
         let c1 = plan.xs[i] - x;
         let c2 = x - plan.xs[i - 1];
         let inv = plan.inv_diff[i - 1][i];
-        d[prev] = f[this];
-        d[this] = (f[next] - f[prev]) * inv;
-        let temp = f[this] * (x - plan.xs[i - 1]) + f[prev];
-        f[this] = (c1 * f[prev] + c2 * f[next]) * inv;
-        f[prev] = temp;
+        let xm = x - plan.xs[i - 1];
+        for c in 0..3 {
+            d[c][prev] = f[c][this];
+            d[c][this] = (f[c][next] - f[c][prev]) * inv;
+            let temp = f[c][this] * xm + f[c][prev];
+            f[c][this] = (c1 * f[c][prev] + c2 * f[c][next]) * inv;
+            f[c][prev] = temp;
+        }
     }
-    d[n2 - 1] = f[n2];
-    f[n2 - 1] = f[n2] * (x - plan.xs[n - 1]) + f[n2 - 1];
+    let x_last = x - plan.xs[n - 1];
+    for c in 0..3 {
+        d[c][n2 - 1] = f[c][n2];
+        f[c][n2 - 1] = f[c][n2] * x_last + f[c][n2 - 1];
+    }
     for j in 2..n2 {
         let count = n2 - j;
         for i in 1..=count {
@@ -1343,11 +1952,13 @@ fn hrmint_planned(
             let c1 = plan.xs[xij - 1] - x;
             let c2 = x - plan.xs[xi - 1];
             let inv = plan.inv_diff[xi - 1][xij - 1];
-            d[i] = (c1 * d[i] + c2 * d[i + 1] + (f[i + 1] - f[i])) * inv;
-            f[i] = (c1 * f[i] + c2 * f[i + 1]) * inv;
+            for c in 0..3 {
+                d[c][i] = (c1 * d[c][i] + c2 * d[c][i + 1] + (f[c][i + 1] - f[c][i])) * inv;
+                f[c][i] = (c1 * f[c][i] + c2 * f[c][i + 1]) * inv;
+            }
         }
     }
-    Ok((f[1], d[1]))
+    Ok([(f[0][1], d[0][1]), (f[1][1], d[1][1]), (f[2][1], d[2][1])])
 }
 
 /// Builds the Newton coefficients of the Hermite interpolating polynomial on
@@ -1403,18 +2014,27 @@ fn hermite_newton_eval(
     (value, deriv)
 }
 
-/// Hermite interpolation on equally spaced nodes (SPICE HRMESP).
-fn hrmesp(n: usize, first: f64, step: f64, yvals: &[f64], x: f64) -> Result<(f64, f64), EvalError> {
-    if n == 0 || step == 0.0 || yvals.len() != 2 * n || n > MAX_TABULAR_WINDOW {
+/// Three-component Hermite interpolation on equally spaced nodes.
+fn hrmesp3<const CAP: usize>(
+    n: usize,
+    first: f64,
+    step: f64,
+    yvals: [&[f64]; 3],
+    x: f64,
+) -> Result<([f64; 3], [f64; 3]), EvalError> {
+    if n == 0 || step == 0.0 || yvals.iter().any(|values| values.len() != 2 * n) || 2 * n + 2 > CAP
+    {
         return Err(EvalError::InvalidRecord);
     }
     let newx = (x - first) / step + 1.0;
     let n2 = 2 * n;
-    let mut f = [0.0_f64; 2 * MAX_TABULAR_WINDOW + 2];
-    let mut d = [0.0_f64; 2 * MAX_TABULAR_WINDOW + 2];
-    for i in 1..=n2 {
-        let value = yvals[i - 1];
-        f[i] = if i % 2 == 1 { value } else { value * step };
+    let mut f = [[0.0_f64; CAP]; 3];
+    let mut d = [[0.0_f64; CAP]; 3];
+    for c in 0..3 {
+        for i in 1..=n2 {
+            let value = yvals[c][i - 1];
+            f[c][i] = if i % 2 == 1 { value } else { value * step };
+        }
     }
     for i in 1..n {
         let prev = 2 * i - 1;
@@ -1422,14 +2042,19 @@ fn hrmesp(n: usize, first: f64, step: f64, yvals: &[f64], x: f64) -> Result<(f64
         let next = this + 1;
         let c1 = (i + 1) as f64 - newx;
         let c2 = newx - i as f64;
-        d[prev] = f[this];
-        d[this] = f[next] - f[prev];
-        let temp = f[this] * (newx - i as f64) + f[prev];
-        f[this] = c1 * f[prev] + c2 * f[next];
-        f[prev] = temp;
+        for c in 0..3 {
+            d[c][prev] = f[c][this];
+            d[c][this] = f[c][next] - f[c][prev];
+            let temp = f[c][this] * (newx - i as f64) + f[c][prev];
+            f[c][this] = c1 * f[c][prev] + c2 * f[c][next];
+            f[c][prev] = temp;
+        }
     }
-    d[n2 - 1] = f[n2];
-    f[n2 - 1] = f[n2] * (newx - n as f64) + f[n2 - 1];
+    let x_last = newx - n as f64;
+    for c in 0..3 {
+        d[c][n2 - 1] = f[c][n2];
+        f[c][n2 - 1] = f[c][n2] * x_last + f[c][n2 - 1];
+    }
     for j in 2..n2 {
         for i in 1..=(n2 - j) {
             let xi = (i + 1) / 2;
@@ -1437,11 +2062,211 @@ fn hrmesp(n: usize, first: f64, step: f64, yvals: &[f64], x: f64) -> Result<(f64
             let c1 = xij as f64 - newx;
             let c2 = newx - xi as f64;
             let inv = INV_SMALL[xij - xi];
-            d[i] = (c1 * d[i] + c2 * d[i + 1] + (f[i + 1] - f[i])) * inv;
-            f[i] = (c1 * f[i] + c2 * f[i + 1]) * inv;
+            for c in 0..3 {
+                d[c][i] = (c1 * d[c][i] + c2 * d[c][i + 1] + (f[c][i + 1] - f[c][i])) * inv;
+                f[c][i] = (c1 * f[c][i] + c2 * f[c][i + 1]) * inv;
+            }
         }
     }
-    Ok((f[1], d[1] / step))
+    Ok((
+        [f[0][1], f[1][1], f[2][1]],
+        [d[0][1] / step, d[1][1] / step, d[2][1] / step],
+    ))
+}
+
+const SMALL_TABULAR_NODES: usize = crate::workspace::MAX_CACHED_TABULAR_NODES;
+const SMALL_TABULAR_CAP: usize = SMALL_TABULAR_NODES + 2;
+const LARGE_TABULAR_CAP: usize = MAX_TABULAR_WINDOW + 2;
+const SMALL_HERMITE_LEN: usize = 2 * SMALL_TABULAR_NODES;
+const LARGE_HERMITE_LEN: usize = 2 * MAX_TABULAR_WINDOW;
+const SMALL_HERMITE_CAP: usize = 2 * SMALL_TABULAR_NODES + 2;
+const LARGE_HERMITE_CAP: usize = 2 * MAX_TABULAR_WINDOW + 2;
+
+fn eval_lgresp3_windows(
+    planes: &StatePlanes<'_>,
+    first: usize,
+    len: usize,
+    base: usize,
+    start: f64,
+    step: f64,
+    et: f64,
+) -> Result<[f64; 3], EvalError> {
+    if len <= SMALL_TABULAR_NODES {
+        let mut y = [[0.0_f64; SMALL_TABULAR_NODES]; 3];
+        fill_windows3::<SMALL_TABULAR_NODES>(planes, first, len, base, &mut y)?;
+        Ok(lgresp3::<SMALL_TABULAR_CAP>(
+            len,
+            start,
+            step,
+            [&y[0][..len], &y[1][..len], &y[2][..len]],
+            et,
+        ))
+    } else {
+        let mut y = [[0.0_f64; MAX_TABULAR_WINDOW]; 3];
+        fill_windows3::<MAX_TABULAR_WINDOW>(planes, first, len, base, &mut y)?;
+        Ok(lgresp3::<LARGE_TABULAR_CAP>(
+            len,
+            start,
+            step,
+            [&y[0][..len], &y[1][..len], &y[2][..len]],
+            et,
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_hrmesp3_windows(
+    planes: &StatePlanes<'_>,
+    first: usize,
+    len: usize,
+    base_value: usize,
+    base_derivative: usize,
+    start: f64,
+    step: f64,
+    et: f64,
+) -> Result<([f64; 3], [f64; 3]), EvalError> {
+    if len <= SMALL_TABULAR_NODES {
+        let mut y = [[0.0_f64; SMALL_HERMITE_LEN]; 3];
+        fill_hermite_windows3::<SMALL_HERMITE_LEN>(
+            planes,
+            first,
+            len,
+            base_value,
+            base_derivative,
+            &mut y,
+        )?;
+        hrmesp3::<SMALL_HERMITE_CAP>(
+            len,
+            start,
+            step,
+            [&y[0][..2 * len], &y[1][..2 * len], &y[2][..2 * len]],
+            et,
+        )
+    } else {
+        let mut y = [[0.0_f64; LARGE_HERMITE_LEN]; 3];
+        fill_hermite_windows3::<LARGE_HERMITE_LEN>(
+            planes,
+            first,
+            len,
+            base_value,
+            base_derivative,
+            &mut y,
+        )?;
+        hrmesp3::<LARGE_HERMITE_CAP>(
+            len,
+            start,
+            step,
+            [&y[0][..2 * len], &y[1][..2 * len], &y[2][..2 * len]],
+            et,
+        )
+    }
+}
+
+fn eval_lgrint_planned3_windows(
+    planes: &StatePlanes<'_>,
+    first: usize,
+    len: usize,
+    base: usize,
+    plan: &crate::workspace::HrmintPlan,
+    et: f64,
+) -> Result<[f64; 3], EvalError> {
+    let mut y = [[0.0_f64; SMALL_TABULAR_NODES]; 3];
+    fill_windows3::<SMALL_TABULAR_NODES>(planes, first, len, base, &mut y)?;
+    lgrint_planned3(plan, [&y[0][..len], &y[1][..len], &y[2][..len]], et)
+}
+
+fn eval_hrmint_planned3_windows(
+    planes: &StatePlanes<'_>,
+    first: usize,
+    len: usize,
+    base_value: usize,
+    base_derivative: usize,
+    plan: &crate::workspace::HrmintPlan,
+    et: f64,
+) -> Result<[(f64, f64); 3], EvalError> {
+    let mut y = [[0.0_f64; SMALL_HERMITE_LEN]; 3];
+    fill_hermite_windows3::<SMALL_HERMITE_LEN>(
+        planes,
+        first,
+        len,
+        base_value,
+        base_derivative,
+        &mut y,
+    )?;
+    hrmint_planned3(
+        plan,
+        [&y[0][..2 * len], &y[1][..2 * len], &y[2][..2 * len]],
+        et,
+    )
+}
+
+fn eval_lgrint3_windows(
+    planes: &StatePlanes<'_>,
+    first: usize,
+    len: usize,
+    base: usize,
+    xs: &[f64],
+    et: f64,
+) -> Result<[f64; 3], EvalError> {
+    if len <= SMALL_TABULAR_NODES {
+        let mut y = [[0.0_f64; SMALL_TABULAR_NODES]; 3];
+        fill_windows3::<SMALL_TABULAR_NODES>(planes, first, len, base, &mut y)?;
+        Ok(lgrint3::<SMALL_TABULAR_NODES>(
+            xs,
+            [&y[0][..len], &y[1][..len], &y[2][..len]],
+            et,
+        ))
+    } else {
+        let mut y = [[0.0_f64; MAX_TABULAR_WINDOW]; 3];
+        fill_windows3::<MAX_TABULAR_WINDOW>(planes, first, len, base, &mut y)?;
+        Ok(lgrint3::<MAX_TABULAR_WINDOW>(
+            xs,
+            [&y[0][..len], &y[1][..len], &y[2][..len]],
+            et,
+        ))
+    }
+}
+
+fn eval_hrmint3_windows(
+    planes: &StatePlanes<'_>,
+    first: usize,
+    len: usize,
+    base_value: usize,
+    base_derivative: usize,
+    xs: &[f64],
+    et: f64,
+) -> Result<[(f64, f64); 3], EvalError> {
+    if len <= SMALL_TABULAR_NODES {
+        let mut y = [[0.0_f64; SMALL_HERMITE_LEN]; 3];
+        fill_hermite_windows3::<SMALL_HERMITE_LEN>(
+            planes,
+            first,
+            len,
+            base_value,
+            base_derivative,
+            &mut y,
+        )?;
+        hrmint3::<SMALL_HERMITE_CAP>(
+            xs,
+            [&y[0][..2 * len], &y[1][..2 * len], &y[2][..2 * len]],
+            et,
+        )
+    } else {
+        let mut y = [[0.0_f64; LARGE_HERMITE_LEN]; 3];
+        fill_hermite_windows3::<LARGE_HERMITE_LEN>(
+            planes,
+            first,
+            len,
+            base_value,
+            base_derivative,
+            &mut y,
+        )?;
+        hrmint3::<LARGE_HERMITE_CAP>(
+            xs,
+            [&y[0][..2 * len], &y[1][..2 * len], &y[2][..2 * len]],
+            et,
+        )
+    }
 }
 
 fn eval_tabular(
@@ -1469,22 +2294,13 @@ fn eval_tabular(
         let tags = tags.ok_or(EvalError::InvalidRecord)?;
         let less = tabular_bracket(bank, tags, et, workspace)?;
         if less == n {
-            // Beyond the last tag: SPICE clamps a two-body/element style
-            // window; tabular types are only requested inside descriptor
-            // coverage, so treat this as out of range.
             return Err(out_of_range(bank, et));
         }
         let low0 = if less == 0 { 0 } else { less - 1 };
-        let high1 = {
-            let high0 = (low0 + 1).min(n - 1);
-            let _ = high0;
-            if less == n { n + 1 } else { (low0 + 1) + 1 }
-        };
+        let high1 = (low0 + 1) + 1;
         let low1 = low0 + 1;
         let high0 = low0 + 1;
         if split || window18 {
-            // SPKR18/SPKR19: keep the request time between the two central
-            // window epochs and truncate the window at segment boundaries.
             let window = if lagrange {
                 usize::from(bank.degree_or_window()) + 1
             } else {
@@ -1506,8 +2322,6 @@ fn eval_tabular(
             }
             let span = window - 1;
             let center1 = if window % 2 == 1 {
-                // Odd window size: nearest epoch to ET wins; ties go to the
-                // later epoch (SPKR09/SPKR08 convention).
                 if less == 0 {
                     low1
                 } else if high0 >= n {
@@ -1529,7 +2343,6 @@ fn eval_tabular(
             (first1 - 1, window)
         }
     } else {
-        // Uniform grid: SPKR08 window selection.
         if !(bank.grid_step_sec() > 0.0) {
             return Err(EvalError::InvalidRecord);
         }
@@ -1558,102 +2371,74 @@ fn eval_tabular(
 
     let mut state = RawState::ZERO;
     if split {
-        // Type 18 subtype 0: 12 components are [pos, dpos, vel, dvel].
         if !uniform {
             let tags = tags.ok_or(EvalError::InvalidRecord)?;
-            let mut xs = [0.0_f64; MAX_TABULAR_WINDOW];
-            for slot in 0..len {
-                xs[slot] = tags.get(first + slot).ok_or(EvalError::InvalidRecord)?;
-            }
-            let mut y = [0.0_f64; 2 * MAX_TABULAR_WINDOW];
-            for component in 0..3 {
-                let pos_plane = planes.plane(component).ok_or(EvalError::InvalidRecord)?;
-                let dpos_plane = planes
-                    .plane(component + 3)
-                    .ok_or(EvalError::InvalidRecord)?;
-                for slot in 0..len {
-                    y[2 * slot] = pos_plane
-                        .get(first + slot)
-                        .ok_or(EvalError::InvalidRecord)?;
-                    y[2 * slot + 1] = dpos_plane
-                        .get(first + slot)
-                        .ok_or(EvalError::InvalidRecord)?;
+            let bank_ptr = bank.bank_bytes().as_ptr() as usize;
+            let can_plan = len <= SMALL_TABULAR_NODES;
+            if can_plan {
+                let cache_hit =
+                    workspace
+                        .hrmint
+                        .as_ref()
+                        .is_some_and(|plan: &crate::workspace::HrmintPlan| {
+                            plan.bank_ptr == bank_ptr && plan.first == first && plan.len == len
+                        });
+                if !cache_hit {
+                    let plan = build_hrmint_plan(bank_ptr, first, tags, len)?;
+                    workspace.hrmint = Some(plan);
                 }
-                let (position, _) = hrmint(&xs[..len], &y[..2 * len], et)?;
-                state.position[component] = position;
-                let vel_plane = planes
-                    .plane(component + 6)
-                    .ok_or(EvalError::InvalidRecord)?;
-                let dvel_plane = planes
-                    .plane(component + 9)
-                    .ok_or(EvalError::InvalidRecord)?;
-                for slot in 0..len {
-                    y[2 * slot] = vel_plane
-                        .get(first + slot)
-                        .ok_or(EvalError::InvalidRecord)?;
-                    y[2 * slot + 1] = dvel_plane
-                        .get(first + slot)
-                        .ok_or(EvalError::InvalidRecord)?;
+                let plan = workspace.hrmint.as_ref().ok_or(EvalError::InvalidRecord)?;
+                let positions = eval_hrmint_planned3_windows(&planes, first, len, 0, 3, plan, et)?;
+                for component in 0..3 {
+                    state.position[component] = positions[component].0;
                 }
-                let (velocity, _) = hrmint(&xs[..len], &y[..2 * len], et)?;
-                state.velocity[component] = velocity;
+                let velocities = eval_hrmint_planned3_windows(&planes, first, len, 6, 9, plan, et)?;
+                for component in 0..3 {
+                    state.velocity[component] = velocities[component].0;
+                }
+            } else {
+                let mut xs = [0.0_f64; MAX_TABULAR_WINDOW];
+                if let Some(values) = tags.as_slice() {
+                    let window = values
+                        .get(first..first + len)
+                        .ok_or(EvalError::InvalidRecord)?;
+                    xs[..len].copy_from_slice(window);
+                } else {
+                    for slot in 0..len {
+                        xs[slot] = tags.get(first + slot).ok_or(EvalError::InvalidRecord)?;
+                    }
+                }
+                let positions = eval_hrmint3_windows(&planes, first, len, 0, 3, &xs[..len], et)?;
+                for component in 0..3 {
+                    state.position[component] = positions[component].0;
+                }
+                let velocities = eval_hrmint3_windows(&planes, first, len, 6, 9, &xs[..len], et)?;
+                for component in 0..3 {
+                    state.velocity[component] = velocities[component].0;
+                }
             }
         } else {
             let start = bank.grid_init_sec() + first as f64 * bank.grid_step_sec();
-            let mut y = [0.0_f64; 2 * MAX_TABULAR_WINDOW];
+            let step = bank.grid_step_sec();
+            let (positions, _) = eval_hrmesp3_windows(&planes, first, len, 0, 3, start, step, et)?;
             for component in 0..3 {
-                let pos_plane = planes.plane(component).ok_or(EvalError::InvalidRecord)?;
-                let dpos_plane = planes
-                    .plane(component + 3)
-                    .ok_or(EvalError::InvalidRecord)?;
-                for slot in 0..len {
-                    y[2 * slot] = pos_plane
-                        .get(first + slot)
-                        .ok_or(EvalError::InvalidRecord)?;
-                    y[2 * slot + 1] = dpos_plane
-                        .get(first + slot)
-                        .ok_or(EvalError::InvalidRecord)?;
-                }
-                let (position, _) = hrmesp(len, start, bank.grid_step_sec(), &y[..2 * len], et)?;
-                state.position[component] = position;
-                let vel_plane = planes
-                    .plane(component + 6)
-                    .ok_or(EvalError::InvalidRecord)?;
-                let dvel_plane = planes
-                    .plane(component + 9)
-                    .ok_or(EvalError::InvalidRecord)?;
-                for slot in 0..len {
-                    y[2 * slot] = vel_plane
-                        .get(first + slot)
-                        .ok_or(EvalError::InvalidRecord)?;
-                    y[2 * slot + 1] = dvel_plane
-                        .get(first + slot)
-                        .ok_or(EvalError::InvalidRecord)?;
-                }
-                let (velocity, _) = hrmesp(len, start, bank.grid_step_sec(), &y[..2 * len], et)?;
-                state.velocity[component] = velocity;
+                state.position[component] = positions[component];
+            }
+            let (velocities, _) = eval_hrmesp3_windows(&planes, first, len, 6, 9, start, step, et)?;
+            for component in 0..3 {
+                state.velocity[component] = velocities[component];
             }
         }
     } else if lagrange {
         if uniform {
             let start = bank.grid_init_sec() + first as f64 * bank.grid_step_sec();
-            let mut y = [0.0_f64; MAX_TABULAR_WINDOW];
-            for component in 0..6 {
-                let plane = planes.plane(component).ok_or(EvalError::InvalidRecord)?;
-                for slot in 0..len {
-                    y[slot] = plane.get(first + slot).ok_or(EvalError::InvalidRecord)?;
-                }
-                let value = lgresp(len, start, bank.grid_step_sec(), &y[..len], et);
-                if component < 3 {
-                    state.position[component] = value;
-                } else {
-                    state.velocity[component - 3] = value;
-                }
-            }
+            let step = bank.grid_step_sec();
+            state.position = eval_lgresp3_windows(&planes, first, len, 0, start, step, et)?;
+            state.velocity = eval_lgresp3_windows(&planes, first, len, 3, start, step, et)?;
         } else {
             let tags = tags.ok_or(EvalError::InvalidRecord)?;
             let bank_ptr = bank.bank_bytes().as_ptr() as usize;
-            let can_plan = len <= crate::workspace::MAX_CACHED_TABULAR_NODES;
+            let can_plan = len <= SMALL_TABULAR_NODES;
             let cache_hit = can_plan
                 && workspace
                     .hrmint
@@ -1665,157 +2450,108 @@ fn eval_tabular(
                 let plan = build_hrmint_plan(bank_ptr, first, tags, len)?;
                 workspace.hrmint = Some(plan);
             }
-            let mut xs = [0.0_f64; MAX_TABULAR_WINDOW];
-            if !can_plan {
-                for slot in 0..len {
-                    xs[slot] = tags.get(first + slot).ok_or(EvalError::InvalidRecord)?;
-                }
-            }
-            let mut y = [0.0_f64; MAX_TABULAR_WINDOW];
-            for component in 0..6 {
-                let plane = planes.plane(component).ok_or(EvalError::InvalidRecord)?;
-                if let Some(values) = plane.as_slice() {
+            if can_plan {
+                let plan = workspace.hrmint.as_ref().ok_or(EvalError::InvalidRecord)?;
+                state.position = eval_lgrint_planned3_windows(&planes, first, len, 0, plan, et)?;
+                state.velocity = eval_lgrint_planned3_windows(&planes, first, len, 3, plan, et)?;
+            } else {
+                let mut xs = [0.0_f64; MAX_TABULAR_WINDOW];
+                if let Some(values) = tags.as_slice() {
                     let window = values
                         .get(first..first + len)
                         .ok_or(EvalError::InvalidRecord)?;
-                    y[..len].copy_from_slice(window);
+                    xs[..len].copy_from_slice(window);
                 } else {
                     for slot in 0..len {
-                        y[slot] = plane.get(first + slot).ok_or(EvalError::InvalidRecord)?;
+                        xs[slot] = tags.get(first + slot).ok_or(EvalError::InvalidRecord)?;
                     }
                 }
-                let value = if can_plan {
-                    if let Some(plan) = workspace.hrmint.as_ref() {
-                        lgrint_planned(plan, &y[..len], et)?
-                    } else {
-                        0.0
-                    }
-                } else {
-                    lgrint(&xs[..len], &y[..len], et)
-                };
-                if component < 3 {
-                    state.position[component] = value;
-                } else {
-                    state.velocity[component - 3] = value;
-                }
+                state.position = eval_lgrint3_windows(&planes, first, len, 0, &xs[..len], et)?;
+                state.velocity = eval_lgrint3_windows(&planes, first, len, 3, &xs[..len], et)?;
             }
         }
+    } else if uniform {
+        let start = bank.grid_init_sec() + first as f64 * bank.grid_step_sec();
+        let step = bank.grid_step_sec();
+        let (positions, velocities) =
+            eval_hrmesp3_windows(&planes, first, len, 0, 3, start, step, et)?;
+        state.position = positions;
+        state.velocity = velocities;
     } else {
-        // Plain Hermite (types 12/13): 6 components = pos + derivative.
-        let mut y = [0.0_f64; 2 * MAX_TABULAR_WINDOW];
-        if uniform {
-            let start = bank.grid_init_sec() + first as f64 * bank.grid_step_sec();
+        let tags = tags.ok_or(EvalError::InvalidRecord)?;
+        let bank_ptr = bank.bank_bytes().as_ptr() as usize;
+        let can_plan = len <= SMALL_TABULAR_NODES;
+        let cache_hit = can_plan
+            && workspace
+                .hrmint
+                .as_ref()
+                .is_some_and(|plan: &crate::workspace::HrmintPlan| {
+                    plan.bank_ptr == bank_ptr && plan.first == first && plan.len == len
+                });
+        if can_plan && !cache_hit {
+            let plan = build_hrmint_plan(bank_ptr, first, tags, len)?;
+            workspace.hrmint = Some(plan);
+        }
+        let have_coeffs = cache_hit
+            && workspace
+                .hrmint
+                .as_ref()
+                .is_some_and(|plan| plan.coeff_valid);
+        if have_coeffs {
+            let plan = workspace.hrmint.as_ref().ok_or(EvalError::InvalidRecord)?;
             for component in 0..3 {
-                let pos_plane = planes.plane(component).ok_or(EvalError::InvalidRecord)?;
-                let vel_plane = planes
-                    .plane(component + 3)
-                    .ok_or(EvalError::InvalidRecord)?;
-                for slot in 0..len {
-                    y[2 * slot] = pos_plane
-                        .get(first + slot)
-                        .ok_or(EvalError::InvalidRecord)?;
-                    y[2 * slot + 1] = vel_plane
-                        .get(first + slot)
-                        .ok_or(EvalError::InvalidRecord)?;
-                }
                 let (position, velocity) =
-                    hrmesp(len, start, bank.grid_step_sec(), &y[..2 * len], et)?;
+                    hermite_newton_eval(&plan.xs, &plan.coeffs[component], 2 * len, et);
                 state.position[component] = position;
                 state.velocity[component] = velocity;
             }
-        } else {
-            let tags = tags.ok_or(EvalError::InvalidRecord)?;
-            let bank_ptr = bank.bank_bytes().as_ptr() as usize;
-            let can_plan = len <= crate::workspace::MAX_CACHED_TABULAR_NODES;
-            let cache_hit = can_plan
-                && workspace
-                    .hrmint
-                    .as_ref()
-                    .is_some_and(|plan: &crate::workspace::HrmintPlan| {
-                        plan.bank_ptr == bank_ptr && plan.first == first && plan.len == len
-                    });
-            if can_plan && !cache_hit {
-                let plan = build_hrmint_plan(bank_ptr, first, tags, len)?;
-                workspace.hrmint = Some(plan);
+            return Ok(state);
+        }
+        if can_plan {
+            let build_coeffs = cache_hit;
+            if build_coeffs {
+                let mut y = [[0.0_f64; SMALL_HERMITE_LEN]; 3];
+                fill_hermite_windows3::<SMALL_HERMITE_LEN>(&planes, first, len, 0, 3, &mut y)?;
+                let plan = workspace.hrmint.as_mut().ok_or(EvalError::InvalidRecord)?;
+                let xs_copy = plan.xs;
+                for component in 0..3 {
+                    let mut coeffs = [0.0_f64; 2 * SMALL_TABULAR_NODES];
+                    build_hermite_newton(
+                        &plan.inv_diff,
+                        &y[component][..2 * len],
+                        len,
+                        &mut coeffs,
+                    );
+                    let (position, velocity) = hermite_newton_eval(&xs_copy, &coeffs, 2 * len, et);
+                    plan.coeffs[component] = coeffs;
+                    state.position[component] = position;
+                    state.velocity[component] = velocity;
+                }
+                plan.coeff_valid = true;
+            } else {
+                let plan = workspace.hrmint.as_ref().ok_or(EvalError::InvalidRecord)?;
+                let out = eval_hrmint_planned3_windows(&planes, first, len, 0, 3, plan, et)?;
+                for component in 0..3 {
+                    state.position[component] = out[component].0;
+                    state.velocity[component] = out[component].1;
+                }
             }
-            let have_coeffs = cache_hit
-                && workspace
-                    .hrmint
-                    .as_ref()
-                    .is_some_and(|plan| plan.coeff_valid);
-            let build_coeffs = cache_hit && !have_coeffs;
+        } else {
             let mut xs = [0.0_f64; MAX_TABULAR_WINDOW];
-            if !can_plan || (!have_coeffs && !build_coeffs) {
+            if let Some(values) = tags.as_slice() {
+                let window = values
+                    .get(first..first + len)
+                    .ok_or(EvalError::InvalidRecord)?;
+                xs[..len].copy_from_slice(window);
+            } else {
                 for slot in 0..len {
                     xs[slot] = tags.get(first + slot).ok_or(EvalError::InvalidRecord)?;
                 }
             }
+            let out = eval_hrmint3_windows(&planes, first, len, 0, 3, &xs[..len], et)?;
             for component in 0..3 {
-                let pos_plane = planes.plane(component).ok_or(EvalError::InvalidRecord)?;
-                let vel_plane = planes
-                    .plane(component + 3)
-                    .ok_or(EvalError::InvalidRecord)?;
-                if let (Some(pos_values), Some(vel_values)) =
-                    (pos_plane.as_slice(), vel_plane.as_slice())
-                {
-                    let pos_window = pos_values
-                        .get(first..first + len)
-                        .ok_or(EvalError::InvalidRecord)?;
-                    let vel_window = vel_values
-                        .get(first..first + len)
-                        .ok_or(EvalError::InvalidRecord)?;
-                    for slot in 0..len {
-                        y[2 * slot] = pos_window[slot];
-                        y[2 * slot + 1] = vel_window[slot];
-                    }
-                } else {
-                    for slot in 0..len {
-                        y[2 * slot] = pos_plane
-                            .get(first + slot)
-                            .ok_or(EvalError::InvalidRecord)?;
-                        y[2 * slot + 1] = vel_plane
-                            .get(first + slot)
-                            .ok_or(EvalError::InvalidRecord)?;
-                    }
-                }
-                let evaluated = if have_coeffs {
-                    workspace.hrmint.as_ref().map(|plan| {
-                        hermite_newton_eval(&plan.xs, &plan.coeffs[component], 2 * len, et)
-                    })
-                } else {
-                    None
-                };
-                let (position, velocity) = if let Some(pair) = evaluated {
-                    pair
-                } else if build_coeffs {
-                    let mut coeffs = [0.0_f64; 2 * crate::workspace::MAX_CACHED_TABULAR_NODES];
-                    let pair = if let Some(plan) = workspace.hrmint.as_ref() {
-                        build_hermite_newton(&plan.inv_diff, &y[..2 * len], len, &mut coeffs);
-                        let xs_copy = plan.xs;
-                        hermite_newton_eval(&xs_copy, &coeffs, 2 * len, et)
-                    } else {
-                        (0.0, 0.0)
-                    };
-                    if let Some(plan) = workspace.hrmint.as_mut() {
-                        plan.coeffs[component] = coeffs;
-                    }
-                    pair
-                } else if can_plan {
-                    if let Some(plan) = workspace.hrmint.as_ref() {
-                        hrmint_planned(plan, &y[..2 * len], et)?
-                    } else {
-                        (0.0, 0.0)
-                    }
-                } else {
-                    hrmint(&xs[..len], &y[..2 * len], et)?
-                };
-                state.position[component] = position;
-                state.velocity[component] = velocity;
-            }
-            if build_coeffs {
-                if let Some(plan) = workspace.hrmint.as_mut() {
-                    plan.coeff_valid = true;
-                }
+                state.position[component] = out[component].0;
+                state.velocity[component] = out[component].1;
             }
         }
     }
@@ -1850,14 +2586,28 @@ fn eval_mda(
     if let Some(cache) = cached {
         low = cache.index;
     } else {
-        let mut high = n;
-        while low < high {
-            let mid = low + (high - low) / 2;
-            let epoch = tags.get(mid).ok_or(EvalError::InvalidRecord)?;
-            if epoch < et {
-                low = mid + 1;
-            } else {
-                high = mid;
+        let tag_slice = tags.as_slice();
+        if let Some(values) = tag_slice {
+            let values = values.get(..n).ok_or(EvalError::InvalidRecord)?;
+            let mut high = n;
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if values[mid] < et {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+        } else {
+            let mut high = n;
+            while low < high {
+                let mid = low + (high - low) / 2;
+                let epoch = tags.get(mid).ok_or(EvalError::InvalidRecord)?;
+                if epoch < et {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
             }
         }
         if low >= n {
@@ -1901,34 +2651,34 @@ fn eval_mda(
                 cache.bank_ptr == bank_ptr && cache.index == low && cache.dlsize == dlsize
             });
     if !hit_record {
-        let mut parsed = crate::workspace::MdaRecord {
+        let kqmax1_raw = rec[4 * maxdim + 7] as i64;
+        if kqmax1_raw < 2 || kqmax1_raw > maxdim as i64 + 1 {
+            return Err(EvalError::InvalidRecord);
+        }
+        workspace.mda_record = Some(crate::workspace::MdaRecord {
             bank_ptr,
             index: low,
             dlsize,
             ..crate::workspace::MdaRecord::default()
-        };
+        });
+        let parsed = workspace
+            .mda_record
+            .as_mut()
+            .ok_or(EvalError::InvalidRecord)?;
         parsed.tl = rec[0];
-        for j in 1..=maxdim {
-            parsed.g[j] = rec[j];
-        }
+        parsed.g[1..=maxdim].copy_from_slice(&rec[1..1 + maxdim]);
         parsed.refpos = [rec[maxdim + 1], rec[maxdim + 3], rec[maxdim + 5]];
         parsed.refvel = [rec[maxdim + 2], rec[maxdim + 4], rec[maxdim + 6]];
         for component in 0..3 {
             let base = maxdim + 7 + component * maxdim;
-            for j in 1..=maxdim {
-                parsed.dt[component][j] = rec[base + j - 1];
-            }
+            parsed.dt[component][1..=maxdim].copy_from_slice(&rec[base..base + maxdim]);
         }
-        parsed.kqmax1 = rec[4 * maxdim + 7] as i64;
+        parsed.kqmax1 = kqmax1_raw;
         parsed.kq = [
             rec[4 * maxdim + 8] as i64,
             rec[4 * maxdim + 9] as i64,
             rec[4 * maxdim + 10] as i64,
         ];
-        if parsed.kqmax1 < 2 || parsed.kqmax1 > maxdim as i64 + 1 {
-            return Err(EvalError::InvalidRecord);
-        }
-        workspace.mda_record = Some(parsed);
     }
     let cached = workspace
         .mda_record
@@ -1947,16 +2697,16 @@ fn eval_mda(
     fc[1] = 1.0;
     let delta = et - tl;
     let mut tp = delta;
-    let mq2 = kqmax1 - 2;
+    let kqmax1_usize = usize::try_from(kqmax1).map_err(|_| EvalError::InvalidRecord)?;
+    let mq2 = kqmax1_usize - 2;
     for j in 1..=mq2 {
-        let jj = j as usize;
-        let gj = g[jj];
+        let gj = g[j];
         if gj == 0.0 {
             return Err(EvalError::InvalidRecord);
         }
         let inv = 1.0 / gj;
-        fc[jj + 1] = tp * inv;
-        wc[jj] = delta * inv;
+        fc[j + 1] = tp * inv;
+        wc[j] = delta * inv;
         tp = delta + gj;
     }
     const INV_INT: [f64; 26] = [
@@ -1987,25 +2737,17 @@ fn eval_mda(
         1.0 / 24.0,
         1.0 / 25.0,
     ];
-    for j in 1..=kqmax1 as usize {
+    for j in 1..=kqmax1_usize {
         w[j] = INV_INT[j];
     }
-    let mut jx = 0_i64;
-    let mut ks = kqmax1 - 1;
-    let mut ks1 = ks - 1;
+    let mut jx = 0_usize;
+    let mut ks = kqmax1_usize - 1;
     while ks >= 2 {
         jx += 1;
         for j in 1..=jx {
-            let jj = j as usize;
-            let target = (j + ks) as usize;
-            let lower = (j + ks1) as usize;
-            if target >= w.len() || lower >= w.len() || jj + 1 >= fc.len() {
-                return Err(EvalError::InvalidRecord);
-            }
-            w[target] = fc[jj + 1] * w[lower] - wc[jj] * w[target];
+            w[j + ks] = fc[j + 1] * w[j + ks - 1] - wc[j] * w[j + ks];
         }
-        ks = ks1;
-        ks1 -= 1;
+        ks -= 1;
     }
     let mut state = RawState::ZERO;
     for component in 0..3 {
@@ -2017,23 +2759,13 @@ fn eval_mda(
         let mut j = kqq;
         while j >= 1 {
             let jj = j as usize;
-            let windex = (j + ks) as usize;
-            if windex >= w.len() {
-                return Err(EvalError::InvalidRecord);
-            }
-            sum += dt[component][jj] * w[windex];
+            sum += dt[component][jj] * w[jj + ks];
             j -= 1;
         }
         state.position[component] = refpos[component] + delta * (refvel[component] + delta * sum);
     }
     for j in 1..=jx {
-        let jj = j as usize;
-        let target = (j + ks) as usize;
-        let lower = (j + ks1) as usize;
-        if target >= w.len() || lower >= w.len() || jj + 1 >= fc.len() {
-            return Err(EvalError::InvalidRecord);
-        }
-        w[target] = fc[jj + 1] * w[lower] - wc[jj] * w[target];
+        w[j + ks] = fc[j + 1] * w[j + ks - 1] - wc[j] * w[j + ks];
     }
     ks -= 1;
     for component in 0..3 {
@@ -2042,11 +2774,7 @@ fn eval_mda(
         let mut j = kqq;
         while j >= 1 {
             let jj = j as usize;
-            let windex = (j + ks) as usize;
-            if windex >= w.len() {
-                return Err(EvalError::InvalidRecord);
-            }
-            sum += dt[component][jj] * w[windex];
+            sum += dt[component][jj] * w[jj + ks];
             j -= 1;
         }
         state.velocity[component] = refvel[component] + delta * sum;

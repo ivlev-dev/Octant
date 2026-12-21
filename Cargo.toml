@@ -6,6 +6,7 @@ members = [
     "crates/octant-series",
     "crates/octant-vsop87",
     "crates/octant-elp2000",
+    "crates/octant-elpmpp02",
     "crates/octant-planetary",
     "crates/octant-spk",
     "crates/octant-jpl",

@@ -28,6 +28,7 @@ pub const FRAME: octant_core::Frame = octant_core::Frame::IcrfEquatorialJ2000;
 #[derive(Debug)]
 pub struct Ephemeris<'a> {
     inner: SpkEphemeris<'a>,
+    planet_centred: u16,
 }
 
 impl<'a> Ephemeris<'a> {
@@ -37,8 +38,7 @@ impl<'a> Ephemeris<'a> {
     ///
     /// Returns [`EvalError`] for container/frame/checksum errors.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, EvalError> {
-        let inner = SpkEphemeris::from_bytes(bytes)?;
-        Ok(Self { inner })
+        Ok(Self::from_spk_inner(SpkEphemeris::from_bytes(bytes)?))
     }
 
     /// Parses and validates a container with an explicit [`Verify`] mode.
@@ -47,8 +47,9 @@ impl<'a> Ephemeris<'a> {
     ///
     /// See [`Ephemeris::from_bytes`].
     pub fn from_bytes_with_verify(bytes: &'a [u8], verify: Verify) -> Result<Self, EvalError> {
-        let inner = SpkEphemeris::from_bytes_with_verify(bytes, verify)?;
-        Ok(Self { inner })
+        Ok(Self::from_spk_inner(SpkEphemeris::from_bytes_with_verify(
+            bytes, verify,
+        )?))
     }
 
     /// Parses a container from any [`DataStore`], verifying the payload.
@@ -60,8 +61,7 @@ impl<'a> Ephemeris<'a> {
     where
         S: DataStore + ?Sized,
     {
-        let inner = SpkEphemeris::from_store(store)?;
-        Ok(Self { inner })
+        Ok(Self::from_spk_inner(SpkEphemeris::from_store(store)?))
     }
 
     /// Parses a container from a [`DataStore`] with an explicit mode.
@@ -73,13 +73,40 @@ impl<'a> Ephemeris<'a> {
     where
         S: DataStore + ?Sized,
     {
-        let inner = SpkEphemeris::from_store_with_verify(store, verify)?;
-        Ok(Self { inner })
+        Ok(Self::from_spk_inner(SpkEphemeris::from_store_with_verify(
+            store, verify,
+        )?))
     }
 
     #[cfg(feature = "std")]
     pub(crate) fn from_spk(inner: SpkEphemeris<'a>) -> Self {
-        Self { inner }
+        Self::from_spk_inner(inner)
+    }
+
+    fn from_spk_inner(inner: SpkEphemeris<'a>) -> Self {
+        let mut planet_centred = 0_u16;
+        for segment in inner.segments() {
+            let bit = match (segment.target, segment.center) {
+                (199, 1) => 1,
+                (299, 2) => 2,
+                (499, 4) => 4,
+                (599, 5) => 8,
+                (699, 6) => 16,
+                (799, 7) => 32,
+                (899, 8) => 64,
+                (999, 9) => 128,
+                _ => 0,
+            };
+            planet_centred |= bit;
+        }
+        Self {
+            inner,
+            planet_centred,
+        }
+    }
+
+    fn has_planet_centred(&self, bit: u16) -> bool {
+        self.planet_centred & bit != 0
     }
 
     /// Returns the generic validated container view.
@@ -136,14 +163,14 @@ impl<'a> Ephemeris<'a> {
     fn resolve_target(&self, body: Body) -> Target {
         match body {
             Body::Mercury => {
-                if self.has_segment(199, 1) {
+                if self.has_planet_centred(1) {
                     Target(199)
                 } else {
                     Target(1)
                 }
             }
             Body::Venus => {
-                if self.has_segment(299, 2) {
+                if self.has_planet_centred(2) {
                     Target(299)
                 } else {
                     Target(2)
@@ -152,42 +179,42 @@ impl<'a> Ephemeris<'a> {
             Body::Earth => Target(399),
             Body::Moon => Target(301),
             Body::Mars => {
-                if self.has_segment(499, 4) {
+                if self.has_planet_centred(4) {
                     Target(499)
                 } else {
                     Target(4)
                 }
             }
             Body::Jupiter => {
-                if self.has_segment(599, 5) {
+                if self.has_planet_centred(8) {
                     Target(599)
                 } else {
                     Target(5)
                 }
             }
             Body::Saturn => {
-                if self.has_segment(699, 6) {
+                if self.has_planet_centred(16) {
                     Target(699)
                 } else {
                     Target(6)
                 }
             }
             Body::Uranus => {
-                if self.has_segment(799, 7) {
+                if self.has_planet_centred(32) {
                     Target(799)
                 } else {
                     Target(7)
                 }
             }
             Body::Neptune => {
-                if self.has_segment(899, 8) {
+                if self.has_planet_centred(64) {
                     Target(899)
                 } else {
                     Target(8)
                 }
             }
             Body::Pluto => {
-                if self.has_segment(999, 9) {
+                if self.has_planet_centred(128) {
                     Target(999)
                 } else {
                     Target(9)

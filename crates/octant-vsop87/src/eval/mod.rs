@@ -25,7 +25,9 @@
 //! argument its terms can produce.
 
 use octant_core::{DAYS_PER_JULIAN_MILLENNIUM, JD_J2000};
-use octant_data::{F64Array, LinearView, Schema6View};
+#[cfg(test)]
+use octant_data::Schema6View;
+use octant_data::{F64Array, LinearView};
 use octant_series::KernelSet;
 
 /// Number of terms decoded into the stack buffers per kernel call.
@@ -41,6 +43,7 @@ const TERM_CHUNK: usize = 16;
 /// The dataset validator rejects every other layout, so a failure here means
 /// the container was mutated after validation; an empty view keeps evaluation
 /// safe and deterministic.
+#[cfg(test)]
 pub(crate) fn linear_view<'a>(section: &octant_data::Section<'a>) -> Option<LinearView<'a>> {
     let bank = section.schema6_bank().ok()?;
     match bank.view() {

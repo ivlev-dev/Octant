@@ -16,7 +16,7 @@
 use octant_core::{JulianDate, Tdb};
 use octant_data::ids::{BankMode, SeriesKind, TermSchema, TimeUnit};
 use octant_data::{
-    Container, DataError, DataStore, FORMAT_VERSION_V5, SCHEMA6_BANK_VERSION, Schema6View, Verify,
+    Container, DataError, FORMAT_VERSION_V5, LinearView, SCHEMA6_BANK_VERSION, Schema6View,
 };
 use octant_series::KernelSet;
 
@@ -36,39 +36,8 @@ pub(crate) struct TheorySpec {
     pub(crate) bodies: &'static [u16],
 }
 
-/// Parses a container and applies variant-level semantic checks.
-pub(crate) fn parse<'a>(bytes: &'a [u8], spec: &TheorySpec) -> Result<Container<'a>, DataError> {
-    let container = Container::parse(bytes, Verify::Payload)?;
-    validate(&container, spec)?;
-    Ok(container)
-}
-
-/// Parses a container with structural validation only.
-///
-/// Used by the file loader after it has either verified the payload checksum
-/// (`Verify::Payload`) or deliberately skipped it (`Verify::HeaderOnly`).
-#[cfg(all(feature = "std", any(feature = "mmap", feature = "copy-fallback")))]
-pub(crate) fn parse_verified<'a>(
-    bytes: &'a [u8],
-    spec: &TheorySpec,
-) -> Result<Container<'a>, DataError> {
-    let container = Container::parse(bytes, Verify::HeaderOnly)?;
-    validate(&container, spec)?;
-    Ok(container)
-}
-
-/// Parses a container from any [`DataStore`].
-pub(crate) fn parse_store<'a, S>(
-    store: &'a S,
-    spec: &TheorySpec,
-) -> Result<Container<'a>, DataError>
-where
-    S: DataStore + ?Sized,
-{
-    parse(store.as_bytes(), spec)
-}
-
-pub(crate) fn validate(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataError> {
+/// Checks the container header against the variant.
+fn validate_header(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataError> {
     let header = container.header();
     if header.format_version != FORMAT_VERSION_V5 {
         return Err(DataError::UnsupportedVersion {
@@ -82,94 +51,128 @@ pub(crate) fn validate(container: &Container<'_>, spec: &TheorySpec) -> Result<(
             found: header.theory_id,
         });
     }
+    Ok(())
+}
 
-    for section in container.sections() {
-        if section.frame != spec.frame {
-            return Err(DataError::UnsupportedFrame {
-                found: section.frame,
-            });
-        }
-        if section.coordinate_system != spec.coordinate_system {
-            return Err(DataError::UnsupportedCoordinateSystem {
-                found: section.coordinate_system,
-            });
-        }
-        if section.units != spec.units {
-            return Err(DataError::UnsupportedUnits {
-                found: section.units,
-            });
-        }
-        if section.time_scale != spec.time_scale {
-            return Err(DataError::UnsupportedTimeScale {
-                found: section.time_scale,
-            });
-        }
-        if section.kind != SeriesKind::Sine.id() {
-            return Err(DataError::UnsupportedSeriesKind {
-                found: section.kind,
-            });
-        }
-        if section.term_schema != TermSchema::Universal.id() {
-            return Err(DataError::UnsupportedTermSchema {
-                found: section.term_schema,
-            });
-        }
-        if section.series_id != 0 {
-            return Err(DataError::InvalidSection);
-        }
-        if section.time_unit() != Some(TimeUnit::Millennium) {
-            return Err(DataError::BadTimeUnit {
-                found: section.time_unit_id(),
-            });
-        }
-        if section.bank_mode() != Some(BankMode::LinearPerTerm) {
-            return Err(DataError::BadBankMode {
-                found: u8::try_from(section.bank_mode_id()).unwrap_or(u8::MAX),
-            });
-        }
-        if section.alpha > ALPHA_MAX {
-            return Err(DataError::InvalidSection);
-        }
-        if !(1..=3).contains(&section.coordinate) {
-            return Err(DataError::BadCoordinate {
-                found: section.coordinate,
-            });
-        }
-        if !spec.bodies.contains(&section.body_id) {
-            return Err(DataError::UnsupportedBody {
-                found: section.body_id,
-            });
-        }
+/// Checks the theory metadata of one section.
+fn validate_section_meta(
+    section: &octant_data::Section<'_>,
+    spec: &TheorySpec,
+) -> Result<(), DataError> {
+    if section.frame != spec.frame {
+        return Err(DataError::UnsupportedFrame {
+            found: section.frame,
+        });
+    }
+    if section.coordinate_system != spec.coordinate_system {
+        return Err(DataError::UnsupportedCoordinateSystem {
+            found: section.coordinate_system,
+        });
+    }
+    if section.units != spec.units {
+        return Err(DataError::UnsupportedUnits {
+            found: section.units,
+        });
+    }
+    if section.time_scale != spec.time_scale {
+        return Err(DataError::UnsupportedTimeScale {
+            found: section.time_scale,
+        });
+    }
+    if section.kind != SeriesKind::Sine.id() {
+        return Err(DataError::UnsupportedSeriesKind {
+            found: section.kind,
+        });
+    }
+    if section.term_schema != TermSchema::Universal.id() {
+        return Err(DataError::UnsupportedTermSchema {
+            found: section.term_schema,
+        });
+    }
+    if section.series_id != 0 {
+        return Err(DataError::InvalidSection);
+    }
+    if section.time_unit() != Some(TimeUnit::Millennium) {
+        return Err(DataError::BadTimeUnit {
+            found: section.time_unit_id(),
+        });
+    }
+    if section.bank_mode() != Some(BankMode::LinearPerTerm) {
+        return Err(DataError::BadBankMode {
+            found: u8::try_from(section.bank_mode_id()).unwrap_or(u8::MAX),
+        });
+    }
+    if section.alpha > ALPHA_MAX {
+        return Err(DataError::InvalidSection);
+    }
+    if !(1..=3).contains(&section.coordinate) {
+        return Err(DataError::BadCoordinate {
+            found: section.coordinate,
+        });
+    }
+    if !spec.bodies.contains(&section.body_id) {
+        return Err(DataError::UnsupportedBody {
+            found: section.body_id,
+        });
+    }
+    Ok(())
+}
 
-        let bank = section.schema6_bank()?;
-        if bank.revision() != SCHEMA6_BANK_VERSION {
-            return Err(DataError::UnsupportedBankVersion {
-                found: bank.revision(),
-            });
-        }
-        let Schema6View::Linear(view) = bank.view() else {
-            return Err(DataError::InvalidSection);
+/// Checks the analytical bank of one section and returns its linear view.
+fn checked_linear_bank<'a>(
+    section: &octant_data::Section<'a>,
+) -> Result<LinearView<'a>, DataError> {
+    let bank = section.schema6_bank()?;
+    if bank.revision() != SCHEMA6_BANK_VERSION {
+        return Err(DataError::UnsupportedBankVersion {
+            found: bank.revision(),
+        });
+    }
+    let Schema6View::Linear(view) = bank.view() else {
+        return Err(DataError::InvalidSection);
+    };
+    if !view.has_per_term_phases() || view.has_shared_table() {
+        return Err(DataError::InvalidSection);
+    }
+    if view.len() != usize::try_from(section.term_count).unwrap_or(usize::MAX) {
+        return Err(DataError::InvalidSection);
+    }
+    // The evaluator uses `KernelSet::linear_phase` with the cosine plane only;
+    // VSOP87 never emits a sine amplitude. A `ZERO_S` bank has no sine bytes to
+    // scan; an explicit plane must still contain only zeros.
+    if view.has_sine_plane() {
+        let sine = view.sine_plane();
+        let nonzero = match sine.as_slice() {
+            Some(values) => values.iter().any(|&value| value != 0.0),
+            None => sine.iter().any(|value| value != 0.0),
         };
-        if !view.has_per_term_phases() || view.has_shared_table() {
-            return Err(DataError::InvalidSection);
-        }
-        if view.len() != usize::try_from(section.term_count).unwrap_or(usize::MAX) {
-            return Err(DataError::InvalidSection);
-        }
-        // The evaluator uses `KernelSet::linear_phase` with the cosine plane
-        // only; VSOP87 never emits a sine amplitude. A `ZERO_S` bank has no
-        // sine bytes to scan; an explicit plane must still contain only zeros.
-        if view.has_sine_plane() && view.sine_plane().iter().any(|value| value != 0.0) {
+        if nonzero {
             return Err(DataError::InvalidSection);
         }
     }
+    Ok(view)
+}
 
+/// Parses a container and applies variant-level semantic checks.
+#[cfg(test)]
+pub(crate) fn parse<'a>(bytes: &'a [u8], spec: &TheorySpec) -> Result<Container<'a>, DataError> {
+    let container = Container::parse(bytes, octant_data::Verify::Payload)?;
+    validate(&container, spec)?;
+    Ok(container)
+}
+
+#[cfg(test)]
+fn validate(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataError> {
+    validate_header(container, spec)?;
+    for section in container.sections() {
+        validate_section_meta(&section, spec)?;
+        let _view = checked_linear_bank(&section)?;
+    }
     for body_id in spec.bodies {
         if !container.has_body(*body_id) {
             return Err(DataError::MissingBody { body_id: *body_id });
         }
     }
-
     Ok(())
 }
 
@@ -222,18 +225,21 @@ impl<'a> BodyCache<'a> {
     }
 }
 
-/// Decodes every section once into per-body caches and returns the argument
-/// bound used to select the kernel.
-pub(crate) fn build_cache<'a, const N: usize>(
+/// Validates every section and decodes it once into per-body caches, returning
+/// the argument bound used to select the kernel.
+pub(crate) fn build_checked<'a, const N: usize>(
     container: &Container<'a>,
     spec: &TheorySpec,
 ) -> Result<([BodyCache<'a>; N], f64), DataError> {
+    validate_header(container, spec)?;
     let mut bodies = [BodyCache::EMPTY; N];
     let mut max_phase0 = 0.0_f64;
     let mut max_phase1 = 0.0_f64;
     let mut max_t = 0.0_f64;
 
     for section in container.sections() {
+        validate_section_meta(&section, spec)?;
+        let view = checked_linear_bank(&section)?;
         max_t = max_t
             .max(eval::millennia(section.validity_start))
             .max(eval::millennia(section.validity_end));
@@ -244,15 +250,25 @@ pub(crate) fn build_cache<'a, const N: usize>(
             .ok_or(DataError::UnsupportedBody {
                 found: section.body_id,
             })?;
-        let view = eval::linear_view(&section).ok_or(DataError::InvalidSection)?;
         // A `ZERO_C` section has no amplitude and contributes nothing, so its
         // (present) phase planes need not widen the kernel argument bound.
         if view.has_cosine_plane() {
-            for value in view.phase0_plane().iter() {
-                max_phase0 = max_phase0.max(value.abs());
-            }
-            for value in view.phase1_plane().iter() {
-                max_phase1 = max_phase1.max(value.abs());
+            let phase0 = view.phase0_plane();
+            let phase1 = view.phase1_plane();
+            if let (Some(values0), Some(values1)) = (phase0.as_slice(), phase1.as_slice()) {
+                for &value in values0 {
+                    max_phase0 = max_phase0.max(value.abs());
+                }
+                for &value in values1 {
+                    max_phase1 = max_phase1.max(value.abs());
+                }
+            } else {
+                for value in phase0.iter() {
+                    max_phase0 = max_phase0.max(value.abs());
+                }
+                for value in phase1.iter() {
+                    max_phase1 = max_phase1.max(value.abs());
+                }
             }
         }
         let slot = coordinate_slot(section.coordinate).ok_or(DataError::BadCoordinate {
@@ -275,6 +291,12 @@ pub(crate) fn build_cache<'a, const N: usize>(
             .ok_or(DataError::InvalidSection)?;
         *target = cached;
         body.len += 1;
+    }
+
+    for body_id in spec.bodies {
+        if !container.has_body(*body_id) {
+            return Err(DataError::MissingBody { body_id: *body_id });
+        }
     }
 
     Ok((bodies, max_phase0 + max_phase1 * max_t))

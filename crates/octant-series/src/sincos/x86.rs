@@ -2772,6 +2772,268 @@ pub(super) fn multi_arg(
     }
 }
 
+// ------------------------------------------------- Polynomial-phase kernels
+
+/// Evaluates four polynomial phases and their derivatives by Horner's rule.
+///
+/// Only one time vector is live, which leaves enough registers for the
+/// inlined `sin`/`cos` coefficients without spilling.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn poly_eval4(
+    c0: __m256d,
+    c1: __m256d,
+    c2: __m256d,
+    c3: __m256d,
+    c4: __m256d,
+    t: __m256d,
+) -> (__m256d, __m256d) {
+    // SAFETY: `avx2` + `fma` are guaranteed by this function's contract.
+    unsafe {
+        let mut phase = _mm256_fmadd_pd(c4, t, c3);
+        let mut rate = c4;
+        rate = _mm256_fmadd_pd(rate, t, phase);
+        phase = _mm256_fmadd_pd(phase, t, c2);
+        rate = _mm256_fmadd_pd(rate, t, phase);
+        phase = _mm256_fmadd_pd(phase, t, c1);
+        rate = _mm256_fmadd_pd(rate, t, phase);
+        phase = _mm256_fmadd_pd(phase, t, c0);
+        (phase, rate)
+    }
+}
+
+/// Evaluates a polynomial-phase bank four terms at a time with AVX2 + FMA.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn poly_avx2<const COSINE: bool>(
+    bank: &crate::sincos::bank::PolyPhaseBank<'_>,
+    t: f64,
+    amplitudes: &[f64],
+) -> (f64, f64) {
+    // SAFETY: `avx2` + `fma` are guaranteed by this function's contract. The
+    // bank layout was checked by the safe wrapper, every load stays inside
+    // `count`, and all loads are unaligned.
+    unsafe {
+        let count = bank.count;
+        if count == 0 {
+            return (0.0, 0.0);
+        }
+        let c0p = bank.coefficients.as_ptr();
+        let c1p = c0p.add(count);
+        let c2p = c0p.add(2 * count);
+        let c3p = c0p.add(3 * count);
+        let c4p = c0p.add(4 * count);
+        let amp = amplitudes.as_ptr();
+        let tv = _mm256_set1_pd(t);
+        let zero = _mm256_setzero_pd();
+        let mut value = zero;
+        let mut rate = zero;
+        let mut index = 0;
+        while index + 8 <= count {
+            let (phase0, rate0) = poly_eval4(
+                _mm256_loadu_pd(c0p.add(index)),
+                _mm256_loadu_pd(c1p.add(index)),
+                _mm256_loadu_pd(c2p.add(index)),
+                _mm256_loadu_pd(c3p.add(index)),
+                _mm256_loadu_pd(c4p.add(index)),
+                tv,
+            );
+            let (phase1, rate1) = poly_eval4(
+                _mm256_loadu_pd(c0p.add(index + 4)),
+                _mm256_loadu_pd(c1p.add(index + 4)),
+                _mm256_loadu_pd(c2p.add(index + 4)),
+                _mm256_loadu_pd(c3p.add(index + 4)),
+                _mm256_loadu_pd(c4p.add(index + 4)),
+                tv,
+            );
+            let ((sin0, cos0), (sin1, cos1)) = sincos4_pair(phase0, phase1);
+            let gain0 = _mm256_loadu_pd(amp.add(index));
+            let gain1 = _mm256_loadu_pd(amp.add(index + 4));
+            if COSINE {
+                value = _mm256_fmadd_pd(gain0, cos0, value);
+                value = _mm256_fmadd_pd(gain1, cos1, value);
+                let carrier0 = _mm256_mul_pd(gain0, rate0);
+                let carrier1 = _mm256_mul_pd(gain1, rate1);
+                rate = _mm256_fnmadd_pd(carrier0, sin0, rate);
+                rate = _mm256_fnmadd_pd(carrier1, sin1, rate);
+            } else {
+                value = _mm256_fmadd_pd(gain0, sin0, value);
+                value = _mm256_fmadd_pd(gain1, sin1, value);
+                let carrier0 = _mm256_mul_pd(gain0, rate0);
+                let carrier1 = _mm256_mul_pd(gain1, rate1);
+                rate = _mm256_fmadd_pd(carrier0, cos0, rate);
+                rate = _mm256_fmadd_pd(carrier1, cos1, rate);
+            }
+            index += 8;
+        }
+        while index + 4 <= count {
+            let (phase, phase_rate) = poly_eval4(
+                _mm256_loadu_pd(c0p.add(index)),
+                _mm256_loadu_pd(c1p.add(index)),
+                _mm256_loadu_pd(c2p.add(index)),
+                _mm256_loadu_pd(c3p.add(index)),
+                _mm256_loadu_pd(c4p.add(index)),
+                tv,
+            );
+            let (sin, cos) = sincos4(phase);
+            let gain = _mm256_loadu_pd(amp.add(index));
+            if COSINE {
+                value = _mm256_fmadd_pd(gain, cos, value);
+                let carrier = _mm256_mul_pd(gain, phase_rate);
+                rate = _mm256_fnmadd_pd(carrier, sin, rate);
+            } else {
+                value = _mm256_fmadd_pd(gain, sin, value);
+                let carrier = _mm256_mul_pd(gain, phase_rate);
+                rate = _mm256_fmadd_pd(carrier, cos, rate);
+            }
+            index += 4;
+        }
+        let mut total = hsum4(value);
+        let mut total_rate = hsum4(rate);
+        while index < count {
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let t4 = t3 * t;
+            let phase = *c0p.add(index)
+                + *c1p.add(index) * t
+                + *c2p.add(index) * t2
+                + *c3p.add(index) * t3
+                + *c4p.add(index) * t4;
+            let phase_rate = *c1p.add(index)
+                + *c2p.add(index) * (2.0 * t)
+                + *c3p.add(index) * (3.0 * t2)
+                + *c4p.add(index) * (4.0 * t3);
+            let gain = *amp.add(index);
+            let (sin, cos) = crate::sincos::portable::sin_cos(phase);
+            if COSINE {
+                total += gain * cos;
+                total_rate -= gain * phase_rate * sin;
+            } else {
+                total += gain * sin;
+                total_rate += gain * phase_rate * cos;
+            }
+            index += 1;
+        }
+        (total, total_rate)
+    }
+}
+
+/// Evaluates a polynomial-phase bank two terms at a time with SSE4.1 + FMA.
+#[target_feature(enable = "sse4.1,fma")]
+unsafe fn poly_sse41<const COSINE: bool>(
+    bank: &crate::sincos::bank::PolyPhaseBank<'_>,
+    t: f64,
+    amplitudes: &[f64],
+) -> (f64, f64) {
+    // SAFETY: `sse4.1` + `fma` are guaranteed by this function's contract. The
+    // bank layout was checked by the safe wrapper, every load stays inside
+    // `count`, and all loads are unaligned.
+    unsafe {
+        let count = bank.count;
+        if count == 0 {
+            return (0.0, 0.0);
+        }
+        let c0p = bank.coefficients.as_ptr();
+        let c1p = c0p.add(count);
+        let c2p = c0p.add(2 * count);
+        let c3p = c0p.add(3 * count);
+        let c4p = c0p.add(4 * count);
+        let amp = amplitudes.as_ptr();
+        let tv = _mm_set1_pd(t);
+        let zero = _mm_setzero_pd();
+        let mut value = zero;
+        let mut rate = zero;
+        let mut index = 0;
+        while index + 2 <= count {
+            let c0 = _mm_loadu_pd(c0p.add(index));
+            let c1 = _mm_loadu_pd(c1p.add(index));
+            let c2 = _mm_loadu_pd(c2p.add(index));
+            let c3 = _mm_loadu_pd(c3p.add(index));
+            let c4 = _mm_loadu_pd(c4p.add(index));
+            let mut phase = _mm_fmadd_pd(c4, tv, c3);
+            let mut phase_rate = c4;
+            phase_rate = _mm_fmadd_pd(phase_rate, tv, phase);
+            phase = _mm_fmadd_pd(phase, tv, c2);
+            phase_rate = _mm_fmadd_pd(phase_rate, tv, phase);
+            phase = _mm_fmadd_pd(phase, tv, c1);
+            phase_rate = _mm_fmadd_pd(phase_rate, tv, phase);
+            phase = _mm_fmadd_pd(phase, tv, c0);
+            let (sin, cos) = sse::sincos2_inner(phase);
+            let gain = _mm_loadu_pd(amp.add(index));
+            if COSINE {
+                value = _mm_fmadd_pd(gain, cos, value);
+                let carrier = _mm_mul_pd(gain, phase_rate);
+                rate = _mm_fnmadd_pd(carrier, sin, rate);
+            } else {
+                value = _mm_fmadd_pd(gain, sin, value);
+                let carrier = _mm_mul_pd(gain, phase_rate);
+                rate = _mm_fmadd_pd(carrier, cos, rate);
+            }
+            index += 2;
+        }
+        let mut total = hsum2(value);
+        let mut total_rate = hsum2(rate);
+        while index < count {
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let t4 = t3 * t;
+            let phase = *c0p.add(index)
+                + *c1p.add(index) * t
+                + *c2p.add(index) * t2
+                + *c3p.add(index) * t3
+                + *c4p.add(index) * t4;
+            let phase_rate = *c1p.add(index)
+                + *c2p.add(index) * (2.0 * t)
+                + *c3p.add(index) * (3.0 * t2)
+                + *c4p.add(index) * (4.0 * t3);
+            let gain = *amp.add(index);
+            let (sin, cos) = crate::sincos::portable::sin_cos(phase);
+            if COSINE {
+                total += gain * cos;
+                total_rate -= gain * phase_rate * sin;
+            } else {
+                total += gain * sin;
+                total_rate += gain * phase_rate * cos;
+            }
+            index += 1;
+        }
+        (total, total_rate)
+    }
+}
+
+/// Runs a polynomial-phase bank with `strategy`, or `None` when it is not a
+/// SIMD kernel this CPU can run.
+pub(super) fn poly_phase(
+    strategy: Strategy,
+    bank: &crate::sincos::bank::PolyPhaseBank<'_>,
+    t: f64,
+    amplitudes: &[f64],
+) -> Option<(f64, f64)> {
+    match strategy {
+        Strategy::Avx2 if avx2_available() => {
+            // SAFETY: `poly_avx2` requires `avx2` + `fma`, confirmed above;
+            // the plane layout was validated by the safe wrapper.
+            Some(unsafe {
+                if bank.cosine {
+                    poly_avx2::<true>(bank, t, amplitudes)
+                } else {
+                    poly_avx2::<false>(bank, t, amplitudes)
+                }
+            })
+        }
+        Strategy::Sse41 if sse41_available() => {
+            // SAFETY: `poly_sse41` requires `sse4.1` + `fma`, confirmed above;
+            // the plane layout was validated by the safe wrapper.
+            Some(unsafe {
+                if bank.cosine {
+                    poly_sse41::<true>(bank, t, amplitudes)
+                } else {
+                    poly_sse41::<false>(bank, t, amplitudes)
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
 // ----------------------------------------------------------- Chebyshev kernels
 
 /// Scalar coefficient value for lane `lane` at index `k`, or zero if absent.

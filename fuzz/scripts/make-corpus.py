@@ -335,6 +335,135 @@ def write_section_header(
     container[base + 71] = time_unit
 
 
+
+def multi_arg_bank(
+    amplitudes: list[float],
+    phases: list[float],
+    multipliers: list[int],
+    arg_count: int,
+) -> bytes:
+    """Build one synthetic `OCTBANK4` multi-argument bank (no coefs/cal)."""
+    count = len(amplitudes)
+    if len(phases) != count or len(multipliers) != count * arg_count:
+        raise ValueError("multi-arg column lengths disagree")
+    buf = bytearray(BANK_HEADER_LEN)
+    flags = 1 << 1  # MULTI_ARG
+    zero_a = all(value == 0.0 for value in amplitudes)
+    zero_b = all(value == 0.0 for value in phases)
+
+    def plane(values, size, fmt):
+        padding = (-len(buf)) % 64
+        buf.extend(bytes(padding))
+        offset = len(buf)
+        for value in values:
+            buf.extend(struct.pack(fmt, value))
+        return offset
+
+    if zero_a:
+        flags |= 1 << 9  # ZERO_A
+        a_offset = 0
+    else:
+        a_offset = plane(amplitudes, 8, "<d")
+    if zero_b:
+        flags |= 1 << 10  # ZERO_B
+        b_offset = 0
+    else:
+        b_offset = plane(phases, 8, "<d")
+    m_offset = plane(multipliers, 2, "<h")
+    buf.extend(bytes((-len(buf)) % 64))
+    buf[0:8] = b"OCTBANK4"
+    struct.pack_into("<Q", buf, 8, flags)
+    struct.pack_into("<Q", buf, 16, count)
+    struct.pack_into("<Q", buf, 80, a_offset)
+    struct.pack_into("<Q", buf, 88, b_offset)
+    struct.pack_into("<Q", buf, 96, m_offset)
+    struct.pack_into("<Q", buf, 136, len(buf))
+    struct.pack_into("<H", buf, 144, BANK_VERSION)
+    return bytes(buf)
+
+
+def synthetic_mpp02_container() -> bytes:
+    """Synthetic ELP/MPP02-shaped v5 container (no real ephemeris data).
+
+    Three main multi-argument sections (`series_id = 1`, `alpha = 0`) plus
+    three `alpha = 0` perturbation sections (`series_id = 2`), exercising
+    `arg_set = 2`, `param_set = 2`, 4- and 13-argument banks, `ZERO_A`/`ZERO_B`
+    planes and the MPP02 section metadata.
+    """
+    validity = (2_451_545.0 - 36_525.0, 2_451_545.0 + 36_525.0)
+    sections = []
+    # (coordinate, series_id, alpha, kind, arg_count, amplitudes, phases, multipliers)
+    lon_main_mult = [0] * (4 * 1)
+    lon_main_mult[2] = 1
+    pert_mult = [0] * (13 * 1)
+    pert_mult[0] = 2
+    sections.append((1, 1, 0, 2, 4, [1000.0], [0.0], lon_main_mult))
+    sections.append((2, 1, 0, 2, 4, [0.0], [0.0], [0] * 4))
+    sections.append((3, 1, 0, 3, 4, [1.0], [0.0], [0] * 4))
+    sections.append((1, 2, 0, 2, 13, [10.0], [0.25], pert_mult))
+    sections.append((2, 2, 0, 2, 13, [0.0], [0.5], [0] * 13))
+    sections.append((3, 2, 0, 2, 13, [0.0], [0.5], [0] * 13))
+    sections.sort(key=lambda item: (item[0], item[1], item[2]))
+    banks = [
+        multi_arg_bank(amps, phases, mult, arg_count)
+        for (_, _, _, _, arg_count, amps, phases, mult) in sections
+    ]
+    table_len = SECTION_LEN * len(sections)
+    cursor = HEADER_LEN + table_len
+    offsets = []
+    for bank in banks:
+        cursor = align(cursor, 64)
+        offsets.append(cursor)
+        cursor += len(bank)
+    total_len = align(cursor, 64)
+    container = bytearray(total_len)
+    container[0:8] = b"OCTANT\0\0"
+    struct.pack_into("<H", container, 8, FORMAT_VERSION)
+    struct.pack_into("<H", container, 10, HEADER_LEN)
+    struct.pack_into("<I", container, 12, 0x0102_0304)
+    struct.pack_into("<H", container, 20, 11)  # ELP/MPP02 theory id
+    struct.pack_into("<Q", container, 24, total_len)
+    struct.pack_into("<Q", container, 32, HEADER_LEN)
+    struct.pack_into("<Q", container, 40, table_len)
+    struct.pack_into("<I", container, 48, len(sections))
+    for index, ((coordinate, series_id, alpha, kind, arg_count,
+                 _amps, _phases, _mult), bank) in enumerate(zip(sections, banks)):
+        base = HEADER_LEN + index * SECTION_LEN
+        struct.pack_into("<H", container, base, 12)  # Moon
+        container[base + 2] = 0
+        container[base + 3] = 2  # LBR
+        struct.pack_into("<H", container, base + 4, 4)  # arcsec + km
+        container[base + 6] = 1  # TDB
+        container[base + 7] = kind
+        struct.pack_into("<H", container, base + 8, TERM_SCHEMA)
+        container[base + 10] = 1  # analytical
+        container[base + 11] = coordinate
+        struct.pack_into("<i", container, base + 12, 4)  # geocentric ecliptic J2000
+        struct.pack_into("<d", container, base + 16, validity[0])
+        struct.pack_into("<d", container, base + 24, validity[1])
+        struct.pack_into("<Q", container, base + 32, offsets[index])
+        struct.pack_into("<Q", container, base + 40, len(bank))
+        struct.pack_into("<Q", container, base + 48, len(_amps))
+        struct.pack_into("<i", container, base + 56, 0)
+        struct.pack_into("<i", container, base + 60, 0)
+        struct.pack_into("<I", container, base + 64, series_id)
+        struct.pack_into("<H", container, base + 68, 3)  # multi-argument
+        container[base + 70] = alpha
+        container[base + 71] = 2  # Julian century
+        struct.pack_into("<I", container, base + 72, 0)  # section flags
+        container[base + 80] = arg_count
+        container[base + 81] = 0  # coef_count
+        container[base + 82] = 2  # arg_set ELP/MPP02
+        container[base + 83] = 2  # param_set LLR
+        for slot in range(arg_count):
+            container[base + 84 + slot] = slot
+        container[base + 101] = 4  # arg_max_power
+        container[base + 102] = 0  # cal_kind
+        container[base + 103] = 0  # cal_count
+        container[base + 104] = 0  # has_period
+        container[offsets[index]:offsets[index] + len(bank)] = bank
+    return seal_v5(container)
+
 def synthetic_shared_container(with_index: bool = False) -> bytes:
     """A minimal analytical v4 container with linear-shared `OCTBANK4` banks.
 
@@ -836,6 +965,7 @@ def main() -> int:
     synthetic_seeds: dict[str, bytes] = {
         "planetary-shared.octant": synthetic_shared_container(False),
         "planetary-shared-index.octant": synthetic_shared_container(True),
+        "elpmpp02-synthetic.octant": synthetic_mpp02_container(),
     }
     synthetic_seeds.update(synthetic_numeric_seeds())
     for name, seed in synthetic_seeds.items():

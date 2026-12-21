@@ -37,6 +37,13 @@ impl Default for PathTopology {
     }
 }
 
+/// Cached descriptor record of a `ChebTable` bank.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChebTableCache {
+    pub bank_ptr: usize,
+    pub index: usize,
+}
+
 /// Cached nonuniform tabular bracket.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TabularBracket {
@@ -135,16 +142,21 @@ pub(crate) struct FastPathCache {
 }
 
 #[cfg(feature = "std")]
+impl FastPathCache {
+    pub(crate) const EMPTY: Self = Self {
+        ephemeris: 0,
+        target: 0,
+        center: 0,
+        len: 0,
+        edges: [0; MAX_FAST_PATH],
+        reversed: 0,
+    };
+}
+
+#[cfg(feature = "std")]
 impl Default for FastPathCache {
     fn default() -> Self {
-        Self {
-            ephemeris: 0,
-            target: 0,
-            center: 0,
-            len: 0,
-            edges: [0; MAX_FAST_PATH],
-            reversed: 0,
-        }
+        Self::EMPTY
     }
 }
 
@@ -155,13 +167,14 @@ impl Default for FastPathCache {
 /// `#[non_exhaustive]` to allow future cache fields.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Workspace {
+    #[cfg(feature = "std")]
+    pub(crate) fast_path: Option<FastPathCache>,
     pub(crate) tabular: Option<TabularBracket>,
     pub(crate) path: Option<PathTopology>,
     pub(crate) hrmint: Option<HrmintPlan>,
     pub(crate) mda: Option<MdaBracket>,
     pub(crate) mda_record: Option<MdaRecord>,
-    #[cfg(feature = "std")]
-    pub(crate) fast_path: Option<FastPathCache>,
+    pub(crate) cheb_table: Option<ChebTableCache>,
 }
 
 impl Workspace {
@@ -170,6 +183,7 @@ impl Workspace {
     pub const fn new() -> Self {
         Self {
             tabular: None,
+            cheb_table: None,
             path: None,
             hrmint: None,
             mda: None,
@@ -182,6 +196,7 @@ impl Workspace {
     /// Drops all cached lookups while keeping the allocation-free workspace.
     pub fn clear(&mut self) {
         self.tabular = None;
+        self.cheb_table = None;
         self.path = None;
         self.hrmint = None;
         self.mda = None;

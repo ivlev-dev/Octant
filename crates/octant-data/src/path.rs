@@ -18,6 +18,9 @@ pub const ALLOWED_FILE_NAMES: &[&str] = &[
     "vsop87d.octant",
     "vsop87e.octant",
     "elp82b.octant",
+    "elpmpp02.octant",
+    "elpmpp02-llr.octant",
+    "elpmpp02-de405.octant",
     "vsop2013.octant",
     "vsop2010.octant",
     "top2013.octant",
@@ -93,6 +96,9 @@ mod tests {
             "top2013.octant",
             "top2010.octant",
             "jpl_de.octant",
+            "elpmpp02.octant",
+            "elpmpp02-llr.octant",
+            "elpmpp02-de405.octant",
         ] {
             assert!(is_allowed_file_name(name), "rejected {name:?}");
             assert!(validate_file_name(name).is_ok(), "invalid {name:?}");

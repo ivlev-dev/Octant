@@ -6,6 +6,7 @@
 //! - `check`   — verify raw hashes and byte-for-byte reproducibility;
 //! - `dump`    — inspect a generated container;
 //! - `elp82b`  — ELP2000-82B converter;
+//! - `elpmpp02` — ELP/MPP02 converter (fetch-only);
 //! - `planetary` — VSOP2013/2010 and TOP2013/2010 converters;
 //! - `spk`       — streaming NAIF DAF/SPK → v5 `.octant` (`jpl` is an alias).
 //!
@@ -18,6 +19,7 @@ mod config;
 mod container4;
 mod dump;
 mod elp82b;
+mod elpmpp02;
 mod inputs;
 mod parse;
 mod planetary;
@@ -40,6 +42,7 @@ commands:
   check                   verify raw hashes and byte-for-byte reproducibility
   dump <file.octant>      print the header and section table
   elp82b <command>        ELP2000-82B converter (convert, check, convert6, check6, dump)
+  elpmpp02 <command>      ELP/MPP02 converter (fetch-only; convert, check)
   planetary <command>     VSOP/TOP converter (convert, check, dump)
   vsop87 <command>        VSOP87 octant v5 converter (convert6, check6)
   spk <command>           streaming DAF/SPK → v5 converter (convert, rewrap-v5, inspect, dump)
@@ -69,6 +72,12 @@ fn run() -> Result<(), String> {
 
     if arguments.first().map(String::as_str) == Some("elp82b") {
         let report = elp82b::run_cli(&arguments[1..])?;
+        print!("{report}");
+        return Ok(());
+    }
+
+    if arguments.first().map(String::as_str) == Some("elpmpp02") {
+        let report = elpmpp02::run_cli(&arguments[1..])?;
         print!("{report}");
         return Ok(());
     }
@@ -187,6 +196,7 @@ mod tests {
         assert!(USAGE.contains("planetary"));
         assert!(USAGE.contains("vsop87"));
         assert!(USAGE.contains("elp82b"));
+        assert!(USAGE.contains("elpmpp02"));
         assert!(USAGE.contains("jpl"));
     }
 }

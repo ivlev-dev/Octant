@@ -1212,3 +1212,79 @@ fn tabular_hermite_workspace_cache_matches_fresh_evaluation() {
         approx(cached.position.x, polynomial(et, c), 1e-6);
     }
 }
+
+#[test]
+fn cheb_velocity_batch_and_workspace_are_bit_exact() {
+    let k = 6usize;
+    let records: Vec<[Vec<f64>; 3]> = (0..8)
+        .map(|record| {
+            let mut out = [Vec::new(), Vec::new(), Vec::new()];
+            for component in 0..3 {
+                for slot in 0..=k {
+                    let value = if slot == k {
+                        10.0 * record as f64 + component as f64
+                    } else {
+                        ((record * 7 + component * 5 + slot) as f64).sin() * 0.05
+                            / (1.0 + slot as f64)
+                    };
+                    out[component].push(value);
+                }
+            }
+            out
+        })
+        .collect();
+    let bank = enc3_bank(90, 0, 0, 0.0, 100.0, 2.0, 4.0, false, &records);
+    let mut sections = vec![SectionSpec::new(
+        90,
+        0,
+        0,
+        jd_from_et(0.0),
+        jd_from_et(800.0),
+        NumericEncoding::ChebVelocity,
+        8,
+        bank,
+    )];
+    let bytes = assemble(&mut sections);
+    let ep = Ephemeris::from_bytes(&bytes).unwrap();
+    let ets: Vec<f64> = (0..64)
+        .map(|index| ((index * 37) % 790) as f64 + 0.375)
+        .collect();
+    let mut workspace = Workspace::new();
+    let mut scalar_with = Vec::new();
+    let mut scalar_fresh = Vec::new();
+    for &et in &ets {
+        scalar_with.push(
+            ep.state_km_et_with(Target(90), Center(0), et, &mut workspace)
+                .unwrap(),
+        );
+        scalar_fresh.push(ep.state_km_et(Target(90), Center(0), et).unwrap());
+    }
+    let bits = |state: &State<Cartesian>| {
+        [
+            state.position.x.to_bits(),
+            state.position.y.to_bits(),
+            state.position.z.to_bits(),
+            state.velocity.x.to_bits(),
+            state.velocity.y.to_bits(),
+            state.velocity.z.to_bits(),
+        ]
+    };
+    for index in 0..ets.len() {
+        assert_eq!(bits(&scalar_with[index]), bits(&scalar_fresh[index]));
+    }
+    let mut batch = vec![state(0.0, 0.0, 0.0, 0.0, 0.0, 0.0); ets.len()];
+    ep.state_km_et_batch_with(Target(90), Center(0), &ets, &mut batch, &mut workspace)
+        .unwrap();
+    for index in 0..ets.len() {
+        assert_eq!(bits(&batch[index]), bits(&scalar_with[index]));
+    }
+    let queries: Vec<QueryEt> = ets
+        .iter()
+        .map(|&et| QueryEt::new(Target(90), Center(0), et))
+        .collect();
+    let mut many = vec![state(0.0, 0.0, 0.0, 0.0, 0.0, 0.0); ets.len()];
+    ep.states_many_km_et(&queries, &mut many).unwrap();
+    for index in 0..ets.len() {
+        assert_eq!(bits(&many[index]), bits(&scalar_with[index]));
+    }
+}

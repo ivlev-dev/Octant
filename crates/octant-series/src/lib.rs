@@ -39,6 +39,9 @@
 //!   columns of a multi-argument term bank; [`KernelSet::multi_arg_phase`]
 //!   evaluates it and its derivative with respect to the theory time variable.
 //!   An empty phase plane represents all-zero phase offsets (`ZERO_B`).
+//! * [`PolyPhaseBank`] carries a pre-expanded `t^0..=t^4` phase polynomial
+//!   per term; [`KernelSet::poly_phase`] evaluates it without multi-argument
+//!   dot products per date.
 //!
 //! # Kernels
 //!
@@ -174,7 +177,7 @@ const _: fn(f64) -> f64 = libm::sin;
 
 pub mod sincos;
 
-pub use sincos::bank::MultiArgBank;
+pub use sincos::bank::{MultiArgBank, PolyPhaseBank};
 pub use sincos::chebyshev::{
     chebyshev_eval_4dates, chebyshev_eval_4dates_state, chebyshev_eval_4dates_state_with,
     chebyshev_eval_4dates_with, chebyshev_eval_4queries, chebyshev_eval_4queries_state,

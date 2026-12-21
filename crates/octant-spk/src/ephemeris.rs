@@ -18,7 +18,7 @@ use crate::error::EvalError;
 #[cfg(feature = "std")]
 use crate::evaluate::eval_cheb_uniform_fixed_4;
 #[cfg(feature = "std")]
-use crate::evaluate::{ChebFast, EquinoctialFast};
+use crate::evaluate::{EquinoctialFast, FastCheb};
 use crate::evaluate::{RawState, et_from_jd, eval_bank, jd_from_et};
 use crate::workspace::{MAX_PATH, PathTopology, TopoStep, Workspace};
 
@@ -187,7 +187,7 @@ struct BankMeta<'a> {
     end_et: f64,
     section_index: u32,
     bank: NumericBank<'a>,
-    fast: Option<ChebFast<'a>>,
+    fast: Option<FastCheb<'a>>,
     elements: Option<EquinoctialFast>,
 }
 
@@ -360,7 +360,7 @@ impl<'a> Ephemeris<'a> {
 
     fn build(container: Container<'a>, verified: bool) -> Result<Self, EvalError> {
         #[cfg(feature = "std")]
-        let mut banks = Vec::new();
+        let mut banks = Vec::with_capacity(container.section_count());
         for (index, section) in container.sections().enumerate() {
             if section.term_schema != TermSchema::Universal.id() {
                 return Err(DataError::UnsupportedTermSchema {
@@ -434,14 +434,14 @@ impl<'a> Ephemeris<'a> {
                 start_et: et_from_jd(section.validity_start),
                 end_et: et_from_jd(section.validity_end),
                 section_index: index as u32,
-                fast: ChebFast::from_bank(&bank),
+                fast: FastCheb::from_bank(&bank),
                 elements: EquinoctialFast::from_bank(&bank),
                 bank,
             });
             let _ = (index, encoding);
         }
         #[cfg(feature = "std")]
-        banks.sort_by_key(|meta| (meta.target, meta.center));
+        banks.sort_unstable_by_key(|meta| (meta.target, meta.center));
         #[cfg(feature = "std")]
         let (edges, paths, path_steps) = Self::build_graph(&banks);
         Ok(Self {
@@ -460,7 +460,7 @@ impl<'a> Ephemeris<'a> {
 
     #[cfg(feature = "std")]
     fn build_graph(banks: &[BankMeta<'a>]) -> (Vec<Edge>, Vec<PathEntry>, Vec<PreStep>) {
-        let mut edges: Vec<Edge> = Vec::new();
+        let mut edges: Vec<Edge> = Vec::with_capacity(banks.len());
         let mut index = 0_usize;
         while index < banks.len() {
             let meta = &banks[index];
@@ -478,7 +478,7 @@ impl<'a> Ephemeris<'a> {
                 bank_len: (index - start) as u32,
             });
         }
-        let mut nodes: Vec<i32> = Vec::new();
+        let mut nodes: Vec<i32> = Vec::with_capacity(edges.len() * 2);
         for edge in &edges {
             nodes.push(edge.target);
             nodes.push(edge.center);
@@ -491,19 +491,9 @@ impl<'a> Ephemeris<'a> {
         // with hundreds of bodies keep the direct-edge fast path instead.
         if nodes.len() <= 64 && !edges.is_empty() {
             let n_nodes = nodes.len();
-            let mut adj: Vec<Vec<(u32, usize, bool)>> = vec![Vec::new(); n_nodes];
-            for (edge_index, edge) in edges.iter().enumerate() {
-                let Ok(a) = nodes.binary_search(&edge.target) else {
-                    continue;
-                };
-                let Ok(b) = nodes.binary_search(&edge.center) else {
-                    continue;
-                };
-                if a != b {
-                    adj[a].push((edge_index as u32, b, false));
-                    adj[b].push((edge_index as u32, a, true));
-                }
-            }
+            let pair_capacity = n_nodes.saturating_mul(n_nodes.saturating_sub(1));
+            paths.reserve(pair_capacity);
+            path_steps.reserve(pair_capacity.saturating_mul(2).min(65_536));
             let mut overflow = false;
             'outer: for start in 0..n_nodes {
                 let mut prev_node = [usize::MAX; 64];
@@ -517,14 +507,25 @@ impl<'a> Ephemeris<'a> {
                 while head < tail {
                     let current = queue[head];
                     head += 1;
-                    for &(edge, neighbor, reversed) in &adj[current] {
-                        if prev_node[neighbor] != usize::MAX {
+                    let current_id = nodes[current];
+                    for (edge_index, edge) in edges.iter().enumerate() {
+                        let (neighbor, reversed) = if edge.target == current_id {
+                            (edge.center, false)
+                        } else if edge.center == current_id {
+                            (edge.target, true)
+                        } else {
+                            continue;
+                        };
+                        let Ok(neighbor_index) = nodes.binary_search(&neighbor) else {
+                            continue;
+                        };
+                        if prev_node[neighbor_index] != usize::MAX {
                             continue;
                         }
-                        prev_node[neighbor] = current;
-                        prev_edge[neighbor] = edge;
-                        prev_rev[neighbor] = reversed;
-                        queue[tail] = neighbor;
+                        prev_node[neighbor_index] = current;
+                        prev_edge[neighbor_index] = edge_index as u32;
+                        prev_rev[neighbor_index] = reversed;
+                        queue[tail] = neighbor_index;
                         tail += 1;
                     }
                 }
@@ -563,7 +564,7 @@ impl<'a> Ephemeris<'a> {
                 paths.clear();
                 path_steps.clear();
             } else {
-                paths.sort_by_key(|entry| (entry.target, entry.center));
+                paths.sort_unstable_by_key(|entry| (entry.target, entry.center));
                 // Old resolution checks the direct `(target, center)` edge
                 // before any reversed or multi-hop route; keep that priority.
                 for (edge_index, edge) in edges.iter().enumerate() {
@@ -1600,10 +1601,14 @@ impl<'a> Ephemeris<'a> {
                     }
                 }
             }
-            if meta.bank.encoding() != NumericEncoding::ChebUniformFixed {
-                return None;
-            }
-            let states = eval_cheb_uniform_fixed_4(&meta.bank, ets)?;
+            let states = if let Some(fast) = &meta.fast {
+                fast.eval_4(ets)?
+            } else {
+                if meta.bank.encoding() != NumericEncoding::ChebUniformFixed {
+                    return None;
+                }
+                eval_cheb_uniform_fixed_4(&meta.bank, ets)?
+            };
             for lane in 0..4 {
                 accum[lane] = if step.reversed {
                     accum[lane].sub(states[lane])
@@ -1698,6 +1703,9 @@ impl<'a> Ephemeris<'a> {
                 let (grid_start, grid_end) = fast.coverage_sec();
                 lo = lo.max(grid_start);
                 hi = hi.min(grid_end);
+                if !fast.is_uniform() {
+                    all_cheb = false;
+                }
             } else {
                 all_cheb = false;
             }
@@ -2348,59 +2356,7 @@ impl<'a> Ephemeris<'a> {
         km: bool,
         _et: bool,
     ) -> Result<(), EvalError> {
-        if out.len() != queries.len() {
-            return Err(EvalError::LengthMismatch {
-                expected: queries.len(),
-                found: out.len(),
-            });
-        }
-        let mut workspace = Workspace::new();
-        let mut ets = [0.0_f64; 4];
-        for query in queries {
-            ets[0] = date_to_et(query.time)?;
-            self.check_et(query.target.0, query.center.0, ets[0], &mut workspace)?;
-        }
-        let mut index = 0_usize;
-        while index < queries.len() {
-            if index + 4 <= queries.len() {
-                let first = queries[index];
-                let mut same = true;
-                for lane in 0..4 {
-                    let query = queries[index + lane];
-                    if query.target != first.target || query.center != first.center {
-                        same = false;
-                        break;
-                    }
-                    match date_to_et(query.time) {
-                        Ok(value) => ets[lane] = value,
-                        Err(_) => {
-                            same = false;
-                            break;
-                        }
-                    }
-                }
-                if same {
-                    if let Some(states) = self.try_eval_batch4_raw(
-                        first.target.0,
-                        first.center.0,
-                        &ets,
-                        &mut workspace,
-                    ) {
-                        for lane in 0..4 {
-                            out[index + lane] = raw_to_state(states[lane], km);
-                        }
-                        index += 4;
-                        continue;
-                    }
-                }
-            }
-            let query = queries[index];
-            let et = date_to_et(query.time)?;
-            let raw = self.eval_et_raw(query.target.0, query.center.0, et, &mut workspace)?;
-            out[index] = raw_to_state(raw, km);
-            index += 1;
-        }
-        Ok(())
+        self.eval_many_impl(ManyInput::Dates(queries), out, km)
     }
 
     fn states_many_et_impl(
@@ -2409,53 +2365,196 @@ impl<'a> Ephemeris<'a> {
         out: &mut [State<Cartesian>],
         km: bool,
     ) -> Result<(), EvalError> {
-        if out.len() != queries.len() {
+        self.eval_many_impl(ManyInput::Ets(queries), out, km)
+    }
+
+    fn eval_many_impl(
+        &self,
+        input: ManyInput<'_>,
+        out: &mut [State<Cartesian>],
+        km: bool,
+    ) -> Result<(), EvalError> {
+        let n = input.len();
+        if out.len() != n {
             return Err(EvalError::LengthMismatch {
-                expected: queries.len(),
+                expected: n,
                 found: out.len(),
             });
         }
         let mut workspace = Workspace::new();
-        for query in queries {
-            if !query.et.is_finite() {
-                return Err(EvalError::NonFiniteTime);
-            }
-            self.check_et(query.target.0, query.center.0, query.et, &mut workspace)?;
+        for index in 0..n {
+            let et = input.et(index)?;
+            let (target, center) = input.target_center(index);
+            self.check_et(target, center, et, &mut workspace)?;
         }
-        let mut index = 0_usize;
-        while index < queries.len() {
-            if index + 4 <= queries.len() {
-                let first = queries[index];
-                let same = queries[index..index + 4]
-                    .iter()
-                    .all(|query| query.target == first.target && query.center == first.center);
-                if same {
+        let mut chunked = n >= 4;
+        if chunked {
+            let mut index = 0_usize;
+            while index + 4 <= n {
+                let (target, center) = input.target_center(index);
+                for lane in 1..4 {
+                    let (other_target, other_center) = input.target_center(index + lane);
+                    if other_target != target || other_center != center {
+                        chunked = false;
+                        break;
+                    }
+                }
+                if !chunked {
+                    break;
+                }
+                index += 4;
+            }
+        }
+        if chunked {
+            let mut index = 0_usize;
+            while index < n {
+                if index + 4 <= n {
+                    let (target, center) = input.target_center(index);
                     let ets = [
-                        queries[index].et,
-                        queries[index + 1].et,
-                        queries[index + 2].et,
-                        queries[index + 3].et,
+                        input.et(index)?,
+                        input.et(index + 1)?,
+                        input.et(index + 2)?,
+                        input.et(index + 3)?,
                     ];
-                    if let Some(states) = self.try_eval_batch4_raw(
-                        first.target.0,
-                        first.center.0,
-                        &ets,
-                        &mut workspace,
-                    ) {
+                    if let Some(states) =
+                        self.try_eval_batch4_raw(target, center, &ets, &mut workspace)
+                    {
                         for lane in 0..4 {
                             out[index + lane] = raw_to_state(states[lane], km);
                         }
-                        index += 4;
-                        continue;
+                    } else {
+                        for lane in 0..4 {
+                            let raw =
+                                self.eval_et_raw(target, center, ets[lane], &mut workspace)?;
+                            out[index + lane] = raw_to_state(raw, km);
+                        }
+                    }
+                    index += 4;
+                    continue;
+                }
+                let (target, center) = input.target_center(index);
+                let et = input.et(index)?;
+                let raw = self.eval_et_raw(target, center, et, &mut workspace)?;
+                out[index] = raw_to_state(raw, km);
+                index += 1;
+            }
+            return Ok(());
+        }
+        const MAX_GROUPS: usize = 8;
+        #[derive(Clone, Copy)]
+        struct Group {
+            target: i32,
+            center: i32,
+            count: u8,
+            ets: [f64; 4],
+            indices: [usize; 4],
+        }
+        let empty = Group {
+            target: 0,
+            center: 0,
+            count: 0,
+            ets: [0.0_f64; 4],
+            indices: [0_usize; 4],
+        };
+        let mut groups = [empty; MAX_GROUPS];
+        let mut last_slot: Option<usize> = None;
+        for index in 0..n {
+            let (target, center) = input.target_center(index);
+            let et = input.et(index)?;
+            let mut slot = last_slot.filter(|&candidate| {
+                let group = &groups[candidate];
+                group.target == target && group.center == center
+            });
+            if slot.is_none() {
+                for (candidate, group) in groups.iter().enumerate() {
+                    if group.count > 0 && group.target == target && group.center == center {
+                        slot = Some(candidate);
+                        break;
                     }
                 }
             }
-            let query = queries[index];
-            let raw = self.eval_et_raw(query.target.0, query.center.0, query.et, &mut workspace)?;
-            out[index] = raw_to_state(raw, km);
-            index += 1;
+            if slot.is_none() {
+                for (candidate, group) in groups.iter().enumerate() {
+                    if group.count == 0 {
+                        slot = Some(candidate);
+                        break;
+                    }
+                }
+            }
+            last_slot = slot;
+            let Some(slot) = slot else {
+                let raw = self.eval_et_raw(target, center, et, &mut workspace)?;
+                out[index] = raw_to_state(raw, km);
+                continue;
+            };
+            if groups[slot].count == 0 {
+                groups[slot].target = target;
+                groups[slot].center = center;
+            }
+            let count = usize::from(groups[slot].count);
+            groups[slot].ets[count] = et;
+            groups[slot].indices[count] = index;
+            if count == 3 {
+                let ets = groups[slot].ets;
+                let indices = groups[slot].indices;
+                groups[slot].count = 0;
+                if let Some(states) = self.try_eval_batch4_raw(target, center, &ets, &mut workspace)
+                {
+                    for lane in 0..4 {
+                        out[indices[lane]] = raw_to_state(states[lane], km);
+                    }
+                } else {
+                    for lane in 0..4 {
+                        let raw = self.eval_et_raw(target, center, ets[lane], &mut workspace)?;
+                        out[indices[lane]] = raw_to_state(raw, km);
+                    }
+                }
+            } else {
+                groups[slot].count += 1;
+            }
+        }
+        for group in groups {
+            for lane in 0..usize::from(group.count) {
+                let raw =
+                    self.eval_et_raw(group.target, group.center, group.ets[lane], &mut workspace)?;
+                out[group.indices[lane]] = raw_to_state(raw, km);
+            }
         }
         Ok(())
+    }
+}
+
+enum ManyInput<'a> {
+    Dates(&'a [Query]),
+    Ets(&'a [QueryEt]),
+}
+
+impl ManyInput<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Dates(queries) => queries.len(),
+            Self::Ets(queries) => queries.len(),
+        }
+    }
+
+    fn target_center(&self, index: usize) -> (i32, i32) {
+        match self {
+            Self::Dates(queries) => {
+                let query = queries[index];
+                (query.target.0, query.center.0)
+            }
+            Self::Ets(queries) => {
+                let query = queries[index];
+                (query.target.0, query.center.0)
+            }
+        }
+    }
+
+    fn et(&self, index: usize) -> Result<f64, EvalError> {
+        match self {
+            Self::Dates(queries) => date_to_et(queries[index].time),
+            Self::Ets(queries) => Ok(queries[index].et),
+        }
     }
 }
 

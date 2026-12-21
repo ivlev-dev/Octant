@@ -981,3 +981,164 @@ fn multi_arg_phase_rejects_inconsistent_bank() {
     };
     let _ = kernel.multi_arg_phase(&bank, &[0.0], &[0.0], &[1.0, 1.0]);
 }
+
+fn poly_fixture(count: usize, seed: u64) -> (std::vec::Vec<f64>, std::vec::Vec<f64>) {
+    let coefficients = samples(5 * count, 2.5, seed);
+    let amplitudes = samples(count, 1.25, seed ^ 0x5a5a);
+    (coefficients, amplitudes)
+}
+
+#[test]
+fn poly_bank_layout_checks() {
+    use crate::PolyPhaseBank;
+
+    let good = PolyPhaseBank {
+        coefficients: &[0.0; 10],
+        count: 2,
+        cosine: false,
+    };
+    assert!(good.is_consistent());
+    assert_eq!(good.plane(4).len(), 2);
+    let short = PolyPhaseBank {
+        coefficients: &[0.0; 9],
+        count: 2,
+        cosine: false,
+    };
+    assert!(!short.is_consistent());
+    let overflow = PolyPhaseBank {
+        coefficients: &[],
+        count: usize::MAX,
+        cosine: false,
+    };
+    assert!(!overflow.is_consistent());
+}
+
+#[test]
+#[should_panic(expected = "inconsistent polynomial-phase bank")]
+fn poly_phase_rejects_inconsistent_bank() {
+    use crate::{KernelSet, PolyPhaseBank};
+
+    let kernel = KernelSet::of(crate::Strategy::Scalar).expect("scalar");
+    let bank = PolyPhaseBank {
+        coefficients: &[0.0; 4],
+        count: 1,
+        cosine: false,
+    };
+    let _ = kernel.poly_phase(&bank, 0.0, &[1.0]);
+}
+
+#[test]
+#[should_panic(expected = "one amplitude per term")]
+fn poly_phase_rejects_amplitude_length_mismatch() {
+    use crate::{KernelSet, PolyPhaseBank};
+
+    let kernel = KernelSet::of(crate::Strategy::Scalar).expect("scalar");
+    let bank = PolyPhaseBank {
+        coefficients: &[0.0; 5],
+        count: 1,
+        cosine: false,
+    };
+    let _ = kernel.poly_phase(&bank, 0.0, &[1.0, 2.0]);
+}
+
+#[test]
+fn poly_scalar_matches_manual_formula_bit_for_bit() {
+    use crate::{KernelSet, PolyPhaseBank};
+
+    let count = 19;
+    let (coefficients, amplitudes) = poly_fixture(count, 0x7001);
+    let t = 0.37_f64;
+    let scalar = KernelSet::of(Strategy::Scalar).expect("scalar");
+    for cosine in [false, true] {
+        let bank = PolyPhaseBank {
+            coefficients: &coefficients,
+            count,
+            cosine,
+        };
+        let (got_value, got_rate) = scalar.poly_phase(&bank, t, &amplitudes);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let t4 = t3 * t;
+        let mut want_value = 0.0_f64;
+        let mut want_rate = 0.0_f64;
+        for term in 0..count {
+            let phase = coefficients[term]
+                + coefficients[count + term] * t
+                + coefficients[2 * count + term] * t2
+                + coefficients[3 * count + term] * t3
+                + coefficients[4 * count + term] * t4;
+            let phase_rate = coefficients[count + term]
+                + coefficients[2 * count + term] * (2.0 * t)
+                + coefficients[3 * count + term] * (3.0 * t2)
+                + coefficients[4 * count + term] * (4.0 * t3);
+            let gain = amplitudes[term];
+            let (sine, cos) = portable::sin_cos(phase);
+            if cosine {
+                want_value += gain * cos;
+                want_rate -= gain * phase_rate * sine;
+            } else {
+                want_value += gain * sine;
+                want_rate += gain * phase_rate * cos;
+            }
+        }
+        assert_eq!(got_value.to_bits(), want_value.to_bits(), "cosine={cosine}");
+        assert_eq!(got_rate.to_bits(), want_rate.to_bits(), "cosine={cosine}");
+    }
+}
+
+#[test]
+fn poly_kernels_agree_across_counts_and_tails() {
+    use crate::{KernelSet, PolyPhaseBank};
+
+    let scalar = KernelSet::of(Strategy::Scalar).expect("scalar");
+    for count in [0_usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 37] {
+        let (coefficients, amplitudes) = poly_fixture(count, 0x7100 + count as u64);
+        let t = -0.613_f64;
+        let scale: f64 = amplitudes.iter().map(|a| a.abs()).sum::<f64>().max(1.0);
+        for cosine in [false, true] {
+            let bank = PolyPhaseBank {
+                coefficients: &coefficients,
+                count,
+                cosine,
+            };
+            let (want_value, want_rate) = scalar.poly_phase(&bank, t, &amplitudes);
+            for kernel in kernels() {
+                let (got_value, got_rate) = kernel.poly_phase(&bank, t, &amplitudes);
+                let tolerance = 1.0e-11 * scale;
+                assert!(
+                    (got_value - want_value).abs() <= tolerance,
+                    "{} count={count} cosine={cosine} value: {got_value} vs {want_value}",
+                    kernel.name()
+                );
+                assert!(
+                    (got_rate - want_rate).abs() <= tolerance,
+                    "{} count={count} cosine={cosine} rate: {got_rate} vs {want_rate}",
+                    kernel.name()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn poly_reference_strategy_handles_large_phases() {
+    use crate::{KernelSet, PolyPhaseBank};
+
+    let reference = KernelSet::of(Strategy::Reference).expect("reference");
+    let coefficient = core::f64::consts::TAU;
+    let coefficients = [0.0, coefficient, 0.0, 0.0, 0.0];
+    let bank = PolyPhaseBank {
+        coefficients: &coefficients,
+        count: 1,
+        cosine: true,
+    };
+    // phase(t) = TAU * 5e7 radians: the platform/reference kernel must reduce it.
+    let t = 5.0e7_f64;
+    let (value, rate) = reference.poly_phase(&bank, t, &[1.0]);
+    let phase = coefficient * t;
+    assert!((value - phase.cos()).abs() < 1.0e-12, "value {value}");
+    assert!(
+        (rate - coefficient * -phase.sin()).abs() < 1.0e-12,
+        "rate {rate}"
+    );
+}

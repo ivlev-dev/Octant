@@ -356,6 +356,37 @@ impl<'a> SectionData<'a> {
         let count = self.count;
         let mut acc = [0.0_f64; LANES];
         let mut done = 0;
+        // Full 32-term chunks compute all phases and evaluate one
+        // `sin_cos_batch` call instead of a function-pointer call every four
+        // terms. The per-lane accumulation order and every kernel result match
+        // the four-term loop below, so the output stays bit-identical.
+        const DENSE_CHUNK: usize = 32;
+        let mut phases = [0.0_f64; DENSE_CHUNK];
+        let mut s_buf = [0.0_f64; DENSE_CHUNK];
+        let mut c_buf = [0.0_f64; DENSE_CHUNK];
+        let mut sin_buf = [0.0_f64; DENSE_CHUNK];
+        let mut cos_buf = [0.0_f64; DENSE_CHUNK];
+        while done + DENSE_CHUNK <= count {
+            for lane in 0..DENSE_CHUNK {
+                let (s_lane, c_lane, argument) = term(done + lane);
+                let (phase0, phase1) = arguments.pair(usize::from(argument)).unwrap_or((0.0, 0.0));
+                phases[lane] = phase0 + phase1 * t;
+                s_buf[lane] = s_lane;
+                c_buf[lane] = c_lane;
+            }
+            kernel.sin_cos_batch(&phases, &mut sin_buf, &mut cos_buf);
+            for lane in 0..DENSE_CHUNK {
+                acc[lane % LANES] += contribution(
+                    s_buf[lane],
+                    c_buf[lane],
+                    sin_buf[lane],
+                    cos_buf[lane],
+                    self.zero_s,
+                    self.zero_c,
+                );
+            }
+            done += DENSE_CHUNK;
+        }
         while done + LANES <= count {
             let mut phases = [0.0_f64; LANES];
             let mut s = [0.0_f64; LANES];

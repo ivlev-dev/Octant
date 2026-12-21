@@ -373,7 +373,7 @@ impl<'a> Planetary<'a> {
                 found: container.header().theory_id,
             })?;
 
-        let mut bodies: Vec<BodyData<'a>> = Vec::new();
+        let mut bodies: Vec<BodyData<'a>> = Vec::with_capacity(theory.bodies().len());
         let mut max_argument = 0.0_f64;
         // True once the current body took its argument table from its first
         // bank; every later section of the body must reference the same table.
@@ -410,7 +410,9 @@ impl<'a> Planetary<'a> {
                         phase0: F64Array::new(&[]),
                         phase1: F64Array::new(&[]),
                     },
-                    sections: Vec::new(),
+                    sections: Vec::with_capacity(
+                        container.sections_for_body(section.body_id).count(),
+                    ),
                     validity: (section.validity_start, section.validity_end),
                 });
                 shared_table = false;
@@ -453,10 +455,16 @@ impl<'a> Planetary<'a> {
                     return Err(DataError::InvalidSection);
                 }
             } else {
-                for index in 0..arguments {
-                    let p0 = phase0.get(index).unwrap_or(0.0);
-                    let p1 = phase1.get(index).unwrap_or(0.0);
-                    max_argument = max_argument.max(p0.abs() + p1.abs() * MAX_ABS_T);
+                if let (Some(p0), Some(p1)) = (phase0.as_slice(), phase1.as_slice()) {
+                    for (&p0, &p1) in p0.iter().take(arguments).zip(p1.iter().take(arguments)) {
+                        max_argument = max_argument.max(p0.abs() + p1.abs() * MAX_ABS_T);
+                    }
+                } else {
+                    for index in 0..arguments {
+                        let p0 = phase0.get(index).unwrap_or(0.0);
+                        let p1 = phase1.get(index).unwrap_or(0.0);
+                        max_argument = max_argument.max(p0.abs() + p1.abs() * MAX_ABS_T);
+                    }
                 }
                 data.arguments = ArgumentTable { phase0, phase1 };
                 shared_table = true;
@@ -1913,18 +1921,34 @@ fn fill_trig_4dates(
     count: usize,
     workspace: &mut Workspace,
 ) {
-    let mut phases = phase0
-        .as_bytes()
-        .chunks_exact(8)
-        .zip(phase1.as_bytes().chunks_exact(8));
-    for argument in 0..count {
-        let (p0, p1) = match phases.next() {
-            Some((left, right)) => (read_f64(left), read_f64(right)),
-            None => (0.0, 0.0),
-        };
-        let base = argument * 4;
-        for date in 0..4 {
-            workspace.phases4[base + date] = p0 + p1 * times[date];
+    if let (Some(p0), Some(p1)) = (phase0.as_slice(), phase1.as_slice()) {
+        let p0 = &p0[..count.min(p0.len())];
+        let p1 = &p1[..count.min(p1.len())];
+        for (argument, (&p0, &p1)) in p0.iter().zip(p1).enumerate() {
+            let base = argument * 4;
+            workspace.phases4[base] = p0 + p1 * times[0];
+            workspace.phases4[base + 1] = p0 + p1 * times[1];
+            workspace.phases4[base + 2] = p0 + p1 * times[2];
+            workspace.phases4[base + 3] = p0 + p1 * times[3];
+        }
+        let filled = p0.len().min(p1.len());
+        for slot in &mut workspace.phases4[filled * 4..count * 4] {
+            *slot = 0.0;
+        }
+    } else {
+        let mut phases = phase0
+            .as_bytes()
+            .chunks_exact(8)
+            .zip(phase1.as_bytes().chunks_exact(8));
+        for argument in 0..count {
+            let (p0, p1) = match phases.next() {
+                Some((left, right)) => (read_f64(left), read_f64(right)),
+                None => (0.0, 0.0),
+            };
+            let base = argument * 4;
+            for date in 0..4 {
+                workspace.phases4[base + date] = p0 + p1 * times[date];
+            }
         }
     }
     kernels.sin_cos_4dates(
@@ -1951,6 +1975,10 @@ fn fill_trig_4dates_parallel(
         return;
     }
     let chunk = chunk.max(1);
+    let native = match (phase0.as_slice(), phase1.as_slice()) {
+        (Some(p0), Some(p1)) => Some((p0, p1)),
+        _ => None,
+    };
     let phase0 = phase0.as_bytes();
     let phase1 = phase1.as_bytes();
     let phases = &mut workspace.phases4[..count * 4];
@@ -1962,13 +1990,22 @@ fn fill_trig_4dates_parallel(
         .for_each(|(chunk_index, (trig_chunk, phase_chunk))| {
             let start = chunk_index * chunk;
             for argument in 0..trig_chunk.len() {
-                let offset = (start + argument) * 8;
-                let (p0, p1) = match (
-                    phase0.get(offset..offset + 8),
-                    phase1.get(offset..offset + 8),
-                ) {
-                    (Some(p0), Some(p1)) => (read_f64(p0), read_f64(p1)),
-                    _ => (0.0, 0.0),
+                let index = start + argument;
+                let (p0, p1) = match native {
+                    Some((p0, p1)) => (
+                        p0.get(index).copied().unwrap_or(0.0),
+                        p1.get(index).copied().unwrap_or(0.0),
+                    ),
+                    None => {
+                        let offset = index * 8;
+                        match (
+                            phase0.get(offset..offset + 8),
+                            phase1.get(offset..offset + 8),
+                        ) {
+                            (Some(p0), Some(p1)) => (read_f64(p0), read_f64(p1)),
+                            _ => (0.0, 0.0),
+                        }
+                    }
                 };
                 let base = argument * 4;
                 for (date, &t) in times.iter().enumerate() {

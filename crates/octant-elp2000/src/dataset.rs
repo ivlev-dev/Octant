@@ -285,8 +285,8 @@ impl<'a> Elp82b<'a> {
             .body_validity(BODY_ID)
             .ok_or(DataError::MissingBody { body_id: BODY_ID })?;
 
-        let mut main = Vec::new();
-        let mut linear = Vec::new();
+        let mut main = Vec::with_capacity(usize::from(LAST_MAIN_SERIES));
+        let mut linear = Vec::with_capacity(usize::from(SERIES_COUNT - LAST_MAIN_SERIES));
         let mut seen = [false; SERIES_COUNT as usize + 1];
 
         for section in container.sections_for_body(BODY_ID) {

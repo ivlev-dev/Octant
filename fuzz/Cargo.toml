@@ -11,6 +11,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 octant-data = { path = "../crates/octant-data", default-features = false }
 octant-elp2000 = { path = "../crates/octant-elp2000", default-features = false, features = ["std"] }
+octant-elpmpp02 = { path = "../crates/octant-elpmpp02", default-features = false, features = ["std"] }
 octant-planetary = { path = "../crates/octant-planetary", default-features = false, features = ["std"] }
 octant-vsop87 = { path = "../crates/octant-vsop87", default-features = false, features = ["std", "vsop87a"] }
 
