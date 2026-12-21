@@ -1,22 +1,25 @@
-# Fuzzing the `.octant` container parser
+# Фаззинг парсера контейнеров `.octant`
 
-The parser in `crates/octant-data` is a safety boundary: it reads memory-mapped
-files that may be truncated, corrupted or produced by a buggy converter. The
-parsing/validation path is `no_std`, allocation-free and free of `unsafe`
-(three audited zero-copy `F64Array`/`I16Array`/`U16Array::as_slice` helpers in
-`container.rs` are the only `allow(unsafe_code)` there; see THREAT_MODEL T-11),
-but a validation mistake would still be a correctness and availability bug (a panic, an out-of-bounds
-slice, an infinite loop) or a way to make the evaluator consume non-finite
-coefficients. These targets exist to keep that boundary honest.
+Парсер в `crates/octant-data` является границей безопасности: он читает
+отображённые в память файлы, которые могут быть обрезаны, повреждены или
+созданы сбойным конвертером. Путь разбора и валидации работает в `no_std`,
+не выделяет память и не содержит `unsafe` (три проверенных zero-copy-хелпера
+`F64Array`/`I16Array`/`U16Array::as_slice` в `container.rs` — единственные
+места с `allow(unsafe_code)`; см. THREAT_MODEL T-11), но ошибка валидации всё
+равно стала бы дефектом корректности и доступности (паника, выход за границы
+среза, бесконечный цикл) или способом заставить вычислитель потреблять
+нефинитные коэффициенты. Эти цели существуют, чтобы эта граница оставалась
+честной.
 
-Nothing here changes the parser. `crates/**` is untouched. The only accepted
-wire format is `format_version = 5`, `term_schema = 8` with 128-byte header and
-section records, analytical `OCTBANK4` banks (`bank_version = 4`), numerical
-`OCTNUM4` banks (`bank_version = 4`) and an optional `OCTIDX1` container index;
-there are no legacy schema-1/3/5/6 targets or seeds and legacy container versions
-v1..v4 are rejected (`UnsupportedVersion { found, supported: 5 }`).
+Здесь ничто не меняет парсер. `crates/**` не затрагивается. Единственный
+допустимый формат на уровне байтов — `format_version = 5`, `term_schema = 8`,
+со 128-байтовым заголовком и записями секций, аналитическими банками
+`OCTBANK4` (`bank_version = 4`), численными банками `OCTNUM4`
+(`bank_version = 4`) и опциональным индексом контейнера `OCTIDX1`; целей или
+семян для legacy-схем 1/3/5/6 нет, а legacy-версии контейнеров v1..v4
+отклоняются (`UnsupportedVersion { found, supported: 5 }`).
 
-## Layout
+## Структура
 
 ```text
 fuzz/
@@ -26,44 +29,50 @@ fuzz/
 │   ├── common.rs              parse + walk every accessor, edit-script helper
 │   ├── container.rs           arbitrary bytes, current v5 layout
 │   ├── container_v4.rs        edit script over elp82b.octant (v5)
-│   └── theories.rs            Planetary/Elp82b/Dataset::from_bytes caches
+│   └── theories.rs            Elpmpp02/Planetary/Elp82b/Dataset::from_bytes caches
 ├── scripts/make-corpus.py     deterministic prefix corpus generator
 ├── fuzz_like/                 standalone harness used when cargo-fuzz is absent
 └── run-fuzz-like.sh           one-command fallback runner
 ```
 
-## What is covered
+## Что покрывается
 
-| Input class | Target | Boundary exercised |
+| Класс входных данных | Цель | Проверяемая граница |
 |---|---|---|
-| arbitrary bytes | `container` | magic, format version, endianness, truncation |
-| ELP82B prefix / field edits | `container_v4`, `container` | 128-byte section records, `OCTBANK4` bank header (bank_version 4), zero/interleaved planes, calibration/period/linear planes, `u16` indices, chunked SHA-256 table/root |
-| theory caches | `theories` | `Planetary::from_bytes`, `Elp82b::from_bytes`, VSOP87 `Dataset::from_bytes`: section caches, shared argument tables, kernel bounds |
-| every truncation | corpus prefixes + `edit_seed` | short reads, mmap length changes, `total_len` mismatch |
-| optional index | `synthetic/planetary-shared-index.octant` | `OCTIDX1` pair/edge tables, section references, index bounds |
-| numerical banks | `synthetic/numeric-*.octant` | all `OCTNUM4` encodings 1..7 (stored/derived velocity, normalized velocity, Lagrange/Lagrange18/Hermite/split-Hermite grids and block indexes, MDA, Kepler uniform/nonuniform, Elements 12/17), compact exact-payload fixed record strides (legacy 64-byte padded zero-tail strides covered by unit tests), record accessors and flags |
-| unsupported legacy ids | `container` | `format_version != 5`, `term_schema != 8` and `bank_version != 4` are rejected with a typed error |
+| произвольные байты | `container` | магия, версия формата, порядок байтов, усечение |
+| префиксы ELP82B / правки полей | `container_v4`, `container` | 128-байтовые записи секций, заголовок банка `OCTBANK4` (bank_version 4), нулевые/перемежающиеся плоскости, плоскости калибровки/периода/линейные, индексы `u16`, таблица/корень чанкового SHA-256 |
+| кэши теорий | `theories` | `Elpmpp02::from_bytes` (многоаргументные банки ELP/MPP02, `arg_set = 2`, `param_set = 2/3`, секции с 4/13 аргументами), `Planetary::from_bytes`, `Elp82b::from_bytes`, VSOP87 `Dataset::from_bytes`: кэши секций, общие таблицы аргументов, границы ядер |
+| каждое усечение | префиксы корпуса + `edit_seed` | короткие чтения, изменение длины mmap, несоответствие `total_len` |
+| опциональный индекс | `synthetic/planetary-shared-index.octant` | таблицы пар/рёбер `OCTIDX1`, ссылки на секции, границы индекса |
+| численные банки | `synthetic/numeric-*.octant` | все кодировки `OCTNUM4` 1..7 (хранимая/вычисляемая скорость, нормализованная скорость, сетки и блочные индексы Lagrange/Lagrange18/Hermite/split-Hermite, MDA, Kepler равномерный/неравномерный, Elements 12/17), компактные фиксированные шаги записей с точной полезной нагрузкой (устаревшие шаги с 64-байтовым выравниванием и нулевым хвостом покрыты модульными тестами), аксессоры записей и флаги |
+| неподдерживаемые legacy-id | `container` | `format_version != 5`, `term_schema != 8` и `bank_version != 4` отклоняются типизированной ошибкой |
 
-The corpus generator writes prefixes at every structural boundary: 0..128 and
-the header fields, the end of the section table, every bank start/header/end,
-the last byte and every 8 KiB. Prefix seeds are intentionally invalid; the
-property is that they produce a typed `DataError`, never a panic.
+Генератор корпуса записывает префиксы на каждой структурной границе: 0..128 и
+поля заголовка, конец таблицы секций, начало/заголовок/конец каждого банка,
+последний байт и каждые 8 KiB. Префиксные семена намеренно невалидны; свойство
+в том, что они порождают типизированную `DataError`, но никогда не панику.
 
-The committed `vsop87a..e.octant` and `elp82b.octant` v5 files are the real
-seeds. `make-corpus.py` generates the synthetic analytic shared-table layout
-(with and without `OCTIDX1` index) and compact synthetic `OCTNUM4` seeds for
-every encoding, flag family and index variant (encodings 1/3/5 use exact
-compact payload strides and 64-byte-aligned banks; legacy padded zero-tail
-strides are covered by the unit tests in `octant-data`). The full
-corpus contains **1 185 seeds** (including the v5 chunk table/root boundaries;
-~13 MB); it stays in the low double-digit megabytes. The synthetic containers contain no real ephemeris
-values; they exist because the IMCCE planetary containers and JPL DE kernels
-are fetch-only and cannot be committed. No synthetic legacy containers are
-generated: schema-1/3/5/6 inputs would only exercise the rejection path.
+Закоммиченные файлы v5 `vsop87a..e.octant` и `elp82b.octant` — настоящие
+семена. `make-corpus.py` генерирует синтетическую аналитическую раскладку с
+общей таблицей (с индексом `OCTIDX1` и без него), синтетическое семя
+многоаргументной теории `elpmpp02-synthetic.octant` (`arg_set = 2`,
+`param_set = 2`, `ZERO_B`, банки с 4 и 13 аргументами, метаданные секции
+ELP/MPP02) и компактные синтетические семена `OCTNUM4` для каждой кодировки,
+семейства флагов и варианта индекса (кодировки 1/3/5 используют точные
+компактные шаги полезной нагрузки и 64-байтовое выравнивание банков;
+устаревшие шаги с дополнением нулевым хвостом покрыты модульными тестами в
+`octant-data`). Полный корпус содержит **1 264 семени** (включая границы
+таблицы/корня чанкового SHA-256 в v5 и префиксы синтетического семени
+ELP/MPP02; ~13 МБ); он остаётся в районе низких двузначных мегабайт.
+Синтетические контейнеры не содержат реальных значений эфемерид; они
+существуют потому, что планетарные контейнеры IMCCE, серии ELP/MPP02, ядра
+INPOP21a/EPM и JPL DE доступны только через загрузку и не могут быть
+закоммичены. Синтетические устаревшие контейнеры не генерируются: входы схем
+1/3/5/6 проверяли бы только путь отклонения.
 
-## With cargo-fuzz (recommended)
+## С cargo-fuzz (рекомендуется)
 
-Requires nightly Rust and `cargo-fuzz`:
+Требуются nightly Rust и `cargo-fuzz`:
 
 ```bash
 rustup toolchain install nightly
@@ -75,53 +84,56 @@ cargo +nightly fuzz run container_v4 -- -dict=fuzz/octant.dict -max_total_time=3
 cargo +nightly fuzz run theories fuzz/corpus/synthetic -- -dict=fuzz/octant.dict -max_total_time=300
 ```
 
-The per-target corpus directories are `fuzz/corpus/<target>`. The generator
-creates `vsop87`, `elp82b` and `synthetic`; point `container_v4` at the ELP
-group if you prefer an explicit corpus:
+Каталоги корпусов для каждой цели — `fuzz/corpus/<target>`. Генератор
+создаёт `vsop87`, `elp82b` и `synthetic`; направьте `container_v4` на группу
+ELP, если предпочитаете явный корпус:
 
 ```bash
 cargo +nightly fuzz run container_v4 fuzz/corpus/elp82b -- -dict=fuzz/octant.dict
 ```
 
-Crashes are written to `fuzz/artifacts/<target>/`. A crash is a release
-blocker: reduce it (`cargo fuzz tmin ...`), add it to the seed corpus, and fix
-the validator before shipping. Do not silence it by loosening the check.
+Крэши записываются в `fuzz/artifacts/<target>/`. Крэш — блокер релиза:
+сократите его (`cargo fuzz tmin ...`), добавьте в корпус семян и исправьте
+валидатор до выпуска. Не заглушайте его ослаблением проверки.
 
-## Without cargo-fuzz
+## Без cargo-fuzz
 
-`cargo-fuzz` is not installed in every environment. `fuzz_like` builds the real
-parser (default features off, release mode) and runs the same corpus with a
-deterministic mutation schedule derived from file content, so a failure is
-reproducible from the same tree:
+`cargo-fuzz` установлен не в каждом окружении. `fuzz_like` собирает настоящий
+парсер (с отключёнными фичами по умолчанию, в release-режиме) и прогоняет тот
+же корпус с детерминированным расписанием мутаций, производным от содержимого
+файла, так что сбой воспроизводим из того же дерева:
 
 ```bash
 ./fuzz/run-fuzz-like.sh 200     # 200 mutations per valid seed (100 OK reported)
 ```
 
-It checks:
+Он проверяет:
 
-1. every non-prefix seed parses with `Verify::Payload`;
-2. every prefix (all lengths up to 4 KiB, then every 8 KiB, plus the tail)
-   either parses or returns a typed error, and every accepted prefix is walked;
-3. mutations of each valid seed (bit flips, byte writes, zero runs, block
-   copies, truncation) never panic and never expose an unchecked accessor;
-4. random buffers up to 4 KiB never panic.
+1. каждое семя, не являющееся префиксом, разбирается с `Verify::Payload`;
+2. каждый префикс (все длины до 4 KiB, затем каждые 8 KiB, плюс хвост) либо
+   разбирается, либо возвращает типизированную ошибку, и каждый принятый
+   префикс обходится;
+3. мутации каждого валидного семени (инверсии битов, записи байтов, серии
+   нулей, копирование блоков, усечение) никогда не паникуют и не открывают
+   непроверенный аксессор;
+4. случайные буферы до 4 KiB никогда не паникуют.
 
-The harness is deterministic: no clock, no OS entropy, fixed mutation budget.
-It is not a substitute for coverage-guided fuzzing and does not claim to prove
-absence of bugs.
+Харнесс детерминирован: без часов, без энтропии ОС, с фиксированным бюджетом
+мутаций. Он не заменяет фаззинг с покрытием и не претендует на
+доказательство отсутствия ошибок.
 
-## Seeds and reproducibility
+## Семена и воспроизводимость
 
-`fuzz/scripts/make-corpus.py` copies the committed v5 containers byte-for-byte,
-builds the synthetic shared-table and numeric seeds described above, and
-generates prefixes for all of them. The real
-VSOP2013/VSOP2010/TOP2013/TOP2010 and JPL DE series are **not** used: they are
-fetch-only and must never be committed, not even as fuzz seeds. See
-`docs/licenses.md`.
+`fuzz/scripts/make-corpus.py` побайтово копирует закоммиченные контейнеры v5,
+строит синтетические семена с общей таблицей и численные семена, описанные
+выше, и генерирует префиксы для всех них. Реальные серии
+VSOP2013/VSOP2010/TOP2013/TOP2010, ELP/MPP02, INPOP21a, EPM2021/EPM2021H и
+JPL DE **не** используются: они доступны только через загрузку и никогда не
+должны коммититься, даже как фаззинг-семена. См. `docs/licenses.md`.
 
-Generated corpora are ignored by git. `container_v4` embeds the committed ELP82B
-container with `include_bytes!`, so a fresh clone builds without running the
-generator; the `theories` target starts from the generated corpus directories
-(`vsop87`, `elp82b`, `synthetic`). Set `OCTANT_FUZZ_CORPUS_DIR` to keep a
-generated corpus outside the worktree (the CI job does this).
+Сгенерированные корпуса игнорируются git. `container_v4` встраивает
+закоммиченный контейнер ELP82B через `include_bytes!`, поэтому свежий клон
+собирается без запуска генератора; цель `theories` стартует из сгенерированных
+каталогов корпусов (`vsop87`, `elp82b`, `synthetic`). Задайте
+`OCTANT_FUZZ_CORPUS_DIR`, чтобы хранить сгенерированный корпус вне worktree
+(это делает CI-задача).

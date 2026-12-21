@@ -1,12 +1,12 @@
-# Benchmarks
+# Бенчмарки
 
-Criterion benchmarks live in `crates/octant-tests/benches/eval.rs`
-(`harness = false`, `[[bench]] name = "eval"`). The composite-system bench is
-`crates/octant-tests/benches/system.rs` (`[[bench]] name = "system"`).
-`octant-elp2000` and `octant-planetary` have their own benches. CI checks that
-they compile (`cargo bench --no-run`); numbers are collected manually.
+Бенчмарки Criterion находятся в `crates/octant-tests/benches/eval.rs`
+(`harness = false`, `[[bench]] name = "eval"`). Бенчмарк составной системы —
+`crates/octant-tests/benches/system.rs` (`[[bench]] name = "system"`). У
+`octant-elp2000` и `octant-planetary` свои бенчмарки. CI проверяет, что они
+компилируются (`cargo bench --no-run`); цифры собираются вручную.
 
-## Running
+## Запуск
 
 ```bash
 cargo bench -p octant-tests                                  # analytical theories, default kernel
@@ -15,588 +15,938 @@ cargo bench -p octant-tests -- a/j2000/state/Earth           # one case
 cargo bench -p octant-tests --no-default-features            # portable kernels only
 cargo bench -p octant-tests --bench system                   # composite System (needs planetary + ELP data)
 cargo bench -p octant-elp2000 --features bench-kernels,parallel
+cargo bench -p octant-elpmpp02 [--features bench-kernels,parallel] # fetch-only MPP02 data
 cargo bench -p octant-planetary                              # needs OCTANT_PLANETARY_DIR
 ```
 
-The `bench-kernels` feature (on by default in `octant-tests`) exposes
-`Dataset::kernel_name` and `Dataset::state_with_kernel`, which the `kernels`
-group uses to force each backend. It is a measurement hook, not stable API.
+Фича `bench-kernels` (включена по умолчанию в `octant-tests`) открывает
+`Dataset::kernel_name` и `Dataset::state_with_kernel`, которые группа `kernels`
+использует для принудительного выбора каждого бэкенда. Это измерительный хук,
+а не стабильный API.
 
-## Environment and data
+## Окружение и данные
 
-Development machine for the recorded tables: AMD Ryzen 5 3500U (Zen+, 4C/8T),
-Linux x86_64, release profile, rustc 1.100.1, AVX2 + FMA selected. The machine
-is noisy (governor/frequency/load), so read ratios and record machine,
-toolchain, governor, `kernel_name()` and data/archive SHA-256 next to any
-published absolute number. The historical tables used
-`scaling_governor = conservative` (2.1 GHz max, 1.1–1.5 GHz during runs) or
-`performance` (~2.3–3.4 GHz, loadavg 3–5); absolute values across regimes are
-not comparable.
+Машина разработки для записанных таблиц: AMD Ryzen 5 3500U (Zen+, 4C/8T),
+Linux x86_64, профиль release, rustc 1.100.1, выбраны AVX2 + FMA. Машина
+шумная (governor/частота/нагрузка), поэтому читайте отношения и записывайте
+рядом с любым опубликованным абсолютным числом машину, тулчейн, governor,
+`kernel_name()` и SHA-256 данных/архива. Исторические таблицы использовали
+`scaling_governor = conservative` (макс. 2,1 ГГц, 1,1–1,5 ГГц во время
+прогонов) или `performance` (~2,3–3,4 ГГц, loadavg 3–5); абсолютные значения
+между режимами несравнимы.
 
-Data environments: `OCTANT_PLANETARY_DIR` (default
-`/tmp/octant-planetary-out` for `octant-planetary`, `/tmp/opencode/planetary-out`
-for `system`), `OCTANT_PLANETARY_DATA` (raw `.ctl`, default
-`/tmp/octant-planetary-data`), `OCTANT_SYSTEM_BENCH_ROUNDS`.
-`octant-spk`/`octant-jpl` real-kernel checks take `OCTANT_JPL_DE440S`; converted
-containers live outside the repository. Current v5 caches:
-`~/.cache/jpl-converted-v5` (15 files; content and states bit-for-bit identical
-to v4 compact) and `~/.cache/v5-planetary`; the v4 compact and 64-byte-padded
-comparison outputs (`~/.cache/jpl-converted-compact`,
-`~/.cache/jpl-converted-v4pad`) are historical baselines.
+Переменные окружения данных: `OCTANT_PLANETARY_DIR` (по умолчанию
+`/tmp/octant-planetary-out` для `octant-planetary`,
+`/tmp/opencode/planetary-out` для `system`), `OCTANT_PLANETARY_DATA` (сырые
+`.ctl`, по умолчанию `/tmp/octant-planetary-data`),
+`OCTANT_SYSTEM_BENCH_ROUNDS`. Проверки реальных ядер
+`octant-spk`/`octant-jpl` используют `OCTANT_JPL_DE440S`;
+преобразованные контейнеры находятся вне репозитория. Текущие кэши v5:
+`~/.cache/jpl-converted-v5` (15 файлов; содержимое и состояния побитово
+идентичны компактному v4) и `~/.cache/v5-planetary`; выходы сравнения
+компактного v4 и 64-байтово-дополненного
+(`~/.cache/jpl-converted-compact`, `~/.cache/jpl-converted-v4pad`) —
+исторические базы. Бенчмарки/тесты `octant-elpmpp02` используют
+`OCTANT_ELPMPP02_FILE` (или
+`OCTANT_ELPMPP02_DIR`/`OCTANT_ELPMPP02_LLR_FILE`/`OCTANT_ELPMPP02_DE405_FILE`
+для тестов, кандидаты бенчмарка по умолчанию —
+`~/.cache/elpmpp02-converted/elpmpp02-llr.octant` и
+`/tmp/elpmpp02-converted/elpmpp02-llr.octant`). Контейнеры
+INPOP21a/EPM2021/EPM2021H находятся в `~/.cache/inpop21a-converted` и
+`~/.cache/epm-converted`; опциональные тесты используют
+`OCTANT_INPOP_SPK`/`OCTANT_EPM_SPK`.
 
-## Y2 — container v5 (chunked SHA-256) and SHA-NI converter (current)
+## OPT-A — ELP/MPP02 и общее SIMD-ядро фаз (текущее)
 
-Release, paired runs on the noisy development host (ratios/order, not clean
-absolutes; host load varied). Format v5 keeps the section/bank content
-byte-for-byte and replaces the whole-payload SHA-256 with a 4 MiB chunk tree
-(chunk table after content, domain-separated root in `payload_sha256`).
-`Container::parse(Verify::Payload)` hashes chunks concurrently on rayon when
-`std` + `parallel` and `chunk_count > 1`; single-chunk, `no_std` and
-no-`parallel` builds stay sequential and allocation-free. SHA-256 now comes
-from pinned `sha2 = "=0.10.9"` with runtime SHA-NI (measured ~1 409 MB/s on
-this host; portable fallback otherwise, no `asm` feature).
+Парные замеры release на шумном хосте разработки (x86-64, AVX2+FMA, `taskset`,
+min из 3–5 прогонов; настенные времена шумные — сравнивайте отношения внутри
+пар и счётчики инструкций, а не абсолютные значения).
 
-Load (`v4` baseline → `v5`, all paired, release; `HeaderOnly` and state
-evaluation are in noise / no regression):
+Что изменилось:
 
-| Case | v4 (ms) | v5 (ms) | Ratio |
+- `octant-series`: публичный `PolyPhaseBank<'a>` (пять плоскостей `f64`
+  `c0..c4` с шагом `count`, флаг `cosine`, `is_consistent()`, `plane(k)`) и
+  `KernelSet::poly_phase(&bank, t, amplitudes) -> (sum, rate)`, считающий
+  `Σ A_i·trig(Σ_k c_ki·t^k)` и производную по `t`. Реализация: AVX2+FMA —
+  8 термов за итерацию (хвосты по 4 и 1), SSE4.1 — 2 терма, переносимый/Scalar
+  и Reference; работает в `no_std` + `libm`. Существующие `sin`/`cos`,
+  `linear_phase`, `multi_arg_phase` и Чебышёв-ядра не менялись; инвентарь
+  `unsafe` тот же (3 файла / 5 `#[allow(unsafe_code)]` + 1 в `xtask`).
+- `octant-elpmpp02`: фаза каждой секции раскладывается один раз при загрузке в
+  пять полиномиальных плоскостей (порядок сложения Fortran `READFILE`;
+  `ELPMPP02.for` `EVALUATE` больше не пересчитывает скалярные произведения
+  аргументов на каждую дату), `ArgumentBound` строится по `max|ck|` плоскостей,
+  удалены `Vec<Series>` и runtime-множители. `Elpmpp02` хранит блок
+  коэффициентов в `Cow` (`Owned` из `from_bytes`, `Borrowed` из кэша `File`);
+  `File` кэширует блок коэффициентов и `ArgumentBound` в `OnceLock`, поэтому
+  повторный `File::dataset` не аллоцирует. `state` и `state_batch` не выделяют
+  память; `state_batch` бит-идентичен `state` (включая параллельную ветку).
+
+Парные замеры MPP02 (release, `taskset`, min из 3–5):
+
+| случай | до (нс) | после (нс) | отношение |
 |---|---:|---:|---:|
-| DE441 `Container::parse` `Payload` | 2254.6 | 832.1 | **2.71×** |
-| DE441 `Ephemeris::from_bytes` | 2200.4 | 788.6 | 2.79× |
-| DE441 `File::open_path`+`ephemeris` | 2305.3 | 852.0 | 2.71× |
-| DE441 deferred `verify_payload` | 2195.5 | 880.1 | 2.49× |
-| DE441 `HeaderOnly` | 245.7 | 254.4 | ~1.04× (noise) |
-| DE440 `parse Payload` | 81.6 | 28.4 | 2.88× |
-| DE440 `File::open+ephemeris` | 84.2 | 33.0 | 2.55× |
-| DE440s `parse Payload` | 24.5 | 11.9 | 2.05× |
-| DE440s `File::open+ephemeris` | 24.5 | 10.2 | 2.39× |
-| DE440s deferred `verify_payload` | 25.0 | 11.2 | 2.23× |
-| VSOP2013 dataset `Payload` | 42.47 | 26.19 | 1.62× (13 chunks) |
-| TOP2010 dataset `Payload` | 4.70 | 3.66 | 1.28× |
-| VSOP87A/ELP82B dataset `Payload` | — | — | ~1.0× (single chunk, +32–64 B) |
+| `state_cartesian` | 633 945 | 314 994 | **2,01×** |
+| `state_batch[1]` | 560 018 | 306 603 | 1,83× |
+| `state_batch[4]` | 618 222 | 315 948 | 1,96× |
+| `state_batch[64]` | 532 316 | 272 823 | 1,95× |
+| `state_batch[256]` | 611 090 | 281 351 | 2,17× |
+| `state_batch[1024]` | 601 990 | 321 433 | 1,87× |
 
-Chunk scaling isolated on DE441: single-thread `Payload` ~2520 ms → 8-rayon
-~557 ms (**4.53×**), 4 threads ~754 ms; the paired 2.71× includes structural
-validation and file I/O outside hashing. DE441 content is 3 130 220 992 B;
-v5 adds 747 chunks × 32 B + padding = **+23 936 B** (3 130 244 928 B).
-VSOP87 files each gain +64 B; ELP82B +64 B; archived analytical content bytes
-are unchanged.
+Счётчик инструкций на `state`: ~1,43M → ~0,67M (**≈2,15× меньше**, около
+18,6 инструкций на терм). Абсолютная база в этом парном прогоне выше прежнего
+тихого замера (~281 мкс; см. таблицу ниже): на тихом хосте при такой базе
+ожидаемые ~140–150 мкс/состояние. Прежние ~275–281 мкс/состояние в таблице
+«ELP/MPP02 и внешние численные источники» — **базовая линия до OPT-A**.
 
-Converter (`cargo xtask spk convert`, SHA-NI + streaming per-chunk hashing in
-`PayloadWriter`; no extra pass; input SHA-256 in background scoped threads;
-deterministic output SHA):
+Загрузка и аллокации:
 
-| Input | Before | After | Speed-up |
+| операция | до | после | примечание |
+|---|---:|---:|---|
+| `from_bytes` `HeaderOnly` | 4,19 мс | 2,55 мс | **1,64×** |
+| `from_bytes` `Payload` | 5,58 мс | 4,02 мс | **1,39×** |
+| `from_bytes` аллокации | 3 | 1 | один блок коэффициентов 1 436 040 Б |
+| `File::dataset` первый / повторный | 1 / 0 аллокаций | 1 / 0 | ~0,08–0,27 мс; блок заимствуется из `OnceLock` |
+
+Точность не изменилась: Table 8 PDF — LLR 4,35e-6 км / 1,72e-4 км/сутки,
+DE405 1,94e-5 км / 1,75e-4 км/сутки (допуск теста `1e-3`). Реплика Fortran
+`READFILE`/`EVALUATE` на 41 + 16 датах: LLR — макс. положение
+~2,0e-5 / 2,35e-5 км, скорость ~3,07e-4 км/сутки; DE405 — макс. положение
+2,17e-5 / 3,2e-5 км, скорость ~2,9e-4 км/сутки (в допусках `1e-4` км /
+`1e-3` км/сутки). Официальная сетка Fortran в этом раунде не запускалась
+(`ELPMPP02_REFERENCE_DIR` не задан); полная сетка 2 407 дат ранее давала
+3,108e-5 / 2,357e-5 км (см. [`elpmpp02.md`](elpmpp02.md)). Счётчики
+инструкций ELP2000/VSOP87/планетарных теорий идентичны — регрессии нет.
+
+## OPT-B — SPK, JPL, INPOP и EPM (текущее)
+
+Парные замеры release, min CPU time (процессорное время, шумный хост
+разработки, x86-64 AVX2+FMA); абсолютные времена зависят от нагрузки/частоты,
+сравнивайте отношения и проверяйте побитовое совпадение.
+Загрузка контейнеров по времени остаётся в шуме (доминирует SHA/валидация в
+`octant-data`), выигрыш здесь — в аллокациях.
+
+Что изменилось:
+
+- Кодировка 3 `ChebVelocity` (SPK type 20, EPM2021/EPM2021H): внутреннее
+  zero-copy-представление `ChebVelocityFast` (непрерывный срез коэффициентов,
+  O(1) индекс равномерной сетки) и трёхкомпонентное ядро `chbigr3` (все три
+  компоненты за проход, бит-в-бит); единый enum `FastCheb`.
+- `Tabular`: трёхкомпонентные ядра `lgresp3`/`lgrint3`/`hrmesp3`/`hrmint3`
+  (Лагранж/Эрмит), `lgrint_planned3`/`hrmint_planned3` для plan-пути
+  `Workspace`; const-generic стековые буферы (окно ≤ 8 — без кучи);
+  contiguous-срезы и блочный индекс. Plan-путь type 18 (SPKR18) использует
+  кэшированные обратные знаменатели: последние биты отличаются от прежней
+  формулы из-за умножения на `1/denom` (тесты допусков проходят).
+- MDA: непрерывное чтение записей, запись результата прямо в `Workspace`,
+  убраны лишние проверки.
+- `ChebTable`: кэш дескриптора записи в `Workspace` (`ChebTableCache`),
+  трёхкомпонентный Clenshaw, состояние и производная за один проход.
+- `states_many`: группировка запросов по `(target, center)` — до 8 аккумуляторов
+  по 4 даты, без heap-аллокаций.
+- `octant-jpl`: битовая маска planet-centered банков строится при создании
+  `Ephemeris` (устранён повторный скан `has_segment` на каждое тело/вызов).
+- Загрузка: `Ephemeris::from_bytes` — 43/43/60 → 5–6 аллокаций
+  (DE440s/INPOP/EPM; `File` 46 → 9), точные ёмкости `Vec`, плоский BFS без
+  `Vec<Vec>`, `sort_unstable_by_key`. `Workspace` вырос с 2856 до **2880 Б**
+  (добавлен `ChebTableCache`).
+
+Парные замеры (min CPU time):
+
+| случай | до | после | отношение |
 |---|---:|---:|---:|
-| `de440s` | 0.691 s | 0.129 s | 5.35× |
-| `de440` | 1.832 s | 0.290 s | 6.32× |
-| `de441` | 44.414 s | 6.318 s | 7.03× |
+| EPM2021 Луна `single_ws` | 274,7 нс | 110,5 нс | **2,49×** |
+| EPM2021 Луна `single_nows` | 318,6 нс | 147,5 нс | 2,16× |
+| EPM2021 Луна `batch4` | 1 112 нс | 468 нс | 2,38× |
+| EPM2021 Луна `batch64` | 17 324 нс | 6 750 нс | 2,57× |
+| EPM2021 Луна `batch1024` | 277 960 нс | 114 304 нс | 2,43× |
+| EPM2021 `states_many` 4 тела | 365 033 нс | 166 771 нс | 2,19× |
+| EPM2021 `states_many` grouped | 378 851 нс | 157 354 нс | 2,41× |
+| DE440s Луна `single` | ~114 нс | ~112 нс | ~1,0× (шум) |
+| DE440s `states_many` 4 тела | 150 944 нс | 104 153 нс | 1,45× |
+| INPOP21a Луна `single` | 59,4 нс | 62,7 нс | 0,95× (шум) |
+| INPOP21a `states_many` 4 тела | 121 966 нс | 87 808 нс | 1,39× |
+| `octant-jpl` DE440s Mars `single` | 1 209 нс | 89,7 нс | **13,5×** |
+| `octant-jpl` DE440s Jupiter `single` | 1 167 нс | 81,9 нс | **14,25×** |
+| `octant-jpl` DE440s Mars `batch64` | 3 622 нс | 2 531 нс | 1,43× |
 
-DE441 MaxRSS ~3.26 GB (mapped input pages). `cargo xtask spk rewrap-v5 --in
-<v4.octant> --out <v5.octant>` (streaming, validates old v4 payload SHA-256,
-copies content byte-for-byte, writes chunk table/root): planetary 0.02–0.14 s,
-`de440s` 0.08 s, `de440` 0.44 s, `sat441` 1.9 s, `jup365` 3.6 s, `de441`
-9.04 s, RSS ~7.6 MB. Rewrapped provenance metadata may retain the old v4
-`format_version` string (informational only). The fuzz corpus now has 1 185
-seeds (v5 chunk tables included); `fuzz_like` 100 OK.
+- DE440s Moon `batch4`/`batch64`/`batch1024` — ~0,93–0,98 (небольшой разброс,
+  неизменный путь кодировки 1); INPOP21a `batch` — ~0,90–0,93 (шум на
+  неизменном encoding 1). Earth/Moon в `octant-jpl` ~1,0×.
+- Синтетические сценарии: encoding 3 single 2,1–2,7× / batch 2,1–2,3×,
+  Tabular type 8 2,3–2,4×, type 13 (окно 4/8) single_ws ~2× / batch 1,3×,
+  type 18 2,2–2,8×, MDA 1,3–1,6×, `ChebTable` 1,6–2,2×. `Kepler`/`Elements`
+  не менялись; остальные высоты точности и выходы бит-идентичны (кроме
+  последних битов type 18 plan-пути, как указано выше).
+- Реальные времена прежних прогонов (`DE440s ~143 нс`, `INPOP21a ~183–194 нс`,
+  `EPM2021 ~848 нс`) получены другой методикой на шумном хосте — в таблице
+  выше сравниваются только пары «до → после» одного прогона.
 
-## Y3 — prevalidated term indices (current planetary single-date numbers)
+## OPT-C — аналитика, System и аллокации (текущее)
 
-`octant-series` exposes `ValidatedTermIndices<'a>` (private fields; created
-only by `KernelSet::validate_term_indices(index, table_len) -> Option<...>`,
-all indices `< table_len`, cap 65 536). The four safe
-`sum_terms_1date_{u16,pairs,sine,cosine}_prevalidated` methods check plane
-lengths and `trig.len() >= table_len` in O(1) and skip the whole-plane index
-scan; the checked `sum_terms_1date_*` APIs remain. x86 kernels use
-`const CHECK: bool` for checked vs prevalidated paths; no new `unsafe`/allows
-(3 files / 5 allows in the workspace + 1 xtask allow). `octant-planetary`
-validates `SectionData` indices once at load (native slice → token;
-unaligned/big-endian byte fallback stays checked) and `sum_terms` uses the
-prevalidated kernels; `Dataset::build`/`arguments` keep the invariant
-`trig.len() == ArgumentTable::len()`; `forbid(unsafe_code)` is unchanged.
+Парные замеры на том же шумном хосте (release); настенные времена — отношения,
+аллокации и побитовые хеши детерминированы. Биты 14/14 хешей base/current
+совпали; оракул `vsop87.chk` 420/420, `.ctl`/дальний диапазон и ELP Table H
+проходят; `cargo test --workspace --all-features --locked` — 812 passed /
+0 failed / 2 ignored, `xtask` 103, `fuzz_like` 1264 seeds, fmt/clippy/rustdoc/
+`no_std` зелёные.
 
-Single Jupiter `state_with` profile: `validate_indices_u16_avx2` was **6.59%**
-of cycles and is eliminated; `sum_terms` 66.5% → 73%, `batch_avx2` 11.7% →
-14.2%, `elements_at` 12.8% → 10.5%; instructions −1.27–1.45% on single-state.
-Paired medians (release, same noisy host, ratios/small deltas):
-planetary single-date 15/16 scenarios positive, median **+1.98%**, geometric
-mean +2.18%:
+Что изменилось:
 
-| Scenario | Before (µs) | After (µs) | Delta |
+- VSOP87: валидация и построение кэша слиты в один проход `build_checked`
+  (один разбор, без повторного `schema6_bank`); нативные срезы для
+  `max_argument` и проверки sine-плоскости (fallback для невыровненных/BE);
+  `states_for_bodies_into` для одного тела идёт без rayon, для ≥ 2 — прежний
+  параллельный путь.
+- ELP2000: предвыделение `Vec` main (3) и linear (33).
+- Планетарные: предвыделение `bodies`/`sections`, нативный fast-path
+  `fill_trig_4dates` и параллельной заливки (без `from_le_bytes` для
+  выровненных данных, fallback сохраняется); `Dense` (`dense_with`) батчит по
+  32 члена через `KernelSet::sin_cos_batch` вместо вызова `sin_cos4` каждые 4
+  члена — порядок аккумуляторов/свёртки сохранён, результат бит-идентичен.
+- System: `Plan`/`Group` хранят цели в inline-списке до 16 элементов
+  (`InlineList`), для длинных запросов — spill в heap; 1-датный план в
+  `Sequential`/`Dates` не аллоцирует; добавлен тест spill.
+
+Производительность:
+
+| случай | до | после | отношение |
 |---|---:|---:|---:|
-| Mercury `state_with` | 1219.1 | 1178.7 | +3.43% |
-| Mercury `state_batch1` | — | — | +3.53% |
-| Jupiter `state_with` | 1393.3 | 1380.4 | +0.93% |
-| Jupiter `state_batch1` | — | — | +3.79% |
-| Mars (`state_with`/`batch1`) | — | — | +0.7–2.3% |
-| EMB `state_with` | 1249.6 | 1184.9 | +5.46% |
-| EMB `elements_with` | — | — | −1.14% (noise) |
-| System 1-date `Sequential` | 5.170 ms | 4.992 ms | +3.56% |
-| System 1-date `Auto` | 5.141 ms | 4.950 ms | +3.87% |
+| VSOP2013 EMB `Dense` `state_with` | 5,071 мс | 3,252 мс | **0,64×** (−8,7 % инструкций) |
+| VSOP2013 `Dense` `batch64` | 551,1 мс | 415,8 мс | **0,75×** |
+| TOP2013 Jupiter `Dense` `state_with` | 0,715 мс | 0,389 мс | **0,54×** |
 
-Batch 4/64/512, VSOP87, ELP2000 and System 64/1000 show Δinstructions 0% and
-wall deltas within noise (±5%). Output hashes base vs current are
-**bit-identical** across VSOP2013/TOP2013/VSOP87A/ELP, batch and System.
-`Dense` (`elements_dense`/`dense_sum`) deliberately stays scalar/reference: a
-new gather-kernel API would be needed for a meaningful win and bit-identical
-risk is not worth it; `elements_at`/`fill_trig_planes` are unchanged (no cheap
-caching without a new SIMD output format); batch 4 and parallel paths are
-untouched.
+`Shared`, VSOP87, ELP2000 и `System` 64/1000 — паритет в шуме, биты совпали;
+batch4/64 планетарных — −2,2 % инструкций (шум).
 
-## Universal v4 regression (analytical; historical baseline before v5)
+Загрузка и аллокации:
 
-Baseline: master `6b6d58b` (before the universal v4 migration) vs the current
-v4 tree, dual-harness measurement, quiet run, minimum of 9 bursts, nanoseconds.
-The section record grew from 112 to 128 bytes and analytical bank payloads were
-unchanged, so expected differences are only section-table parsing and
-file-size/align effects.
-
-Summary:
-
-- existing theory evaluation, `System`, and load time stay within noise
-  (ratios 0.90–1.06); isolated outliers on the noisy host were re-measured and
-  returned to the normal range;
-- `parse_header` on VSOP grew **+2–5 %** because of 128-byte section records;
-- committed container sizes grew **+0.03–0.22 %** (VSOP87 5 296 256 → 5 307 712
-  B; ELP82B 1 134 976 → 1 135 552 B; planetary 115 371 456 → 115 402 560 B).
-
-Representative cases (before → after, ratio):
-
-| Case | Before | After | Ratio |
-|---|---:|---:|---:|
-| VSOP87A Earth `state` | 22.15 µs | 21.38 µs | 0.966 |
-| VSOP87A `states_into` 64 dates | 1.422 ms | 1.439 ms | 1.012 |
-| ELP2000-82B `state` | 235.1 µs | 237.3 µs | 1.009 |
-| ELP2000-82B `state_batch` 64 dates | 15.13 ms | 15.47 ms | 1.022 |
-| Planetary `state_with` (Mercury) | 1.385 ms | 1.385 ms | parity |
-| Planetary `state_batch` 4 dates | 3.422 ms | 3.415 ms | 0.998 |
-| Planetary `state_batch` 64 dates | 55.49 ms | 58.69 ms | 1.057 (noise; repeat in norm) |
-| Planetary `state_batch` 512 dates, `parallel` | 299.7 ms | 307.5 ms | 1.026 |
-| `System` 1000 dates `Auto` | 2.566 s | 2.347 s | 0.915 |
-| `System` 1000 dates `Sequential` | 2.174 s | 2.132 s | 0.981 |
-| Load VSOP2013 `Container::parse`, `Payload` | 53.29 ms | 53.11 ms | 0.997 |
-| Load VSOP2013 `Container::parse`, `HeaderOnly` | 12.56 ms | 12.16 ms | 0.968 |
-| Load VSOP2013 `File::dataset`, `Payload` | 78.58 ms | 74.55 ms | 0.949 |
-| Load VSOP2013 `File::dataset`, `HeaderOnly` | 22.76 ms | 20.59 ms | 0.905 |
-| Load VSOP87 `File::dataset`, `Payload` | 2.315 ms | 2.342 ms | 1.012 |
-| Load VSOP87 `File::dataset`, `HeaderOnly` | 1.012 ms | 1.030 ms | 1.018 |
-| Load ELP82B `File::dataset`, `Payload` | 2.071 ms | 2.060 ms | 0.995 |
-
-Accuracy is unchanged: `vsop87.chk` oracle **420/420**; planetary official
-`.ctl` grid worst **5.106e-11** (tolerance `5.198e-11`); long-range Chebyshev
-vectors worst **4.814e-9 au** (tolerance `1e-8 au`); ELP2000-82B Table H worst
-**5.241e-6 km** (tolerance `1e-5 km`).
-
-## JPL numerical v4 (historical layout comparison)
-
-The numerical reader evaluates `OCTNUM4` banks with O(1) uniform-grid indexing
-and four-lane kernels in `octant-series` (`chebyshev_eval_4dates`,
-`chebyshev_eval_4queries`, `chebyshev_eval_4queries_state`; AVX2+FMA primary,
-SSE4.1/scalar fallbacks, runtime dispatch; `force-scalar` pins scalar). The
-table below is the historical comparison against the former Chebyshev container
-layout; it is **not** the current optimization baseline (see O1/O2 below,
-whose baseline is commit `a8f1cbf`).
-
-| Case | Speed-up vs former Chebyshev reader |
-|---|---:|
-| `de440s` single state | **3.7×** |
-| Batch of 4 dates | **8.8–10.7×** |
-| Batch of 64 dates | **8.8–10.7×** |
-| Batch of 1024 dates | **8.8–10.7×** |
-| AVX2 vs scalar kernel on batches | **~1.6–1.7×** |
-
-The batch range covers the measured 4/64/1024-date cases on `de440s` (which
-shrank from ~40.3 MB in the former Chebyshev layout to 33 328 640 B in the
-64-byte-padded v4 layout and to 30 917 760 B with compact exact-payload fixed
-records; SPK input 32 726 016 B).
-
-Historical conversion throughput (streaming `cargo xtask spk convert`, earlier
-`1 MiB BufWriter` implementation, same host; outputs in this table are the
-historical 64-byte-padded v4 layout, and current pipeline numbers are in O2):
-
-| Input | SPK bytes | Output | Time | MaxRSS |
-|---|---:|---:|---:|---:|
-| `de440s.bsp` | 32 726 016 | 33 328 640 B (`de440s.octant`) | — | — |
-| `de441_part-1/2.bsp` | ~3.3 GB | 3 374 421 632 B (2 parts merged, 16 sections) | **40.3 s** | **3.23 GB** (includes mmap input pages) |
-
-With the compact fixed-record layout (X1) the same converted set shrinks from
-6 278 667 328 B to 5 912 367 104 B (−366 300 224 B, −5.8%): `de440s.octant`
-30 917 760 B, `de440.octant` 113 315 648 B, `de441.octant` 3 130 220 992 B
-(−244 200 640 B). Coefficient vectors and evaluated states are bit-identical
-to the padded conversion; loading/validation and converter timings stayed
-within host noise or improved (paired runs under loaded host).
-
-Peak memory is dominated by mapped input pages, not by a full in-memory copy.
-Accuracy: `de440s`/`de440` vs JPL Horizons gives Earth J2000 position difference
-**3.73e-14 AU** (0.0056 m), Mars 2025 **0.158 m**, Moon 2025 **2.003 m**
-(dominated by DE440s vs DE441 fit/model differences, not the evaluator).
-
-## O1 — numerical evaluation/SIMD optimization
-
-Baseline before X1–X3: commit `a8f1cbf` (parent of the optimization work),
-release build,
-`taskset` pinning, 9 alternating baseline/candidate rounds per case. The host
-was **heavily loaded (loadavg 12–20)** during these runs, so absolute values are
-indicative only; read the ratios and their order of magnitude, not clean
-absolute timings.
-
-What changed:
-
-- precomputed graph paths: all-pairs shortest paths for graphs with ≤ 64 nodes
-  (direct-edge fallback for larger containers), plus a compact `FastPathCache`
-  in `Workspace` for short paths;
-- `ChebFast`: zero-copy view of a Chebyshev bank with precomputed record
-  offsets/steps/inverse radius and records, O(1) uniform index (no `floor`/
-  `while`);
-- `Workspace` caches: `FastPathCache`, Hermite window plan/Newton
-  coefficients, tabular and MDA brackets, and parsed MDA records;
-- const-generic AVX2+FMA Clenshaw for `K = 1..16` with 3-component kernels
-  (`chebyshev_eval_3comp_*`, 4-date/4-query variants), runtime dispatch once
-  through `ChebKernel`;
-- `states_many`/batch fast paths without BFS or repeated validation;
-- `EquinoctialFast` precomputation, inverse-denominator tables for Hermite/MDA,
-  and plane reads via `as_slice` instead of `get`;
-- no new `unsafe` blocks or `#[allow(unsafe_code)]`: SIMD stays in the existing
-  `octant-series/src/sincos/x86.rs` (with safe dispatch in `chebyshev.rs`).
-
-Representative ratios (baseline → candidate; min/median where noted):
-
-| Case | Before | After | Ratio |
-|---|---:|---:|---:|
-| `de440s` single `state`, no Workspace (min/median) | 1621 / 2127 ns | 191 / 223 ns | **8.5× / 9.5×** |
-| `de440s` single `state`, Workspace (min/median) | 777 / 899 ns | 162 / 192 ns | **4.8× / 4.7×** |
-| `de440` single, no Workspace / Workspace | — | — | **8.5× / 4.9×** |
-| Moon, Workspace | — | — | **~4.3–5.4×** |
-| Mars, Workspace | — | — | **~2.6–4.5×** |
-| `de440s` batch 4 (same/cross) | — | — | **2.8–3.2×** |
-| `de440s` batch 64 | — | — | **2.7×** |
-| `de440s` batch 1024 | — | — | **2.75–3.3×** |
-| `states_many` 4 bodies × 1 date | — | — | **7.3–9.5×** |
-| `states_many` 4×4 grouped / interleaved | — | — | **3.4–3.6× / 6.4–6.5×** |
-| `mar099s` / `jup349` | — | — | **2.5–4.1× / 2.5–4.6×** |
-| `codes_300ast` (Tabular), Workspace / batch 64 | — | — | **8.2–8.5× / 6.5–6.9×** |
-| `sat393_daphnis` (Elements), Workspace / batch 64 | — | — | **2.1× / 1.35×** |
-| `ison` (MDA), Workspace / batch 64 | — | — | **2.2× / 1.8×** |
-| `siding_spring_s46` (MDA) | — | — | **~1.8×** |
-| `c2013a1` single / batch 1024 | — | — | **3.1–3.7× / ~1.9×** |
-| AVX2 vs candidate scalar, single / batch | — | — | **~4.1× / 2.0–3.1×** |
-
-Accuracy: 2675 states compared baseline vs candidate across all real containers;
-`worst_abs = 9.54e-7 km` (`de440s`/`de440`), relative difference
-`≤ 1.75e-13` (Tabular); `sat393`/`ison` are exact (0 difference), `juno`
-`1.78e-15`. Tests and Horizons checks pass. Analytical `sincos`/VSOP/ELP/perf
-instruction counters are unchanged (ELP/VSOP counters identical).
-
-Trade-offs: a cold one-shot Tabular evaluation **without** `Workspace` is
-about **1.45× faster**; with `Workspace` it is ~**8×** (window cache). The
-`Workspace` struct grew by ~3–4 KB, and const-generic specialization increased
-code size and compile time.
-
-## O2 — loading and converter optimization (v4-era baseline before Y2)
-
-Baseline before X1–X3, measured on v4 containers. **Superseded as the current
-load/converter numbers by Y2 (v5 + SHA-NI) above**; kept as history. Same
-caveat: paired median measurements on the loaded host; treat ratios as
-order-of-magnitude signals, not clean absolutes.
-
-What changed:
-
-- chunked parallel validation of numerical record banks
-  (`validate_record_payloads_parallel` / `validate_finite_region_parallel`)
-  for `ChebUniformFixed`, `ChebVelocity`, `MDA` and SoA `Tabular`, only with
-  `std` + `parallel`, a bank ≥ 1 MiB, and `> 1` worker thread; small,
-  sequential, `no_std` and fuzz inputs keep the allocation-free sequential
-  loop. A failure reports the lowest failing byte offset as `CorruptSection`
-  deterministically;
-- `all_finite_slice` remains the auto-vectorisable 8-element loop (manual
-  bit-twiddling / 16-wide variants were measured slower and rejected);
-- `File::ephemeris()` in `octant-spk`/`octant-jpl` parses and validates once
-  (`Ephemeris::from_container`, `OnceLock` caching `Ok`; `Err` only via
-  `verify_payload()`, removing the double parse in `Payload` mode);
-- the `xtask` converter hashes input SHA-256 in background scoped threads
-  concurrently with parsing/writing, and hashes/writes the output in a
-  dedicated worker through 4 MiB staging buffers (producer/consumer); the
-  output stays byte-identical.
-
-| Case | Before | After | Ratio |
-|---|---:|---:|---:|
-| DE440s `File::open+ephemeris` | 43.5 ms | 35.1 ms | **1.29×** |
-| DE440 `File::open+ephemeris` | 232 ms | 175 ms | **1.47×** |
-| DE441 `parse Payload` | 4245 ms | 3804 ms | **~1.11×** (min 3229 → 2959) |
-| DE441 `File::open+ephemeris` | 3731 ms | 3698 ms | median in noise (min 3423→2855 ms, **1.20×**) |
-| DE440s/440/441 `HeaderOnly` | — | — | **0.97–1.03×** (noise) |
-| Chunked path: `c2013a1` | 30.4 ms | 13.6 ms | **2.2×** |
-| Chunked path: `sat480` | 36.1 ms | 15.2 ms | **2.4×** |
-| Chunked path: `sat393_daphnis` | 0.104 ms | 0.032 ms | **~3.3×** |
-| Chunked path: `ison` | 0.89 ms | 0.11 ms | **~8×** |
-| Convert `de440s` | 0.50 s | 0.33 s | **1.5×** |
-| Convert `de440` | 1.66 s | 0.82 s | **2×** (3.7× at lower load earlier) |
-| Convert `de441` | 71.1 s | 51.3 s | **1.39×** (earlier baseline ~61 s) |
-
-Notes:
-
-- Output RSS did not grow (~3.25 GB for DE441, dominated by the mmap input).
-- SHA-256 remains sequential (~1.5–1.6 GB/s with SHA-NI), which bounds the
-  `Payload` speed-up without changing the contract.
-- With a cold page cache, `File` wins ~1.26× (DE440).
-- Analytical `File::dataset` was not changed in O2 (within noise; X2 below
-  changes the `Payload` path to a single parse).
-- Tests: workspace + `xtask` 94 + `fuzz_like` 100 + `no_std` + rustdoc are green;
-  committed data/archive sizes do not change.
-
-## X1 — compact exact-payload fixed numeric records (v4 layout; content unchanged in v5)
-
-Caveat: these incremental measurements were taken on the same **noisy host**
-(loadavg varied during runs), so read the ratios and the byte counts as the
-facts; absolute timings are indicative only. These are v4 numbers; v5 keeps the
-same content bytes and adds chunk tables (see Y2).
-
-What changed (`OCTNUM4`, fixed encodings 1 `ChebUniformFixed`, 3
-`ChebVelocity`, 5 `MDA`):
-
-- parser/validator requires `record_stride >= required_payload`,
-  `record_stride % 8 == 0` and non-zero; legacy 64-byte-padded containers are
-  still accepted when every byte of each record tail
-  `[payload..record_stride)` is zero;
-- the converter writes `record_stride == payload` (`3*k*8`,
-  `3*k*8*2` when velocity is stored, `3*(k+1)*8`, or `dlsize*8`) with records
-  only 8-byte aligned (no per-record 64-byte padding). Headers, descriptors,
-  `data_off`, SoA planes, `time_tags` and `aux` remain 64-byte aligned;
-  `bank_len`/`total_len` stay multiples of 64. `ChebTable`, `Tabular` and
-  `Elements` layouts are unchanged (except MDA `time_tags_off` follows the
-  compact records and stays 64-byte aligned);
-- SIMD/zero-copy never requires a 64-byte-aligned record: there is no
-  aligned-load assumption, `F64Array::as_slice`/`ChebFast` work because records
-  are multiples of 8. `scripts/verify-data.sh` is untouched (the analytical
-  release archive contains no numeric banks).
-
-Converted JPL set (`~/.cache/jpl-converted-v4pad/` → `-compact/`):
-
-| Kernel | Padded (B) | Compact (B) | Delta (B) | Delta |
-|---|---:|---:|---:|---:|
-| `de440s.octant` | 33 328 640 | 30 917 760 | −2 410 880 | −7.234% |
-| `de440.octant` | 122 155 008 | 113 315 648 | −8 839 360 | −7.236% |
-| `de441.octant` | 3 374 421 632 | 3 130 220 992 | −244 200 640 | −7.237% |
-| `jup349.octant` | 101 767 936 | 91 778 816 | −9 989 120 | −9.816% |
-| `jup365.octant` | 1 155 885 504 | 1 085 223 104 | −70 662 400 | −6.113% |
-| `sat441.octant` | 658 084 096 | 631 283 584 | −26 800 512 | −4.073% |
-| `sat415.octant` | 612 641 792 | 611 225 856 | −1 415 936 | −0.231% |
-| `sat480.octant` | 12 399 744 | 11 958 528 | −441 216 | −3.558% |
-| `c2013a1_s105_merged.octant` | 9 738 880 | 8 951 040 | −787 840 | −8.090% |
-| `codes_300ast_20100725.octant` | 61 630 208 | 61 630 208 | 0 | 0% |
-| `mar099s.octant` | 64 331 904 | 64 176 256 | −155 648 | −0.242% |
-| `siding_spring_s46.octant` | 37 959 488 | 37 827 520 | −131 968 | −0.348% |
-| `juno_pred_orbit.octant` | 34 256 128 | 33 792 192 | −463 936 | −1.354% |
-| `ison.octant` | 63 360 | 62 592 | −768 | −1.212% |
-| `sat393_daphnis.octant` | 3 008 | 3 008 | 0 | 0% |
-| **Total (15 files)** | **6 278 667 328** | **5 912 367 104** | **−366 300 224** | **−5.834%** |
-
-`sat393_daphnis` (elements) and `codes_300ast` (tabular) have no fixed-record
-encodings and are unchanged.
-
-Correctness: coefficients, time tags and `state_km_et` on 7 dates per segment
-are **bit-identical** between padded and compact conversions (`de440s`,
-`de440`, `de441` across all bodies; `codes_300ast` 2100 checks; the other
-converted kernels likewise).
-
-Conversion and loading (paired runs, noisy host; ratios / min where noted):
-
-- converter not slower: paired `de441` 137.72 → 122.45 s, RSS ~3.26 GB without
-  growth; `de440` 4.58–4.83 → 3.93–4.13 s;
-- `de440s` `parse Payload` min 37.67 → 32.09 ms (median 42.1 → 35.0),
-  `from_bytes` min 36.9 → 33.0 ms, `File::open+ephemeris` min 39.5 → 34.9 ms;
-- `de440` `parse Payload` min 137.1 → 124.0 ms;
-- `de441` `parse Payload` min 3057 → 3058 ms (median 4311 → 3086 ms),
-  `from_bytes` min 3007 → 2895 ms, `File::open+ephemeris` min 4114 → 3013 ms
-  (median 4338 → 3082 ms);
-- computation is in the noise (30-round paired `de441`): `state` min
-  201.1 → 195.8 ns, `state_batch` min 121.8 → 115.6 ns — not worse.
-
-Rejected: 16- or 32-byte record alignment would reintroduce padding and give
-back 55–100+ MB of the savings without a proven need.
-
-## X2 — single-parse analytical loading and archive check (v4-era; archive now v5)
-
-Caveat: release build, paired runs on a noisy host; ratios in the table are
-median pair ratios, min values in ms are base → after. Header-only and compute
-rows are within noise. The archive noted below was the v4-era artifact; the
-current archive is `octant-data-v5.tar.zst` (see Y2 and `data.md`).
-
-What changed:
-
-- `octant-vsop87`, `octant-elp2000` and `octant-planetary`: `File::dataset()`
-  in `Verify::Payload` mode parses and validates the `Container` **once** and
-  builds the dataset from that container (`from_container`), caching the
-  `OnceLock` outcome `Ok`/`Err`. Repeated `dataset()` calls reuse the cached
-  digest (`Ok` → structural re-parse/build; `Err` → return the cached error);
-  `verify_payload()` and repeated-call semantics are preserved. `HeaderOnly`
-  does one `HeaderOnly` parse. `from_bytes`/`from_store` already parsed once;
-  API, errors and zero-copy are unchanged.
-- Concurrent first calls may parse in parallel until the `OnceLock` is set;
-  correctness is unchanged. A repeated `dataset()` on a `HeaderOnly` handle
-  still does a structural parse (only the SHA is cached), and standalone
-  `verify_payload()` is unchanged.
-
-| Case | Min before → after (ms) | Median pair ratio |
+| сценарий | до | после |
 |---|---:|---:|
-| VSOP87A `Payload` | 2.492 → 2.086 | 0.746 |
-| VSOP87A `HeaderOnly` | 0.816 → 0.951 | 1.016 (noise) |
-| ELP82B `Payload` | 1.805 → 1.600 | 0.907 |
-| ELP82B `HeaderOnly` | 0.675 → 0.704 | 1.016 |
-| VSOP2013 `Payload` | 134.598 → 88.993 | **0.669** |
-| VSOP2013 `HeaderOnly` | 47.707 → 46.512 | 0.992 |
-| TOP2013 `Payload` | 17.462 → 11.848 | **0.700** |
-| TOP2013 `HeaderOnly` | 7.193 → 7.559 | 1.072 (noise) |
-| VSOP2010 `Payload` | 77.999 → 55.560 | 0.725 |
-| VSOP2010 `HeaderOnly` | 25.740 → 24.039 | 1.031 |
-| TOP2010 `Payload` | 7.935 → 5.988 | 0.737 |
-| TOP2010 `HeaderOnly` | 3.117 → 3.061 | 0.982 |
-| `dataset()` twice, VSOP2013 | 159.355 → 130.010 | 0.778 |
-| `dataset()` twice, TOP2013 | 21.777 → 16.871 | 0.772 |
+| VSOP87A `Dataset::from_bytes` | 2,24 мс | 1,36 мс (**0,65×**) |
+| VSOP87A `File::dataset` warm | 0,85 мс | 0,38 мс (**0,45×**) |
+| VSOP87A `File` open+dataset `Payload` | 2,08 мс | 1,75 мс |
+| VSOP87A `File` open+dataset `HeaderOnly` | 1,29 мс | 0,97 мс |
+| ELP82B `from_bytes` аллокации | 9 / 38 408 Б | 5 / 26 416 Б |
+| ELP82B `File` аллокации | 12 | 8 |
+| VSOP2013 `from_bytes` аллокации | 54 / 333 376 Б | 12 / 148 456 Б |
+| TOP2013 `from_bytes` аллокации | 34 / 250 736 Б | 8 / 94 552 Б |
+| `System` 1 дата `Sequential`/`Dates` | 6 / 336 Б | **0 / 0** |
+| `System` 64/1000 steady-state | 0 / 0 | 0 / 0 |
 
-`verify_payload`, `from_bytes` and state computation did not regress (within
-noise).
+Остаточные аллокации: `File::open` — 3 / 376 Б; планетарный parallel-batch —
+4–5 вызовов / 6–7,6 КБ (rayon); `Planetary::bodies()` возвращает `Vec`.
 
-Historical v4 release archive at the time of X2:
-`dist/octant-data-v4.tar.zst` was **2 975 571 B**, SHA-256
-`31be48aa7ba380491eefcef1c376101141c5c0110cbf08a509eaa7871d1bea14`
-(13 files). It is superseded and removed; the current v5 archive is
-`dist/octant-data-v5.tar.zst` — **2 974 922 B**, SHA-256
-`e3909c30120cb1320d13e9b72101fcd40feeee5e435fb4607f0573578463e1ee`
-(13 files; see Y2 and `docs/data.md`). `scripts/verify-data.sh` passes and
-`cargo xtask check` / `cargo xtask elp82b check` remain byte-for-byte
-reproducible.
+## Y2 — контейнер v5 (чанковый SHA-256) и конвертер SHA-NI (историческая база)
 
-## X3 — SIMD single-date term sum for planetary theories (before Y3)
+**Историческая база до OPT-A/OPT-B/OPT-C** (парные прогоны на шумном хосте;
+текущие вычисления — OPT-A/OPT-B, текущие загрузка/аллокации аналитики —
+OPT-C). Формат v5 сохраняет
+содержимое секций/банков побайтово и заменяет SHA-256 всей полезной нагрузки
+деревом чанков 4 MiB (таблица чанков после содержимого, корень с разделением
+домена в `payload_sha256`). `Container::parse(Verify::Payload)` хеширует
+чанки параллельно на rayon при `std` + `parallel` и `chunk_count > 1`;
+одночанковые, `no_std` и сборки без `parallel` остаются последовательными и
+без выделений памяти. SHA-256 теперь берётся из закреплённого
+`sha2 = "=0.10.9"` с SHA-NI во время выполнения (измерено ~1 409 МБ/с на этом
+хосте; иначе переносимый запасной вариант, без фичи `asm`).
 
-Caveat: same noisy host; profile/instruction counts and the bit-for-bit hashes
-are deterministic, while wall timings are read as ratios. Y3 (above) builds on
-this single-date path by prevalidating index planes; the X3 absolute timings
-below are the pre-Y3 baseline.
+Загрузка (база `v4` → `v5`, все парные, release; `HeaderOnly` и вычисление
+состояний в пределах шума / без регрессии):
 
-What changed:
-
-- new safe `KernelSet` methods in `octant-series`: `sum_terms_1date_u16`,
-  `sum_terms_1date_pairs`, `sum_terms_1date_sine` (`ZERO_C`) and
-  `sum_terms_1date_cosine` (`ZERO_S`), computing
-  `Σ(S·sin + C·cos)` (or the one-sided sum) with the scalar four-accumulator
-  grouping `i % 4` and fold `(a0 + a1) + (a2 + a3)`;
-- AVX2 path uses `hadd_pd` + permute for the interleaved pair plane and four
-  terms per vector, with plain multiply/add (no FMA), so every path is
-  **bit-identical** to scalar. SSE4.1, portable/Scalar/Reference, `no_std`,
-  `libm` and `force-scalar` fallbacks all preserve the same grouping;
-- term indices are validated once per call with a vector maximum
-  (`validate_indices_u16_avx2` / `_sse41_`, `max_epu16`), costing ~6% of the
-  profile while keeping out-of-bounds -> panic safety; `_mm256_i32gather_pd`
-  was rejected (~2× slower on Zen+) and prefetch rejected (~20% slower);
-- wired into `octant-planetary/src/series.rs` (`SectionData::sum_terms` native
-  slice paths; byte fallback for unaligned/big-endian planes is unchanged; the
-  duplicate scalar `sum_terms_slices_*` helpers were removed),
-  `BodyData::elements_shared`/`elements_at`, and a native-LE fast path in
-  `fill_trig_planes`. `Dense`, the 4-date batch and parallel paths are
-  untouched.
-
-Profile (single Jupiter state): `elements_shared` 74.8% → new
-`sum_terms_1date_avx2_pairs` 66% (`batch_avx2` 10.3% → 14.8%); instruction
-count per Jupiter state **10.476B → 5.469B (−47.8%)**. The kernel is
-memory/latency-bound on Zen+ (~5.2 MB pair-plane + ~0.5 MB trig/state), so
-wall-clock gains are more modest:
-
-| Planetary single-date case (median) | Before (µs) | After (µs) | Speed-up |
+| Случай | v4 (мс) | v5 (мс) | Отношение |
 |---|---:|---:|---:|
-| Mercury | 1254 | 795 | **1.58×** |
-| Jupiter | 1450 | 1004 | **1.44×** |
-| Mars | 1183 | 906 | **1.31×** |
-| EMB | 1159 | 934 | **1.24×** |
+| DE441 `Container::parse` `Payload` | 2254,6 | 832,1 | **2,71×** |
+| DE441 `Ephemeris::from_bytes` | 2200,4 | 788,6 | 2,79× |
+| DE441 `File::open_path`+`ephemeris` | 2305,3 | 852,0 | 2,71× |
+| DE441 отложенная `verify_payload` | 2195,5 | 880,1 | 2,49× |
+| DE441 `HeaderOnly` | 245,7 | 254,4 | ~1,04× (шум) |
+| DE440 `parse Payload` | 81,6 | 28,4 | 2,88× |
+| DE440 `File::open+ephemeris` | 84,2 | 33,0 | 2,55× |
+| DE440s `parse Payload` | 24,5 | 11,9 | 2,05× |
+| DE440s `File::open+ephemeris` | 24,5 | 10,2 | 2,39× |
+| DE440s отложенная `verify_payload` | 25,0 | 11,2 | 2,23× |
+| Набор данных VSOP2013 `Payload` | 42,47 | 26,19 | 1,62× (13 чанков) |
+| Набор данных TOP2010 `Payload` | 4,70 | 3,66 | 1,28× |
+| Набор данных VSOP87A/ELP82B `Payload` | — | — | ~1,0× (один чанк, +32–64 Б) |
 
-- min ratios 1.04–1.22× (EMB min 0.95 is noise);
-- Jupiter `elements_with` 1.34× median, `state_batch[1]` 1.36×;
-  `state_batch[4]`/`state_batch[64]` use unchanged code (noise);
-- VSOP87/ELP/System long series stay within ±5% min noise with no regression;
-  System single-date `Sequential`/`Auto` median 1.09×/1.16×;
-- hash comparison against the baseline for all bodies in VSOP2013, TOP2013,
-  VSOP87A, ELP and System is **bit-identical**; official `.ctl` worst
-  `5.106e-11` and long-range `4.814e-9` are unchanged.
+Масштабирование чанков изолированно на DE441: однопоточный `Payload`
+~2520 мс → 8-rayon ~557 мс (**4,53×**), 4 потока ~754 мс; парные 2,71×
+включают структурную валидацию и файловый I/O вне хеширования. Содержимое
+DE441 — 3 130 220 992 Б; v5 добавляет 747 чанков × 32 Б + дополнение =
+**+23 936 Б** (3 130 244 928 Б). Каждый файл VSOP87 получает +64 Б; ELP82B
++64 Б; архивированные байты аналитического содержимого не изменились.
 
-## Historical analytical records
+Конвертер (`cargo xtask spk convert`, SHA-NI + потоковое по-чанковое
+хеширование в `PayloadWriter`; без дополнительного прохода; SHA-256 входа в
+фоновых ограниченных потоках; детерминированный SHA выхода):
 
-The following records predate v4 and are retained as context; they were
-measured on earlier analytical bank layouts with the same `octant-series`
-kernels. The v4 regression above is the current gate.
+| Вход | До | После | Ускорение |
+|---|---:|---:|---:|
+| `de440s` | 0,691 с | 0,129 с | 5,35× |
+| `de440` | 1,832 с | 0,290 с | 6,32× |
+| `de441` | 44,414 с | 6,318 с | 7,03× |
 
-### Shared kernels (`octant-series`)
+DE441 MaxRSS ~3,26 ГБ (страницы отображённого входа).
+`cargo xtask spk rewrap-v5 --in <v4.octant> --out <v5.octant>` (потоковый,
+проверяет старый SHA-256 полезной нагрузки v4, побайтово копирует содержимое,
+пишет таблицу чанков/корень): планетарные 0,02–0,14 с, `de440s` 0,08 с,
+`de440` 0,44 с, `sat441` 1,9 с, `jup365` 3,6 с, `de441` 9,04 с, RSS
+~7,6 МБ. Переупакованные метаданные происхождения могут сохранять старую строку
+`format_version` v4 (только информационную). Корпус фаззинга теперь имеет
+1 264 сида (таблицы чанков v5 плюс синтетический сид ELP/MPP02); `fuzz_like`
+100 OK.
 
-Own 1-ULP Remez `sin`/`cos`, range reduction, AVX2 256-bit primary (4×`f64`)
-with SSE4.1 (2×`f64`) and scalar fallbacks, `Reference` only for non-finite or
-`> LIMIT = 1e8` rad argument bounds. v0.1→v0.4 extraction of the shared kernels
-kept the ordering AVX2 first; measured A/C/E kernel spread vs platform reference
-`≤5.7e-14 AU`, absolute L spread on unwrapped B/D `≤1.6e-10 AU` (1.7e-15
-relative), portable without hardware FMA `≤7.3e-12 AU`; velocities
-`≤2.3e-13 AU/day`.
+## Y3 — предвалидированные индексы членов (историческая база)
 
-### VSOP87 single body, kernel comparison (historical)
+**Историческая база до OPT-A/OPT-B/OPT-C** (текущие однодатные планетарные
+цифры и `Dense` — в OPT-C). `octant-series` предоставляет `ValidatedTermIndices<'a>` (приватные поля;
+создаётся только через
+`KernelSet::validate_term_indices(index, table_len) -> Option<...>`, все
+индексы `< table_len`, предел 65 536). Четыре безопасных метода
+`sum_terms_1date_{u16,pairs,sine,cosine}_prevalidated` проверяют длины
+плоскостей и `trig.len() >= table_len` за O(1) и пропускают скан индексов по
+всей плоскости; проверяемые API `sum_terms_1date_*` остаются. x86-ядра
+используют `const CHECK: bool` для проверяемого и предвалидированного путей;
+новых `unsafe`/allow нет (3 файла / 5 allow в workspace + 1 allow в xtask).
+`octant-planetary` валидирует индексы `SectionData` один раз при загрузке
+(native-срез → токен; байтовый откат для невыровненных/big-endian остаётся
+проверяемым), а `sum_terms` использует предвалидированные ядра;
+`Dataset::build`/`arguments` сохраняют инвариант
+`trig.len() == ArgumentTable::len()`; `forbid(unsafe_code)` не изменён.
 
-Ryzen 5 3500U, release, AVX2+FMA. Throughput moved from ~18–19 Mterm/s (v0.1)
-to ~115 Mterm/s; Earth `state` 195 µs → 31.7 µs (`avx2`), `sse4.1` 32.5 µs,
-`scalar` 87.9 µs, `reference` 201 µs. Batch 9 bodies sequential 376 µs vs
-`parallel` 128 µs (rayon). The `vsop87.chk` oracle tolerance is `1e-8 AU` and
-`5e-10 AU/day`.
+Профиль одного Jupiter `state_with`: `validate_indices_u16_avx2` занимал
+**6,59%** циклов и теперь исключён; `sum_terms` 66,5% → 73%, `batch_avx2`
+11,7% → 14,2%, `elements_at` 12,8% → 10,5%; инструкции −1,27–1,45% на
+одном состоянии. Парные медианы (release, тот же шумный хост,
+отношения/малые дельты): однодатные планетарные 15/16 сценариев
+положительных, медиана **+1,98%**, геометрическое среднее +2,18%:
 
-### ELP2000-82B (historical)
+| Сценарий | До (мкс) | После (мкс) | Дельта |
+|---|---:|---:|---:|
+| Mercury `state_with` | 1219,1 | 1178,7 | +3,43% |
+| Mercury `state_batch1` | — | — | +3,53% |
+| Jupiter `state_with` | 1393,3 | 1380,4 | +0,93% |
+| Jupiter `state_batch1` | — | — | +3,79% |
+| Mars (`state_with`/`batch1`) | — | — | +0,7–2,3% |
+| EMB `state_with` | 1249,6 | 1184,9 | +5,46% |
+| EMB `elements_with` | — | — | −1,14% (шум) |
+| System 1-date `Sequential` | 5,170 мс | 4,992 мс | +3,56% |
+| System 1-date `Auto` | 5,141 мс | 4,950 мс | +3,87% |
 
-`state` ≈ 143.2 µs with AVX2 (~3.8 ns/term, 37 872 terms), 48–143 µs range
-depending on run; portable four-lane kernel 583 µs, scalar 728 µs, official
-Fortran scalar 1 840 µs. Grid checks: notice Table H **5.241e-6 km**; official
-`ELP82B_2` 1800–2200 `2.636e-6 km`, `J2000 ± 4000` `1.951e-5 km`, median
-`1.491e-7 km`; kernel spread `≤9.895e-10 km` (positions) and `≤2.328e-10
-km/day` (velocity).
+Батч 4/64/512, VSOP87, ELP2000 и System 64/1000 показывают Δинструкций 0% и
+изменения настенных времён в пределах шума (±5%). Хеши выходов база против
+текущего **побитово идентичны** по
+VSOP2013/TOP2013/VSOP87A/ELP, батчу и System. `Dense`
+(`elements_dense`/`dense_sum`) намеренно остаётся scalar/эталонным: для
+существенного выигрыша понадобился бы новый API gather-ядра, а риск для
+побитовой идентичности того не стоит; `elements_at`/`fill_trig_planes` не
+изменены (дешёвого кэширования без нового SIMD-формата вывода нет); батч 4 и
+параллельные пути не тронуты.
 
-### Planetary theories (historical)
+## ELP/MPP02 и внешние численные источники (дополнения только через загрузку)
 
-`Shared` strategy evaluates `sin`/`cos` once per distinct argument (reuse
-7.96× on VSOP2013, 12.36× on TOP2010); `Dense` evaluates four consecutive terms
-per call (~3× slower, bit-identical). Multi-date blocking of four dates and
-`parallel` batch paths were introduced and measured earlier:
-Mercury `state_batch[4]` 3.12 → 1.49 ms (2.09×), `states_batch[64]` all bodies
-411.7 → 210.9 ms (1.95×), `parallel` `states_batch[512]` 2.243 → 1.060 s
-(2.12×). Load-time P2/P6 history (vectorised validation, parallel validation
-with SHA overlap) reduced VSOP2013 `container.payload` from 55.12 → 34.19 ms
-(1.61×) and `file.payload` from 85.46 → 52.01 ms (1.64×); VSOP87/ELP containers
-stay below the 2 MiB threshold and on the sequential allocation-free path.
+**Историческая база до OPT-A/OPT-B**: числа в этом разделе получены в
+отдельном шумном прогоне и сохранены как базовая линия; текущие отношения
+MPP02 — в [OPT-A](#opt-a--elpmpp02-и-общее-simd-ядро-фаз-текущее), INPOP/EPM —
+в [OPT-B](#opt-b--spk-jpl-inpop-и-epm-текущее).
 
-The scheduled official `.ctl` reference workflow and its data-free synthetic
-counterpart are described in [`planetary.md`](planetary.md) and
+Измерения ниже — с хоста разработки декабря 2026 (x86-64, AVX2+FMA, release,
+шумный хост, без чистой изоляции — читайте порядок и отношения, а не чистые
+абсолютные значения). Данные только через загрузку не находятся в
+репозитории; контейнеры лежат в локальных кэшах
+(`~/.cache/elpmpp02-converted`, `~/.cache/inpop21a-converted`,
+`~/.cache/epm-converted`).
+
+### ELP/MPP02 (`octant-elpmpp02`)
+
+35 901 член (основные 2 645 + возмущения 33 256), 13 фундаментальных
+аргументов, 14 секций, 1 444 928 Б на вариант;
+`cargo bench -p octant-elpmpp02 --features bench-kernels,parallel` с
+`OCTANT_ELPMPP02_FILE` (база до OPT-A):
+
+| случай | время | примечание |
+|---|---:|---|
+| MPP02 `state_cartesian` | 281 мкс/состояние | 7,83 нс/член (база до OPT-A) |
+| MPP02 `state` | 279 мкс/состояние | сферическое преобразование из декартовых |
+| ELP82B `state_cartesian` (эталон) | 130 мкс/состояние | 37 872 члена, предвычисленные фазы возмущений |
+| MPP02 `state_batch` 1 / 4 / 64 / 1 024 | ~275–278 мкс/состояние | база до OPT-A; после OPT-A — 1,83–2,17× |
+
+До OPT-A MPP02 был примерно в 2,2× медленнее ELP82B на состояние; после
+OPT-A парные отношения ~2,0× (инструкций ≈2,15× меньше), а на тихом хосте при
+базе ~281 мкс ожидается ~140–150 мкс/состояние — практически на уровне ELP82B
+(~130 мкс). Разница в устройстве (13 аргументов на член возмущения против
+линейных фаз ELP82B) остаётся, но предвычисленная полиномиальная фаза снимает
+повторные скалярные произведения аргументов.
+
+Точность (методология и эпохи в [`elpmpp02.md`](elpmpp02.md)):
+
+| проверка | LLR | DE405 |
+|---|---:|---:|
+| Table 8 PDF макс. положение / скорость | 4,35e-6 км / 1,72e-4 км/сутки | 1,94e-5 км / 1,75e-4 км/сутки |
+| официальный Fortran `ELPMPP02.for`, 2 407 дат (1950–2060 + ±3000 лет), макс. положение | 3,108e-5 км | 2,357e-5 км |
+| та же сетка, RMS положения | 2,887e-6 км | 2,433e-6 км |
+| та же сетка, макс. скорость | 3,183e-4 км/сутки | 3,183e-4 км/сутки |
+| против DE440s/DE441, 1950–2060, 2 679 дат каждые 15 сут, после поворота Table 7, среднее/макс. \|Δλ\| | 0,0430″/0,0542″ | 0,0091″/0,0202″ |
+| то же, среднее/макс. \|Δβ\| | 0,0022″/0,0087″ | 0,0018″/0,0074″ |
+| то же, среднее/макс. \|Δr\| | 0,0009/0,0039 км | 0,0010/0,0036 км |
+| сравнение ELP82B на той же сетке: \|Δλ\| / \|Δβ\| / \|Δr\| среднее/макс. | 0,1926″/0,7521″ / 0,0084″/0,0546″ / 0,0225/0,1088 км | — |
+
+Официальная сетка Fortran 2 407 дат — измерение предыдущего раунда. В OPT-A
+полная сетка не запускалась (`ELPMPP02_REFERENCE_DIR` не задан); независимая
+реплика `READFILE`/`EVALUATE` на 41 + 16 датах дала: LLR — макс. положение
+~2,0e-5 / 2,35e-5 км, скорость ~3,07e-4 км/сутки; DE405 — 2,17e-5 / 3,2e-5 км,
+скорость ~2,9e-4 км/сутки (в допусках `1e-4` км / `1e-3` км/сутки). Table 8
+PDF не изменилась.
+
+MPP02(LLR) улучшает ELP82B примерно в 4,5× по среднему / 13,9× по максимуму
+в долготе, 3,8× / 6,3× в широте, 25× / 28× в расстоянии (официальное
+заявление ≥3×/8×). На ±3000 лет против DE441 различия превышают границы PDF
+50″/5″/10 км; эти границы относятся к DE405/DE406 с поворотом Table 7,
+поэтому дальнодиапазонное сравнение — только диагностика. Существующие
+оракулы ELP2000/VSOP/планетарных теорий не тронуты и не изменены.
+
+### INPOP21a, EPM2021 и EPM2021H (через `octant-spk`)
+
+Конвертация контейнеров (`scripts/convert-numerical-sources.sh`, release
+`xtask spk convert`, измерено `/usr/bin/time`/Python wait4) и время одного
+состояния (геоцентрическая Луна, тот же шумный хост; база DE440s ~143 нс;
+**база до OPT-B**, текущие отношения — в [OPT-B](#opt-b--spk-jpl-inpop-и-epm-текущее)):
+
+| контейнер | байт | секций | покрытие (JD) | конвертация | `state` Луны |
+|---|---:|---:|---|---:|---:|
+| `inpop21a_m100_p100.octant` | 26 517 440 | 13 | 2 414 105…2 488 985 | 0,102 с, RSS 41,4 МБ | ~183–194 нс |
+| `inpop21a_m1000_p1000.octant` | 265 472 320 | 13 | 2 076 601…2 826 489 | 0,658 с, RSS 294 МБ | |
+| `epm2021.octant` | 153 790 400 | 22 | 2 374 000.5…2 530 000.5 | 0,294 с, RSS 174,9 МБ | ~848 нс |
+| `epm2021h.octant` | 10 941 680 064 | 22 | −3 100 000…8 000 000 | 81,626 с, RSS 10 728 292 КБ (10,2 ГиБ)* | не измерено |
+
+EPM2021 использует SPK type 20 (Чебышёв только по скорости, кодировка 3);
+до OPT-B он шёл общим путём (`~848 нс` на состояние против `~143 нс` для
+DE440s type 2), после OPT-B `ChebVelocityFast` + `chbigr3` дают 2,16–2,49× на
+Луне (single_nows/single_ws) и 2,38–2,57× на батчах. INPOP21a — type 2 и в
+~1,3× медленнее DE440s в этом прогоне (база до OPT-B; после — single в шуме,
+`states_many` 1,39× за счёт группировки). EPM2021H (входной SPK
+10 977 106 944 Б) полностью скачан и потоково преобразован в 22-секционный
+контейнер v5; `*` MaxRSS включает mmap-страницы 11 ГиБ входного SPK
+(конвертер потоковый, файл не загружается в память целиком). Время `state`
+для EPM2021H пока не измерялось (ожидается аналогично EPM2021, тот же
+type 20 / `ChebVelocityFast`). Сквозная
+проверка parse/state контейнера EPM2021H в release ожидается интегратором.
+
+Точность против DE440s/DE441 в J2000 / 2025-01-01 (две эпохи;
+геоцентрическая Луна и **гелиоцентрические** планеты — барицентрические
+координаты различаются общим сдвигом SSB: INPOP21a Sun/SSB
+97,639/100,888 км, Earth/SSB 97,737/101,064 км; EPM2021 Sun/SSB
+18,716/16,194 км, Earth/SSB 18,746/16,222 км):
+
+| тело | INPOP21a J2000 / 2025 | EPM2021 J2000 / 2025 |
+|---|---:|---:|
+| Луна (геоцентрическая, Δpos) | 1,943 м / 2,285 м | 0,685 м / 2,031 м |
+| Луна (геоцентрическая, Δvel) | 0,0039 / 0,0067 мм/с | — |
+| Земля (гелиоцентрическая) | 153,4 м / 210,4 м | 88,2 м / 154,2 м |
+| Марс | 376,1 м / 249,4 м | 134,3 м / 103,3 м |
+| Юпитер | 2,727 км / 2,899 км | 9,620 км / 31,596 км |
+| Сатурн | 1,802 км / 3,792 км | 0,838 км / 1,773 км |
+| Уран | 257,4 км / 882,5 км | 515,2 км / 1 505,1 км |
+| Нептун | 496,6 км / 1 630,1 км | 2 003,7 км / 7 412,2 км |
+| Плутон | 1 895,7 км / 3 893,1 км | 351,2 км / 573,3 км |
+
+Для EPM2021H сравнение с DE440s/DE441 в этой таблице не приводится: оно
+ожидается аналогичным EPM2021 и будет проверено интегратором в release.
+Лунная либрационная `.bpc` не читается/не преобразуется ни для одного из этих
+источников (`epm2021h.bpc` в этой работе не скачивался). См.
+[`numerical-sources.md`](numerical-sources.md) — скрипты, лицензии, покрытие,
+тесты и ограничения.
+
+## Регрессия универсального v4 (аналитика; историческая база до v5)
+
+База: master `6b6d58b` (до миграции на универсальный v4) против текущего
+дерева v4, измерение двойным harness, тихий прогон, минимум из 9 серий,
+наносекунды. Запись секции выросла со 112 до 128 байт, а полезная нагрузка
+аналитических банков не изменилась, поэтому ожидаемые отличия — только разбор
+таблицы секций и эффекты размера/выравнивания файла.
+
+Итог:
+
+- вычисление существующих теорий, `System` и время загрузки остаются в
+  пределах шума (отношения 0,90–1,06); изолированные выбросы на шумном хосте
+  перемерялись и возвращались в обычный диапазон;
+- `parse_header` на VSOP вырос на **+2–5 %** из-за 128-байтовых записей
+  секций;
+- размеры закоммиченных контейнеров выросли на **+0,03–0,22 %** (VSOP87
+  5 296 256 → 5 307 712 Б; ELP82B 1 134 976 → 1 135 552 Б; планетарные
+  115 371 456 → 115 402 560 Б).
+
+Репрезентативные случаи (до → после, отношение):
+
+| Случай | До | После | Отношение |
+|---|---:|---:|---:|
+| VSOP87A Earth `state` | 22,15 мкс | 21,38 мкс | 0,966 |
+| VSOP87A `states_into` 64 даты | 1,422 мс | 1,439 мс | 1,012 |
+| ELP2000-82B `state` | 235,1 мкс | 237,3 мкс | 1,009 |
+| ELP2000-82B `state_batch` 64 даты | 15,13 мс | 15,47 мс | 1,022 |
+| Планетарный `state_with` (Mercury) | 1,385 мс | 1,385 мс | паритет |
+| Планетарный `state_batch` 4 даты | 3,422 мс | 3,415 мс | 0,998 |
+| Планетарный `state_batch` 64 даты | 55,49 мс | 58,69 мс | 1,057 (шум; повтор в норме) |
+| Планетарный `state_batch` 512 дат, `parallel` | 299,7 мс | 307,5 мс | 1,026 |
+| `System` 1000 дат `Auto` | 2,566 с | 2,347 с | 0,915 |
+| `System` 1000 дат `Sequential` | 2,174 с | 2,132 с | 0,981 |
+| Загрузка VSOP2013 `Container::parse`, `Payload` | 53,29 мс | 53,11 мс | 0,997 |
+| Загрузка VSOP2013 `Container::parse`, `HeaderOnly` | 12,56 мс | 12,16 мс | 0,968 |
+| Загрузка VSOP2013 `File::dataset`, `Payload` | 78,58 мс | 74,55 мс | 0,949 |
+| Загрузка VSOP2013 `File::dataset`, `HeaderOnly` | 22,76 мс | 20,59 мс | 0,905 |
+| Загрузка VSOP87 `File::dataset`, `Payload` | 2,315 мс | 2,342 мс | 1,012 |
+| Загрузка VSOP87 `File::dataset`, `HeaderOnly` | 1,012 мс | 1,030 мс | 1,018 |
+| Загрузка ELP82B `File::dataset`, `Payload` | 2,071 мс | 2,060 мс | 0,995 |
+
+Точность не изменилась: оракул `vsop87.chk` **420/420**; официальная сетка
+`.ctl` планетарных теорий худшее **5,106e-11** (допуск `5,198e-11`);
+дальнодиапазонные векторы Чебышёва худшее **4,814e-9 а. е.** (допуск
+`1e-8 а. е.`); ELP2000-82B Table H худшее **5,241e-6 км** (допуск
+`1e-5 км`).
+
+## Численный JPL v4 (историческое сравнение раскладок)
+
+Численный читатель вычисляет банки `OCTNUM4` с равномерной индексацией O(1) и
+четырёхполосными ядрами в `octant-series` (`chebyshev_eval_4dates`,
+`chebyshev_eval_4queries`, `chebyshev_eval_4queries_state`; основное AVX2+FMA,
+запасные SSE4.1/scalar, диспетчеризация во время выполнения; `force-scalar`
+закрепляет scalar). Таблица ниже — историческое сравнение с прежней
+раскладкой контейнера Чебышёва; это **не** текущая база оптимизации (см.
+O1/O2 ниже, чья база — коммит `a8f1cbf`).
+
+| Случай | Ускорение против прежнего читателя Чебышёва |
+|---|---:|
+| `de440s` одно состояние | **3,7×** |
+| Батч из 4 дат | **8,8–10,7×** |
+| Батч из 64 дат | **8,8–10,7×** |
+| Батч из 1024 дат | **8,8–10,7×** |
+| AVX2 против scalar-ядра на батчах | **~1,6–1,7×** |
+
+Диапазон батчей охватывает измеренные случаи 4/64/1024 дат на `de440s`
+(который сжался с ~40,3 МБ в прежней раскладке Чебышёва до 33 328 640 Б в
+64-байтово-дополненной раскладке v4 и до 30 917 760 Б с компактными
+фиксированными записями с точной полезной нагрузкой; вход SPK
+32 726 016 Б).
+
+Историческая пропускная способность конвертации (потоковый
+`cargo xtask spk convert`, более ранняя реализация `1 MiB BufWriter`, тот же
+хост; выходы в этой таблице — историческая 64-байтово-дополненная раскладка
+v4, а текущие цифры конвейера — в O2):
+
+| Вход | байт SPK | Выход | Время | MaxRSS |
+|---|---:|---:|---:|---:|
+| `de440s.bsp` | 32 726 016 | 33 328 640 Б (`de440s.octant`) | — | — |
+| `de441_part-1/2.bsp` | ~3,3 ГБ | 3 374 421 632 Б (2 части объединены, 16 секций) | **40,3 с** | **3,23 ГБ** (включает страницы mmap-входа) |
+
+С компактной раскладкой фиксированных записей (X1) тот же преобразованный
+набор сжимается с 6 278 667 328 Б до 5 912 367 104 Б (−366 300 224 Б,
+−5,8%): `de440s.octant` 30 917 760 Б, `de440.octant` 113 315 648 Б,
+`de441.octant` 3 130 220 992 Б (−244 200 640 Б). Векторы коэффициентов и
+вычисленные состояния побитово идентичны дополненной конвертации;
+загрузка/валидация и время конвертера остались в пределах шума хоста или
+улучшились (парные прогоны на загруженном хосте).
+
+Пиковая память определяется страницами отображённого входа, а не полной
+копией в памяти. Точность: `de440s`/`de440` против JPL Horizons дают разницу
+положения Earth J2000 **3,73e-14 а. е.** (0,0056 м), Mars 2025 **0,158 м**,
+Moon 2025 **2,003 м** (определяется различиями подгонки/модели DE440s против
+DE441, а не вычислителем).
+
+## O1 — оптимизация численного вычисления/SIMD
+
+**Историческая база (до OPT-B)**; текущие вычисления SPK/JPL — в
+[OPT-B](#opt-b--spk-jpl-inpop-и-epm-текущее).
+
+База до X1–X3: коммит `a8f1cbf` (родитель оптимизационной работы), сборка
+release, закрепление `taskset`, 9 чередующихся раундов база/кандидат на
+случай. Хост был **сильно загружен (loadavg 12–20)** во время этих прогонов,
+поэтому абсолютные значения только ориентировочны; читайте отношения и их
+порядок величины, а не чистые абсолютные времена.
+
+Что изменилось:
+
+- предвычисленные пути графа: все пары кратчайших путей для графов
+  с ≤ 64 узлами (прямой откат для больших контейнеров), плюс компактный
+  `FastPathCache` в `Workspace` для коротких путей;
+- `ChebFast`: zero-copy-представление банка Чебышёва с предвычисленными
+  смещениями/шагами/обратным радиусом записей и самими записями, равномерный
+  индекс O(1) (без `floor`/`while`);
+- кэши `Workspace`: `FastPathCache`, план окна Эрмита/коэффициенты Ньютона,
+  табличные и MDA-брекеты, разобранные записи MDA;
+- const-generic AVX2+FMA Кленшоу для `K = 1..16` с трёхкомпонентными ядрами
+  (`chebyshev_eval_3comp_*`, варианты на 4 даты/4 запроса), диспетчеризация
+  один раз через `ChebKernel`;
+- быстрые пути `states_many`/батчей без BFS или повторной валидации;
+- предвычисление `EquinoctialFast`, таблицы обратных знаменателей для
+  Эрмита/MDA и чтение плоскостей через `as_slice` вместо `get`;
+- новых блоков `unsafe` или `#[allow(unsafe_code)]` нет: SIMD остаётся в
+  существующем `octant-series/src/sincos/x86.rs` (с безопасной
+  диспетчеризацией в `chebyshev.rs`).
+
+Репрезентативные отношения (база → кандидат; min/медиана, где указано):
+
+| Случай | До | После | Отношение |
+|---|---:|---:|---:|
+| `de440s` одно `state`, без Workspace (min/медиана) | 1621 / 2127 нс | 191 / 223 нс | **8,5× / 9,5×** |
+| `de440s` одно `state`, Workspace (min/медиана) | 777 / 899 нс | 162 / 192 нс | **4,8× / 4,7×** |
+| `de440` одно, без Workspace / Workspace | — | — | **8,5× / 4,9×** |
+| Moon, Workspace | — | — | **~4,3–5,4×** |
+| Mars, Workspace | — | — | **~2,6–4,5×** |
+| `de440s` батч 4 (same/cross) | — | — | **2,8–3,2×** |
+| `de440s` батч 64 | — | — | **2,7×** |
+| `de440s` батч 1024 | — | — | **2,75–3,3×** |
+| `states_many` 4 тела × 1 дата | — | — | **7,3–9,5×** |
+| `states_many` 4×4 сгруппированный / чередующийся | — | — | **3,4–3,6× / 6,4–6,5×** |
+| `mar099s` / `jup349` | — | — | **2,5–4,1× / 2,5–4,6×** |
+| `codes_300ast` (Tabular), Workspace / батч 64 | — | — | **8,2–8,5× / 6,5–6,9×** |
+| `sat393_daphnis` (Elements), Workspace / батч 64 | — | — | **2,1× / 1,35×** |
+| `ison` (MDA), Workspace / батч 64 | — | — | **2,2× / 1,8×** |
+| `siding_spring_s46` (MDA) | — | — | **~1,8×** |
+| `c2013a1` одно / батч 1024 | — | — | **3,1–3,7× / ~1,9×** |
+| AVX2 против candidate scalar, одно / батч | — | — | **~4,1× / 2,0–3,1×** |
+
+Точность: сравнены 2675 состояний база против кандидата по всем реальным
+контейнерам; `worst_abs = 9,54e-7 км` (`de440s`/`de440`), относительная
+разница `≤ 1,75e-13` (Tabular); `sat393`/`ison` точны (разница 0), `juno`
+`1,78e-15`. Тесты и проверки Horizons проходят. Счётчики инструкций
+аналитики `sincos`/VSOP/ELP/производительности не изменились (счётчики
+ELP/VSOP идентичны).
+
+Компромиссы: холодное одиночное вычисление Tabular **без** `Workspace`
+примерно в **1,45× быстрее**; с `Workspace` — ~**8×** (кэш окон). Структура
+`Workspace` выросла на ~3–4 КБ, а const-generic-специализация увеличила
+размер кода и время компиляции.
+
+## O2 — оптимизация загрузки и конвертера (база эпохи v4 до Y2)
+
+**Историческая база (до OPT-C)**; текущие загрузка/аллокации аналитики и
+контейнеров — в [OPT-C](#opt-c--аналитика-system-и-аллокации-текущее).
+
+База до X1–X3, измерено на контейнерах v4. **Заменено как текущие цифры
+загрузки/конвертера Y2 (v5 + SHA-NI) выше**; сохранено как история. Та же
+оговорка: парные медианные измерения на загруженном хосте; относитесь к
+отношениям как к сигналам порядка величины, а не чистым абсолютным значениям.
+
+Что изменилось:
+
+- чанковая параллельная валидация банков численных записей
+  (`validate_record_payloads_parallel` / `validate_finite_region_parallel`)
+  для `ChebUniformFixed`, `ChebVelocity`, `MDA` и SoA `Tabular`, только при
+  `std` + `parallel`, банке ≥ 1 МиБ и `> 1` рабочем потоке; малые,
+  последовательные, `no_std` и фаззинг-входы сохраняют последовательный цикл
+  без выделений памяти. Сбой детерминированно сообщает наименьшее смещение
+  сбойного байта как `CorruptSection`;
+- `all_finite_slice` остаётся авто-векторизуемым циклом по 8 элементов
+  (ручные битовые трюки / 16-полосные варианты измерены медленнее и
+  отклонены);
+- `File::ephemeris()` в `octant-spk`/`octant-jpl` разбирает и валидирует один
+  раз (`Ephemeris::from_container`, `OnceLock` кэширует `Ok`; `Err` только
+  через `verify_payload()`, что убирает двойной разбор в режиме `Payload`);
+- конвертер `xtask` хеширует SHA-256 входа в фоновых ограниченных потоках
+  конкурентно с разбором/записью и хеширует/пишет выход в выделенном
+  работнике через 4-MiB staging-буферы (producer/consumer); выход остаётся
+  побайтово идентичным.
+
+| Случай | До | После | Отношение |
+|---|---:|---:|---:|
+| DE440s `File::open+ephemeris` | 43,5 мс | 35,1 мс | **1,29×** |
+| DE440 `File::open+ephemeris` | 232 мс | 175 мс | **1,47×** |
+| DE441 `parse Payload` | 4245 мс | 3804 мс | **~1,11×** (min 3229 → 2959) |
+| DE441 `File::open+ephemeris` | 3731 мс | 3698 мс | медиана в шуме (min 3423→2855 мс, **1,20×**) |
+| DE440s/440/441 `HeaderOnly` | — | — | **0,97–1,03×** (шум) |
+| Чанковый путь: `c2013a1` | 30,4 мс | 13,6 мс | **2,2×** |
+| Чанковый путь: `sat480` | 36,1 мс | 15,2 мс | **2,4×** |
+| Чанковый путь: `sat393_daphnis` | 0,104 мс | 0,032 мс | **~3,3×** |
+| Чанковый путь: `ison` | 0,89 мс | 0,11 мс | **~8×** |
+| Конвертация `de440s` | 0,50 с | 0,33 с | **1,5×** |
+| Конвертация `de440` | 1,66 с | 0,82 с | **2×** (3,7× при меньшей нагрузке ранее) |
+| Конвертация `de441` | 71,1 с | 51,3 с | **1,39×** (прежняя база ~61 с) |
+
+Примечания:
+
+- RSS вывода не вырос (~3,25 ГБ для DE441, определяется mmap-входом).
+- SHA-256 остаётся последовательным (~1,5–1,6 ГБ/с с SHA-NI), что
+  ограничивает ускорение `Payload` без изменения контракта.
+- При холодном кэше страниц `File` выигрывает ~1,26× (DE440).
+- Аналитический `File::dataset` в O2 не изменялся (в пределах шума; X2 ниже
+  меняет путь `Payload` на однопроходный разбор).
+- Тесты: workspace + `xtask` 94 + `fuzz_like` 100 + `no_std` + rustdoc
+  зелёные; размеры закоммиченных данных/архива не меняются.
+
+## X1 — компактные фиксированные численные записи с точной полезной нагрузкой (раскладка v4; содержимое не изменилось в v5)
+
+**Историческая база (до OPT-C)**; формат и размеры не менялись в OPT-A/B/C.
+
+Оговорка: эти инкрементальные измерения сняты на том же **шумном хосте**
+(loadavg менялась во время прогонов), поэтому фактами считайте отношения и
+счётчики байтов; абсолютные времена только ориентировочны. Это цифры v4; v5
+сохраняет те же байты содержимого и добавляет таблицы чанков (см. Y2).
+
+Что изменилось (`OCTNUM4`, фиксированные кодировки 1 `ChebUniformFixed`,
+3 `ChebVelocity`, 5 `MDA`):
+
+- парсер/валидатор требует `record_stride >= required_payload`,
+  `record_stride % 8 == 0` и ненулевое значение; устаревшие 64-байтово-
+  дополненные контейнеры всё ещё принимаются, если каждый байт хвоста каждой
+  записи `[payload..record_stride)` равен нулю;
+- конвертер пишет `record_stride == payload` (`3*k*8`, `3*k*8*2`, когда
+  скорость сохранена, `3*(k+1)*8` или `dlsize*8`), причём записи выровнены
+  только по 8 байтам (без 64-байтового заполнения на запись). Заголовки,
+  дескрипторы, `data_off`, плоскости SoA, `time_tags` и `aux` остаются
+  выровненными по 64 байтам; `bank_len`/`total_len` остаются кратными 64.
+  Раскладки `ChebTable`, `Tabular` и `Elements` не изменились (кроме MDA
+  `time_tags_off`, который следует за компактными записями и остаётся
+  выровненным по 64 байтам);
+- SIMD/zero-copy никогда не требует записи, выровненной по 64 байтам:
+  допущения о выровненном чтении нет, `F64Array::as_slice`/`ChebFast` работают,
+  потому что записи кратны 8. `scripts/verify-data.sh` не тронут (релизный
+  аналитический архив не содержит численных банков).
+
+Преобразованный набор JPL (`~/.cache/jpl-converted-v4pad/` → `-compact/`):
+
+| Ядро | Дополненное (Б) | Компактное (Б) | Дельта (Б) | Дельта |
+|---|---:|---:|---:|---:|
+| `de440s.octant` | 33 328 640 | 30 917 760 | −2 410 880 | −7,234% |
+| `de440.octant` | 122 155 008 | 113 315 648 | −8 839 360 | −7,236% |
+| `de441.octant` | 3 374 421 632 | 3 130 220 992 | −244 200 640 | −7,237% |
+| `jup349.octant` | 101 767 936 | 91 778 816 | −9 989 120 | −9,816% |
+| `jup365.octant` | 1 155 885 504 | 1 085 223 104 | −70 662 400 | −6,113% |
+| `sat441.octant` | 658 084 096 | 631 283 584 | −26 800 512 | −4,073% |
+| `sat415.octant` | 612 641 792 | 611 225 856 | −1 415 936 | −0,231% |
+| `sat480.octant` | 12 399 744 | 11 958 528 | −441 216 | −3,558% |
+| `c2013a1_s105_merged.octant` | 9 738 880 | 8 951 040 | −787 840 | −8,090% |
+| `codes_300ast_20100725.octant` | 61 630 208 | 61 630 208 | 0 | 0% |
+| `mar099s.octant` | 64 331 904 | 64 176 256 | −155 648 | −0,242% |
+| `siding_spring_s46.octant` | 37 959 488 | 37 827 520 | −131 968 | −0,348% |
+| `juno_pred_orbit.octant` | 34 256 128 | 33 792 192 | −463 936 | −1,354% |
+| `ison.octant` | 63 360 | 62 592 | −768 | −1,212% |
+| `sat393_daphnis.octant` | 3 008 | 3 008 | 0 | 0% |
+| **Всего (15 файлов)** | **6 278 667 328** | **5 912 367 104** | **−366 300 224** | **−5,834%** |
+
+У `sat393_daphnis` (elements) и `codes_300ast` (tabular) нет фиксированных
+кодировок записей, и они не изменились.
+
+Корректность: коэффициенты, временные метки и `state_km_et` на 7 датах на
+сегмент **побитово идентичны** между дополненной и компактной конвертациями
+(`de440s`, `de440`, `de441` по всем телам; `codes_300ast` 2100 проверок;
+остальные преобразованные ядра аналогично).
+
+Конвертация и загрузка (парные прогоны, шумный хост; отношения / min, где
+указано):
+
+- конвертер не медленнее: парно `de441` 137,72 → 122,45 с, RSS ~3,26 ГБ без
+  роста; `de440` 4,58–4,83 → 3,93–4,13 с;
+- `de440s` `parse Payload` min 37,67 → 32,09 мс (медиана 42,1 → 35,0),
+  `from_bytes` min 36,9 → 33,0 мс, `File::open+ephemeris` min 39,5 → 34,9 мс;
+- `de440` `parse Payload` min 137,1 → 124,0 мс;
+- `de441` `parse Payload` min 3057 → 3058 мс (медиана 4311 → 3086 мс),
+  `from_bytes` min 3007 → 2895 мс, `File::open+ephemeris` min 4114 → 3013 мс
+  (медиана 4338 → 3082 мс);
+- вычисления в пределах шума (30-раундовые парные `de441`): `state` min
+  201,1 → 195,8 нс, `state_batch` min 121,8 → 115,6 нс — не хуже.
+
+Отклонено: выравнивание записей по 16 или 32 байтам вернуло бы заполнение и
+отняло 55–100+ МБ экономии без доказанной необходимости.
+
+## X2 — однопроходная загрузка аналитики и проверка архива (эпоха v4; архив теперь v5)
+
+**Историческая база (до OPT-C)**; текущие загрузка/аллокации аналитики — в
+[OPT-C](#opt-c--аналитика-system-и-аллокации-текущее).
+
+Оговорка: сборка release, парные прогоны на шумном хосте; отношения в
+таблице — медианные парные отношения, значения min в мс — база → после.
+Строки Header-only и вычислений в пределах шума. Архив, отмеченный ниже, —
+артефакт эпохи v4; текущий архив — `octant-data-v5.tar.zst` (см. Y2 и
+`data.md`).
+
+Что изменилось:
+
+- `octant-vsop87`, `octant-elp2000` и `octant-planetary`: `File::dataset()` в
+  режиме `Verify::Payload` разбирает и валидирует `Container` **один раз** и
+  строит набор данных из этого контейнера (`from_container`), кэшируя
+  результат `OnceLock` `Ok`/`Err`. Повторные вызовы `dataset()` переиспользуют
+  кэшированный дайджест (`Ok` → структурный повторный разбор/сборка; `Err` →
+  вернуть кэшированную ошибку); семантика `verify_payload()` и повторных
+  вызовов сохранена. `HeaderOnly` выполняет один разбор `HeaderOnly`.
+  `from_bytes`/`from_store` уже разбирали один раз; API, ошибки и zero-copy
+  не изменились.
+- Конкурентные первые вызовы могут разбираться параллельно до установки
+  `OnceLock`; корректность не изменилась. Повторный `dataset()` на дескрипторе
+  `HeaderOnly` всё ещё делает структурный разбор (кэшируется только SHA), а
+  автономный `verify_payload()` не изменился.
+
+| Случай | Min до → после (мс) | Медианное парное отношение |
+|---|---:|---:|
+| VSOP87A `Payload` | 2,492 → 2,086 | 0,746 |
+| VSOP87A `HeaderOnly` | 0,816 → 0,951 | 1,016 (шум) |
+| ELP82B `Payload` | 1,805 → 1,600 | 0,907 |
+| ELP82B `HeaderOnly` | 0,675 → 0,704 | 1,016 |
+| VSOP2013 `Payload` | 134,598 → 88,993 | **0,669** |
+| VSOP2013 `HeaderOnly` | 47,707 → 46,512 | 0,992 |
+| TOP2013 `Payload` | 17,462 → 11,848 | **0,700** |
+| TOP2013 `HeaderOnly` | 7,193 → 7,559 | 1,072 (шум) |
+| VSOP2010 `Payload` | 77,999 → 55,560 | 0,725 |
+| VSOP2010 `HeaderOnly` | 25,740 → 24,039 | 1,031 |
+| TOP2010 `Payload` | 7,935 → 5,988 | 0,737 |
+| TOP2010 `HeaderOnly` | 3,117 → 3,061 | 0,982 |
+| `dataset()` дважды, VSOP2013 | 159,355 → 130,010 | 0,778 |
+| `dataset()` дважды, TOP2013 | 21,777 → 16,871 | 0,772 |
+
+`verify_payload`, `from_bytes` и вычисление состояний не регрессировали (в
+пределах шума).
+
+Исторический релизный архив v4 на момент X2: `dist/octant-data-v4.tar.zst`
+занимал **2 975 571 Б**, SHA-256
+`31be48aa7ba380491eefcef1c376101141c5c0110cbf08a509eaa7871d1bea14`
+(13 файлов). Он заменён и удалён; текущий архив v5 —
+`dist/octant-data-v5.tar.zst` — **2 974 922 Б**, SHA-256
+`e3909c30120cb1320d13e9b72101fcd40feeee5e435fb4607f0573578463e1ee`
+(13 файлов; см. Y2 и `docs/data.md`). `scripts/verify-data.sh` проходит, а
+`cargo xtask check` / `cargo xtask elp82b check` остаются побайтово
+воспроизводимыми.
+
+## X3 — SIMD-сумма членов на одну дату для планетарных теорий (до Y3)
+
+**Историческая база (до Y3 и OPT-C)**; текущие однодатные и `Dense` цифры — в
+Y3 выше и [OPT-C](#opt-c--аналитика-system-и-аллокации-текущее).
+
+Оговорка: тот же шумный хост; профиль/счётчики инструкций и побитовые хеши
+детерминированы, тогда как настенные времена читаются как отношения. Y3 (выше)
+строится на этом однодатном пути, предвалидируя плоскости индексов;
+абсолютные времена X3 ниже — база до Y3.
+
+Что изменилось:
+
+- новые безопасные методы `KernelSet` в `octant-series`:
+  `sum_terms_1date_u16`, `sum_terms_1date_pairs`, `sum_terms_1date_sine`
+  (`ZERO_C`) и `sum_terms_1date_cosine` (`ZERO_S`), вычисляющие
+  `Σ(S·sin + C·cos)` (или одностороннюю сумму) со scalar-группировкой
+  четырёх аккумуляторов `i % 4` и свёрткой `(a0 + a1) + (a2 + a3)`;
+- AVX2-путь использует `hadd_pd` + перестановку для чередующейся плоскости
+  пар и четыре члена на вектор, с обычным умножением/сложением (без FMA),
+  поэтому каждый путь **побитово идентичен** scalar. Запасные варианты
+  SSE4.1, portable/Scalar/Reference, `no_std`, `libm` и `force-scalar`
+  сохраняют ту же группировку;
+- индексы членов валидируются один раз на вызов векторным максимумом
+  (`validate_indices_u16_avx2` / `_sse41_`, `max_epu16`), что стоит ~6%
+  профиля при сохранении безопасности «вне границ → паника»;
+  `_mm256_i32gather_pd` отклонён (~2× медленнее на Zen+), prefetch отклонён
+  (~20% медленнее);
+- подключено в `octant-planetary/src/series.rs` (нативные slice-пути
+  `SectionData::sum_terms`; байтовый откат для невыровненных/big-endian
+  плоскостей не изменён; дублирующие scalar-хелперы `sum_terms_slices_*`
+  удалены), `BodyData::elements_shared`/`elements_at`, а также native-LE
+  быстрый путь в `fill_trig_planes`. `Dense`, 4-датный батч и параллельные
+  пути не тронуты.
+
+Профиль (одно состояние Jupiter): `elements_shared` 74,8% → новое
+`sum_terms_1date_avx2_pairs` 66% (`batch_avx2` 10,3% → 14,8%); число
+инструкций на состояние Jupiter **10,476B → 5,469B (−47,8%)**. Ядро упирается
+в память/латентность на Zen+ (~5,2 МБ плоскости пар + ~0,5 МБ trig/state),
+поэтому выигрыш по настенным часам скромнее:
+
+| Планетарный однодатный случай (медиана) | До (мкс) | После (мкс) | Ускорение |
+|---|---:|---:|---:|
+| Mercury | 1254 | 795 | **1,58×** |
+| Jupiter | 1450 | 1004 | **1,44×** |
+| Mars | 1183 | 906 | **1,31×** |
+| EMB | 1159 | 934 | **1,24×** |
+
+- min-отношения 1,04–1,22× (EMB min 0,95 — шум);
+- Jupiter `elements_with` 1,34× медиана, `state_batch[1]` 1,36×;
+  `state_batch[4]`/`state_batch[64]` используют неизменённый код (шум);
+- VSOP87/ELP/System длинные серии остаются в пределах ±5% min-шума без
+  регрессии; System 1-date `Sequential`/`Auto` медиана 1,09×/1,16×;
+- сравнение хешей с базой для всех тел в VSOP2013, TOP2013, VSOP87A, ELP и
+  System **побитово идентично**; официальное `.ctl` худшее `5,106e-11` и
+  дальний диапазон `4,814e-9` не изменились.
+
+## Исторические записи аналитики
+
+Следующие записи предшествуют v4 и сохранены для контекста; они измерены на
+более ранних раскладках аналитических банков с теми же ядрами
+`octant-series`. Регрессия v4 выше — текущий критерий.
+
+### Общие ядра (`octant-series`)
+
+Собственные 1-ULP Remez `sin`/`cos`, редукция диапазона, основное AVX2
+256-бит (4×`f64`) с запасными SSE4.1 (2×`f64`) и scalar, `Reference` только
+для нефинитных аргументов или аргументов `> LIMIT = 1e8` рад. В v0.1→v0.4
+выделение общих ядер сохранило порядок с AVX2 первым; измеренный разброс
+ядер A/C/E против эталона платформы `≤5,7e-14 а. е.`, абсолютный разброс L
+на развёрнутых B/D `≤1,6e-10 а. е.` (1,7e-15 относительно), переносимый без
+аппаратного FMA `≤7,3e-12 а. е.`; скорости `≤2,3e-13 а. е./сутки`.
+
+### VSOP87 одно тело, сравнение ядер (историческое)
+
+Ryzen 5 3500U, release, AVX2+FMA. Пропускная способность выросла с
+~18–19 Мчлен/с (v0.1) до ~115 Мчлен/с; Earth `state` 195 мкс → 31,7 мкс
+(`avx2`), `sse4.1` 32,5 мкс, `scalar` 87,9 мкс, `reference` 201 мкс. Батч
+9 тел последовательно 376 мкс против `parallel` 128 мкс (rayon). Допуск
+оракула `vsop87.chk` — `1e-8 а. е.` и `5e-10 а. е./сутки`.
+
+### ELP2000-82B (историческое)
+
+`state` ≈ 143,2 мкс с AVX2 (~3,8 нс/член, 37 872 члена), диапазон 48–143 мкс в
+зависимости от прогона; переносимое четырёхполосное ядро 583 мкс, scalar
+728 мкс, официальный Fortran scalar 1 840 мкс. Проверки сетки: notice Table H
+**5,241e-6 км**; официальный `ELP82B_2` 1800–2200 `2,636e-6 км`,
+`J2000 ± 4000` `1,951e-5 км`, медиана `1,491e-7 км`; разброс ядер
+`≤9,895e-10 км` (положения) и `≤2,328e-10 км/сутки` (скорость).
+
+### Планетарные теории (историческое)
+
+Стратегия `Shared` вычисляет `sin`/`cos` один раз на уникальный аргумент
+(переиспользование 7,96× на VSOP2013, 12,36× на TOP2010); `Dense` вычисляет
+четыре последовательных члена на вызов (~3× медленнее, побитово идентично).
+Блокировка по четырём датам и параллельные батч-пути `parallel` были введены
+и измерены ранее: Mercury `state_batch[4]` 3,12 → 1,49 мс (2,09×),
+`states_batch[64]` все тела 411,7 → 210,9 мс (1,95×), `parallel`
+`states_batch[512]` 2,243 → 1,060 с (2,12×). История загрузки P2/P6
+(векторизованная валидация, параллельная валидация с перекрытием SHA)
+сократила VSOP2013 `container.payload` с 55,12 → 34,19 мс (1,61×) и
+`file.payload` с 85,46 → 52,01 мс (1,64×); контейнеры VSOP87/ELP остаются
+ниже порога 2 МиБ и на последовательном пути без выделений памяти.
+
+Запланированный официальный эталонный workflow `.ctl` и его свободный от
+данных синтетический аналог описаны в [`planetary.md`](planetary.md) и
 [`data.md`](data.md).
 
-## Performance gate
+## Производительностный порог
 
-`crates/octant-tests/tests/perf.rs` compares the portable kernel with the
-dispatched one in a single process and asserts a ratio, independent of host
-speed. It is `#[ignore]`d:
+`crates/octant-tests/tests/perf.rs` сравнивает переносимое ядро с
+диспетчеризованным в одном процессе и проверяет отношение, независимое от
+скорости хоста. Он помечен `#[ignore]`:
 
 ```bash
 cargo test --release -p octant-tests --features bench-kernels --test perf -- --ignored --nocapture
 ```
 
-Expected output on the reference laptop:
+Ожидаемый вывод на эталонном ноутбуке:
 
 ```text
 dispatched=avx2: scalar 1276.6 µs, dispatched 367.4 µs, speedup 3.48×
 ```
 
-The threshold is 1.8×: low enough that a noisy runner does not fail, high
-enough to catch a lost intrinsic or broken dispatch. The gate skips itself
-when no SIMD kernel is available or when the build selected `scalar`/`reference`.
+Порог — 1,8×: достаточно низкий, чтобы шумный runner не падал, и достаточно
+высокий, чтобы поймать потерянный интринсик или сломанную диспетчеризацию.
+Порог пропускает сам себя, когда SIMD-ядро недоступно или сборка выбрала
+`scalar`/`reference`.
 
-## Numerical policy
+## Численная политика
 
-- Kernels use fused multiply-add where available and their own `sin`/`cos`
-  polynomials (`scripts/gen_sincos.py`, 1 ULP) and Chebyshev Clenshaw/derivative
-  recurrences.
-- Evaluation may differ by a few ULP between platforms, kernels, compiler
-  versions and between `state` and batch methods (different summation order).
-  Tests compare with tolerances, never bit equality across kernels/platforms;
-  data containers are byte-for-byte reproducible.
-- The `vsop87.chk` oracle tolerance is `1e-8 AU` / `5e-10 AU/day`; planetary
-  `.ctl` tolerance `5.198e-11`, long-range `1e-8 au`; ELP Table H `1e-5 km`;
-  DE/Horizons checked at metre-level differences dominated by kernel fit.
+- Ядра используют слитное умножение-сложение, где доступно, собственные
+  полиномы `sin`/`cos` (`scripts/gen_sincos.py`, 1 ULP) и рекуррентности
+  Кленшоу/производных Чебышёва.
+- Вычисление может отличаться на несколько ULP между платформами, ядрами,
+  версиями компилятора и между методами `state` и батчевыми (разный порядок
+  суммирования). Тесты сравнивают с допусками, никогда не побитовым равенством
+  между ядрами/платформами; контейнеры данных побайтово воспроизводимы.
+- Допуск оракула `vsop87.chk` — `1e-8 а. е.` / `5e-10 а. е./сутки`; допуск
+  планетарного `.ctl` — `5,198e-11`, дальний диапазон — `1e-8 а. е.`; ELP
+  Table H — `1e-5 км`; ELP/MPP02 PDF Table 8 — допуск `1e-3` км и км/сутки
+  (тесты официальной сетки Fortran — допуск `1e-4` км / `1e-3` км/сутки);
+  сравнения DE/Horizons и INPOP/EPM — геометрическая диагностика,
+  определяемая подгонкой модели, системой координат и соглашениями SSB, а не
+  проверки побитового равенства.

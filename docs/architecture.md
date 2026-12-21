@@ -1,55 +1,62 @@
 # Octant — архитектура
 
 Статус: архитектурный документ текущего рабочего дерева. Формат данных —
-универсальный `.octant` v5 (`format_version = 5`, `term_schema = 8`,
-chunked SHA-256): аналитический банк `OCTBANK4` (`bank_kind = 1`,
+универсальный `.octant` v5 (`format_version = 5`, `term_schema = 8`, чанковый
+SHA-256): аналитический банк `OCTBANK4` (`bank_kind = 1`,
 `bank_version = 4`) и численный банк `OCTNUM4` (`bank_kind = 2`,
-`bank_version = 4`), раскладка банков не изменилась относительно v4. Release-архив
-— `octant-data-v5.tar.zst` (VSOP87 + ELP2000-82B). VSOP2013/VSOP2010/TOP2013/
-TOP2010 и JPL DE/SPK — fetch-only, в репозиторий и архив не входят.
+`bank_version = 4`), раскладка банков не изменилась относительно v4.
+Релизный архив — `octant-data-v5.tar.zst` (VSOP87 + ELP2000-82B).
+VSOP2013/VSOP2010/TOP2013/TOP2010, ELP/MPP02, INPOP21a,
+EPM2021/EPM2021H и JPL DE/SPK доступны только через загрузку, в репозиторий
+и архив не входят.
 
 Ключевые решения:
 
-- **B1:** по умолчанию `position/state -> Result`, вне validity —
+- **B1:** по умолчанию `position/state -> Result`, вне окна валидности —
   `EvalError::OutOfRange`; экстраполяция только явным `extrapolate()` (для
   аналитических теорий). В численных `octant-spk`/`octant-jpl` экстраполяции
-  нет. Clamp отсутствует.
-- **B2:** EMB (A) и Sun (E) — first-class тела.
-- **B6/B7:** mmap везде; core/теории `forbid(unsafe_code)`; `octant-data` и
-  `octant-series` — `deny(unsafe_code)` с аудированной allowlist; checksum,
-  fstat/TOCTOU, read-only, path allowlist; опциональный copy-fallback; явные
-  `OCTANT_*_FILE` требуют `OCTANT_DATA_DIR` и confined внутри него.
-- **B8:** отдельный data-архив `tar.zst` + manifest + `SHA256SUMS`; данные не
+  нет. Зажима нет.
+- **B2:** EMB (A) и Sun (E) — полноценные тела.
+- **B6/B7:** mmap везде; базовые крейты/теории — `forbid(unsafe_code)`;
+  `octant-data` и `octant-series` — `deny(unsafe_code)` с проверенным белым
+  списком; контрольная сумма, fstat/TOCTOU, только чтение, белый список
+  путей; опциональный `copy-fallback`; явные `OCTANT_*_FILE` требуют
+  `OCTANT_DATA_DIR` и ограничены им.
+- **B8:** отдельный архив данных `tar.zst` + манифест + `SHA256SUMS`; данные не
   входят в `.crate`.
-- **Universal v5:** один контейнер для аналитических и численных эфемерид;
-  header 128 B, секции 128 B, `OCTBANK4`/`OCTNUM4` (`bank_version = 4`) и их
-  payload/flags/плоскости не изменились; v5 заменяет единый payload SHA-256
-  на chunked SHA-256 (`CHUNK_SIZE = 4 MiB`, 32-байтные дайджесты в chunk table
-  после content, domain-separated root в `payload_sha256`, header flag bit 2
-  `CHUNKED_SHA256` обязателен, `chunk_table_offset` в bytes 120..128).
-  Аналитический payload совпадает с schema-6 rev3 (в v4 изменились
-  magic/version/секция/term_schema), численный — `OCTNUM4` (7 encoding,
-  SPK-типы 1/2/3/5/8/9/12/13/14/15/17/18/19/20/21). Старые v1..v4 и
-  `OCTBANK3`/`OCTCHEB1` удалены (явные typed errors, dual-reader нет).
-- **Generic numerical:** `octant-spk` — общий граф-читатель `OCTNUM4` с
-  произвольными `Target(i32)`/`Center(i32)`, прямыми/обратными рёбрами,
-  `preferred`/priority/series, покрытием, батчами, `Workspace`, SIMD
-  Chebyshev; `octant-jpl` — DE-фасад (Body, AU/AU-day и km/km-s).
-- **Streaming converter:** `xtask spk convert` (алиас `jpl convert`) читает
-  DAF/SPK входы через mmap, pass-1 планирование, слияние `(target, center)` в
-  `BTreeMap`, поздний приоритет, half-open интервалы, атомарная запись с
-  потоковым chunked SHA-256 через pinned `sha2 = "=0.10.9"` (SHA-NI runtime;
-  `PayloadWriter` хеширует каждый 4 MiB чанк за один проход с записью, затем
-  пишет chunk table/pad/root; RAM не зависит от размера входа). Плюс
-  `xtask spk rewrap-v5 --in <v4> --out <v5>` — потоковый lossless v4→v5
-  (проверяет старый v4 payload SHA, копирует content, пишет chunk table/root).
-- **Unsafe:** 3 файла / 5 `#[allow(unsafe_code)]` в крейтах + 1 отдельный
-  allow в `xtask/src/spk/mmap.rs` (mmap SPK-входов); CI `unsafe-audit` пинит
-  оба списка.
+- **Универсальный v5:** один контейнер для аналитических и численных эфемерид;
+  заголовок 128 Б, секции 128 Б, `OCTBANK4`/`OCTNUM4` (`bank_version = 4`) и
+  их полезная нагрузка/флаги/плоскости не изменились; v5 заменяет единый
+  SHA-256 полезной нагрузки на чанковый SHA-256 (`CHUNK_SIZE = 4 MiB`,
+  32-байтовые дайджесты в таблице чанков после содержимого, корень с
+  разделением домена в `payload_sha256`, бит 2 флага заголовка
+  `CHUNKED_SHA256` обязателен, `chunk_table_offset` в байтах 120..128).
+  Аналитическая полезная нагрузка совпадает со schema-6 rev3 (в v4
+  изменились magic/версия/секция/`term_schema`), численная — `OCTNUM4`
+  (7 кодировок, SPK-типы 1/2/3/5/8/9/12/13/14/15/17/18/19/20/21). Старые
+  v1..v4 и `OCTBANK3`/`OCTCHEB1` удалены (явные типизированные ошибки,
+  двойного читателя нет).
+- **Универсальный численный слой:** `octant-spk` — общий графовый читатель
+  `OCTNUM4` с произвольными `Target(i32)`/`Center(i32)`, прямыми/обратными
+  рёбрами, `preferred`/приоритетом/серией, покрытием, батчами, `Workspace`,
+  SIMD Чебышёва; `octant-jpl` — фасад DE (`Body`, а. е./а. е.-сутки и км/км-с).
+- **Потоковый конвертер:** `xtask spk convert` (псевдоним `jpl convert`)
+  читает входы DAF/SPK через mmap, планирует в первом проходе, объединяет
+  `(target, center)` в `BTreeMap`, отдаёт приоритет более позднему входу,
+  использует полуоткрытые интервалы и атомарную запись с потоковым чанковым
+  SHA-256 через закреплённый `sha2 = "=0.10.9"` (SHA-NI во время выполнения;
+  `PayloadWriter` хеширует каждый 4-MiB чанк за один проход с записью, затем
+  пишет таблицу чанков/дополнение/корень; RAM не зависит от размера входа).
+  Плюс `xtask spk rewrap-v5 --in <v4> --out <v5>` — потоковая переупаковка
+  v4→v5 без потерь (проверяет старый SHA полезной нагрузки v4, копирует
+  содержимое, пишет таблицу чанков/корень).
+- **Unsafe:** 3 файла / 5 `#[allow(unsafe_code)]` в крейтах + 1 отдельное
+  разрешение в `xtask/src/spk/mmap.rs` (mmap входов SPK); CI-задача
+  `unsafe-audit` проверяет оба списка.
 
 ---
 
-## 1. Workspace и крейты
+## 1. Рабочая область и крейты
 
 ```
 Octant/
@@ -65,17 +72,18 @@ Octant/
 │   ├── octant-series/          # sin/cos + Chebyshev SIMD-ядра (x86.rs, chebyshev.rs), ValidatedTermIndices
 │   ├── octant-vsop87/          # VSOP87 A–E
 │   ├── octant-elp2000/         # ELP2000-82B
+│   ├── octant-elpmpp02/        # ELP/MPP02, LLR/DE405 (fetch-only данные)
 │   ├── octant-planetary/       # VSOP2013/2010, TOP2013/2010 (fetch-only данные)
 │   ├── octant-spk/             # generic численный OCTNUM4 reader/evaluator
 │   ├── octant-jpl/             # DE-фасад над octant-spk
-│   ├── octant/                 # фасад; features spk/jpl опциональны
+│   ├── octant/                 # фасад; features spk/jpl/elpmpp02 опциональны
 │   ├── octant-tests/           # интеграционные тесты и бенчмарки
 │   └── (xtask — отдельный workspace, publish = false)
 └── xtask/
     └── src/
         ├── main.rs, config.rs, container4.rs, dump.rs, inputs.rs, parse.rs,
         │   sha256.rs (sha2/SHA-NI), spec.rs, sums.rs, validate.rs
-        ├── vsop87/, elp82b/, planetary/
+        ├── vsop87/, elp82b/, elpmpp02/, planetary/
         └── spk/{mod.rs, daf.rs, convert.rs, mmap.rs, tests.rs}
 ```
 
@@ -87,20 +95,21 @@ octant (facade)
  │        │               └── sha2, libc(unix), memmap2(mmap), rayon(parallel)
  │        └── octant-series ── octant-core (+ libm опц.)
  ├─ octant-elp2000 ── octant-data, octant-series
+ ├─ octant-elpmpp02 ── octant-data, octant-series
  ├─ octant-planetary ── octant-data, octant-series
  ├─ octant-spk ── octant-data, octant-series
  ├─ octant-jpl ── octant-spk
- ├─ octant-elp2000? / octant-planetary? / octant-spk? / octant-jpl?
+ ├─ octant-elp2000? / octant-elpmpp02? / octant-planetary? / octant-spk? / octant-jpl?
  └─ octant-system
 ```
 
 `octant-core` не имеет зависимостей. Теории не зависят друг от друга;
 `octant-spk`/`octant-jpl` не зависят от аналитических теорий. `xtask` —
-отдельный workspace с `memmap2 = "=0.9.12"` (mmap SPK-входов) и
+отдельный workspace с `memmap2 = "=0.9.12"` (mmap входов SPK) и
 `sha2 = "=0.10.9"` (SHA-NI для входных/выходных хешей), не публикуется
 и может собираться до появления библиотечных крейтов.
 
-### 1.1. Public API (сводно)
+### 1.1. Публичный API (сводно)
 
 - `octant-core`: `JulianDate<Tdb>`, `Cartesian`, `Spherical`, `State<C>`,
   `Frame`, `AU_KM`, `JD_J2000`, `TimeError`.
@@ -113,8 +122,13 @@ octant (facade)
 - `octant-vsop87`: варианты `a`..`e`, `Body`, `Dataset` (`position`, `state`,
   `states_into`, `states_for_bodies_into`, `validity`, `extrapolate`), `File`.
 - `octant-elp2000`: `Elp82b` (`state`, `state_cartesian`, `state_batch`,
-  `validity`, `extrapolate`, audit `series`), `File`, `LunarState`,
+  `validity`, `extrapolate`, аудит `series`), `File`, `LunarState`,
   `LunarCartesianState`.
+- `octant-elpmpp02`: `Elpmpp02` (`from_bytes`/`from_store`, `state`,
+  `state_cartesian`, `state_batch`, `validity`, `extrapolate`, `variant`,
+  `variant_name`, `series_count`, `term_count`, `main_terms`,
+  `perturbation_terms`, `container`), `Extrapolating`, `File`, `Variant`,
+  `Calibration`, `LunarState`, `LunarCartesianState`, `EvalError`.
 - `octant-planetary`: `Planetary` (`state`, `state_with`, `state_xyz`,
   `state_icrf`, `elements`, батчи, `validity(body)`, `extrapolate`),
   `Strategy::{Shared, Dense}`, `Theory`, `Body`, `Workspace`, `File`.
@@ -122,16 +136,16 @@ octant (facade)
   `state_au*`, батчи, `states_many*`, `coverage`, `validity`, `segments`,
   `path*`, `paths`), `Workspace`, `File`, `Query`, `QueryEt`, `SegmentInfo`,
   `PathStep`, `PathEdge`, `EvalError`.
-- `octant-jpl`: `Body`, `Ephemeris` (AU/AU-day и km/km-s, bary/helio/geo,
-  батчи, `coverage(body)`, `validity`, `segments`, `container`, `spk`), `File`,
-  `EvalError`; реэкспорт `octant_spk` как `spk`, типов `Target`/`Center`/`SSB`/
-  `Query`/`Workspace`.
+- `octant-jpl`: `Body`, `Ephemeris` (а. е./а. е.-сутки и км/км-с,
+  барицентр/гелио/гео, батчи, `coverage(body)`, `validity`, `segments`,
+  `container`, `spk`), `File`, `EvalError`; реэкспорт `octant_spk` как `spk`,
+  типов `Target`/`Center`/`SSB`/`Query`/`Workspace`.
 - `octant::system`: `System::new().with_planetary(...).with_moon(...)`,
   `Target`, `SystemState`, `SystemUnits`, `SystemBatch`,
   `Parallelism::{Auto, Sequential, Dates, Targets, Both}`.
 - `octant`: `DataRoot`, `Verify`, `JulianDate`, `Tdb`, `Frame`, `State`,
-  `Vsop87`, `vsop87`, `elp2000`, `planetary`, `system`, `spk` (feature `spk`),
-  `jpl` (feature `jpl`).
+  `Vsop87`, `vsop87`, `elp2000`, `elpmpp02` (фича `elpmpp02`),
+  `planetary`, `system`, `spk` (фича `spk`), `jpl` (фича `jpl`).
 
 ---
 
@@ -139,133 +153,140 @@ octant (facade)
 
 ### 2.1. Формат v5 (подробно — [`container.md`](container.md))
 
-- Header 128 B: magic `OCTANT\0\0`, `format_version = 5`, `header_len = 128`,
-  `endianness = 0x01020304`, `flags` (bit 0 metadata, bit 1 index, bit 2
-  `CHUNKED_SHA256` обязателен, прочие нули), `theory_id` (информативный),
-  `total_len` (`% 64 == 0`), `section_table_offset = 128`,
-  `section_table_len = 128 * section_count`, `section_count > 0`,
-  `payload_sha256` (root над дайджестами 4 MiB чанков), `metadata_offset/len`,
-  `index_offset/len`, `chunk_table_offset` (bytes 120..128, `% 64 == 0`).
-- Chunked SHA-256: content `bytes[128..chunk_table_offset)` (`hashed_len > 0`),
-  `chunk_count = ceil(hashed_len / 4 194 304)`; в `chunk_table_offset` таблица
-  `chunk_count × 32 B` SHA-256 дайджестов чанков, затем нулевой pad до
-  `total_len = align64(chunk_table_offset + 32 * chunk_count)`. Root =
+- Заголовок 128 Б: magic `OCTANT\0\0`, `format_version = 5`,
+  `header_len = 128`, `endianness = 0x01020304`, `flags` (бит 0 — метаданные,
+  бит 1 — индекс, бит 2 — `CHUNKED_SHA256` обязателен, остальные нулевые),
+  `theory_id` (информационный), `total_len` (`% 64 == 0`),
+  `section_table_offset = 128`, `section_table_len = 128 * section_count`,
+  `section_count > 0`, `payload_sha256` (корень по дайджестам 4-MiB чанков),
+  `metadata_offset/len`, `index_offset/len`, `chunk_table_offset` (байты
+  120..128, `% 64 == 0`).
+- Чанковый SHA-256: содержимое `bytes[128..chunk_table_offset)`
+  (`hashed_len > 0`), `chunk_count = ceil(hashed_len / 4 194 304)`; по
+  `chunk_table_offset` таблица `chunk_count × 32 Б` дайджестов SHA-256 чанков,
+  затем нулевое дополнение до
+  `total_len = align64(chunk_table_offset + 32 * chunk_count)`. Корень =
   `SHA-256(DOMAIN b"OCTANT-V5-CHUNKED-SHA256" || u64 LE CHUNK_SIZE || u64 LE
-  hashed_len || u64 LE chunk_count || digest[0..count])`. Content байт-в-байт
-  равен v4 (bank layout не менялся).
-- Section 128 B: `body_id` (`0..=12`), `frame_scheme` (0 Octant / 1 NAIF),
+  hashed_len || u64 LE chunk_count || digest[0..count])`. Содержимое
+  побайтово равно v4 (раскладка банков не менялась).
+- Секция 128 Б: `body_id` (`0..=12`), `frame_scheme` (0 Octant / 1 NAIF),
   `coordinate_system`, `units`, `time_scale`, `kind`, `term_schema = 8`,
   `bank_kind` (1/2), `coordinate`, `frame_id: i32`, `validity_start/end`,
-  `term_offset` (64-aligned), `term_len` (`% 64 == 0`), `term_count`,
+  `term_offset` (выровнен по 64), `term_len` (`% 64 == 0`), `term_count`,
   `target: i32`, `center: i32`, `series_id: u32`, `bank_mode: u16`, `alpha`,
-  `time_unit`, `flags` (bit 0 alias, bit 1 preferred), аналитическое extension
-  (`arg_count`..`cal_param_ids`). `term_size` удалён.
+  `time_unit`, `flags` (бит 0 — алиас, бит 1 — `preferred`), аналитическое
+  расширение (`arg_count`..`cal_param_ids`). `term_size` удалён.
 - Ключ сортировки:
   `(body_id, target, center, frame_scheme, frame_id, coordinate, series_id, alpha)`.
 - Аналитические секции: `target = center = 0`, `frame_scheme = 0`,
   `time_unit` 1/2, `kind` 2/3, `bank_mode` 1..3; секции одного тела согласуют
-  frame/coordinate/units/time_scale/validity.
+  систему координат/координату/единицы/шкалу времени/валидность.
 - Численные секции: XYZ, `coordinate = 1`, `alpha = 0`, `time_unit = 3`
-  (TDB-секунды от J2000), `kind` 4..8, `bank_mode = encoding`, `target !=
-  center` (произвольные `i32`, включая отрицательные); extension нулевой;
-  допускаются несколько банков на пару `(target, center)`.
-- `OCTBANK4`: 192 B header, `bank_version = 4`, magic `OCTBANK4`, flags
+  (секунды TDB от J2000), `kind` 4..8, `bank_mode = encoding`,
+  `target != center` (произвольные `i32`, включая отрицательные); расширение
+  нулевое; допускается несколько банков на пару `(target, center)`.
+- `OCTBANK4`: заголовок 192 Б, `bank_version = 4`, magic `OCTBANK4`, флаги
   `0x1FFF` (LINEAR/MULTI_ARG/SHARED_TABLE/PER_TERM_PHI/HAS_COEFS/HAS_CAL/
-  HAS_PERIOD/ZERO_S/ZERO_C/ZERO_A/ZERO_B/ZERO_CAL_B/INTERLEAVED_SC), planes,
-  zero/stride `F64Array`, `u16` shared-индексы, shared table per body.
-  Раскладка и payload идентичны schema-6 rev3.
-- `OCTNUM4`: 256 B header, magic `OCTNUM4\0`, `bank_version = 4`,
-  `encoding` 1..7, flags bits 0..8 (`UNIFORM_GRID`, `STORED_VELOCITY`,
+  HAS_PERIOD/ZERO_S/ZERO_C/ZERO_A/ZERO_B/ZERO_CAL_B/INTERLEAVED_SC),
+  плоскости, zero/stride `F64Array`, общие индексы `u16`, общая таблица на
+  тело. Раскладка и полезная нагрузка идентичны schema-6 rev3.
+- `OCTNUM4`: заголовок 256 Б, magic `OCTNUM4\0`, `bank_version = 4`,
+  `encoding` 1..7, биты флагов 0..8 (`UNIFORM_GRID`, `STORED_VELOCITY`,
   `DERIVED_VELOCITY`, `LAGRANGE`, `SPLIT_HERMITE`, `VELOCITY_ONLY`,
   `HAS_BLOCK_INDEX`, `NORMALIZED_KM`, `LAGRANGE18`), `target/center/priority`,
-  `bank_len/record_count/data_off/data_len`, grid, counts, strides,
-  descriptor/time-tags/index/aux offsets, `gm/dscale/tscale`.
+  `bank_len/record_count/data_off/data_len`, сетка, счётчики, шаги, смещения
+  дескрипторов/временных меток/индекса/aux, `gm/dscale/tscale`.
 - Кодировки: 1 `ChebUniformFixed` (SPK 2/3), 2 `ChebTable` (14), 3
-  `ChebVelocity` (20), 4 `Tabular` (8/9/12/13/18/19-expanded), 5 `MDA` (1/21),
-  6 `Kepler` (5), 7 `Elements` (15/17). Fixed-кодировки 1/3/5 пишутся
-  компактно: `record_stride == payload` (кратно 8, без 64-байтного
-  per-record padding), legacy padded-записи принимаются с нулевым хвостом;
-  регионы/плоскости/`time_tags`/`aux` и конец банка остаются 64-выровненными.
-- `OCTIDX1`: 64 B header + 32 B pair entries + 16 B edge entries;
+  `ChebVelocity` (20), 4 `Tabular` (8/9/12/13/18/19-раскрытый), 5 `MDA` (1/21),
+  6 `Kepler` (5), 7 `Elements` (15/17). Фиксированные кодировки 1/3/5 пишутся
+  компактно: `record_stride == payload` (кратно 8, без 64-байтового
+  заполнения на запись), устаревшие дополненные записи принимаются с нулевым
+  хвостом; области/плоскости/`time_tags`/`aux` и конец банка остаются
+  выровненными по 64 байтам.
+- `OCTIDX1`: заголовок 64 Б + записи пар 32 Б + записи рёбер 16 Б;
   интервальный поиск пар с десятками тысяч банков.
-- Metadata: опциональный blob (JSON у `spk convert`), не разбирается
+- Метаданные: опциональный blob (JSON у `spk convert`), не разбирается
   библиотекой.
-- Legacy v1..v4 отклоняется с `UnsupportedVersion { found, supported: 5 }`,
-  старые term schema / bank revision / numeric encoding — типизированными
-  ошибками; fallback-ридера/dual-reader нет.
+- Устаревшие v1..v4 отклоняются с `UnsupportedVersion { found, supported: 5 }`,
+  старые схемы членов / ревизии банков / численные кодировки — типизированными
+  ошибками; запасного читателя/двойного читателя нет.
 
 ### 2.2. Валидация и параллелизм
 
-Последовательный путь (все `no_std`, `std` без `parallel`, контейнеры < 2 MiB
-или < 2 секций, single-chunk payload) allocation-free. Порядок проверок —
-`docs/container.md` §8: header v5 (`format_version = 5`, flags bit 2,
-`chunk_table_offset`, `chunk_count`/`total_len`, нулевой trailing padding),
-bounds (content/metadata/index заканчиваются не позже `chunk_table_offset`),
-per-section enum/frame/coordinate/validity/term bounds, extension, банк
-(`OCTBANK4` или `OCTNUM4`: offsets/stride/descriptor/tags/block index/aux/
-плоскости/finite/zero padding), cross-section checks (непересечение
-term-диапазонов, shared-table ownership/equality, порядок ключей, per-body
-metadata), chunk tree при `Verify::Payload` (каждый 4 MiB чанк по таблице и
-root).
+Последовательный путь (все `no_std`, `std` без `parallel`, контейнеры < 2 МиБ
+или < 2 секций, одночанковая полезная нагрузка) не выделяет память. Порядок
+проверок — `docs/container.md` §8: заголовок v5 (`format_version = 5`, бит 2
+флагов, `chunk_table_offset`, `chunk_count`/`total_len`, нулевое хвостовое
+дополнение), границы (содержимое/метаданные/индекс заканчиваются не позже
+`chunk_table_offset`), enum/система/координата/валидность/границы членов по
+секциям, расширение, банк (`OCTBANK4` или `OCTNUM4`:
+смещения/шаг/дескриптор/метки/блочный индекс/aux/плоскости/конечность/нулевое
+дополнение), межсекционные проверки (непересечение диапазонов членов,
+владение/равенство общей таблицы, порядок ключей, метаданные по телам),
+дерево чанков при `Verify::Payload` (каждый 4-MiB чанк по таблице и корень).
 
-При `std` + `parallel` контейнеры `bytes.len() >= 2 MiB` и `section_count >= 2`
-выполняют независимые per-section проверки (аналитические и численные банки)
-на rayon-пуле; результаты собираются в порядке таблицы, cross-section проверки
-остаются последовательными — первая ошибка совпадает с последовательным путём.
-Если `section_count < 2 × threads` (мало больших секций), большие численные
-record-банки (`ChebUniformFixed`, `ChebVelocity`, `MDA`, SoA `Tabular`, ≥ 1 MiB,
-`threads > 1`) дополнительно делятся на чанки
+При `std` + `parallel` контейнеры `bytes.len() >= 2 MiB` и
+`section_count >= 2` выполняют независимые проверки по секциям (аналитические
+и численные банки) в пуле rayon; результаты собираются в порядке таблицы,
+межсекционные проверки остаются последовательными — первая ошибка совпадает с
+последовательным путём. Если `section_count < 2 × threads` (мало больших
+секций), большие банки численных записей (`ChebUniformFixed`, `ChebVelocity`,
+`MDA`, SoA `Tabular`, ≥ 1 МиБ, `threads > 1`) дополнительно делятся на чанки
 (`validate_record_payloads_parallel` / `validate_finite_region_parallel`);
-ошибка выбирает минимальный offset и даёт `CorruptSection` детерминированно.
-Маленькие/последовательные/`no_std`/fuzz-входы остаются на прежнем
-allocation-free цикле. `Verify::Payload` перекрывает chunk-hashing и
-структурную валидацию через `rayon::join`; при `chunk_count > 1` сами чанки
-хешируются параллельно rayon, дайджесты/root проверяются и сворачиваются в
-порядке чанков детерминированно; структурная ошибка приоритетнее
-`ChecksumMismatch`. SHA-256 — pinned `sha2 = "=0.10.9"` с runtime SHA-NI
-(~1 409 MB/s на дев-хосте; portable fallback, без `asm`). Пул инициализируется
-лениво, размер — physical cores, с уважением
+ошибка выбирает минимальное смещение и детерминированно даёт
+`CorruptSection`. Маленькие/последовательные/`no_std`/фаззинг-входы остаются
+на прежнем цикле без выделений памяти. `Verify::Payload` перекрывает
+хеширование чанков и структурную валидацию через `rayon::join`; при
+`chunk_count > 1` сами чанки хешируются параллельно на rayon, дайджесты/корень
+проверяются и свёртываются в порядке чанков детерминированно; структурная
+ошибка приоритетнее `ChecksumMismatch`. SHA-256 — закреплённый
+`sha2 = "=0.10.9"` с SHA-NI во время выполнения (~1 409 МБ/с на хосте
+разработки; переносимый запасной вариант, без `asm`). Пул инициализируется
+лениво, размер — по физическим ядрам, с уважением
 `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` и чужого пула. Параллельный путь
-аллоцирует result-вектор (~42 КБ для VSOP2013), per-chunk дайджесты для
-multi-chunk верификации, bounded chunk results (≤ `4 × threads`) и потоки
-пула; `Container` heap не владеет.
+выделяет вектор результатов (~42 КБ для VSOP2013), дайджесты по чанкам для
+многочанковой верификации, ограниченные результаты по чанкам
+(≤ `4 × threads`) и потоки пула; `Container` не владеет динамической памятью.
 
-### 2.3. Загрузчики, env, лимиты
+### 2.3. Загрузчики, окружение, лимиты
 
-- `DataRoot::new` (аналитические загрузчики): лимит по умолчанию 128 MiB
+- `DataRoot::new` (аналитические загрузчики): лимит по умолчанию 128 МиБ
   (`DEFAULT_MAX_FILE_SIZE`).
-- `DataRoot::new_numeric` (`octant-spk`/`octant-jpl`): лимит 16 GiB
+- `DataRoot::new_numeric` (`octant-spk`/`octant-jpl`): лимит 16 ГиБ
   (`DEFAULT_MAX_FILE_SIZE_NUMERIC`) для многогигабайтных DE.
 - `OCTANT_MAX_FILE_SIZE` (байты) переопределяет лимит для обоих.
-- `OCTANT_DATA_DIR` — canonical корень; `DataRoot::from_env` требуется явным
+- `OCTANT_DATA_DIR` — канонический корень; `DataRoot::from_env` требуется явным
   `OCTANT_*_FILE` (иначе `DataDirRequiredForExplicitPath`).
-- `OCTANT_VSOP87A_FILE`…`E`, `OCTANT_ELP82B_FILE`, `OCTANT_PLANETARY_FILE`,
-  `OCTANT_SPK_FILE`, `OCTANT_JPL_FILE` (`OCTANT_SPK_FILE` приоритетнее
-  `OCTANT_JPL_FILE` для численных загрузчиков; затем
-  `OCTANT_DATA_DIR/jpl_de.octant`).
-- Path allowlist: `vsop87a.octant`…`vsop87e.octant`, `elp82b.octant`,
+- `OCTANT_VSOP87A_FILE`…`E`, `OCTANT_ELP82B_FILE`, `OCTANT_ELPMPP02_FILE`,
+  `OCTANT_PLANETARY_FILE`, `OCTANT_SPK_FILE`, `OCTANT_JPL_FILE`
+  (`OCTANT_SPK_FILE` приоритетнее `OCTANT_JPL_FILE` для численных загрузчиков;
+  затем `OCTANT_DATA_DIR/jpl_de.octant`; `octant-elpmpp02` без явной
+  переменной открывает `elpmpp02.octant` или файл варианта).
+- Белый список путей: `vsop87a.octant`…`vsop87e.octant`, `elp82b.octant`,
+  `elpmpp02.octant`, `elpmpp02-llr.octant`, `elpmpp02-de405.octant`,
   `vsop2013.octant`, `vsop2010.octant`, `top2013.octant`, `top2010.octant`,
-  `jpl_de.octant`. Выходы из root → `PathNotAllowed`, symlink/reparse →
-  `SymlinkNotAllowed`.
-- Все загрузчики по умолчанию `Verify::Payload` (chunk table + root для v5);
-  `*_with_verify(HeaderOnly)` — opt-in пропуск только checksum с отложенным
-  `verify_payload()`.
-  Аналитические `File::dataset()` в `Payload`-режиме **один раз** парсят и
-  валидируют `Container` и строят датасет из него (`from_container`),
-  кэшируя исход `Ok`/`Err` в `OnceLock`; повторный `dataset()` при `Ok`
-  переиспользует digest, но заново проходит структурный разбор, при `Err`
-  возвращает кэшированную ошибку. `HeaderOnly` делает один `HeaderOnly`-parse;
-  повторный `dataset()` на таком handle снова делает структурный parse
-  (кэшируется только SHA-256). При конкурентном первом вызове возможен
-  параллельный parse до установки `OnceLock` (корректность сохраняется);
-  standalone `verify_payload()` не изменился. Численные
-  `File::ephemeris()` (`octant-spk`/`octant-jpl`) парсят и валидируют контейнер
-  один раз (`Ephemeris::from_container`) и кэшируют `Ok` (ошибка `parse` из
-  этого пути не кэшируется, кэшированный `Err` возможен после
-  `verify_payload()`); двойного парса в `Payload`-режиме нет.
-- `MmapStore` — read-only mmap; `CopyStore` — опциональный `copy-fallback`.
-  fstat/TOCTOU-снимки до/после open/map; Unix `O_NOFOLLOW`; Windows
-  pre-open reparse check (финальная гонка — документированный residual).
+  `jpl_de.octant`. Выходы из корня → `PathNotAllowed`, симлинк/точка
+  повторного разбора → `SymlinkNotAllowed`.
+- Все загрузчики по умолчанию используют `Verify::Payload` (таблица чанков +
+  корень для v5); `*_with_verify(HeaderOnly)` — опциональный пропуск только
+  контрольной суммы с отложенным `verify_payload()`.
+  Аналитические `File::dataset()` в режиме `Payload` **один раз** разбирают и
+  валидируют `Container` и строят набор данных из него (`from_container`),
+  кэшируя результат `Ok`/`Err` в `OnceLock`; повторный `dataset()` при `Ok`
+  переиспользует дайджест, но заново проходит структурный разбор, при `Err`
+  возвращает кэшированную ошибку. `HeaderOnly` выполняет один разбор
+  `HeaderOnly`; повторный `dataset()` на таком дескрипторе снова делает
+  структурный разбор (кэшируется только SHA-256). При конкурентном первом
+  вызове возможен параллельный разбор до установки `OnceLock` (корректность
+  сохраняется); автономный `verify_payload()` не изменился. Численные
+  `File::ephemeris()` (`octant-spk`/`octant-jpl`) разбирают и валидируют
+  контейнер один раз (`Ephemeris::from_container`) и кэшируют `Ok` (ошибка
+  разбора с этого пути не кэшируется, кэшированная `Err` возможна после
+  `verify_payload()`); двойного разбора в режиме `Payload` нет.
+- `MmapStore` — mmap только для чтения; `CopyStore` — опциональный
+  `copy-fallback`. Снимки fstat/TOCTOU до/после открытия/отображения; Unix
+  `O_NOFOLLOW`; Windows — проверка точек повторного разбора до открытия
+  (финальная гонка — задокументированный остаточный риск).
 - Ошибки: `DataError` (структурные и семантические варианты, включая новые
   `UnsupportedNumericEncoding`, `UnsupportedBankKind`, `CorruptIndex`,
   `CorruptSection`, `BadBankMode`, `BadBankFlags`, `BadTimeUnit`, ...),
@@ -282,26 +303,36 @@ multi-chunk верификации, bounded chunk results (≤ `4 × threads`) �
   `sin`/`cos` (1 ULP), редукция `π/2`, `Strategy::select` (`Avx2` → `Sse41`
   → `Scalar`; `Reference` при `NaN`/`|x| > LIMIT = 1e8`), `KernelSet`:
   `linear_phase`, `multi_arg_phase`, `sin_cos_batch`, `sin_cos_4dates`,
-  `sum_terms_4dates` и single-date безопасные `sum_terms_1date_u16`/
+  `sum_terms_4dates` и однодатные безопасные `sum_terms_1date_u16`/
   `sum_terms_1date_pairs`/`sum_terms_1date_sine`/`sum_terms_1date_cosine`
-  (AVX2 `hadd_pd`+permute, SSE4.1/portable fallback, бит-в-бит со скаляром,
-  векторная проверка индексов); `force-scalar` pins scalar, `simd` требует
-  `std`. **Y3:** публичный `ValidatedTermIndices<'a>` (приватные поля;
-  конструктор `KernelSet::validate_term_indices(index: &[u16], table_len) ->
-  Option<ValidatedTermIndices>` — все индексы `< table_len`, cap 65 536;
+  (AVX2 `hadd_pd`+перестановка, запасной SSE4.1/переносимый, побитово как
+  scalar, векторная проверка индексов); `force-scalar` закрепляет scalar,
+  `simd` требует `std`. **Y3:** публичный `ValidatedTermIndices<'a>`
+  (приватные поля; конструктор
+  `KernelSet::validate_term_indices(index: &[u16], table_len) ->
+  Option<ValidatedTermIndices>` — все индексы `< table_len`, предел 65 536;
   `as_slice/len/is_empty/table_len`), четыре безопасных
   `sum_terms_1date_{u16,pairs,sine,cosine}_prevalidated(..., &ValidatedTermIndices)`
-  (O(1) проверка длин плоскостей и `trig.len() >= table_len`, затем SIMD без
-  повторного сканирования индексов), checked-методы сохранены; x86-ядра
-  `const CHECK: bool`; новых `unsafe`/`allow` нет (3 файла / 5 allow).
+  (проверка длин плоскостей и `trig.len() >= table_len` за O(1), затем SIMD без
+  повторного сканирования индексов), проверяемые методы сохранены; x86-ядра
+  `const CHECK: bool`; новых `unsafe`/allow нет (3 файла / 5 allow).
+- **OPT-A:** публичный `PolyPhaseBank<'a>` (пять плоскостей `f64` `c0..c4` с
+  шагом `count`, `cosine`, `is_consistent()`, `plane(k)`) и
+  `KernelSet::poly_phase(&bank, t, amplitudes) -> (sum, rate)` для
+  предвычисленной фазы `Σ_k c_k t^k`: AVX2+FMA — 8 термов за итерацию (хвосты
+  4/1), SSE4.1 — 2 терма, portable/Scalar/Reference; `no_std`/`libm`;
+  существующие `sin`/`cos`, `linear_phase`, `multi_arg_phase` и
+  Чебышёв-ядра не менялись. `poly_phase` проверяет
+  `coefficients.len() == 5*count` и `amplitudes.len() == count`; нового
+  `unsafe`/allow нет (SIMD остаётся в `x86.rs`).
 - `sincos/chebyshev.rs`: `chebyshev_eval_4dates` (4 даты × 3 компоненты) и
   `chebyshev_eval_4queries` / `chebyshev_eval_4queries_state` (4 произвольных
-  запроса) — AVX2+FMA с SSE4.1/скалярными fallback, safe-код (без новых
-  `unsafe`), runtime dispatch через feature detection. Добавлены
-  const-generic AVX2+FMA ядра `K = 1..16` с 3-компонентными вариантами
-  (`chebyshev_eval_3comp_*`, 4 даты/4 запроса) и одноразовый runtime-dispatch
-  `ChebKernel`.
-- `x86.rs` — единственный SIMD `unsafe`-модуль воркспейса (1 allow).
+  запроса) — AVX2+FMA с запасными SSE4.1/scalar, безопасный код (без новых
+  `unsafe`), диспетчеризация во время выполнения через обнаружение
+  возможностей. Добавлены const-generic AVX2+FMA-ядра `K = 1..16` с
+  трёхкомпонентными вариантами (`chebyshev_eval_3comp_*`, 4 даты/4 запроса) и
+  одноразовая диспетчеризация `ChebKernel`.
+- `x86.rs` — единственный SIMD-модуль `unsafe` в workspace (1 allow).
 
 ---
 
@@ -309,69 +340,133 @@ multi-chunk верификации, bounded chunk results (≤ `4 × threads`) �
 
 ### 4.1. VSOP87 (`octant-vsop87`)
 
-- Варианты A–E, `theory_id` 1–5, 42 raw-файла, 726 секций, 208 823 терма,
-  5 308 032 B v5 (+320 B к v4 = +64 B на файл: 32 B chunk digest + 32 B pad;
-  payload банков байт-в-байт без изменений).
+- Варианты A–E, `theory_id` 1–5, 42 исходных файла, 726 секций, 208 823 члена,
+  5 308 032 Б v5 (+320 Б к v4 = +64 Б на файл: 32 Б дайджест чанка + 32 Б
+  дополнение; полезная нагрузка банков побайтово без изменений).
 - Секции `LINEAR | PER_TERM_PHI | ZERO_S`, `bank_mode = 2`, `time_unit = 1`
-  (Julian millennium), плоскости `C`, `phi0`, `phi1` (24 B/терм; `S = 0`).
+  (юлианское тысячелетие), плоскости `C`, `phi0`, `phi1` (24 Б/член; `S = 0`).
 - `Dataset` кэширует `Container` и выбранный `KernelSet`; `state`/`position`
-  используют zero-copy `F64Array::as_slice` на aligned little-endian или
-  стековый decode (chunk 16, `TERM_CHUNK`); батчи `states_into` (4 даты/проход)
-  и `states_for_bodies_into` (`parallel`).
+  используют zero-copy `F64Array::as_slice` на выровненном little-endian или
+  стековое декодирование (чанк 16, `TERM_CHUNK`); батчи `states_into`
+  (4 даты/проход) и `states_for_bodies_into` (`parallel`).
+- **OPT-C:** валидация и построение кэша объединены в один проход
+  `build_checked` (один разбор контейнера, без повторного `schema6_bank`);
+  нативные срезы используются для `max_argument` и проверки sine-плоскости
+  (fallback для невыровненных/BE); `states_for_bodies_into` для одного тела
+  идёт без rayon, для ≥ 2 — прежний параллельный путь. Загрузка: `from_bytes`
+  2,24 → 1,36 мс (0,65×), `File::dataset` warm 0,85 → 0,38 мс (0,45×).
 - Точность: `vsop87.chk` 420/420; расхождения ядер — `≤5.7e-14 AU` (A/C/E),
   `≤1.6e-10 AU` на L B/D, `≤2.3e-13 AU/day`.
 
 ### 4.2. ELP2000-82B (`octant-elp2000`)
 
-- `theory_id = 10`, Moon `body_id = 12`, frame 4 (geocentric ecliptic J2000),
-  LBR, arcsec+km, `time_unit = 2`, 36 секций, 37 872 терма, 1 135 616 B
-  (+64 B к v4; file SHA-256 `2a027855…43440ae0`, payload root
-  `6c35f1db…8efd59`).
-- ELP1–3: multi-arg (`OCTBANK4`, `MULTI_ARG|HAS_COEFS|HAS_CAL|ZERO_B|
-  ZERO_CAL_B`; `A`, `m`, `B1..B6`, 5 partials; `B`/`cal.b` — логические нули,
-  partials применяются); ELP4–36: linear per-term (`LINEAR|PER_TERM_PHI|
-  ZERO_C`; `S=A`, `phi0`, `phi1`).
-- Калибровка Table G/H, точность Table H 5.241e-6 km; `state`/`state_cartesian`,
-  `state_batch`, `SeriesAudit`, `extrapolate`.
+- `theory_id = 10`, Луна `body_id = 12`, система 4 (геоцентрическая эклиптика
+  J2000), LBR, угл. сек+км, `time_unit = 2`, 36 секций, 37 872 члена,
+  1 135 616 Б (+64 Б к v4; SHA-256 файла `2a027855…43440ae0`, корень
+  полезной нагрузки `6c35f1db…8efd59`).
+- ELP1–3: с несколькими аргументами (`OCTBANK4`, `MULTI_ARG|HAS_COEFS|HAS_CAL|ZERO_B|
+  ZERO_CAL_B`; `A`, `m`, `B1..B6`, 5 частных производных; `B`/`cal.b` —
+  логические нули, частные производные применяются); ELP4–36: линейные
+  по-членные (`LINEAR|PER_TERM_PHI|ZERO_C`; `S=A`, `phi0`, `phi1`).
+- Калибровка Table G/H, точность Table H 5,241e-6 км;
+  `state`/`state_cartesian`, `state_batch`, `SeriesAudit`, `extrapolate`.
 - `no_std` требует `libm` (`sqrt`/`atan2`), аллокатор для подготовленных
-  амплитуд/таблиц.
+  амплитуд/таблиц. **OPT-C:** предвыделение `Vec` main(3) и linear(33);
+  аллокации `from_bytes` 9/38 408 → 5/26 416 Б, `File` 12 → 8.
+
+### 4.2.1. ELP/MPP02 (`octant-elpmpp02`)
+
+- `theory_id = 11`, Луна `body_id = 12`, система 4 (геоцентрическая эклиптика
+  J2000), LBR, units 4 (угл. сек + км), TDB, `time_unit = 2`, `arg_set = 2`,
+  `param_set = 2` (LLR) / `3` (DE405), `bank_mode = 3` (несколько аргументов),
+  `arg_max_power = 4`, `term_schema = 8`, `OCTBANK4` v4. 14 секций, 35 901
+  член (основные 2 645 + возмущения 33 256), 1 444 928 Б на вариант (данные
+  только через загрузку, не коммитятся). Побайтовая раскладка v5 не менялась.
+- Основная задача: 3 секции с 4 аргументами `[D, lp, l, F]`, синус
+  долготы/широты и косинус расстояния (`kind = 3`), `ZERO_B`, калиброванные
+  `A_eff` (включая `−2A·DELNU/3` в расстоянии) материализуются конвертером;
+  возмущения: 13 аргументов `[D, lp, l, F, Me..Ne, zeta]`,
+  `A = sqrt(S²+C²)`, `B = atan2(C, S)`, группировка по `alpha = 0..3`
+  (`series_id = 2..5`; координата 2 при `alpha = 3` пуста → секции нет).
+- Формулы повторяют `ELPMPP02.for` (INITIAL/READFILE/EVALUATE, поправки
+  LLR/DE405 и Table 6, Laskar `P/Q`, W1/δW2/δW3, `p(1..8)`, `ζ`, `T^alpha`,
+  аналитические производные; `B6` не используется). **OPT-A:** фаза каждой
+  секции раскладывается один раз при загрузке в 5 полиномиальных плоскостей
+  `t^0..t^4` (порядок сложения Fortran `READFILE`), `ArgumentBound` строится
+  по `max|ck|`, удалены `Vec<Series>` и runtime-множители; `Elpmpp02` хранит
+  коэффициенты в `Cow` (`Owned` из `from_bytes`, `Borrowed` из
+  `OnceLock`-кэша `File`), `File` кэширует блок+`ArgumentBound` (повторный
+  `dataset` — 0 аллокаций). Члены считает
+  `octant-series::KernelSet::poly_phase` над `PolyPhaseBank` (AVX2 8
+  термов/итерацию, SSE4.1 2, portable/Reference; переключение на эталонное
+  ядро при экстраполяции); `state`/`state_batch` — 0 аллокаций,
+  `state_batch` бит-идентичен `state`. Парные замеры MPP02 — 2,01× на
+  `state_cartesian` (633 945 → 314 994 нс), 1,83–2,17× на батчах, инструкций
+  ~2,15× меньше; загрузка `from_bytes` 1,64×/1,39× (`HeaderOnly`/`Payload`),
+  аллокации 3 → 1 (1 436 040 Б). Точность: Table 8 без изменений, реплика
+  Fortran `READFILE`/`EVALUATE` на 41+16 датах в допусках 1e-4 км /
+  1e-3 км/сутки (официальная сетка в этом раунде не запускалась); см.
+  [`elpmpp02.md`](elpmpp02.md).
+- Валидность — консервативное окно проекта `J2000 ± 4000` лет
+  (JD 990 545…3 912 545); `validity`, `extrapolate`, `state_batch`
+  (`parallel`), `File` с `Verify::Payload/HeaderOnly`, env
+  `OCTANT_ELPMPP02_FILE`, имена `elpmpp02.octant`/`elpmpp02-llr.octant`/
+  `elpmpp02-de405.octant` в белом списке. `no_std` требует `libm`;
+  `forbid(unsafe_code)`; фича фасада `elpmpp02` не по умолчанию. См.
+  [`elpmpp02.md`](elpmpp02.md).
 
 ### 4.3. Планетарные теории (`octant-planetary`)
 
 - VSOP2013/2010, TOP2013/2010: `theory_id` 6–9, эллиптические элементы →
-  `ELLXYZ` → гелиоцентрические J2000 состояния; `state_icrf` — поворот к
-  ICRF; `Strategy::Shared` (по умолчанию, `sin`/`cos` на уникальный аргумент)
-  и `Dense`; `Workspace`; батчи по датам, 4-датная блокировка, optional
-  `parallel`. Одиночный `Shared`-путь использует SIMD
-  `KernelSet::sum_terms_1date_*` (AVX2/SSE4.1/portable, бит-в-бит со
-  скаляром); `Dense`/4-датные/параллельные пути не тронуты. **Y3:**
-  `SectionData::new` один раз валидирует индекс-план (native slice →
-  `ValidatedTermIndices`; unaligned/BE fallback — checked byte-путь),
-  `sum_terms` вызывает `*_prevalidated`; `Dataset::build`/`arguments`
+  `ELLXYZ` → гелиоцентрические состояния J2000; `state_icrf` — поворот к ICRF;
+  `Strategy::Shared` (по умолчанию, `sin`/`cos` на уникальный аргумент) и
+  `Dense`; `Workspace`; батчи по датам, блокировка по 4 датам, опциональный
+  `parallel`. Одиночный путь `Shared` использует SIMD
+  `KernelSet::sum_terms_1date_*` (AVX2/SSE4.1/переносимое, побитово как
+  scalar); 4-датные/параллельные пути в Y3 не менялись. **Y3 (историческая
+  база):** `SectionData::new` один раз валидирует план индексов (нативный срез
+  → `ValidatedTermIndices`; откат для невыровненных/BE — проверяемый байтовый
+  путь), `sum_terms` вызывает `*_prevalidated`; `Dataset::build`/`arguments`
   документируют инвариант `trig.len() == ArgumentTable::len()`;
-  `forbid(unsafe_code)` сохранён. Профиль single Jupiter `state_with`:
-  `validate_indices_u16_avx2` был 6.59% циклов → исчез; `sum_terms` 66.5→73%,
-  batch_avx2 11.7→14.2%, elements_at 12.8→10.5%, инструкций −1.27–1.45%;
-  парные медианы single-date: медиана +1.98%, геом. среднее +2.18% (15/16
-  сценариев >0), batch4/64/512, VSOP87, ELP, System 64/1000 — Δинструкций 0%,
-  хеши выходов бит-в-бит; `Dense` оставлен скалярным/эталонным,
-  `elements_at`/`fill_trig_planes` не менялись. Загрузчик `File::dataset()`
-  парсит `Container` один раз в `Payload`-режиме (см. §2.3).
-- Планетарные контейнеры fetch-only; измеренные v4 размеры (VSOP2013
-  52 411 520 B, VSOP2010 50 777 280 B, TOP2013 6 752 320 B, TOP2010
-  5 461 440 B; всего 115 402 560 B; 27 секций `ZERO_S`, 1 910
-  `INTERLEAVED_SC`). Конвертер пишет v5: тот же content + chunk table/pad
-  (переконвертировать; локальный кэш `~/.cache/v5-planetary`).
-- Валидность из секций + runtime `InvalidValidity`/`TheoryWindowMismatch`;
-  `.ctl` worst 5.106e-11 (tol 5.198e-11), long-range 4.814e-9 au (tol 1e-8).
+  `forbid(unsafe_code)` сохранён. Профиль одного Jupiter `state_with`:
+  `validate_indices_u16_avx2` занимал 6,59% циклов → исчез; `sum_terms`
+  66,5→73%, `batch_avx2` 11,7→14,2%, `elements_at` 12,8→10,5%, инструкций
+  −1,27–1,45%; парные медианы однодатных: медиана +1,98%, геом. среднее
+  +2,18% (15/16 сценариев >0), batch4/64/512, VSOP87, ELP, System 64/1000 —
+  Δинструкций 0%, хеши выходов побитово идентичны. **OPT-C:** предвыделение
+  `bodies`/`sections`; нативный fast-path `fill_trig_4dates` и параллельной
+  заливки (без `from_le_bytes` для выровненных, fallback сохраняется);
+  `Dense` (`dense_with`) батчит по 32 члена через
+  `KernelSet::sin_cos_batch` вместо `sin_cos4` каждые 4 члена (порядок
+  аккумуляторов/свёртки сохранён, бит-идентично): VSOP2013 EMB `Dense
+  state_with` 5,071 → 3,252 мс (0,64×, −8,7% инструкций), `Dense batch64`
+  551,1 → 415,8 мс (0,75×), TOP2013 Jupiter `Dense state_with` 0,715 → 0,389
+  мс (0,54×); `Shared`/VSOP/ELP/System 64/1000 — паритет в шуме. Аллокации
+  `from_bytes`: VSOP2013 54/333 376 → 12/148 456 Б, TOP2013 34/250 736 →
+  8/94 552 Б; остаточные — `Planetary::bodies()` `Vec`, parallel-batch 4–5
+  вызовов/6–7,6 КБ (rayon). Загрузчик `File::dataset()` разбирает `Container`
+  один раз в режиме `Payload` (см. §2.3).
+- Планетарные контейнеры доступны только через загрузку; измеренные размеры v4
+  (VSOP2013 52 411 520 Б, VSOP2010 50 777 280 Б, TOP2013 6 752 320 Б, TOP2010
+  5 461 440 Б; всего 115 402 560 Б; 27 секций `ZERO_S`, 1 910
+  `INTERLEAVED_SC`). Конвертер пишет v5: то же содержимое + таблица
+  чанков/дополнение (переконвертировать; локальный кэш
+  `~/.cache/v5-planetary`).
+- Валидность из секций + проверка во время выполнения
+  `InvalidValidity`/`TheoryWindowMismatch`; `.ctl` худшее 5,106e-11 (допуск
+  5,198e-11), дальний диапазон 4,814e-9 а. е. (допуск 1e-8).
 
 ### 4.4. `octant::system`
 
-Смешанные цели (планеты нескольких теорий + Луна) в date-major матрицу;
-`Parallelism::{Auto, Sequential, Dates, Targets, Both}`; длинные серии (≥4
-дат) используют 4-датный batch-путь; единицы нормализуются
+Смешанные цели (планеты нескольких теорий + Луна) в матрицу с приоритетом
+даты; `Parallelism::{Auto, Sequential, Dates, Targets, Both}`; длинные серии
+(≥4 дат) используют 4-датный батч-путь; единицы нормализуются
 `SystemState::to_cartesian_au()`; атомарная валидация длин/дат; см.
-[`system.md`](system.md).
+[`system.md`](system.md). **OPT-C:** `Plan`/`Group` хранят цели inline-списком
+`InlineList` до 16 элементов (для длинных запросов — spill в heap); 1-датный
+план в `Sequential`/`Dates` не аллоцирует (6/336 Б → 0/0), 64/1000
+steady-state — 0/0; производительность на 64/1000 — паритет в шуме, биты
+совпали; тест spill добавлен.
 
 ---
 
@@ -379,167 +474,227 @@ multi-chunk верификации, bounded chunk results (≤ `4 × threads`) �
 
 ### 5.1. `octant-spk`
 
-- Читает только численные секции v5 (`bank_kind = 2`, canonical frame
-  `frame_scheme = 0`, `frame_id = 5`, XYZ, km/km-s, TDB); отклоняет чужие
-  frame/units/coordinate/time scale на этапе `Ephemeris::build`.
+- Читает только численные секции v5 (`bank_kind = 2`, каноническая система
+  `frame_scheme = 0`, `frame_id = 5`, XYZ, км/км-с, TDB); отклоняет чужие
+  системы/единицы/координаты/шкалы времени на этапе `Ephemeris::build`.
 - Граф `(target, center)`: BFS с обратными рёбрами (обратный шаг вычитает
   состояние), произвольная глубина, отрицательные ID, обнаружение циклов;
   выбор банка при нескольких на паре — `preferred`, затем `priority`, затем
   `series_id`. Отсутствие пути — `MissingSegment`; вне покрытия —
   `OutOfRange`. При `build_graph` для графов ≤ 64 узлов предвычисляются
-  all-pairs кратчайшие пути (для больших контейнеров — direct-edge fallback),
+  all-pairs кратчайшие пути (для больших контейнеров — откат к прямому ребру),
   есть компактный `FastPathCache` для коротких путей.
 - `state_km`, `state_km_et`, `state_au`, `state_au_et` и `_with(Workspace)`;
   батчи `state_batch`/`state_et_batch`/`state_km_batch`/`state_km_et_batch`
   (проверяют длину, конечность времени, покрытие всех дат до записи);
-  `states_many*` для произвольных `Query`/`QueryEt` (группы по 4 одинаковых
-  `(target, center)` векторизуются). `Workspace` (растёт ~3–4 КБ) кэширует
-  топологию пути/`FastPathCache`, tabular/MDA brackets, Hermite-план
-  (обратные знаменатели) и Newton-коэффициенты, разобранную MDA-запись.
-  Батчи/`states_many` имеют быстрые пути без BFS и повторной валидации.
-  `path`/`path_et`/`paths` доступны при `std`.
-- Evaluator'ы encoding 1..7 — портированные SPICE-алгоритмы
-  (`SPKE01/05/08/09/12/13/14/15/17/18/19/20/21`), Clenshaw для Chebyshev,
-  `LAGRANGE18` — boundary-truncated окно SPKR18/SPKR19; encoding 7 требует
-  `std`/`libm`. Uniform Chebyshev читается через zero-copy `ChebFast`
-  (предвычисленные offsets/step/inverse radius/records, O(1) индекс без
-  `floor`/`while`; записи кратны 8, 64-байтного выравнивания записи не
-  требуется); type 17 — через `EquinoctialFast`; плоскости читаются
-  через `as_slice` вместо `get`.
-- SIMD: uniform Chebyshev — O(1) индекс записи + const-generic AVX2+FMA
-  Clenshaw `K = 1..16` и 3-компонентные 4-датные/4-запросные ядра (dispatch
-  один раз через `ChebKernel`); `force-scalar` — portability fallback.
-  Производительность и точность — [`benchmarks.md`](benchmarks.md) и
-  [`jpl.md`](jpl.md).
+  `states_many*` для произвольных `Query`/`QueryEt` (запросы группируются по
+  `(target, center)` до 8 групп по 4 даты и векторизуются без heap-аллокаций).
+  `Workspace` (**2880 Б**, ранее 2856 Б) кэширует топологию
+  пути/`FastPathCache`, табличные/MDA-брекеты, план Эрмита (обратные
+  знаменатели) и коэффициенты Ньютона, разобранную запись MDA и дескриптор
+  записи `ChebTable` (`ChebTableCache`). Батчи/`states_many` имеют быстрые пути
+  без BFS и повторной валидации. `path`/`path_et`/`paths` доступны при `std`.
+- **OPT-B:** внутренние быстрые представления `FastCheb`
+  (`ChebFast`/`ChebVelocityFast`): кодировка 3 `ChebVelocity` (SPK type 20,
+  EPM2021/EPM2021H) читается как zero-copy непрерывный срез коэффициентов с
+  O(1) индексом равномерной сетки и трёхкомпонентным ядром `chbigr3`
+  (бит-в-бит). `Tabular` использует трёхкомпонентные ядра
+  `lgresp3`/`lgrint3`/`hrmesp3`/`hrmint3`/`lgrint_planned3`/`hrmint_planned3`,
+  const-generic стековые буферы (окно ≤ 8), contiguous-срезы/блочный индекс;
+  plan-путь type 18 применяет кэшированный `1/denom` (последние биты
+  отличаются, тесты допусков проходят). MDA — contiguous и запись прямо в
+  `Workspace`; `ChebTable` — 3-компонентный Кленшоу value+derivative за проход
+  с `ChebTableCache`. Загрузка: `Ephemeris::from_bytes` делает 5–6 аллокаций
+  (DE440s/INPOP/EPM; было 43/43/60; `File` 46 → 9) за счёт точных ёмкостей
+  `Vec`, плоского BFS без `Vec<Vec>` и `sort_unstable_by_key`.
+- Вычислители кодировок 1..7 — портированные алгоритмы SPICE
+  (`SPKE01/05/08/09/12/13/14/15/17/18/19/20/21`), Кленшоу для Чебышёва,
+  `LAGRANGE18` — окно SPKR18/SPKR19 с усечением на границе; кодировка 7 требует
+  `std`/`libm`. Равномерный Чебышёв читается через zero-copy `ChebFast`
+  (предвычисленные смещения/шаг/обратный радиус/записи, O(1) индекс без
+  `floor`/`while`; записи кратны 8, 64-байтового выравнивания записи не
+  требуется); type 17 — через `EquinoctialFast`; плоскости читаются через
+  `as_slice` вместо `get`.
+- SIMD: равномерный Чебышёв — O(1) индекс записи + const-generic AVX2+FMA
+  Кленшоу `K = 1..16` и трёхкомпонентные ядра на 4 даты/4 запроса
+  (диспетчеризация один раз через `ChebKernel`); `force-scalar` — откат для
+  переносимости. Производительность и точность — [`benchmarks.md`](benchmarks.md)
+  и [`jpl.md`](jpl.md).
 - `File`: `OCTANT_SPK_FILE` → `OCTANT_JPL_FILE` → `OCTANT_DATA_DIR/
-  jpl_de.octant`; default `Verify::Payload`; численный лимит 16 GiB;
-  `ephemeris()` парсит один раз (`from_container`), кэширует `Ok` (кэш
+  jpl_de.octant`; по умолчанию `Verify::Payload`; численный лимит 16 ГиБ;
+  `ephemeris()` разбирает один раз (`from_container`), кэширует `Ok` (кэш
   ошибки — только через `verify_payload()`).
 - `EvalError::{Container, MissingSegment, OutOfRange, UnsupportedFrame,
   NonFiniteTime, LengthMismatch, UnsupportedEncoding, InvalidRecord}`.
+- Конвейер используется и для внешних источников только через загрузку:
+  INPOP21a (IMCCE, SPK type 2, 13 секций, ±100/±1000 лет), EPM2021 (ИПА РАН,
+  SPK type 20 velocity Chebyshev + TT−TDB + 9 малых тел, 22 секции) и
+  EPM2021H (ИПА РАН, входной SPK 10 977 106 944 Б, type 20/2, 22 сегмента,
+  покрытие JD −3 100 000 … 8 000 000; полностью скачан и потоково преобразован
+  в v5-контейнер 10 941 680 064 Б, 22 секции, 81,626 с; MaxRSS 10 728 292 КБ
+  включает mmap-страницы 11 ГиБ входа; сквозная проверка parse/state в release
+  ожидается интегратором). Скрипты `scripts/fetch-numerical-sources.sh` и
+  `scripts/convert-numerical-sources.sh`; контейнеры в
+  `~/.cache/{inpop21a,epm}-converted`; `.bpc` (лунная либрация) не
+  преобразуется. Для `ftp.iaaras.ru` fetch-скрипт при ошибке TLS (истёкший
+  сертификат/`Unexpected TLS EOF`) повторяет запрос с `curl -k` и
+  предупреждением в stderr, проверяя размер и SHA-256
+  (`OCTANT_FETCH_INSECURE_TLS=1` — принудительно только для EPM-хостов). См.
+  [`numerical-sources.md`](numerical-sources.md).
 
 ### 5.2. `octant-jpl`
 
-- `Body` (`Mercury`…`Pluto`, `Earth`, `Moon`, `Sun`, `Emb`,
-  `*Barycenter`); `state*` (AU/AU-day) и `*_km*`; `state_helio*`,
-  `state_geo*`, батчи; `coverage(body)`, `validity`, `segments`, `container`,
-  `spk`.
-- Планетные варианты используют сегмент планеты (`199`/`299`/`399`/`499`/…)
-  при наличии, иначе барицентр; Earth `399←3←0`, Moon `301←3←0`; Солнце `10←0`.
-  DE-ядра обычно хранят только барицентры гигантов/Плутона (разница до ~1754
-  км у Плутона).
+- `Body` (`Mercury`…`Pluto`, `Earth`, `Moon`, `Sun`, `Emb`, `*Barycenter`);
+  `state*` (а. е./а. е.-сутки) и `*_km*`; `state_helio*`, `state_geo*`,
+  батчи; `coverage(body)`, `validity`, `segments`, `container`, `spk`.
+- **OPT-B:** при создании `Ephemeris` строится битовая маска planet-centered
+  банков (устранён повторный скан `has_segment` в горячих путях), поэтому
+  `octant-jpl` DE440s Mars/Jupiter `single` ускорены в 13,5×/14,25× (1 209 →
+  89,7 нс / 1 167 → 81,9 нс), Mars `batch64` — 1,43×; Earth/Moon ~1,0×.
+- Планетные варианты используют сегмент планеты
+  (`199`/`299`/`399`/`499`/…) при наличии, иначе барицентр; Earth `399←3←0`,
+  Moon `301←3←0`; Солнце `10←0`. Ядра DE обычно хранят только барицентры
+  гигантов/Плутона (разница до ~1754 км у Плутона).
 - `EvalError` — надмножество `octant-spk` с `body_id` и `UnsupportedBody`.
-- `octant` фасад: `spk`/`jpl` выключены по умолчанию.
+- Фасад `octant`: `spk`/`jpl` выключены по умолчанию.
 
-### 5.3. `xtask spk convert` (streaming)
+### 5.3. `xtask spk convert` (потоковый)
 
-1. `--raw <spk|dir>...` (каталог → отсортированные `*.bsp`), mmap read-only;
-2. pass 1 — DAF summary directory (`ND=2, NI=6`, LE/BE), типы
+1. `--raw <spk|dir>...` (каталог → отсортированные `*.bsp`), mmap только для
+   чтения;
+2. проход 1 — каталог сводок DAF (`ND=2, NI=6`, LE/BE), типы
    1/2/3/5/8/9/12/13/14/15/17/18/19/20/21, type 19 раскрывается в отдельные
-   банки; type 4/6/7/10/16/unknown → `UnsupportedSpkType`;
-3. фреймы: NAIF 1 identity, 17 ECLIPJ2000 (rotX 84381.448″), 1900017
-   ECLIPJ2000_DE405 (rotX 84381.412″), пользовательские `--fixed-frame`;
-   поворот коэффициентов/состояний (type 17 — RA/Dec полюса); MDA при
-   не-identity → `UnsupportedFrameRotation`; динамические/body-fixed →
+   банки; type 4/6/7/10/16/неизвестный → `UnsupportedSpkType`;
+3. системы координат: NAIF 1 тождественная, 17 ECLIPJ2000 (поворот X
+   84381.448″), 1900017 ECLIPJ2000_DE405 (поворот X 84381.412″),
+   пользовательские `--fixed-frame`; поворот коэффициентов/состояний (type 17
+   — RA/Dec полюса); MDA при нетождественном повороте →
+   `UnsupportedFrameRotation`; динамические/связанные с телом →
    `UnsupportedDynamicFrame` или `--skip-unsupported-frames` с записью в
-   metadata;
+   метаданные;
 4. `plan_banks`: слияние по `(target, center)`/раскладке в `BTreeMap`
-   (O(n log n)), поздний вход приоритетнее, half-open интервалы, соседние
-   границы сохраняются; `series_id` назначается per pair;
-5. запись во временный файл: header placeholder → таблица секций → банки
-   (64-aligned) → metadata JSON → padding до 64 (конец content —
-   `chunk_table_offset`); `PayloadWriter` форматирует content в 4 MiB
-   staging-буферы, выделенный worker пишет их и за один проход считает
-   SHA-256 каждого 4 MiB чанка (`sha2`/SHA-NI, без доп. прохода), затем
-   пишет chunk table, нулевой pad и root; входной SHA-256 считается в
-   фоновых scoped-потоках параллельно разбору/записи; seek header; `sync_all`;
-   atomic `rename`;
-6. `spk rewrap-v5 --in <v4> --out <v5>`: потоково читает заголовок/content
-   v4, проверяет старый payload SHA-256, копирует content байт-в-байт и
-   пишет v5 header/таблицу/root/pad (RSS ~7.6 MB; DE441 9.04 s);
-7. `spk inspect`, `spk dump` для просмотра SPK/контейнеров; алиас `jpl`.
+   (O(n log n)), более поздний вход приоритетнее, полуоткрытые интервалы,
+   смежные границы сохраняются; `series_id` назначается на пару;
+5. запись во временный файл: заголовок-заполнитель → таблица секций → банки
+   (выровнены по 64) → JSON метаданных → дополнение до 64 (конец содержимого —
+   `chunk_table_offset`); `PayloadWriter` форматирует содержимое в 4-MiB
+   staging-буферы, выделенный работник пишет их и за один проход считает
+   SHA-256 каждого 4-MiB чанка (`sha2`/SHA-NI, без дополнительного прохода),
+   затем пишет таблицу чанков, нулевое дополнение и корень; входной SHA-256
+   считается в фоновых ограниченных потоках параллельно разбору/записи; seek
+   заголовка; `sync_all`; атомарное `rename`;
+6. `spk rewrap-v5 --in <v4> --out <v5>`: потоково читает заголовок/содержимое
+   v4, проверяет старый SHA-256 полезной нагрузки, копирует содержимое
+   побайтово и пишет заголовок/таблицу/корень/дополнение v5 (RSS ~7,6 МБ;
+   DE441 9,04 с);
+7. `spk inspect`, `spk dump` для просмотра SPK/контейнеров; псевдоним `jpl`.
 
-### 5.4. `xtask` аналитические конвертеры
+### 5.4. Аналитические конвертеры `xtask`
 
 - `convert`/`check` = `vsop87 convert6`/`check6`; `elp82b convert/check`/
-  `convert6`/`check6`/`dump`; `planetary convert/check`; общий
-  `xtask/src/container4.rs` (запись v5 header/section/`OCTBANK4`/`OCTNUM4`,
-  chunked SHA-256 `seal_container_v5`, атомарная запись). `check` пересобирает
-  байт-в-байт, сверяет manifest/SHA256SUMS и bit-for-bit term parity.
+  `convert6`/`check6`/`dump`; `elpmpp02 convert/check` (только через загрузку,
+  отказ писать в git-репозиторий, Table 8); `planetary convert/check`; общий
+  `xtask/src/container4.rs` (запись заголовка/секции/`OCTBANK4`/`OCTNUM4` v5,
+  чанковый SHA-256 `seal_container_v5`, атомарная запись). `check`
+  пересобирает побайтово, сверяет manifest/SHA256SUMS и побитовое совпадение
+  членов.
+- `scripts/fetch-elpmpp02.sh` (9 файлов, 3 674 705 Б,
+  SHA-256/Content-Length) и `scripts/{fetch,convert}-numerical-sources.sh`
+  (INPOP21a/EPM2021/EPM2021H, возобновление `.part`,
+  SHA256SUMS.<source>, безопасная распаковка tar, уведомления о лицензиях;
+  TLS fallback `-k` только для EPM-хостов при ошибке сертификата/обрыве с
+  предупреждением в stderr и проверкой размера/SHA-256,
+  `OCTANT_FETCH_INSECURE_TLS=1`; конвертация через `xtask spk convert`).
 - Все аналитические конвертеры пишут `format_version = 5`, `term_schema = 8`,
-  `OCTBANK4` `bank_version = 4`, `CHUNKED_SHA256`, chunk table/root; content
-  не изменился относительно v4.
+  `OCTBANK4` `bank_version = 4`, `CHUNKED_SHA256`, таблицу чанков/корень;
+  содержимое не изменилось относительно v4.
 
 ---
 
 ## 6. Данные и поставка
 
-- Committed данные: VSOP87 5 308 032 B + ELP82B 1 135 616 B = 6 443 648 B;
-  футер v5 (128 B секции, chunk table + pad). SHA-256 v5 файлов и ELP payload
-  root — `docs/container.md` §9. Архив: `dist/octant-data-v5.tar.zst` —
-  2 974 922 B, SHA-256
+- Закоммиченные данные: VSOP87 5 308 032 Б + ELP82B 1 135 616 Б = 6 443 648 Б;
+  футер v5 (секции 128 Б, таблица чанков + дополнение). SHA-256 файлов v5 и
+  корень полезной нагрузки ELP — `docs/container.md` §9. Архив:
+  `dist/octant-data-v5.tar.zst` — 2 974 922 Б, SHA-256
   `e3909c30120cb1320d13e9b72101fcd40feeee5e435fb4607f0573578463e1ee`,
   13 файлов (6 контейнеров, 3 манифеста, NOTICE, 2 PROVENANCE, SHA256SUMS;
-  v4 архив удалён); детерминированный ustar + `zstd -19 -T1`, двойная сборка
+  архив v4 удалён); детерминированный ustar + `zstd -19 -T1`, двойная сборка
   + `cmp`.
-- `scripts/package-data.sh` проверяет размеры/manifest-поля v5 и вызывает
-  `verify-data.sh --quiet`; `verify-data.sh` проверяет allowlist, metadata,
-  `SHA256SUMS`, header v5 (`format_version = 5`, `CHUNKED_SHA256`,
-  `chunk_table_offset`), chunk table/root, нулевой pad, 128 B секции,
-  `OCTBANK4` v4, flags/plane invariants, размеры и манифесты (v5
-  `container = "v5"`, `term_layout`, `format_version = 5`);
-  `check-crate-contents.sh` проверяет отсутствие данных в `.crate` (включая
-  `octant-spk`).
-- Fetch-only: planetary (`scripts/fetch-planetary-data.sh` + `xtask planetary
-  convert`) и JPL/SPK (`scripts/fetch-jpl-ephemeris.sh` + `xtask spk convert`,
-  обёртка `scripts/convert-jpl-ephemeris.sh`). Конвертеры отказываются писать
-  planetary-выход в репозиторий; JPL-контейнеры в репозиторий не коммитятся.
-- `fuzz/`: `container`, `container_v4` (имя сохранено; заменил `container_v3`),
-  `theories`; корпус **1 185 сидов** ~13 MB (v5 chunk table, 7 численных
-  encoding, `OCTIDX1`, synthetic); `fuzz_like` 200 мутаций/сид (100 OK).
-  CI-артефакт `octant-data-v5`.
-- Лицензии: код MIT/Apache; VSOP87/ELP82B — public-domain risk acceptance, не
-  перелицензируются; VSOP/TOP fetch-only (IMCCE); JPL/SPK fetch-only
+- `scripts/package-data.sh` проверяет размеры/поля манифестов v5 и вызывает
+  `verify-data.sh --quiet`; `verify-data.sh` проверяет белый список,
+  метаданные, `SHA256SUMS`, заголовок v5 (`format_version = 5`,
+  `CHUNKED_SHA256`, `chunk_table_offset`), таблицу чанков/корень, нулевое
+  дополнение, секции 128 Б, `OCTBANK4` v4, инварианты флагов/плоскостей,
+  размеры и манифесты (v5 `container = "v5"`, `term_layout`,
+  `format_version = 5`); `check-crate-contents.sh` проверяет отсутствие данных
+  в `.crate` (включая `octant-spk` и `octant-elpmpp02`).
+- Только через загрузку: планетарные (`scripts/fetch-planetary-data.sh` +
+  `xtask planetary convert`), ELP/MPP02 (`scripts/fetch-elpmpp02.sh` +
+  `xtask elpmpp02 convert/check`), INPOP21a/EPM2021/EPM2021H и JPL/SPK
+  (`scripts/fetch-numerical-sources.sh`,
+  `scripts/convert-numerical-sources.sh`, `scripts/fetch-jpl-ephemeris.sh`,
+  `scripts/convert-jpl-ephemeris.sh` + `xtask spk convert`). Конвертеры
+  отказываются писать планетарный/ELP-MPP02 вывод в репозиторий;
+  JPL/INPOP/EPM-контейнеры в репозиторий не коммитятся. Закоммиченные данные
+  и архив не менялись (`octant-data-v5.tar.zst` 2 974 922 Б); OPT-A/B/C
+  меняли только код/тесты/документацию, раскладка банков и закоммиченные
+  контейнеры те же.
+- `fuzz/`: `container`, `container_v4` (имя сохранено; заменил
+  `container_v3`), `theories`; корпус **1 264 сида** ~13 МБ (таблица чанков
+  v5, 7 численных кодировок, `OCTIDX1`, синтетика,
+  `elpmpp02-synthetic.octant`); `fuzz_like` 200 мутаций/сид (100 OK).
+  Артефакт CI `octant-data-v5`.
+- Лицензии: код MIT/Apache; VSOP87/ELP82B — принятие риска общественного
+  достояния, не перелицензируются; VSOP/TOP только через загрузку (IMCCE);
+  ELP/MPP02 только через загрузку (IMCCE/SYRTE, явной открытой лицензии нет);
+  INPOP21a только через загрузку (IMCCE Legal Notice); EPM2021/EPM2021H
+  только через загрузку (IAA RAS Terms of Use); JPL/SPK только через загрузку
   (NASA/JPL-Caltech/NAIF). См. `NOTICE`, `docs/licenses.md`.
 
 ---
 
-## 7. Security и unsafe
+## 7. Безопасность и unsafe
 
-### 7.1. Unsafe inventory
+### 7.1. Инвентарь unsafe
 
 Крейты: ровно **3 файла / 5 `#[allow(unsafe_code)]`**:
 
-1. `crates/octant-data/src/mmap.rs` — 1 allow: read-only `MmapOptions::map`
-   (file остаётся открытым, map never writable, fstat/TOCTOU-окно проверено).
-2. `crates/octant-data/src/container.rs` — 3 allow: `F64Array::as_slice`,
-   `I16Array::as_slice`, `U16Array::as_slice`; проверки little-endian, целой
-   длины и выравнивания, возврат `Option<&[T]>`, fallback `from_le_bytes`.
-3. `crates/octant-series/src/sincos/x86.rs` — 1 allow: AVX2/FMA/SSE4.1
-   intrinsics за `is_x86_feature_detected!`; scalar/portable/reference
-   fallback. `sincos/chebyshev.rs` использует `x86.rs` и safe-код.
+1. `crates/octant-data/src/mmap.rs` — 1 разрешение: `MmapOptions::map` только
+   для чтения (`File` остаётся открытым, отображение никогда не доступно на
+   запись, окно fstat/TOCTOU проверено).
+2. `crates/octant-data/src/container.rs` — 3 разрешения:
+   `F64Array::as_slice`, `I16Array::as_slice`, `U16Array::as_slice`; проверки
+   little-endian, длины целых элементов и выравнивания, возврат
+   `Option<&[T]>`, откат к `from_le_bytes`.
+3. `crates/octant-series/src/sincos/x86.rs` — 1 разрешение: интринсики
+   AVX2/FMA/SSE4.1 за `is_x86_feature_detected!`; запасные
+   scalar/переносимый/эталонный. `sincos/chebyshev.rs` использует `x86.rs` и
+   безопасный код.
 
-`octant-data` и `octant-series` — `#![deny(unsafe_code)]` только с этой
-allowlist; `octant-core`, `octant-vsop87`, `octant-elp2000`,
-`octant-planetary`, `octant-spk`, `octant-jpl`, `octant`, `octant-system` —
-`#![forbid(unsafe_code)]`.
+`octant-data` и `octant-series` — `#![deny(unsafe_code)]` только с этим белым
+списком; `octant-core`, `octant-vsop87`, `octant-elp2000`,
+`octant-elpmpp02`, `octant-planetary`, `octant-spk`, `octant-jpl`, `octant`,
+`octant-system` — `#![forbid(unsafe_code)]`.
 
-`xtask`: отдельный **1 allow** в `xtask/src/spk/mmap.rs` (read-only mmap
-SPK-входов); `xtask/src/main.rs` — `#![deny(unsafe_code)]`. CI `unsafe-audit`
-проверяет оба allowlist и запрещает `unsafe {` вне них.
+`xtask`: отдельное **1 разрешение** в `xtask/src/spk/mmap.rs` (mmap входов SPK
+только для чтения); `xtask/src/main.rs` — `#![deny(unsafe_code)]`. CI-задача
+`unsafe-audit` проверяет оба белых списка и запрещает `unsafe {` вне них.
 
-### 7.2. Trust boundary
+### 7.2. Граница доверия
 
-- Парсер/валидация: checked arithmetic, `get(..)`, никаких паник на
-  произвольных байтах; fuzz-lite и unit-тесты.
-- v5 chunked `payload_sha256` (root по дайджестам 4 MiB чанков,
-  domain-separated) + внешний `SHA256SUMS` + `verify-data.sh`; проверяются все
-  чанки, root и structural priority; SHA-NI через pinned `sha2 = "=0.10.9"`
-  (включая xtask); checksum — целостность, не подлинность.
-- mmap read-only + fstat/TOCTOU-снимки + path allowlist/confinement; SIGBUS
-  после truncate — документированный residual, `copy-fallback` как обход.
-- SPK converter: проверяет DAF/SPK bounds/конечность/типы, пишет только в
-  `--out` через temp+rename; ошибки типизированы строками.
+- Парсер/валидация: проверяемая арифметика, `get(..)`, никаких паник на
+  произвольных байтах; fuzz-lite и модульные тесты.
+- Чанковый `payload_sha256` v5 (корень по дайджестам 4-MiB чанков, с
+  разделением домена) + внешний `SHA256SUMS` + `verify-data.sh`; проверяются
+  все чанки, корень и приоритет структурных ошибок; SHA-NI через закреплённый
+  `sha2 = "=0.10.9"` (включая xtask); контрольная сумма — целостность, а не
+  подлинность.
+- mmap только для чтения + снимки fstat/TOCTOU + белый список путей/ограничение
+  путей; `SIGBUS` после усечения — задокументированный остаточный риск, обход —
+  `copy-fallback`.
+- Конвертер SPK: проверяет границы/конечность/типы DAF/SPK, пишет только в
+  `--out` через временный файл+переименование; ошибки типизированы строками.
 
 Подробно — [`../THREAT_MODEL.md`](../THREAT_MODEL.md),
 [`../SECURITY.md`](../SECURITY.md).
@@ -548,51 +703,75 @@ SPK-входов); `xtask/src/main.rs` — `#![deny(unsafe_code)]`. CI `unsafe-a
 
 ## 8. Тесты, CI, бенчмарки
 
-- `octant-data`: `tests/{v2_container,numeric,schema6_rev3}.rs` — header/
-  section/ключи/legacy-rejection, `OCTBANK4` zero/interleaved/shared,
-  `OCTNUM4` все 7 encoding/флаги/descriptor/tags/index/aux, `OCTIDX1`,
-  `Verify::Payload/HeaderOnly`, parallel vs sequential.
-- `octant-spk`: `synthetic.rs` (все encoding, граф/циклы/приоритеты/
-  отрицательные ID, батчи-атомарность, ошибки), `writer_roundtrip.rs`
-  (репозиторный тест: реальные источники `xtask/src/spk` по относительным
+- `octant-data`: `tests/{v2_container,numeric,schema6_rev3}.rs` —
+  заголовок/секции/ключи/отклонение устаревших, `OCTBANK4`
+  нулевые/чередующиеся/общие, `OCTNUM4` все 7 кодировок/флаги/дескриптор/
+  метки/индекс/aux, `OCTIDX1`, `Verify::Payload/HeaderOnly`, параллельный
+  против последовательного.
+- `octant-elpmpp02`: `structural.rs`, `table8.rs` (Table 8 LLR/DE405, допуск
+  1e-3), `fortran_grid.rs` (опционально, `ELPMPP02_REFERENCE_DIR`),
+  `file_env.rs`, `fixtures.rs` (включая бит-идентичность `state_batch` и
+  `state`), `libm_smoke.rs`; бенчмарк `benches/elpmpp02.rs`.
+- `octant-spk`: `synthetic.rs` (все кодировки, граф/циклы/приоритеты/
+  отрицательные ID, атомарность батчей, ошибки;
+  `cheb_velocity_batch_and_workspace_are_bit_exact` —
+  `ChebVelocity`/Workspace/`states_many` бит-в-бит;
+  `tabular_type18_subtype1_truncates_window_like_spkr18` и
+  Hermite/Workspace-тесты), `writer_roundtrip.rs`
+  (репозиторный тест: реальные исходники `xtask/src/spk` по относительным
   путям; не для публикации крейта), `real_de440s.rs` (опционально),
-  `file.rs`.
-- `octant-jpl`: `synthetic.rs`, `file_env.rs`, `real_de440s.rs`
-  (опционально `OCTANT_JPL_DE440S`).
+  `real_numerical_sources.rs` (опционально,
+  `OCTANT_INPOP_SPK`/`OCTANT_EPM_SPK`; Луна INPOP21a/EPM2021 против DE440s
+  10 м, TT−TDB, гелиоцентрические планеты 1..10), `file.rs`.
+- `octant-series`: тесты `PolyPhaseBank`/`poly_phase` (раскладка, отказ при
+  неверных длинах, бит-в-бит скаляр, сходимость ядер/хвостов, Reference на
+  больших фазах).
+- `octant-jpl`: `synthetic.rs`, `file_env.rs`, `real_de440s.rs` (опционально
+  `OCTANT_JPL_DE440S`).
 - `xtask`: `spk/tests.rs` (DAF/SPK LE/BE все поддерживаемые типы, слияние,
-  фреймы, ошибки), аналитические parser/rebuild тесты.
-- `octant-vsop87`/`octant-elp2000`/`octant-planetary`/`octant-tests`: oracle
-  `vsop87.chk` 420/420, consistency, derivative, boundaries, kernels,
-  `table_h`, `fortran_grid`, `reference_synthetic`, `reference` (scheduled
-  workflow), системные тесты.
-- Fuzz: `container`, `container_v4`, `theories`; `run-fuzz-like.sh`.
-- CI: fmt, clippy, test, docs, data check (`xtask check`/`elp82b`), package
-  v5, feature matrix, no_std, MSRV, benches compile, package-size,
-  unsafe-audit, generated-constants, perf-gate (non-blocking), planetary
-  reference (weekly/manual).
+  системы координат, ошибки), тесты разбора/пересборки аналитики.
+- `octant-vsop87`/`octant-elp2000`/`octant-planetary`/`octant-tests`: оракул
+  `vsop87.chk` 420/420, согласованность, производные, границы, ядра,
+  `table_h`, `fortran_grid`, `reference_synthetic`, `reference`
+  (запланированный workflow), системные тесты; тест `System`
+  `plan_spills_long_target_lists_to_the_heap`.
+- Фаззинг: `container`, `container_v4`, `theories`; `run-fuzz-like.sh`.
+  Текущие прогоны: `cargo test --workspace --all-features --locked` — 812
+  passed / 0 failed / 2 ignored, `xtask` 103, `fuzz_like` 1264 seeds,
+  fmt/clippy/rustdoc/`no_std` зелёные; биты 14/14 хешей base/current совпали.
+- CI: fmt, clippy, тесты, документация, проверка данных
+  (`xtask check`/`elp82b`), упаковка v5, матрица фич, `no_std`, MSRV,
+  компиляция бенчмарков, размер пакета, `unsafe-audit`,
+  `generated-constants`, `perf-gate` (не блокирующий), планетарный эталон
+  (еженедельно/вручную).
 - Бенчмарки: `octant-tests` (eval/system), `octant-elp2000`,
-  `octant-planetary`; v5/Y2/Y3, v4 regression и JPL SIMD/конвертация — в
-  [`benchmarks.md`](benchmarks.md).
+  `octant-elpmpp02`, `octant-planetary`; OPT-A/B/C, v5/Y2/Y3, регрессия v4 и
+  JPL SIMD/конвертация — в [`benchmarks.md`](benchmarks.md).
 
 ---
 
-## 9. Roadmap и ограничения
+## 9. План развития и ограничения
 
 - v0.1 VSOP87 A–E, v0.2 ELP2000-82B, v0.3 VSOP2013/TOP2013, v0.4 общие ядра
-  `octant-series`, v0.5 ELP/MPP02 (official-only, future), v0.6 JPL DE —
-  реализовано поверх universal v5 (`octant-spk` + `octant-jpl`).
-- Численный слой не применяет light-time/aberration/precession/nutation; только
-  геометрические состояния ICRF/J2000 equatorial в TDB.
-- Не поддерживаются SPK типы 4/6/7/10/16 и динамические/body-fixed фреймы (тип
-  `UnsupportedSpkType`/`UnsupportedDynamicFrame`; MDA с поворотом —
-  `UnsupportedFrameRotation`).
+  `octant-series`, v0.5 ELP/MPP02 (только через загрузку, `octant-elpmpp02`,
+  LLR/DE405), v0.6 JPL DE — реализовано поверх универсального v5
+  (`octant-spk` + `octant-jpl`); INPOP21a / EPM2021 / EPM2021H идут через тот
+  же SPK-конвейер (только через загрузку; EPM2021H полностью скачан и
+  преобразован в 22-секционный контейнер, сквозная проверка parse/state в
+  release ожидается интегратором).
+- Численный слой не применяет световое время/аберрацию/прецессию/нутацию;
+  только геометрические состояния ICRF/J2000 equatorial в TDB.
+- Не поддерживаются SPK типы 4/6/7/10/16 и динамические/связанные с телом
+  системы координат (тип `UnsupportedSpkType`/`UnsupportedDynamicFrame`; MDA с
+  поворотом — `UnsupportedFrameRotation`).
 - `de440t` на NAIF отсутствует; DE441 состоит из двух частей, сшиваемых
   конвертером.
 - `octant-spk/tests/writer_roundtrip.rs` подключает исходники `xtask` через
   `../../../xtask/...`: это тест репозитория, не предназначенный для
   публикации крейта отдельно от монорепозитория.
 - Документация: [`container.md`](container.md), [`jpl.md`](jpl.md),
-  [`data.md`](data.md), [`benchmarks.md`](benchmarks.md),
-  [`developers.md`](developers.md), [`planetary.md`](planetary.md),
-  [`elp2000.md`](elp2000.md), [`system.md`](system.md),
+  [`numerical-sources.md`](numerical-sources.md), [`data.md`](data.md),
+  [`benchmarks.md`](benchmarks.md), [`developers.md`](developers.md),
+  [`planetary.md`](planetary.md), [`elp2000.md`](elp2000.md),
+  [`elpmpp02.md`](elpmpp02.md), [`system.md`](system.md),
   [`licenses.md`](licenses.md).
