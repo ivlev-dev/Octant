@@ -1,534 +1,563 @@
-# Octant threat model
+# Модель угроз Octant
 
-Status: applies to the current workspace (container format v3 with
-`term_schema = 6` revision 3, data archive v3): VSOP87 A–E, ELP2000-82B, and
-the fetch-only VSOP2013/VSOP2010/TOP2013/TOP2010 theories. Container and
-archive formats are specified in [`docs/container.md`](docs/container.md) and
+Статус: относится к текущему workspace (формат контейнеров v3 с
+`term_schema = 6` revision 3, архив данных v3): VSOP87 A–E, ELP2000-82B и
+fetch-only теории VSOP2013/VSOP2010/TOP2013/TOP2010. Форматы контейнеров и
+архивов описаны в [`docs/container.md`](docs/container.md) и
 [`docs/data.md`](docs/data.md).
 
-This document covers the library, the data loader, the generated data and the
-release archive. It is intentionally narrow: Octant is an offline numerical
-library, not a service. There is no network, no authentication, no user database
-and no privileged daemon.
+Этот документ охватывает библиотеку, загрузчик данных, сгенерированные данные
+и релизный архив. Он намеренно узкий: Octant — офлайн-численная библиотека, а не
+сервис. Здесь нет сети, аутентификации, пользовательской базы данных и
+привилегированного демона.
 
-## 1. Assets
+## 1. Активы
 
-| Asset | Why it matters | Where it lives |
+| Актив | Почему важен | Где находится |
 |---|---|---|
-| Ephemeris coefficients | wrong values silently produce wrong positions | `data/**/octant/*.octant`, release archive |
-| Container parser | memory safety and availability for any caller | `crates/octant-data/src/container.rs` |
-| File loader | path confinement, symlink and race handling | `crates/octant-data/src/{store,path,mmap}.rs` |
-| Payload digest | detects corruption and tampering, not forgery | container header, `SHA256SUMS` |
-| Release archive | the artifact users actually install | `dist/octant-data-v3.tar.zst` |
-| License boundary | VSOP/TOP data must not be redistributed | `NOTICE`, `docs/licenses.md`, packaging script |
-| Build reproducibility | a rebuilt archive must be byte-identical | `scripts/package-data.sh`, `xtask` |
+| Коэффициенты эфемерид | неверные значения молча дают неверные позиции | `data/**/octant/*.octant`, релизный архив |
+| Парсер контейнеров | память и доступность для любого вызывающего | `crates/octant-data/src/container.rs` |
+| Загрузчик файлов | ограничение путей, симлинки и гонки | `crates/octant-data/src/{store,path,mmap}.rs` |
+| Дайджест payload | обнаруживает повреждение и подмену, но не подделку | заголовок контейнера, `SHA256SUMS` |
+| Релизный архив | артефакт, который пользователи реально устанавливают | `dist/octant-data-v3.tar.zst` |
+| Лицензионная граница | данные VSOP/TOP нельзя распространять | `NOTICE`, `docs/licenses.md`, упаковочный скрипт |
+| Воспроизводимость сборки | пересобранный архив должен быть побайтово идентичен | `scripts/package-data.sh`, `xtask` |
 
-## 2. Trust model
+## 2. Модель доверия
 
-Assumptions:
+Допущения:
 
-- The data directory is **local**. Its contents are treated as untrusted *as
-  data*: the parser must survive arbitrary bytes. The directory itself is
-  assumed to be controlled by the user or the system administrator.
-- The archive is distributed over an untrusted channel. `SHA256SUMS` detects
-  accidental corruption but is not a signature; whoever can replace the archive
-  can replace the checksum file too.
-- The caller decides which file to open. `OCTANT_DATA_DIR` and explicit paths
-  are configuration, not secrets.
-- No network access happens at build time or run time. The optional
-  `scripts/fetch-planetary-data.sh` is a manual, separate action.
-- Rust dependencies come from crates.io and are pinned by `Cargo.lock`; supply
-  chain of the Rust toolchain and crates.io itself is outside this model.
+- Каталог данных **локальный**. Его содержимое рассматривается как
+  недоверенное *в смысле данных*: парсер должен переживать произвольные байты.
+  Предполагается, что сам каталог контролируется пользователем или системным
+  администратором.
+- Архив распространяется по недоверенному каналу. `SHA256SUMS` обнаруживает
+  случайное повреждение, но не является подписью; тот, кто может заменить
+  архив, может заменить и файл контрольной суммы.
+- Вызывающий выбирает, какой файл открыть. `OCTANT_DATA_DIR` и явные пути —
+  это конфигурация, а не секреты.
+- Во время сборки или выполнения сетевой доступ не происходит. Опциональный
+  `scripts/fetch-planetary-data.sh` — ручное отдельное действие.
+- Rust-зависимости приходят с crates.io и закреплены `Cargo.lock`; цепочка
+  поставки инструментария Rust и самого crates.io вне этой модели.
 
-Adversaries **in scope**:
+Противники **в области действия**:
 
-- A corrupted or truncated file: interrupted download, full disk, sparse file,
-  filesystem error, broken converter.
-- A malicious or buggy container: every header field, section record, bank
-  offset and coefficient is attacker-controlled.
-- A path-injection attempt through the public API or `OCTANT_*_FILE`
-  environment variables: `..`, absolute paths, separators, symlinks, odd
-  extensions.
-- A concurrent rewrite during load: file replaced or truncated between
-  `stat`, `open`, `mmap` and use.
-- A tampered release archive, including one that adds VSOP2013/TOP data.
-- Accidental license contamination: shipping fetch-only IMCCE data.
+- Повреждённый или усечённый файл: прерванная загрузка, заполненный диск,
+  разреженный файл, ошибка файловой системы, сломанный конвертер.
+- Вредоносный или багованный контейнер: каждое поле заголовка, запись секции,
+  смещение банка и коэффициент контролируются атакующим.
+- Попытка инъекции пути через публичный API или переменные окружения
+  `OCTANT_*_FILE`: `..`, абсолютные пути, разделители, симлинки, странные
+  расширения.
+- Конкурентная перезапись во время загрузки: файл заменён или усечён между
+  `stat`, `open`, `mmap` и использованием.
+- Подменённый релизный архив, включая добавление данных VSOP2013/TOP.
+- Случайное лицензионное загрязнение: поставка fetch-only данных IMCCE.
 
-Adversary **explicitly out of scope** (documented residual risk):
+Противники **явно вне области действия** (задокументированный остаточный
+риск):
 
-- A local attacker who can write the data directory *before* the file is
-  opened. Such an attacker can supply a structurally valid container with any
-  coefficients and a matching payload digest. Checksums provide integrity, not
-  authenticity; there is no signing key.
-- An attacker with the same privileges as the process: they can read or change
-  memory, environment and outputs regardless of this library.
-- Kernel, hypervisor, firmware, RAM or storage-controller faults, including
-  `SIGBUS` after the mapped file is truncated.
-- Timing and cache side channels in the evaluator.
-- Extreme numerical inputs causing slow convergence or meaningless (but finite)
-  results. Validity windows are checked, extrapolation is opt-in.
-- Accuracy of the published VSOP87/ELP2000-82B theories themselves; report
-  those upstream, not as Octant vulnerabilities.
-- Denial of service through an archive that is enormous on disk; the loader
-  caps individual files (128 MiB) but does not police the extraction process.
+- Локальный атакующий, который может писать в каталог данных *до* открытия
+  файла. Такой атакующий может предоставить структурно валидный контейнер с
+  любыми коэффициентами и подходящим дайджестом payload. Контрольные суммы
+  обеспечивают целостность, а не подлинность; ключа подписи нет.
+- Атакующий с теми же привилегиями, что у процесса: он может читать или
+  менять память, окружение и выводы независимо от этой библиотеки.
+- Сбои ядра, гипервизора, прошивки, RAM или контроллера хранилища, включая
+  `SIGBUS` после усечения отображённого файла.
+- Временные и кеш-побочные каналы в вычислителе.
+- Экстремальные численные входы, вызывающие медленную сходимость или
+  бессмысленные (но конечные) результаты. Окна validity проверяются,
+  экстраполяция включается явно.
+- Точность самих опубликованных теорий VSOP87/ELP2000-82B; сообщайте о них
+  upstream, а не как об уязвимостях Octant.
+- Отказ в обслуживании из-за огромного на диске архива; загрузчик ограничивает
+  отдельные файлы (128 MiB), но не контролирует процесс извлечения.
 
-## 3. Threats and mitigations
+## 3. Угрозы и меры защиты
 
-### T-01 — `mmap` and `SIGBUS`
+### T-01 — `mmap` и `SIGBUS`
 
-**Scenario.** Another process truncates or punches a hole in a `.octant` file
-after it is mapped. Reading the map raises `SIGBUS` on Unix; the process dies
-and cannot report a typed error.
+**Сценарий.** Другой процесс усекает файл `.octant` или пробивает в нём дыру
+после отображения в память. Чтение отображения вызывает `SIGBUS` в Unix;
+процесс завершается и не может сообщить типизированную ошибку.
 
-**Impact.** Availability only; no memory corruption (the map is read-only).
+**Влияние.** Только доступность; повреждения памяти нет (отображение только
+для чтения).
 
-**Mitigation.** `MmapStore` keeps the `File` open for the lifetime of the map
-so the inode is not recycled; size and identity are compared before mapping and
-after mapping. Loading is documented as requiring an immutable data directory.
-`copy-fallback` reads the file into a `Vec` and does not have this failure mode.
+**Мера защиты.** `MmapStore` держит `File` открытым на всё время жизни
+отображения, чтобы inode не был переиспользован; размер и идентичность
+сравниваются до и после отображения. Загрузка документирована как требующая
+неизменяемого каталога данных. `copy-fallback` читает файл в `Vec` и не имеет
+этого режима отказа.
 
-**Residual.** A truncation after the final `fstat` is undetectable and can still
-raise `SIGBUS`. This is a platform property of `mmap`, not fixable inside the
-library. Users who cannot guarantee immutability must use `copy-fallback` and
-accept the allocation cost.
+**Остаточный риск.** Усечение после финального `fstat` не обнаруживается и всё
+ещё может вызвать `SIGBUS`. Это свойство платформы `mmap`, не исправимое внутри
+библиотеки. Пользователи, которые не могут гарантировать неизменяемость,
+должны использовать `copy-fallback` и принять стоимость аллокации.
 
-**Evidence.** `crates/octant-data/src/mmap.rs`, `store.rs` (`open_mmap`),
-crate-level risk note.
+**Подтверждение.** `crates/octant-data/src/mmap.rs`, `store.rs` (`open_mmap`),
+примечание о риске на уровне крейта.
 
-### T-02 — TOCTOU and symlink swap
+### T-02 — TOCTOU и подмена симлинка
 
-**Scenario.** The path is replaced between `canonicalize`/`symlink_metadata` and
-`open`, or a directory component is swapped for a symlink, so the loader opens a
-different file than the one it validated.
+**Сценарий.** Путь заменяется между `canonicalize`/`symlink_metadata` и
+`open`, либо компонент каталога подменяется симлинком, так что загрузчик
+открывает не тот файл, который проверял.
 
-**Impact.** Confinement bypass: a file outside `DataRoot` could be read.
+**Влияние.** Обход ограничения: может быть прочитан файл вне `DataRoot`.
 
-**Mitigation.** `DataRoot::new` canonicalizes the root. Named files must be in
-the exact allowlist (`ALLOWED_FILE_NAMES`). Explicit `OCTANT_*_FILE` paths are
-resolved through `DataRoot::from_env()` and confined to the canonical root;
-`open_path` rejects symlinks/reparse points, canonicalizes the requested path
-and requires `starts_with(root)`. On Unix the final component is opened with
-`O_NOFOLLOW`; on Windows symlinks/junctions are rejected by a pre-open
-`symlink_metadata` reparse-point attribute check. Device/inode/size/mtime
-snapshots are compared across `stat` → `open` → `fstat` → `mmap` → `fstat`.
+**Мера защиты.** `DataRoot::new` канонизирует корень. Именованные файлы должны
+входить в точный allowlist (`ALLOWED_FILE_NAMES`). Явные пути
+`OCTANT_*_FILE` разрешаются через `DataRoot::from_env()` и ограничиваются
+каноническим корнем; `open_path` отклоняет симлинки/reparse points, канонизирует
+запрошенный путь и требует `starts_with(root)`. В Unix финальный компонент
+открывается с `O_NOFOLLOW`; в Windows симлинки/junctions отклоняются
+предварительной проверкой атрибута reparse point в `symlink_metadata`.
+Снимки device/inode/size/mtime сравниваются на шагах
+`stat` → `open` → `fstat` → `mmap` → `fstat`.
 
-**Residual.** There is no `openat2(RESOLVE_NO_SYMLINKS)` or `O_PATH`-based
-walk, so an attacker who can rewrite *parent directories* during the window can
-still race the canonical path. That requires write access to the data root or
-its ancestors, which is outside the model (see §2). On Unix the final component
-is protected by `O_NOFOLLOW` plus canonicalization/identity checks. On Windows
-there is no portable `O_NOFOLLOW`: a final-component swap between the pre-open
-reparse-point check and `open` is a documented residual not closed by the
-loader (Windows is outside the release matrix).
+**Остаточный риск.** Нет `openat2(RESOLVE_NO_SYMLINKS)` или обхода на основе
+`O_PATH`, поэтому атакующий, который может переписывать *родительские
+каталоги* в окне, всё ещё может устроить гонку на каноническом пути. Это
+требует доступа на запись к корню данных или его предкам, что вне модели (см.
+§2). В Unix финальный компонент защищён `O_NOFOLLOW` плюс проверками
+канонизации/идентичности. В Windows нет переносимого `O_NOFOLLOW`: подмена
+финального компонента между предварительной проверкой reparse point и `open`
+остаётся задокументированным остаточным риском, не закрытым загрузчиком
+(Windows вне релизной матрицы).
 
-**Evidence.** `crates/octant-data/src/path.rs`, `store.rs` (`resolve_name`,
-`resolve_path`, `reject_symlink`, `open_read_only`), and the `file_env` tests
-in each theory crate.
+**Подтверждение.** `crates/octant-data/src/path.rs`, `store.rs` (`resolve_name`,
+`resolve_path`, `reject_symlink`, `open_read_only`) и тесты `file_env` в каждом
+теоретическом крейте.
 
-### T-03 — Path traversal and unexpected file names
+### T-03 — Обход путей (path traversal) и неожиданные имена файлов
 
-**Scenario.** Caller or environment supplies `../../etc/passwd`,
-`/tmp/evil.octant`, `vsop87a.octant/../x`, an embedded NUL, a backslash path on
-Unix, or an unexpected name such as `vsop2012.octant` or `planetary.octant`.
+**Сценарий.** Вызывающий или окружение предоставляет `../../etc/passwd`,
+`/tmp/evil.octant`, `vsop87a.octant/../x`, встроенный NUL, путь с обратной
+косой чертой в Unix или неожиданное имя вроде `vsop2012.octant` или
+`planetary.octant`.
 
-**Impact.** Reading an unintended file; in the worst case parsing arbitrary
-data, which the parser is expected to reject safely.
+**Влияние.** Чтение непреднамеренного файла; в худшем случае разбор
+произвольных данных, которые парсер должен безопасно отклонять.
 
-**Mitigation.** `validate_file_name` rejects empty names, NUL, `/`, `\`, `.`,
-`..`, multiple components and any extension other than `.octant`.
-`is_allowed_file_name` restricts `DataRoot::open` to the ten allowlisted names:
-the six bundled containers (`vsop87a.octant` … `vsop87e.octant`,
-`elp82b.octant`) and the four fetch-only planetary containers
+**Мера защиты.** `validate_file_name` отклоняет пустые имена, NUL, `/`, `\`,
+`.`, `..`, несколько компонентов и любое расширение, кроме `.octant`.
+`is_allowed_file_name` ограничивает `DataRoot::open` десятью именами из
+allowlist: шесть встроенных контейнеров (`vsop87a.octant` … `vsop87e.octant`,
+`elp82b.octant`) и четыре fetch-only планетарных контейнера
 (`vsop2013.octant`, `vsop2010.octant`, `top2013.octant`, `top2010.octant`).
-Explicit `OCTANT_VSOP87A_FILE` … `E`, `OCTANT_ELP82B_FILE` and
-`OCTANT_PLANETARY_FILE` are resolved through `DataRoot::from_env()`: the root is
-required (`LoadError::DataDirRequiredForExplicitPath` when `OCTANT_DATA_DIR` is
-missing), and the path is opened with `open_path`, which requires the canonical
-path to stay under the root and to keep the `.octant` extension. Escapes via an
-absolute path or `..` return `PathNotAllowed`; symlinks/reparse points return
-`SymlinkNotAllowed`.
+Явные `OCTANT_VSOP87A_FILE` … `E`, `OCTANT_ELP82B_FILE` и
+`OCTANT_PLANETARY_FILE` разрешаются через `DataRoot::from_env()`: корень
+обязателен (`LoadError::DataDirRequiredForExplicitPath`, когда `OCTANT_DATA_DIR`
+отсутствует), а путь открывается через `open_path`, который требует, чтобы
+канонический путь оставался под корнем и сохранял расширение `.octant`.
+Выходы через абсолютный путь или `..` возвращают `PathNotAllowed`;
+симлинки/reparse points возвращают `SymlinkNotAllowed`.
 
-**Residual.** `open_path` intentionally accepts any `*.octant` inside the root,
-so a user who puts a hand-made container there can load it. That is a feature,
-and the parser treats it as untrusted input.
+**Остаточный риск.** `open_path` намеренно принимает любой `*.octant` внутри
+корня, поэтому пользователь, который положит туда самодельный контейнер, может
+его загрузить. Это фича, и парсер обращается с ним как с недоверенным входом.
 
-**Evidence.** `path.rs` unit tests, `store.rs`, and `crates/octant-*/tests/
-file_env.rs` (`OCTANT_*_FILE` confinement).
+**Подтверждение.** Unit-тесты `path.rs`, `store.rs` и
+`crates/octant-*/tests/file_env.rs` (ограничение `OCTANT_*_FILE`).
 
-### T-04 — Corrupted or tampered payload
+### T-04 — Повреждённая или подменённая полезная нагрузка (payload)
 
-**Scenario.** A byte flips in a coefficient, a file is truncated, or an attacker
-edits a container in place.
+**Сценарий.** В коэффициенте переворачивается байт, файл усекается или
+атакующий редактирует контейнер на месте.
 
-**Impact.** Wrong ephemeris values, or a parser error. Wrong values are worse
-than a crash because they are silent.
+**Влияние.** Неверные значения эфемерид или ошибка парсера. Неверные значения
+хуже падения, потому что они незаметны.
 
-**Mitigation.** Every container carries `payload_sha256` over `bytes[128..]`;
-`Container::parse(Verify::Payload)` recomputes it. The whole file digest is in
-the external `SHA256SUMS`; the release archive ships one and
-`scripts/verify-data.sh` re-checks every entry plus the payload digest inside
-each container. The data pipeline (`cargo xtask check`, `cargo xtask elp82b
-check`) rebuilds containers and compares them byte-for-byte with the committed
-files.
+**Мера защиты.** Каждый контейнер несёт `payload_sha256` по `bytes[128..]`;
+`Container::parse(Verify::Payload)` пересчитывает его. Дайджест всего файла
+находится во внешнем `SHA256SUMS`; релизный архив поставляет его, а
+`scripts/verify-data.sh` перепроверяет каждую запись плюс дайджест payload
+внутри каждого контейнера. Конвейер данных (`cargo xtask check`,
+`cargo xtask elp82b check`) пересобирает контейнеры и сравнивает их побайтово с
+закоммиченными файлами.
 
-**Residual.** The digest is not a signature. An attacker who can write the
-container can recompute it. A modification between the checksum pass and later
-reads is covered by T-05/T-01.
+**Остаточный риск.** Дайджест не является подписью. Атакующий, который может
+писать в контейнер, может пересчитать его. Изменение между проходом проверки
+суммы и последующими чтениями покрывается T-05/T-01.
 
-All default file loaders (`octant-planetary`, `octant-vsop87`,
-`octant-elp2000`: `File::open*`, `File::open_from_env`) use `Verify::Payload`
-and reject a corrupted payload before `dataset()` returns. The only way to skip
-the digest is an explicit `Verify::HeaderOnly` opt-in through `*_with_verify`
-(or `Container::parse(bytes, Verify::HeaderOnly)`), intended for a trusted,
-immutable data directory or when the caller hashes the file by other means. In
-that mode the structural parser, path confinement and mmap/`stat` snapshot
-checks still run, `File::payload_verified()` stays `false`, and
-`File::verify_payload()` can check and cache the digest later. `HeaderOnly`
-does not change the default and does not accept structurally malformed or
-non-finite containers.
+Все загрузчики файлов по умолчанию (`octant-planetary`, `octant-vsop87`,
+`octant-elp2000`: `File::open*`, `File::open_from_env`) используют
+`Verify::Payload` и отклоняют повреждённый payload до возврата `dataset()`.
+Единственный способ пропустить дайджест — явный opt-in `Verify::HeaderOnly`
+через `*_with_verify` (или `Container::parse(bytes, Verify::HeaderOnly)`,
+предназначенный для доверенного неизменяемого каталога данных или когда
+вызывающий хеширует файл другими средствами). В этом режиме структурный
+парсер, ограничение путей и проверки снимков mmap/`stat` всё равно выполняются,
+`File::payload_verified()` остаётся `false`, а `File::verify_payload()` может
+проверить и закешировать дайджест позже. `HeaderOnly` не меняет значение по
+умолчанию и не принимает структурно некорректные или неконечные контейнеры.
 
-**Evidence.** `Container::parse`, `Verify::Payload`, `checksum.rs`,
-`crates/octant-{planetary,vsop87,elp2000}/src/file.rs` (or `variant.rs` for the
-VSOP87 variants), `scripts/verify-data.sh`, `scripts/package-data.sh`.
+**Подтверждение.** `Container::parse`, `Verify::Payload`, `checksum.rs`,
+`crates/octant-{planetary,vsop87,elp2000}/src/file.rs` (или `variant.rs` для
+вариантов VSOP87), `scripts/verify-data.sh`, `scripts/package-data.sh`.
 
-### T-05 — Parser bounds, overflow and panics
+### T-05 — Границы парсера, переполнение и паники
 
-**Scenario.** A malformed header claims `section_count = 0xffff_ffff`,
-`term_len` points past the file, a bank plane offset overlaps another plane, or
-arithmetic overflows `usize` on a 32-bit target.
+**Сценарий.** Некорректный заголовок заявляет `section_count = 0xffff_ffff`,
+`term_len` указывает за файл, смещение плоскости банка перекрывает другую
+плоскость или арифметика переполняет `usize` на 32-битной цели.
 
-**Impact.** Panic (availability), out-of-bounds read (memory safety), or an
-infinite loop.
+**Влияние.** Паника (доступность), чтение за границами (память безопасности)
+или бесконечный цикл.
 
-**Mitigation.** The sequential parser/validation path is `no_std`,
-allocation-free and contains no `unsafe`, and validates in the order documented
-in `docs/container.md` §9: magic, version, endianness, header length,
-`total_len == bytes.len()`, 8-byte alignment, section-table bounds, per-section
-enums and validity, term bounds and non-overlap, section extension fields, key
-ordering, per-body consistency, payload digest, metadata bounds. With `std` and
-the optional `parallel` feature, containers of at least 2 MiB with at least two
-sections run the independent per-section checks on a rayon pool; results are
-collected in table order and cross-section checks remain sequential, so the
-first error in table order is identical to the sequential path. On that path
-the payload SHA-256 is computed concurrently with structural validation, but
-validation is still awaited first, so a structural error wins over
-`ChecksumMismatch`. The parallel path allocates one bounded result vector
-(one entry per section, ~42 KiB for VSOP2013) and may initialize the global
-rayon pool (physical-core sized, respecting `RAYON_NUM_THREADS`/
-`RAYON_RS_NUM_CPUS`); it performs no unchecked arithmetic and adds no `unsafe`.
-All size
-arithmetic is checked (`checked_mul`, `checked_add`, `try_from`); every slice
-access goes through `get(..)`. `term_offset` must not decrease across sections,
-so term ranges are disjoint. Bank planes must be 8-aligned, inside `term_len`,
-non-overlapping and match the declared counts; schema 6 rejects non-finite
-`f64` values. Revision 3 also validates zero-plane flags against offsets (a set
-`ZERO_*` flag requires offset `0`, a clear flag a non-zero offset), rejects
-`INTERLEAVED_SC` unless it is a shared linear bank with both `S` and `C`
-present (`s_off` pair plane, `c_off = 0`), bounds `args_count` to `1..=65 536`
-(`BadSharedArgumentCount`), checks every `u16` index against `args_count`, and
-requires zero trailing padding shorter than 64 bytes. Zero planes carry no
-bytes and are not scanned or added to overlap ranges. Malformed input maps to a
-typed `DataError`, never to a panic. The only `unsafe` in `container.rs` is the
-three audited `as_slice` zero-copy helpers (T-06/T-11), not parser logic.
+**Мера защиты.** Последовательный путь парсера/валидации — `no_std`, без
+аллокаций и без `unsafe`, и проверяет в порядке, документированном в
+`docs/container.md` §9: magic, версия, endianness, длина заголовка,
+`total_len == bytes.len()`, 8-байтное выравнивание, границы таблицы секций,
+enum-значения и validity каждой секции, границы термов и непересечение,
+расширенные поля секций, порядок ключей, согласованность по телам, дайджест
+payload, границы metadata. С `std` и опциональной фичей `parallel` контейнеры
+не менее 2 MiB с как минимум двумя секциями выполняют независимые
+per-section проверки на пуле rayon; результаты собираются в порядке таблицы, а
+cross-section проверки остаются последовательными, поэтому первая ошибка в
+порядке таблицы идентична последовательному пути. На этом пути SHA-256 payload
+вычисляется одновременно со структурной валидацией, но сначала всё равно
+ожидается валидация, поэтому структурная ошибка побеждает
+`ChecksumMismatch`. Параллельный путь аллоцирует один ограниченный вектор
+результатов (одна запись на секцию, ~42 KiB для VSOP2013) и может
+инициализировать глобальный пул rayon (размер по физическим ядрам, с
+уважением `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS`); он не выполняет
+непроверенную арифметику и не добавляет `unsafe`. Вся арифметика размеров
+проверяется (`checked_mul`, `checked_add`, `try_from`); каждое обращение к
+срезу идёт через `get(..)`. `term_offset` не должен уменьшаться при переходе
+между секциями, поэтому диапазоны термов не пересекаются. Плоскости банка
+должны быть 8-выровнены, внутри `term_len`, не перекрываться и совпадать с
+заявленными счётчиками; schema 6 отклоняет неконечные значения `f64`.
+Revision 3 также проверяет zero-флаги плоскостей против смещений
+(установленный флаг `ZERO_*` требует смещения `0`, снятый — ненулевого
+смещения), отклоняет `INTERLEAVED_SC`, если это не общий линейный банк с
+присутствующими `S` и `C` (плоскость пар `s_off`, `c_off = 0`), ограничивает
+`args_count` диапазоном `1..=65 536` (`BadSharedArgumentCount`), проверяет
+каждый `u16`-индекс против `args_count` и требует, чтобы конечный padding был
+короче 64 байт. Zero-плоскости не занимают байтов, не сканируются и не
+добавляются в диапазоны пересечений. Некорректный вход отображается в
+типизированную `DataError`, но никогда в панику. Единственный `unsafe` в
+`container.rs` — три аудированных zero-copy-хелпера `as_slice` (T-06/T-11), а
+не логика парсера.
 
-**Residual.** Validation is hand-written. A missing check is a bug; the fuzz
-targets and the deterministic `fuzz_like` harness exist to find it. Coverage is
-not exhaustive, and `cargo-fuzz` is not run in CI yet.
+**Остаточный риск.** Валидация написана вручную. Пропущенная проверка — это
+баг; фаззинг-цели и детерминированный харнесс `fuzz_like` существуют, чтобы
+его найти. Покрытие не исчерпывающее, а `cargo-fuzz` пока не запускается в CI.
 
-**Evidence.** `container.rs` (parser and unit tests),
+**Подтверждение.** `container.rs` (парсер и unit-тесты),
 `crates/octant-data/tests/v2_container.rs`,
 `crates/octant-data/tests/schema6_rev3.rs`, `fuzz/**`.
 
-### T-06 — Endianness and alignment
+### T-06 — Порядок байтов (endianness) и выравнивание
 
-**Scenario.** A container is produced on a big-endian host, or the reader casts
-an unaligned pointer to `f64`/`u64`, or assumes the mapping is aligned.
+**Сценарий.** Контейнер создан на big-endian хосте, или ридер приводит
+невыровненный указатель к `f64`/`u64`, или предполагает, что отображение
+выровнено.
 
-**Impact.** Wrong values, undefined behaviour, or a target-specific crash.
+**Влияние.** Неверные значения, неопределённое поведение или падение на
+конкретной цели.
 
-**Mitigation.** The format is explicitly little-endian with a magic endianness
-marker `0x01020304`; a wrong marker is rejected. Scalar decoding uses
-`from_le_bytes` on byte slices (`read_u16/u32/u64/f64`). The zero-copy
-`F64Array`/`I16Array`/`U16Array::as_slice` helpers in `container.rs` are the
-only pointer casts (three audited `#[allow(unsafe_code)]` sites); each checks
-little-endian target endianness, whole-element length and alignment before
-casting, and returns `Option<&[T]>`, with `None` falling back to
-`from_le_bytes`. Term offsets and section tables are required to be 8-aligned
-as a format invariant, but correctness does not depend on the mapping base
-address.
+**Мера защиты.** Формат явно little-endian с magic-маркером endianness
+`0x01020304`; неправильный маркер отклоняется. Скалярное декодирование
+использует `from_le_bytes` по байтовым срезам (`read_u16/u32/u64/f64`).
+Zero-copy-хелперы `F64Array`/`I16Array`/`U16Array::as_slice` в `container.rs` —
+единственные приведения указателей (три аудированных участка
+`#[allow(unsafe_code)]`); каждый проверяет little-endian целевой платформы,
+длину целых элементов и выравнивание перед приведением и возвращает
+`Option<&[T]>`, при `None` используется fallback на `from_le_bytes`. Смещения
+термов и таблицы секций обязаны быть 8-выровнены как инвариант формата, но
+корректность не зависит от базового адреса отображения.
 
-**Residual.** None identified beyond the invariants above.
+**Остаточный риск.** Не выявлено сверх указанных инвариантов.
 
-**Evidence.** `container.rs` readers; `docs/container.md` §2–§4.
+**Подтверждение.** Ридеры `container.rs`; `docs/container.md` §2–§4.
 
-### T-07 — Non-finite and absurd coefficients
+### T-07 — Неконечные и абсурдные коэффициенты
 
-**Scenario.** A container stores `NaN`, `±inf`, or values so large that the
-evaluator produces `NaN` silently.
+**Сценарий.** Контейнер хранит `NaN`, `±inf` или значения настолько большие,
+что вычислитель молча даёт `NaN`.
 
-**Impact.** Wrong results propagated into user code; possible denial of service
-if the caller loops on non-finite values.
+**Влияние.** Неверные результаты распространяются в код пользователя; возможен
+отказ в обслуживании, если вызывающий зациклится на неконечных значениях.
 
-**Mitigation.** Every stored `f64` is checked with `is_finite` during
-validation: schema-6 bank planes (linear, shared, per-term and multi-argument,
-including the interleaved `[S_i, C_i]` pair plane, checked once as one
-contiguous `2 * count` plane) and multi-argument coefs/calibration/period
-planes. Logical zero planes (`ZERO_*`) store no bytes and are not scanned;
-accessors yield `0.0` and a calibrated bank with `HAS_CAL | ZERO_CAL_B` still
-applies its stored partials. Validity bounds must be
-finite and ordered in the container parser, and `octant-planetary` re-checks
-them at runtime (`DataError::InvalidValidity { body_id }`) and rejects a stored
-window more than 400 days from the documented theory window
-(`DataError::TheoryWindowMismatch { body_id }`). Calibration counts and
-parameter identifiers are validated. The evaluator itself does not accept
-out-of-window dates unless the caller explicitly asks for extrapolation.
+**Мера защиты.** Каждое сохранённое `f64` проверяется через `is_finite` во
+время валидации: плоскости банков schema-6 (линейные, общие, per-term и
+multi-argument, включая interleaved-плоскость пар `[S_i, C_i]`, проверяемую
+один раз как одна непрерывная плоскость `2 * count`) и плоскости
+coefs/calibration/period для multi-argument. Логические нулевые плоскости
+(`ZERO_*`) не занимают байтов и не сканируются; аксессоры дают `0.0`, а
+калиброванный банк с `HAS_CAL | ZERO_CAL_B` всё равно применяет сохранённые
+частные производные. Границы validity должны быть конечными и упорядоченными
+в парсере контейнеров, а `octant-planetary` перепроверяет их во время
+выполнения (`DataError::InvalidValidity { body_id }`) и отклоняет сохранённое
+окно, отличающееся более чем на 400 дней от документированного окна теории
+(`DataError::TheoryWindowMismatch { body_id }`). Счётчики калибровки и
+идентификаторы параметров валидируются. Сам вычислитель не принимает даты вне
+окна, если вызывающий явно не запросил экстраполяцию.
 
-**Residual.** Finite but numerically hostile coefficients (for example large
-multipliers) can still produce large angles. The evaluator handles argument
-reduction; extreme inputs are a correctness concern for the theory crate, not a
-memory-safety one.
+**Остаточный риск.** Конечные, но численно враждебные коэффициенты (например,
+большие множители) всё ещё могут давать большие углы. Вычислитель выполняет
+сокращение аргумента; экстремальные входы — вопрос корректности теоретического
+крейта, а не памяти безопасности.
 
-**Evidence.** `validate_section`, `Schema6Bank::all_finite`,
-`crates/octant-data/tests/schema6_rev3.rs` (zero planes, interleaved pairs,
-`u16` indices, `BadSharedArgumentCount`).
+**Подтверждение.** `validate_section`, `Schema6Bank::all_finite`,
+`crates/octant-data/tests/schema6_rev3.rs` (zero-плоскости, interleaved-пары,
+`u16`-индексы, `BadSharedArgumentCount`).
 
-### T-08 — Archive tampering and authenticity
+### T-08 — Подмена архива и подлинность
 
-**Scenario.** A user downloads `octant-data-v3.tar.zst` from a mirror that
-serves a modified archive and a matching `SHA256SUMS`.
+**Сценарий.** Пользователь скачивает `octant-data-v3.tar.zst` с зеркала,
+которое отдаёт изменённый архив и подходящий `SHA256SUMS`.
 
-**Impact.** Arbitrary coefficients, or extra files such as fetch-only VSOP2013
-containers.
+**Влияние.** Произвольные коэффициенты или лишние файлы, например fetch-only
+контейнеры VSOP2013.
 
-**Mitigation.** The archive is deterministic and its contents are allowlisted:
-`scripts/verify-data.sh` rejects any member outside the expected thirteen, checks
-metadata (mode 0644, uid/gid 0, mtime 0), verifies `SHA256SUMS` inside the
-archive, validates every container header (`format_version = 3`,
-`term_schema = 6`, `bank_version = 3`, known flags `0x1FFF`, zero/interleaved
-offset invariants, `u16` indices) and payload digest, verifies the exact
-container sizes and checks the merged/index `manifest.toml` against the
-archived bytes. The packaging script refuses to include planetary data. The
-archive bit pattern is reproducible, so independent rebuilds can be compared
-out of band; the current artifact is `octant-data-v3.tar.zst` (2 973 500 B,
-SHA-256 `5f5218991eb01e257bbf9d77efca1d92d7a3c879c403db9aad895e15948a8f98`).
+**Мера защиты.** Архив детерминирован, а его содержимое внесено в allowlist:
+`scripts/verify-data.sh` отклоняет любого члена вне ожидаемых тринадцати,
+проверяет метаданные (режим 0644, uid/gid 0, mtime 0), верифицирует
+`SHA256SUMS` внутри архива, валидирует каждый заголовок контейнера
+(`format_version = 3`, `term_schema = 6`, `bank_version = 3`, известные флаги
+`0x1FFF`, инварианты смещений zero/interleaved-плоскостей, `u16`-индексы) и
+дайджест payload, проверяет точные размеры контейнеров и сверяет
+объединённый/индексный `manifest.toml` с заархивированными байтами.
+Упаковочный скрипт отказывается включать планетарные данные. Битовый образ
+архива воспроизводим, поэтому независимые пересборки можно сравнить вне
+канала; текущий артефакт — `octant-data-v3.tar.zst` (2 973 500 B, SHA-256
+`5f5218991eb01e257bbf9d77efca1d92d7a3c879c403db9aad895e15948a8f98`).
 
-**Residual.** There is no signature or transparency log. A mirror that controls
-both files defeats the checksum. Downstreams should pin the archive SHA-256 in
-their own lockfile and compare against an independently obtained value. Signing
-is a possible future addition, not a current guarantee.
+**Остаточный риск.** Подписи или transparency log нет. Зеркало, которое
+контролирует оба файла, побеждает контрольную сумму. Потребителям следует
+закрепить SHA-256 архива в собственном lockfile и сравнить с независимо
+полученным значением. Подпись — возможное будущее дополнение, а не текущая
+гарантия.
 
-**Evidence.** `scripts/package-data.sh`, `scripts/verify-data.sh`,
+**Подтверждение.** `scripts/package-data.sh`, `scripts/verify-data.sh`,
 `dist/SHA256SUMS`.
 
-### T-09 — Fetch-only planetary data leaks into a release
+### T-09 — Утечка планетарных данных, доступных только для загрузки (fetch-only), в релиз
 
-**Scenario.** A developer runs `cargo xtask planetary convert` into the
-repository, or edits the packaging script, and VSOP2013/VSOP2010/TOP2013/TOP2010
-containers end up in an archive or a crate.
+**Сценарий.** Разработчик запускает `cargo xtask planetary convert` внутрь
+репозитория или правит упаковочный скрипт, и контейнеры
+VSOP2013/VSOP2010/TOP2013/TOP2010 попадают в архив или крейт.
 
-**Impact.** License violation: IMCCE requires authorisation to reproduce those
-data and restricts commercial/professional use. This is a legal and
-reputational risk, not memory corruption.
+**Влияние.** Нарушение лицензии: IMCCE требует разрешения на воспроизведение
+этих данных и ограничивает коммерческое/профессиональное использование. Это
+юридический и репутационный риск, а не повреждение памяти.
 
-**Mitigation.** The converter refuses to write inside a repository; the fetch
-script writes to a scratch directory outside the tree; `package-data.sh` builds
-an explicit file list and never scans `data/` for extra containers;
-`verify-data.sh` rejects names containing `vsop2013`, `vsop2010`, `top2013` or
-`top2010`; `scripts/check-crate-contents.sh` fails if any crate would package
-data files. `NOTICE` and `docs/licenses.md` state the restriction.
+**Мера защиты.** Конвертер отказывается писать внутрь репозитория; скрипт
+загрузки пишет во временный каталог вне дерева; `package-data.sh` строит явный
+список файлов и никогда не сканирует `data/` на лишние контейнеры;
+`verify-data.sh` отклоняет имена, содержащие `vsop2013`, `vsop2010`, `top2013`
+или `top2010`; `scripts/check-crate-contents.sh` завершается ошибкой, если
+какой-либо крейт стал бы упаковывать файлы данных. `NOTICE` и
+`docs/licenses.md` фиксируют это ограничение.
 
-**Residual.** A human can still bypass the scripts. Code review of the packaging
-list and CI running `verify-data.sh` are the controls.
+**Остаточный риск.** Человек всё ещё может обойти скрипты. Контроли — ревью
+упаковочного списка и запуск `verify-data.sh` в CI.
 
-**Evidence.** `scripts/fetch-planetary-data.sh`, `scripts/package-data.sh`,
+**Подтверждение.** `scripts/fetch-planetary-data.sh`, `scripts/package-data.sh`,
 `scripts/verify-data.sh`, `scripts/check-crate-contents.sh`.
 
-### T-10 — License contamination of the code
+### T-10 — Лицензионное загрязнение кода
 
-**Scenario.** Vendored Fortran reference code or an upstream `README` with
-unclear terms is copied into the repository and relicensed under MIT/Apache.
+**Сценарий.** Вендоренный справочный код Fortran или upstream `README` с
+неясными условиями копируется в репозиторий и перелицензируется под
+MIT/Apache.
 
-**Impact.** Legal risk for redistributors.
+**Влияние.** Юридический риск для распространителей.
 
-**Mitigation.** Only the data files with the documented risk acceptance are
-vendored. ELP2000-82B Fortran sources and binaries are explicitly excluded;
-VSOP87 `vsop87.f`/`example.f` are excluded. Generated containers are covered by
-the same attribution as their source data and are not relicensed. Code and data
-licenses are stated separately in `NOTICE` and `docs/licenses.md`.
+**Мера защиты.** Вендорятся только файлы данных с задокументированным
+принятием риска. Исходники и бинарники Fortran ELP2000-82B явно исключены;
+`vsop87.f`/`example.f` из VSOP87 исключены. Сгенерированные контейнеры
+покрываются той же атрибуцией, что и исходные данные, и не перелицензируются.
+Лицензии кода и данных раздельно указаны в `NOTICE` и `docs/licenses.md`.
 
-**Residual.** The upstream VSOP87 and ELP2000-82B archives carry no explicit
-license. The project treats them as public domain by risk acceptance, not by a
-confirmed legal fact. Redistributors must make their own assessment.
+**Остаточный риск.** Upstream-архивы VSOP87 и ELP2000-82B не несут явной
+лицензии. Проект рассматривает их как общественное достояние по принятию
+риска, а не по подтверждённому юридическому факту. Распространители должны
+сделать собственную оценку.
 
-**Evidence.** `NOTICE`, `docs/licenses.md`, `data/*/PROVENANCE.md`.
+**Подтверждение.** `NOTICE`, `docs/licenses.md`, `data/*/PROVENANCE.md`.
 
-### T-11 — `unsafe` sites
+### T-11 — Участки `unsafe`
 
-**Scenario.** A future refactor adds or widens an `unsafe` block; a SIMD kernel
-reads past the end of a coefficient buffer or violates target-feature
-preconditions.
+**Сценарий.** Будущий рефакторинг добавляет или расширяет блок `unsafe`;
+SIMD-ядро читает за концом буфера коэффициентов или нарушает предусловия
+target-feature.
 
-**Impact.** Memory corruption or undefined behaviour in an otherwise safe
-library.
+**Влияние.** Повреждение памяти или неопределённое поведение в остальном
+безопасной библиотеке.
 
-**Mitigation.** `unsafe_code = "deny"` workspace-wide; only explicitly annotated
-sites are exempt, each with a SAFETY comment. `octant-data` and `octant-series`
-keep `#![deny(unsafe_code)]` with the allowlist below; every other crate is
-`#![forbid(unsafe_code)]`. The inventory is exactly **three files** with
-**five** `#[allow(unsafe_code)]` attributes:
+**Мера защиты.** `unsafe_code = "deny"` во всём workspace; освобождены только
+явно аннотированные участки, каждый с SAFETY-комментарием. `octant-data` и
+`octant-series` держат `#![deny(unsafe_code)]` с указанным ниже allowlist; все
+остальные крейты — `#![forbid(unsafe_code)]`. Инвентарь — ровно **три файла**
+с **пятью** `#[allow(unsafe_code)]`-атрибутами:
 
-1. `crates/octant-data/src/mmap.rs` — one allow; one read-only
-   `MmapOptions::map` call. The `File` stays open, the map is never writable,
-   and the checked metadata window is described in T-01/T-02.
-2. `crates/octant-data/src/container.rs` — three allows: the zero-copy
-   `F64Array::as_slice`, `I16Array::as_slice` and `U16Array::as_slice`
-   conversions, each guarded by little-endian, length and alignment checks and
-   returning `Option<&[T]>` (fallback: `from_le_bytes`).
-3. `crates/octant-series/src/sincos/x86.rs` — one allow: the shared AVX2/FMA
-   `sin`/`cos` kernel behind runtime feature detection, with scalar, portable
-   and reference/libm fallbacks.
+1. `crates/octant-data/src/mmap.rs` — один allow; один вызов read-only
+   `MmapOptions::map`. `File` остаётся открытым, отображение никогда не
+   доступно на запись, а проверяемое окно метаданных описано в T-01/T-02.
+2. `crates/octant-data/src/container.rs` — три allow: zero-copy-преобразования
+   `F64Array::as_slice`, `I16Array::as_slice` и `U16Array::as_slice`, каждое
+   под защитой проверок little-endian, длины и выравнивания и возвращающее
+   `Option<&[T]>` (fallback: `from_le_bytes`).
+3. `crates/octant-series/src/sincos/x86.rs` — один allow: общее ядро
+   `sin`/`cos` AVX2/FMA за runtime-определением фич, со скалярным, переносимым
+   и reference/libm-fallback.
 
-The `octant-series` extraction is complete: `octant-vsop87`, `octant-elp2000`
-and `octant-planetary` contain no `unsafe` and call the shared kernels. A
-regression that reintroduces a per-theory SIMD site or widens the allowlist
-must fail review; the `unsafe-audit` CI step asserts the three files and the
-counts (1, 3, 1) and rejects any `unsafe {` block outside them.
+Вынос в `octant-series` завершён: `octant-vsop87`, `octant-elp2000` и
+`octant-planetary` не содержат `unsafe` и вызывают общие ядра. Регрессия,
+возвращающая per-theory SIMD-участок или расширяющая allowlist, должна
+проваливать ревью; шаг CI `unsafe-audit` проверяет три файла и счётчики
+(1, 3, 1) и отклоняет любой блок `unsafe {` вне них.
 
-The parser/validation logic and the theory term loops are `unsafe`-free; the
-container zero-copy helpers are the only decoding `unsafe`. SIMD kernels operate
-on already-validated coefficient arrays and use masked or remainder-handled
-tail loops; the scalar path is the reference and is bit-identical by test.
+Логика парсера/валидации и циклы термов теорий свободны от `unsafe`;
+zero-copy-хелперы контейнера — единственный декодирующий `unsafe`. SIMD-ядра
+работают с уже провалидированными массивами коэффициентов и используют
+маскированные или обрабатывающие остаток хвостовые циклы; скалярный путь —
+эталон и побитово идентичен по тесту.
 
-**Residual.** A wrong SAFETY comment is not caught by the compiler. Review of
-every new `unsafe` block is mandatory; the allowlist and counts are asserted by
-CI and documented in `docs/architecture.md` B10/§9.1.
+**Остаточный риск.** Неверный SAFETY-комментарий не ловится компилятором.
+Ревью каждого нового блока `unsafe` обязательно; allowlist и счётчики
+проверяются CI и задокументированы в `docs/architecture.md` B10/§9.1.
 
-**Evidence.** crate-level `#![forbid(unsafe_code)]`/`#![deny(unsafe_code)]`,
-`#[allow(unsafe_code)]` inventory, `.github/workflows/ci.yml` `unsafe-audit`,
-`docs/architecture.md` §"unsafe".
+**Подтверждение.** `#![forbid(unsafe_code)]`/`#![deny(unsafe_code)]` на уровне
+крейтов, инвентарь `#[allow(unsafe_code)]`, `.github/workflows/ci.yml`
+`unsafe-audit`, `docs/architecture.md` §"unsafe".
 
-### T-12 — Resource exhaustion
+### T-12 — Исчерпание ресурсов
 
-**Scenario.** A caller points the loader at a multi-gigabyte file or a
-`/dev/zero`-like special file; mapping it exhausts address space or tricks the
-evaluator into a huge loop.
+**Сценарий.** Вызывающий направляет загрузчик на многогигабайтный файл или
+специальный файл вроде `/dev/zero`; его отображение исчерпывает адресное
+пространство или заставляет вычислитель выполнить огромный цикл.
 
-**Impact.** Denial of service for the process.
+**Влияние.** Отказ в обслуживании процесса.
 
-**Mitigation.** `DEFAULT_MAX_FILE_SIZE` is 128 MiB; the size is checked before
-opening and compared with the mapped length. The cap is a resource limit, not a
-security boundary: it bounds address space and parser work, while integrity is
-enforced by the checksum and the path allowlist. Non-regular files, empty files
-and symlinks are rejected. Term counts are bounded by `term_len`, which is
-bounded by the file, and the parser is linear in input size. The sequential
-`octant-data` parser is `no_std` and allocation-free; with `std` + `parallel`
-the large-container path allocates one result vector bounded by `section_count`
-(one `Result<u64, DataError>` per section, ~42 KiB for VSOP2013) and may
-initialize the global rayon pool, so allocation remains bounded by the input
-size. `copy-fallback` allocates exactly the checked file size.
+**Мера защиты.** `DEFAULT_MAX_FILE_SIZE` — 128 MiB; размер проверяется до
+открытия и сравнивается с длиной отображения. Ограничение — ресурсный лимит, а
+не граница безопасности: оно ограничивает адресное пространство и работу
+парсера, тогда как целостность обеспечивается контрольной суммой и allowlist
+путей. Нерегулярные файлы, пустые файлы и симлинки отклоняются. Числа термов
+ограничены `term_len`, который ограничен файлом, а парсер линеен по размеру
+входа. Последовательный парсер `octant-data` — `no_std` и без аллокаций; при
+`std` + `parallel` путь больших контейнеров аллоцирует один вектор
+результатов, ограниченный `section_count` (один `Result<u64, DataError>` на
+секцию, ~42 KiB для VSOP2013), и может инициализировать глобальный пул rayon,
+так что аллокация остаётся ограниченной размером входа. `copy-fallback`
+аллоцирует ровно проверенный размер файла.
 
-**Residual.** A 128 MiB container with millions of tiny terms can still take
-noticeable time to validate and evaluate. Extraction of an archive is not
-size-policed by the library.
+**Остаточный риск.** Контейнер на 128 MiB с миллионами крошечных термов всё
+ещё может занимать заметное время на валидацию и вычисление. Извлечение
+архива библиотекой по размеру не контролируется.
 
-**Evidence.** `store.rs` (`checked_metadata`), `DEFAULT_MAX_FILE_SIZE`,
+**Подтверждение.** `store.rs` (`checked_metadata`), `DEFAULT_MAX_FILE_SIZE`,
 `docs/data.md`.
 
-### T-13 — Version confusion and downgrade
+### T-13 — Путаница версий и откат
 
-**Scenario.** A revision-2 (or earlier) container is relabelled with
-`format_version = 3`, a `bank_version` other than 3 is supplied, or a future
-version is fed to an old reader, so section records, flags or planes are
-interpreted with the wrong layout.
+**Сценарий.** Контейнер revision-2 (или более ранний) переименовывается в
+`format_version = 3`, передаётся `bank_version`, отличный от 3, или будущая
+версия подаётся старому ридеру, так что записи секций, флаги или плоскости
+интерпретируются с неверной раскладкой.
 
-**Impact.** Misparsed sections, wrong coefficients or a crash.
+**Влияние.** Неверно разобранные секции, неверные коэффициенты или падение.
 
-**Mitigation.** Only `format_version = 3` (112-byte section records),
-`term_schema = 6` and revision-3 banks (`bank_version = 3`, flags in
-`0x1FFF`) are accepted; any other value is rejected with `UnsupportedVersion`,
-`UnsupportedTermSchema` or `UnsupportedBankVersion`. Revision-1/2 containers
-fail at the header (`format_version` 1/2) and a relabelled rev2 bank fails at
-the bank header (`bank_version` 2). Relabelling also changes the required
-`section_table_len = 112 * section_count` and fails the header invariant.
-There is no legacy fallback reader.
+**Мера защиты.** Принимаются только `format_version = 3` (112-байтные записи
+секций), `term_schema = 6` и банки revision-3 (`bank_version = 3`, флаги в
+`0x1FFF`); любое другое значение отклоняется с `UnsupportedVersion`,
+`UnsupportedTermSchema` или `UnsupportedBankVersion`. Контейнеры revision-1/2
+падают на заголовке (`format_version` 1/2), а перемаркированный rev2-банк
+падает на заголовке банка (`bank_version` 2). Перемаркировка также меняет
+обязательное `section_table_len = 112 * section_count` и нарушает инвариант
+заголовка. Legacy-fallback-ридера нет.
 
-**Residual.** A future schema added without bumping `format_version` would be
-read as an unknown schema and rejected (`UnsupportedTermSchema`), not guessed.
+**Остаточный риск.** Будущая схема, добавленная без повышения
+`format_version`, будет прочитана как неизвестная схема и отклонена
+(`UnsupportedTermSchema`), а не угадана.
 
-**Evidence.** `Header::parse`, `validate_section`, `docs/container.md` §9–§10.
+**Подтверждение.** `Header::parse`, `validate_section`, `docs/container.md`
+§9–§10.
 
-### T-14 — Change after checksum verification
+### T-14 — Изменение после проверки контрольной суммы
 
-**Scenario.** The payload digest passes, then the file is modified in place
-before the evaluator reads the coefficients.
+**Сценарий.** Дайджест payload проходит, затем файл изменяется на месте до
+того, как вычислитель прочитает коэффициенты.
 
-**Impact.** The evaluator can consume bytes that were never verified.
+**Влияние.** Вычислитель может использовать байты, которые никогда не были
+проверены.
 
-**Mitigation.** The descriptor identity is checked around mapping; the data
-directory is required to be immutable; `copy-fallback` gives a stable snapshot.
+**Мера защиты.** Идентичность дескриптора проверяется вокруг отображения;
+каталог данных должен быть неизменяемым; `copy-fallback` даёт стабильный
+снимок.
 
-**Residual.** `mmap` does not freeze content. An attacker with write access to
-the file after validation is outside the model (see §2). For hostile
-multi-tenant environments, use `copy-fallback` and keep the directory on a
-read-only mount.
+**Остаточный риск.** `mmap` не замораживает содержимое. Атакующий с доступом
+на запись к файлу после валидации вне модели (см. §2). Для враждебных
+multi-tenant сред используйте `copy-fallback` и держите каталог на read-only
+монтировании.
 
-**Evidence.** `store.rs` identity snapshots, crate-level risk note.
+**Подтверждение.** Снимки идентичности в `store.rs`, примечание о риске на
+уровне крейта.
 
-## 4. Security invariants
+## 4. Инварианты безопасности
 
-These must remain true; a change that breaks one needs a threat-model update:
+Они должны оставаться истинными; изменение, нарушающее один из них, требует
+обновления модели угроз:
 
-1. The parser never panics on arbitrary bytes and never reads outside the
-   supplied slice.
-2. No `unsafe` outside the three inventoried files and five allow attributes
-   (`mmap.rs` 1, `container.rs` 3 `as_slice` helpers, `sincos/x86.rs` 1).
-3. `DataRoot::open` accepts only the ten allowlisted names; `open_path` stays
-   inside the canonical root and rejects symlinks/reparse points. Explicit
-   `OCTANT_*_FILE` paths require `OCTANT_DATA_DIR`, resolve through it, and are
-   rejected outside the root (`PathNotAllowed`/`SymlinkNotAllowed`).
-4. Every accepted container has a verified `payload_sha256` when the caller uses
-   `Verify::Payload`; the archive verifier always checks it.
-5. All stored `f64` values in a validated container are finite.
-6. Release archives contain exactly the allowlisted files; never VSOP2013,
-   VSOP2010, TOP2013 or TOP2010.
-7. Crates never contain `data/`, `dist/`, `*.octant` or `*.tar.zst`.
-8. Packaging is deterministic: two builds from the same tree are byte-identical.
+1. Парсер никогда не паникует на произвольных байтах и никогда не читает за
+   пределами переданного среза.
+2. Нет `unsafe` вне трёх инвентаризованных файлов и пяти атрибутов allow
+   (`mmap.rs` 1, `container.rs` 3 хелпера `as_slice`, `sincos/x86.rs` 1).
+3. `DataRoot::open` принимает только десять имён из allowlist; `open_path`
+   остаётся внутри канонического корня и отклоняет симлинки/reparse points.
+   Явные пути `OCTANT_*_FILE` требуют `OCTANT_DATA_DIR`, разрешаются через
+   него и отклоняются вне корня (`PathNotAllowed`/`SymlinkNotAllowed`).
+4. Каждый принятый контейнер имеет проверенный `payload_sha256`, когда
+   вызывающий использует `Verify::Payload`; верификатор архива всегда проверяет
+   его.
+5. Все сохранённые значения `f64` в валидированном контейнере конечны.
+6. Релизные архивы содержат ровно файлы из allowlist; никогда VSOP2013,
+   VSOP2010, TOP2013 или TOP2010.
+7. Крейты никогда не содержат `data/`, `dist/`, `*.octant` или `*.tar.zst`.
+8. Упаковка детерминирована: две сборки из одного дерева побайтово идентичны.
 
-## 5. Verification map
+## 5. Карта проверки
 
-| Control | Command / location |
+| Контроль | Команда / расположение |
 |---|---|
-| Data hashes | `sha256sum -c data/vsop87/octant/SHA256SUMS`, `.../elp82b/octant/SHA256SUMS` |
-| Source reproducibility | `cargo xtask check`, `cargo xtask elp82b check` |
-| Archive determinism and contents | `./scripts/package-data.sh` (builds twice, compares) |
-| Independent archive audit | `./scripts/verify-data.sh` |
-| No data in crates | `./scripts/check-crate-contents.sh` |
-| Parser tests | `cargo test -p octant-data --all-features` |
-| Fuzzing (fallback) | `./fuzz/run-fuzz-like.sh` |
-| Fuzzing (coverage-guided) | `cargo +nightly fuzz run container_v3` (see `fuzz/README.md`) |
-| Path confinement | unit tests in `crates/octant-data/src/path.rs` and `store.rs` |
+| Хеши данных | `sha256sum -c data/vsop87/octant/SHA256SUMS`, `.../elp82b/octant/SHA256SUMS` |
+| Воспроизводимость исходников | `cargo xtask check`, `cargo xtask elp82b check` |
+| Детерминизм и содержимое архива | `./scripts/package-data.sh` (собирает дважды, сравнивает) |
+| Независимый аудит архива | `./scripts/verify-data.sh` |
+| Отсутствие данных в крейтах | `./scripts/check-crate-contents.sh` |
+| Тесты парсера | `cargo test -p octant-data --all-features` |
+| Фаззинг (fallback) | `./fuzz/run-fuzz-like.sh` |
+| Фаззинг (coverage-guided) | `cargo +nightly fuzz run container_v3` (см. `fuzz/README.md`) |
+| Ограничение путей | unit-тесты в `crates/octant-data/src/path.rs` и `store.rs` |
 
-## 6. Review triggers
+## 6. Триггеры пересмотра
 
-Revisit this document when any of the following changes:
+Пересматривайте этот документ при изменении любого из следующего:
 
-- the container format, a term schema or a bank layout;
-- the loader's path resolution, mmap or copy-fallback logic;
-- the data archive contents or packaging script;
-- the `unsafe` inventory (`octant-data` mmap/as_slice and `octant-series`);
-- a new data source, especially one with redistribution restrictions;
-- the supported-version policy in `SECURITY.md`;
-- an incident, fuzz finding or CVE affecting the parser or loader.
+- формата контейнеров, term schema или раскладки банка;
+- логики разрешения путей, mmap или copy-fallback в загрузчике;
+- содержимого архива данных или упаковочного скрипта;
+- инвентаря `unsafe` (`octant-data` mmap/as_slice и `octant-series`);
+- нового источника данных, особенно с ограничениями на распространение;
+- политики поддерживаемых версий в `SECURITY.md`;
+- инцидента, находки фаззинга или CVE, затрагивающих парсер или загрузчик.
 
-## 7. Known gaps
+## 7. Известные пробелы
 
-- `cargo-fuzz` is not run in CI; the deterministic `fuzz_like` harness is the
-  current regression net.
-- The archive is checksummed but not signed.
-- There is no independent security review of the SIMD kernels.
-- `SIGBUS` on truncation remains a documented platform limitation.
-- Windows has no `O_NOFOLLOW`; a final-component reparse/symlink swap between
-  the pre-open check and `open` remains a documented residual (T-02, outside the
-  release matrix).
-- The public-domain status of VSOP87 and ELP2000-82B is an accepted risk, not a
-  confirmed legal fact.
+- `cargo-fuzz` не запускается в CI; детерминированный харнесс `fuzz_like` —
+  текущая сеть регрессий.
+- Архив проверяется контрольной суммой, но не подписан.
+- Нет независимого security-ревью SIMD-ядер.
+- `SIGBUS` при усечении остаётся задокументированным ограничением платформы.
+- В Windows нет `O_NOFOLLOW`; подмена reparse point/симлинка финального
+  компонента между предварительной проверкой и `open` остаётся
+  задокументированным остаточным риском (T-02, вне релизной матрицы).
+- Статус общественного достояния VSOP87 и ELP2000-82B — принятый риск, а не
+  подтверждённый юридический факт.

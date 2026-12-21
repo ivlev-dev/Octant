@@ -1,21 +1,24 @@
-# Data pipeline
+# Конвейер данных
 
-Octant ships two analytical theories as a separate, deterministic data archive:
+Octant поставляет две аналитические теории отдельным детерминированным
+архивом данных:
 
-- **VSOP87** (Mercury…Neptune, EMB/Sun) in container format `format_version = 3`
-  with `term_schema = 6` revision-3 linear per-term banks, five files;
-- **ELP2000-82B** (the Moon) in container format `format_version = 3` with
-  `term_schema = 6` revision-3 banks, one file.
+- **VSOP87** (Меркурий…Нептун, EMB/Солнце) в формате контейнера
+  `format_version = 3` с линейными per-term банками `term_schema = 6`
+  revision-3, пять файлов;
+- **ELP2000-82B** (Луна) в формате контейнера `format_version = 3` с банками
+  `term_schema = 6` revision-3, один файл.
 
-The planetary theories **VSOP2013/VSOP2010/TOP2013/TOP2010 are fetch-only** and
-are never committed, packaged or redistributed; see §8.
+Планетарные теории **VSOP2013/VSOP2010/TOP2013/TOP2010 — fetch-only**: они
+никогда не коммитятся, не упаковываются и не распространяются; см. §8.
 
-Everything in this document is offline and reproducible. Raw files are vendored
-byte-for-byte; the converters never edit them. The wire formats are specified in
-[`container.md`](container.md); licensing in [`licenses.md`](licenses.md);
-security in [`../THREAT_MODEL.md`](../THREAT_MODEL.md).
+Всё в этом документе офлайн и воспроизводимо. Сырые файлы вендорятся
+побайтово; конвертеры никогда их не редактируют. Wire-форматы описаны в
+[`container.md`](container.md); лицензирование — в
+[`licenses.md`](licenses.md); безопасность — в
+[`../THREAT_MODEL.md`](../THREAT_MODEL.md).
 
-## 1. Layout
+## 1. Раскладка
 
 ```text
 data/vsop87/
@@ -39,10 +42,10 @@ data/elp82b/
     └── SHA256SUMS
 ```
 
-The generated directories are committed so that `check` can compare against
-them byte-for-byte. They are also the payload of the release archive.
+Сгенерированные каталоги закоммичены, чтобы `check` мог сравнивать их
+побайтово. Они также являются payload релизного архива.
 
-## 2. Reproducing
+## 2. Воспроизведение
 
 ```bash
 # VSOP87 raw -> data/vsop87/octant + manifest + checksums
@@ -58,212 +61,220 @@ cargo xtask vsop87 convert6
 cargo xtask vsop87 check6
 ```
 
-`cargo xtask check` performs, in order:
+`cargo xtask check` выполняет по порядку:
 
-1. verifies that `data/vsop87/` contains exactly the expected 45 files
-   (42 series + `README` + `vsop87.doc` + `vsop87.chk`) plus its metadata;
-2. verifies every SHA-256 in `data/vsop87/SHA256SUMS`;
-3. re-parses and re-validates every raw line;
-4. rebuilds all five containers in memory;
-5. compares them byte-for-byte with the committed files;
-6. regenerates `manifest.toml` and compares it textually;
-7. validates every container independently (header, table, bounds, alignment,
-   ordering, payload checksum);
-8. verifies `data/vsop87/octant/SHA256SUMS`.
+1. проверяет, что `data/vsop87/` содержит ровно ожидаемые 45 файлов (42 серии +
+   `README` + `vsop87.doc` + `vsop87.chk`) плюс свои метаданные;
+2. проверяет каждый SHA-256 в `data/vsop87/SHA256SUMS`;
+3. заново разбирает и валидирует каждую сырую строку;
+4. пересобирает все пять контейнеров в памяти;
+5. сравнивает их побайтово с закоммиченными файлами;
+6. перегенерирует `manifest.toml` и сравнивает его текстуально;
+7. независимо валидирует каждый контейнер (заголовок, таблица, границы,
+   выравнивание, порядок, контрольную сумму payload);
+8. проверяет `data/vsop87/octant/SHA256SUMS`.
 
-`cargo xtask elp82b check` is the analogous pass for ELP2000-82B: 36 raw files,
-record layouts A/B/C, 37 872 terms, one v3 schema-6 revision-3 container with
-36 sections. `convert` writes atomically (temporary file + rename).
+`cargo xtask elp82b check` — аналогичный проход для ELP2000-82B: 36 сырых
+файлов, раскладки записей A/B/C, 37 872 терма, один контейнер v3 schema-6
+revision-3 с 36 секциями. `convert` пишет атомарно (временный файл + rename).
 
-`cargo xtask convert` and `cargo xtask check` are aliases for
-`cargo xtask vsop87 convert6`/`check6`. They emit and verify the committed
-schema-6 revision-3 containers in `data/vsop87/octant/`. `check6` checks raw
-SHA-256, byte-for-byte reproducibility, container structure and bit-for-bit term
-parity (`S=0` via `ZERO_S`, `C=A`, `phi0=B`, `phi1=C`, `alpha`).
+`cargo xtask convert` и `cargo xtask check` — псевдонимы для
+`cargo xtask vsop87 convert6`/`check6`. Они создают и проверяют закоммиченные
+контейнеры schema-6 revision-3 в `data/vsop87/octant/`. `check6` проверяет
+сырой SHA-256, побайтовую воспроизводимость, структуру контейнера и побитовое
+соответствие термов (`S=0` через `ZERO_S`, `C=A`, `phi0=B`, `phi1=C`, `alpha`).
 
-`cargo xtask elp82b convert`/`check` own the committed schema-6 revision-3 Moon
-container (`convert6`/`check6` are aliases). `check` verifies raw hashes,
-deterministic rebuild, structural parsing, per-section layout/flags, bit-for-bit
-term parity against the raw parser and the audit-only period/`phi1` cross-check.
-The container has 36 sections and 37 872 terms; see §4.
+`cargo xtask elp82b convert`/`check` владеют закоммиченным лунным контейнером
+schema-6 revision-3 (`convert6`/`check6` — псевдонимы). `check` проверяет
+сырые хеши, детерминированную пересборку, структурный разбор, раскладку/флаги
+по секциям, побитовое соответствие термов сырому парсеру и аудиторскую
+перекрёстную проверку period/`phi1`. В контейнере 36 секций и 37 872 терма;
+см. §4.
 
-The raw-format details, anomalies and per-file hashes are in
-[`elp2000.md`](elp2000.md) and `data/*/PROVENANCE.md`.
+Детали сырых форматов, аномалии и хеши по файлам — в
+[`elp2000.md`](elp2000.md) и `data/*/PROVENANCE.md`.
 
-## 3. Raw formats
+## 3. Сырые форматы
 
 ### VSOP87
 
-Fixed-width Fortran records, 132 printable ASCII columns per line:
+Записи Fortran фиксированной ширины, по 132 печатных ASCII-колонки в строке:
 
 ```text
 header: 17x,i1,4x,a7,12x,i1,17x,i1,i7
 term:   1x,4i1,i5,12i3,f15.11,2f18.11,f14.11,f20.11
 ```
 
-The parser enforces 132 columns after `\n`/`\r\n`, no tabs, BOM or non-ASCII;
-header letter/version against the file variant, body name, coordinate tag
-(`XYZ`/`LBR`), frame text; `coord` 1..=3, `alpha` 0..=5, sequential term
-numbers, unique `(coord, alpha)`; term codes equal to the header; finite
-coefficients; `A = sqrt(S² + K²)` (mathematically `hypot(S, K)`; the writer uses
-`sqrt` for byte-for-byte reproducibility) and `C = |Σ aᵢ λᵢ′|` within tolerance; terms
-sorted by non-increasing `|S| + |K|`. Aggregate counts: A 42 520, B 35 080,
-C 47 766, D 31 577, E 51 880 terms, 726 sections, 208 823 terms.
+Парсер требует 132 колонки после `\n`/`\r\n`, без табов, BOM и не-ASCII; букву
+заголовка/версию против варианта файла, имя тела, тег координат (`XYZ`/`LBR`),
+текст системы отсчёта; `coord` 1..=3, `alpha` 0..=5, последовательные номера
+термов, уникальные `(coord, alpha)`; коды термов, совпадающие с заголовком;
+конечные коэффициенты; `A = sqrt(S² + K²)` (математически `hypot(S, K)`; writer
+использует `sqrt` для побайтовой воспроизводимости) и `C = |Σ aᵢ λᵢ′|` в
+пределах допуска; термы, отсортированные по невозрастанию `|S| + |K|`.
+Агрегированные счётчики: A 42 520, B 35 080, C 47 766, D 31 577, E 51 880
+термов, 726 секций, 208 823 терма.
 
 ### ELP2000-82B
 
-Three fixed-column layouts (the first record of each file is a header and is
-skipped):
+Три раскладки фиксированных колонок (первая запись каждого файла — заголовок,
+она пропускается):
 
-- `ELP1`–`ELP3` (layout A, 99 columns): `4I3, 2X, F13.5, 6(2X, F10.2)` —
-  multipliers, amplitude, six partials;
-- `ELP4`–`ELP9`, `ELP22`–`ELP36` (layout B, 45 columns):
-  `5I3, 1X, F9.5, 1X, F9.5, 1X, F9.3` — ζ, D, l′, l, F, phase, amplitude,
-  period;
-- `ELP10`–`ELP21` (layout C, 63 columns): eleven integer multipliers, phase,
-  amplitude, period.
+- `ELP1`–`ELP3` (раскладка A, 99 колонок): `4I3, 2X, F13.5, 6(2X, F10.2)` —
+  множители, амплитуда, шесть частных производных;
+- `ELP4`–`ELP9`, `ELP22`–`ELP36` (раскладка B, 45 колонок):
+  `5I3, 1X, F9.5, 1X, F9.5, 1X, F9.3` — ζ, D, l′, l, F, фаза, амплитуда,
+  период;
+- `ELP10`–`ELP21` (раскладка C, 63 колонки): одиннадцать целых множителей, фаза,
+  амплитуда, период.
 
-Parsing must be column-based: negative integers are printed flush against their
-neighbours. `ELP34`–`ELP36` are multiplied by `t²` even though their headers omit
-the suffix; the notice wins over the header. See [`elp2000.md`](elp2000.md) for
-the full anomaly list and verification report.
+Разбор должен быть поколоночным: отрицательные целые печатаются вплотную к
+соседям. `ELP34`–`ELP36` умножаются на `t²`, хотя в их заголовках суффикс
+опущен; notice важнее заголовка. Полный список аномалий и отчёт о проверке — в
+[`elp2000.md`](elp2000.md).
 
-## 4. Conversion decisions
+## 4. Решения по конверсии
 
-- VSOP87 containers use `format_version = 3`, `term_schema = 6`,
-  `time_unit = 1`, `bank_mode = 2` and a 192-byte `OCTBANK3` bank
-  (`bank_version = 3`) with flags `LINEAR | PER_TERM_PHI | ZERO_S`: the
-  sine plane is logically zero and omitted, leaving `C`, `phi0`, `phi1` planes
-  and no shared table. The five files store 208 823 terms in 726 sections and
-  total 5 296 256 B (A 1 081 280, B 895 424, C 1 200 448, D 813 376,
-  E 1 305 728). The VSOP87, planetary and lunar converters share
-  `xtask/src/container6.rs`; this is the only layout the reader accepts.
-- `elp82b.octant` uses `format_version = 3` (`theory_id = 10`, geocentric
-  ecliptic J2000, LBR, arcsec + km). Main-problem sections carry calibration
-  (`cal_kind = 1`, five partials); perturbation sections carry 4..11 arguments
-  and no period in the shipped container. `series_id` is the ELP file number
-  1..36.
-- The committed ELP container is `term_schema = 6`, `bank_version = 3` with
-  `time_unit = 2` (Julian century): multi-argument banks for ELP1–3
-  (`bank_mode = 3`; flags
-  `MULTI_ARG | HAS_COEFS | HAS_CAL | ZERO_B | ZERO_CAL_B`, stored `A`, `m`,
-  six `B1..B6` coefficients and five partials; the phase and `cal.b` planes are
-  logical zeros so `cal.b = 0` while partials still apply) and linear per-term
-  banks for ELP4–36 (`bank_mode = 2`; flags
-  `LINEAR | PER_TERM_PHI | ZERO_C`, `S = A`, `C = 0` logical zero,
-  `phi0 = B + Σ m_j·c_j0`, `phi1 = Σ m_j·c_j1`). The raw period column is
-  audit-only, is not stored in the linear bank and is cross-checked by the
-  converter. Its measured size is 1 134 976 B, SHA-256
+- Контейнеры VSOP87 используют `format_version = 3`, `term_schema = 6`,
+  `time_unit = 1`, `bank_mode = 2` и 192-байтный банк `OCTBANK3`
+  (`bank_version = 3`) с флагами `LINEAR | PER_TERM_PHI | ZERO_S`: плоскость
+  синуса логически нулевая и опущена, остаются плоскости `C`, `phi0`, `phi1` и
+  нет общей таблицы. Пять файлов хранят 208 823 терма в 726 секциях и всего
+  5 296 256 B (A 1 081 280, B 895 424, C 1 200 448, D 813 376, E 1 305 728).
+  Конвертеры VSOP87, планетарный и лунный разделяют
+  `xtask/src/container6.rs`; это единственная раскладка, которую принимает
+  ридер.
+- `elp82b.octant` использует `format_version = 3` (`theory_id = 10`,
+  геоцентрическая эклиптика J2000, LBR, arcsec + km). Секции main problem несут
+  калибровку (`cal_kind = 1`, пять частных производных); секции возмущений
+  несут 4..11 аргументов и не имеют периода в поставляемом контейнере.
+  `series_id` — номер файла ELP 1..36.
+- Закоммиченный контейнер ELP — `term_schema = 6`, `bank_version = 3` с
+  `time_unit = 2` (юлианский век): multi-argument банки для ELP1–3
+  (`bank_mode = 3`; флаги
+  `MULTI_ARG | HAS_COEFS | HAS_CAL | ZERO_B | ZERO_CAL_B`, сохранённые `A`,
+  `m`, шесть коэффициентов `B1..B6` и пять частных производных; плоскости фазы
+  и `cal.b` — логические нули, поэтому `cal.b = 0`, тогда как частные
+  производные всё ещё применяются) и линейные per-term банки для ELP4–36
+  (`bank_mode = 2`; флаги `LINEAR | PER_TERM_PHI | ZERO_C`, `S = A`,
+  `C = 0` — логический ноль, `phi0 = B + Σ m_j·c_j0`, `phi1 = Σ m_j·c_j1`).
+  Сырой столбец периода — только для аудита, в линейном банке не хранится, и
+  конвертер его сверяет. Измеренный размер — 1 134 976 B, SHA-256
   `4dc35c6d24a8973236e361dba0249f8fe4053aaf4d0415ba93224fecba5eaed4`
   (payload `a586d037ab5be58bf1c5d1649586b6381f3dd2dbe5c3e924a6138348a6146d63`).
-  The committed containers total 6 431 232 B (VSOP87 + ELP82B).
-- `A` for VSOP87 is written as `sqrt(S² + K²)` for bit-for-bit determinism;
-  ELP amplitudes are stored raw and calibrated by the evaluator.
-- Empty series are absent; the evaluator contributes zero. Validity windows are
-  conservative and per body: VSOP87 Mercury/Venus/Earth/Mars ±4000 years,
-  Jupiter/Saturn ±2000, Uranus/Neptune ±6000, EMB/Sun ±4000; ELP2000-82B
-  ±4000 years around J2000.
-- No container has a metadata blob in the current writers; `manifest.toml` is
-  the human-readable metadata source.
-- Dataset-level validation checks validity windows at runtime. The container
-  parser rejects non-finite/inverted bounds as `DataError::InvalidSection`;
-  `octant-planetary` additionally returns `DataError::InvalidValidity { body_id }`
-  for a non-finite/inverted stored window and
-  `DataError::TheoryWindowMismatch { body_id }` when a stored boundary is more
-  than **400 days** away from the documented theory window.
+  Закоммиченные контейнеры в сумме — 6 431 232 B (VSOP87 + ELP82B).
+- `A` для VSOP87 записывается как `sqrt(S² + K²)` ради побитового детерминизма;
+  амплитуды ELP хранятся сырыми и калибруются вычислителем.
+- Пустые серии отсутствуют; вычислитель добавляет ноль. Окна validity
+  консервативны и заданы по телам: VSOP87 Меркурий/Венера/Земля/Марс ±4000 лет,
+  Юпитер/Сатурн ±2000, Уран/Нептун ±6000, EMB/Солнце ±4000; ELP2000-82B
+  ±4000 лет вокруг J2000.
+- Ни один контейнер текущих writer'ов не содержит metadata-блоба; `manifest.toml`
+  — читаемый человеком источник метаданных.
+- Валидация уровня набора данных проверяет окна validity во время выполнения.
+  Парсер контейнера отклоняет неконечные/инвертированные границы как
+  `DataError::InvalidSection`; `octant-planetary` дополнительно возвращает
+  `DataError::InvalidValidity { body_id }` для неконечного/инвертированного
+  сохранённого окна и `DataError::TheoryWindowMismatch { body_id }`, когда
+  сохранённая граница отличается от документированного окна теории более чем на
+  **400 дней**.
 
-## 5. Manifests
+## 5. Манифесты
 
-Each generated directory has its own `manifest.toml`:
+У каждого сгенерированного каталога есть свой `manifest.toml`:
 
-- VSOP87: `format_version = 3`, five `[[dataset]]` blocks (one per variant),
-  each with `term_schema = 6`, `time_unit = "millennium"`, `bank_mode = 2`,
-  sections, counts, whole-file and payload SHA-256, and the sorted source file
-  list; `term_layout = "schema6-rev3-linear-per-term"`, `bank_version = 3`;
-- ELP2000-82B: `format_version = 3`, one dataset, 36 `[[source]]` entries and
-  the calibration block. The ELP manifest records `container = "v3"`,
-  `term_schema = 6`, `bank_version = 3`, `term_layout = "schema6-rev3"`, and
-  the phase-reduction rule.
+- VSOP87: `format_version = 3`, пять блоков `[[dataset]]` (по одному на
+  вариант), каждый с `term_schema = 6`, `time_unit = "millennium"`,
+  `bank_mode = 2`, секциями, счётчиками, SHA-256 всего файла и payload и
+  отсортированным списком исходных файлов;
+  `term_layout = "schema6-rev3-linear-per-term"`, `bank_version = 3`;
+- ELP2000-82B: `format_version = 3`, один dataset, 36 записей `[[source]]` и
+  блок калибровки. Манифест ELP фиксирует `container = "v3"`,
+  `term_schema = 6`, `bank_version = 3`, `term_layout = "schema6-rev3"` и
+  правило сокращения фаз.
 
-Both are generated; never edit them by hand. `cargo xtask check` and
-`cargo xtask elp82b check` regenerate and compare them.
+Оба генерируются; никогда не редактируйте их вручную.
+`cargo xtask check` и `cargo xtask elp82b check` перегенерируют и сравнивают
+их.
 
-They share a file name in the repository, so the release archive renames them to
-`manifest-vsop87.toml` and `manifest-elp82b.toml`. The archive also ships a
-merged `manifest.toml` index for consumers that expect a single file: it lists
-the six datasets with their theory id, container format, byte size and SHA-256,
-and points at the theory manifest for detail. It is generated by
-`scripts/package-data.sh` from the staged bytes, not by `xtask`, and contains no
-timestamp.
+В репозитории они делят одно имя файла, поэтому релизный архив переименовывает
+их в `manifest-vsop87.toml` и `manifest-elp82b.toml`. Архив также поставляет
+объединённый индекс `manifest.toml` для потребителей, ожидающих один файл: он
+перечисляет шесть наборов данных с их theory id, форматом контейнера, размером
+в байтах и SHA-256 и указывает на манифест теории для подробностей. Он
+генерируется `scripts/package-data.sh` из подготовленных байтов, а не `xtask`, и
+не содержит временной метки.
 
-The library does not read manifests at run time; they are provenance and
-inspection aids.
+Библиотека не читает манифесты во время выполнения; они нужны для provenance
+и инспекции.
 
-## 6. Release archive v3
+## 6. Релизный архив v3
 
 ```bash
 ./scripts/package-data.sh            # reproducibility checks + archive
 ./scripts/package-data.sh --no-check # skip cargo xtask checks only
 ```
 
-produces:
+создаёт:
 
 ```text
 dist/octant-data-v3.tar.zst
 dist/SHA256SUMS
 ```
 
-Contents (fixed ASCII order, flat, no directories):
+Содержимое (фиксированный ASCII-порядок, плоско, без каталогов):
 
-| File | Role |
+| Файл | Роль |
 |---|---|
-| `NOTICE` | code and data attribution, risk acceptance |
-| `PROVENANCE-vsop87.md` | VSOP87 source, hashes, verification |
-| `PROVENANCE-elp82b.md` | ELP2000-82B source, hashes, verification |
-| `SHA256SUMS` | digests of the six containers and three manifests |
-| `manifest.toml` | merged index of the six datasets (theory, format, size, SHA-256) |
-| `manifest-vsop87.toml` | generated VSOP87 metadata |
-| `manifest-elp82b.toml` | generated ELP2000-82B metadata |
-| `vsop87a.octant` … `vsop87e.octant` | v3, schema-6 rev3 linear per-term |
-| `elp82b.octant` | v3, schema-6 rev3 (multi-arg + linear) |
+| `NOTICE` | атрибуция кода и данных, принятие риска |
+| `PROVENANCE-vsop87.md` | источник VSOP87, хеши, верификация |
+| `PROVENANCE-elp82b.md` | источник ELP2000-82B, хеши, верификация |
+| `SHA256SUMS` | дайджесты шести контейнеров и трёх манифестов |
+| `manifest.toml` | объединённый индекс шести наборов данных (теория, формат, размер, SHA-256) |
+| `manifest-vsop87.toml` | сгенерированные метаданные VSOP87 |
+| `manifest-elp82b.toml` | сгенерированные метаданные ELP2000-82B |
+| `vsop87a.octant` … `vsop87e.octant` | v3, schema-6 ревизии 3, линейный per-term |
+| `elp82b.octant` | v3, schema-6 ревизии 3 (многоаргументный + линейный) |
 
-That is 13 files. `SHA256SUMS` covers the nine payload files (six containers,
-three manifests); `NOTICE`, the two `PROVENANCE` files and `SHA256SUMS` itself
-are not listed, matching the archive convention.
+Итого 13 файлов. `SHA256SUMS` покрывает девять файлов payload (шесть
+контейнеров, три манифеста); `NOTICE`, два файла `PROVENANCE` и сам
+`SHA256SUMS` в него не входят, что соответствует соглашению архива.
 
-Determinism: entries are written in fixed order with mode 0644, uid/gid 0,
-mtime 0 and empty owner names (ustar), then compressed with single-threaded
-`zstd -19`. The merged index is built from the staged bytes, so it is
-reproducible too. The script builds the archive **twice** and aborts if the
-bytes differ. `--no-check` skips only the `cargo xtask` rebuild checks; source
-checksums are always verified. No network access is used.
+Детерминизм: записи пишутся в фиксированном порядке с режимом 0644, uid/gid 0,
+mtime 0 и пустыми именами владельцев (ustar), затем сжимаются однопоточным
+`zstd -19`. Объединённый индекс строится из подготовленных байтов, поэтому
+тоже воспроизводим. Скрипт собирает архив **дважды** и прерывается при
+различии байтов. `--no-check` пропускает только пересборочные проверки
+`cargo xtask`; контрольные суммы исходников проверяются всегда. Сетевой доступ
+не используется.
 
-After building, the script verifies `dist/SHA256SUMS`, then runs
-`scripts/verify-data.sh --quiet`, which independently checks the member
-allowlist, deterministic metadata, the internal checksums, every container
-header (format version 3, `term_schema = 6`, `bank_version = 3`, known flags
-`0x1FFF`, zero/interleaved rules and `u16` indices), the exact container sizes
-and both the merged and theory manifests. The current release archive is
-`octant-data-v3.tar.zst` (2 973 500 bytes, SHA-256
+После сборки скрипт проверяет `dist/SHA256SUMS`, затем запускает
+`scripts/verify-data.sh --quiet`, который независимо проверяет allowlist
+членов, детерминированные метаданные, внутренние контрольные суммы, каждый
+заголовок контейнера (версия формата 3, `term_schema = 6`, `bank_version = 3`,
+известные флаги `0x1FFF`, правила zero/interleaved и `u16`-индексы), точные
+размеры контейнеров и оба манифеста — объединённый и теорий. Текущий релизный
+архив — `octant-data-v3.tar.zst` (2 973 500 байт, SHA-256
 `5f5218991eb01e257bbf9d77efca1d92d7a3c879c403db9aad895e15948a8f98`);
-the extracted payload is 6 684 654 bytes across the 13 files, and
-`dist/SHA256SUMS` covers only that archive. The archive name keeps the `v3`
-suffix because it is the container `format_version`, not a schema revision.
+извлечённый payload — 6 684 654 байта в 13 файлах, а `dist/SHA256SUMS`
+покрывает только сам архив. Имя архива сохраняет суффикс `v3`, потому что это
+`format_version` контейнера, а не ревизия схемы.
 
-### Verify
+### Проверка
 
 ```bash
 ./scripts/verify-data.sh                       # default dist v3 archive
 ./scripts/verify-data.sh path/to/archive.tar.zst
 ```
 
-The verifier rejects any extra or missing member, a path separator, a symlink,
-a non-regular file, wrong mode/owner/mtime, a name containing `vsop2013`,
-`vsop2010`, `top2013` or `top2010`, a checksum mismatch, a bad magic/version/
-endianness marker, an unaligned or out-of-bounds container, and a payload hash
-that disagrees with the header. It does not extract to disk.
+Верификатор отклоняет любой лишний или отсутствующий член, разделитель пути,
+симлинк, нерегулярный файл, неверные mode/owner/mtime, имя, содержащее
+`vsop2013`, `vsop2010`, `top2013` или `top2010`, несовпадение контрольной
+суммы, плохой маркер magic/версии/endianness, невыровненный или выходящий за
+границы контейнер и хеш payload, не совпадающий с заголовком. На диск он не
+извлекает.
 
-### Install
+### Установка
 
 ```bash
 mkdir -p "$HOME/.local/share/octant"
@@ -272,98 +283,101 @@ cd "$HOME/.local/share/octant" && sha256sum -c SHA256SUMS
 export OCTANT_DATA_DIR="$HOME/.local/share/octant"
 ```
 
-The archive is flat, so the same `OCTANT_DATA_DIR` serves VSOP87 and the Moon;
-the manifests and provenance files sit next to the containers but are not read
-by the loader.
+Архив плоский, поэтому один `OCTANT_DATA_DIR` обслуживает и VSOP87, и Луну;
+манифесты и файлы provenance лежат рядом с контейнерами, но загрузчик их не
+читает.
 
-The archive is **not** embedded in any `.crate`;
-`scripts/check-crate-contents.sh` fails if data paths, `*.octant` or
-`*.tar.zst` appear in a package listing.
+Архив **не** встраивается ни в один `.crate`; `scripts/check-crate-contents.sh`
+завершается ошибкой, если пути данных, `*.octant` или `*.tar.zst` появляются в
+списке пакета.
 
-## 7. Runtime lookup and security
+## 7. Поиск во время выполнения и безопасность
 
-- `OCTANT_DATA_DIR` selects the data root. The loader opens `vsop87a.octant` …
-  `vsop87e.octant`, `elp82b.octant` and the four planetary containers
-  (`vsop2013/vsop2010/top2013/top2010.octant`) inside it by exact name.
-- Explicit paths: `OCTANT_VSOP87A_FILE` … `OCTANT_VSOP87E_FILE`,
-  `OCTANT_ELP82B_FILE`, `OCTANT_PLANETARY_FILE`, or the API `open_path`.
-  The environment variables are resolved through `DataRoot::from_env()`, so
-  `OCTANT_DATA_DIR` is required whenever one of them is set (otherwise
-  `LoadError::DataDirRequiredForExplicitPath`). The path must stay inside the
-  canonical root: absolute/`..` escapes and other paths outside the root return
-  `LoadError::PathNotAllowed`; symlinks/reparse points return
+- `OCTANT_DATA_DIR` выбирает корень данных. Загрузчик открывает внутри него по
+  точному имени `vsop87a.octant` … `vsop87e.octant`, `elp82b.octant` и четыре
+  планетарных контейнера (`vsop2013/vsop2010/top2013/top2010.octant`).
+- Явные пути: `OCTANT_VSOP87A_FILE` … `OCTANT_VSOP87E_FILE`,
+  `OCTANT_ELP82B_FILE`, `OCTANT_PLANETARY_FILE` или API `open_path`.
+  Переменные окружения разрешаются через `DataRoot::from_env()`, поэтому
+  `OCTANT_DATA_DIR` обязателен всякий раз, когда задана любая из них (иначе
+  `LoadError::DataDirRequiredForExplicitPath`). Путь должен оставаться внутри
+  канонического корня: абсолютные/`..`-выходы и другие пути вне корня
+  возвращают `LoadError::PathNotAllowed`; симлинки/reparse points возвращают
   `LoadError::SymlinkNotAllowed`.
-- Files are opened read-only and mapped read-only. Device/inode/size/mtime are
-  compared before opening, after opening and after mapping. The payload SHA-256
-  is verified by `Container::parse(Verify::Payload)`. On x86/x86-64 the pinned
-  `sha2` crate selects SHA-NI at run time when available and falls back to its
-  software implementation otherwise; the `asm` feature is not enabled. A
-  mapping failure keeps the OS cause in `LoadError::MmapFailed { path, source }`,
-  exposed by `std::error::Error::source()`.
-- Validation is **allocation-free on the sequential path** in every `no_std`
-  build, in the default `std` build without `parallel`, and for small
-  containers even when `parallel` is enabled. `octant-data` has an opt-in
-  `parallel` feature (`parallel = ["std", "dep:rayon"]`, pinned
-  `rayon = "=1.12.0"`), propagated by the `parallel` feature of `octant`,
-  `octant-vsop87`, `octant-elp2000` and `octant-planetary` (default on only in
-  the `octant` facade). With `std` + `parallel`, containers of at least
-  **2 MiB** with at least **2 sections** validate their independent
-  per-section checks on the rayon pool, collect the per-section results in
-  table order and run the cross-section checks (term-range overlap,
-  shared-table ownership/equality, key ordering, per-body metadata) sequentially,
-  so the reported error is the first one in table order, identical to the
-  sequential path. `Verify::Payload` on that path overlaps the payload SHA-256
-  with structural validation; a structural error still takes priority over
-  `ChecksumMismatch`. The parallel path allocates a small result vector
-  (`~42 KiB` for VSOP2013's 592 sections) and, on first use in a process, the
-  rayon pool's worker threads; the returned `Container` itself owns no heap
-  storage. In the shipped data the large planetary containers (VSOP2013
-  52.40 MB, VSOP2010 50.77 MB, TOP2013 6.75 MB, TOP2010 5.46 MB) use the
-  parallel path, while VSOP87 (0.81–1.31 MB) and ELP2000-82B (1.13 MB) stay
-  below the 2 MiB threshold on the sequential path. See
-  [`container.md`](container.md#9-validation) and
-  [`benchmarks.md`](benchmarks.md#load-time-validation-and-overlap-p6-2026-12).
-- All three theory loaders (`octant-vsop87`, `octant-elp2000`,
-  `octant-planetary`) default to `Verify::Payload`: `File::open*` /
-  `File::open_from_env` verify the payload SHA-256 once per handle (cached in a
-  `OnceLock`) before `File::dataset()` returns; repeated `dataset()` calls
-  reuse the digest but re-run structural/theory validation. Keep the returned
-  `Dataset`/`Elp82b`/`Planetary` rather than calling `dataset()` in a hot loop.
-  The `File::*_with_verify(..., Verify::HeaderOnly)` constructors are an
-  explicit opt-in fast start-up path for a trusted, immutable data directory:
-  they skip **only** the payload SHA-256 (the structural parser, path
-  confinement and mmap/`stat` checks still run). In `HeaderOnly` mode
-  `File::dataset()` does not check the checksum and `File::payload_verified()`
-  stays `false`; call `File::verify_payload()` later to check and cache the
-  digest. `File::verify_mode()` reports the requested mode. For manual parsing
-  use `Container::parse(bytes, Verify::Payload)`.
-- The per-file limit is 128 MiB. This is a resource limit, not a security
-  boundary: it bounds `mmap` address space and parser work, while the trust
-  boundary is the path allowlist plus the checksum. The largest containers
-  (VSOP2013 52.40 MB and VSOP2010 50.77 MB) fit well inside it. Special files,
-  empty files and symlinks are rejected.
-- Every shipped container must be `format_version = 3`, `term_schema = 6`
-  revision 3. Any other format version, term schema or bank revision is
-  rejected with `UnsupportedVersion`, `UnsupportedTermSchema` or
-  `UnsupportedBankVersion` when the dataset is built; a shared argument table
-  above 65 536 entries is rejected by the parser with
+- Файлы открываются только для чтения и отображаются только для чтения.
+  Device/inode/size/mtime сравниваются до открытия, после открытия и после
+  отображения. SHA-256 payload проверяется через
+  `Container::parse(Verify::Payload)`. На x86/x86-64 закреплённый крейт `sha2`
+  выбирает SHA-NI во время выполнения, когда он доступен, и иначе переходит на
+  программную реализацию; фича `asm` не включена. Ошибка отображения сохраняет
+  причину ОС в `LoadError::MmapFailed { path, source }`, открываемую через
+  `std::error::Error::source()`.
+- Валидация **не аллоцирует на последовательном пути** во всех сборках
+  `no_std`, в стандартной сборке `std` без `parallel` и для малых контейнеров
+  даже при включённой `parallel`. У `octant-data` есть опциональная фича
+  `parallel` (`parallel = ["std", "dep:rayon"]`, закреплён
+  `rayon = "=1.12.0"`), пробрасываемая фичей `parallel` у `octant`,
+  `octant-vsop87`, `octant-elp2000` и `octant-planetary` (по умолчанию включена
+  только в фасаде `octant`). При `std` + `parallel` контейнеры не менее
+  **2 MiB** с как минимум **2 секциями** валидируют независимые per-section
+  проверки на пуле rayon, собирают результаты по секциям в порядке таблицы и
+  выполняют последовательно cross-section проверки (пересечение диапазонов
+  термов, владение/равенство общих таблиц, порядок ключей, метаданные по
+  телам), поэтому сообщаемая ошибка — первая в порядке таблицы, идентичная
+  последовательному пути. `Verify::Payload` на этом пути перекрывает SHA-256
+  payload со структурной валидацией; структурная ошибка по-прежнему
+  приоритетнее `ChecksumMismatch`. Параллельный путь аллоцирует небольшой
+  вектор результатов (`~42 KiB` для 592 секций VSOP2013) и при первом
+  использовании в процессе — рабочие потоки пула rayon; сам возвращаемый
+  `Container` не владеет heap-памятью. В поставляемых данных большие
+  планетарные контейнеры (VSOP2013 52.40 MB, VSOP2010 50.77 MB, TOP2013
+  6.75 MB, TOP2010 5.46 MB) используют параллельный путь, тогда как VSOP87
+  (0.81–1.31 MB) и ELP2000-82B (1.13 MB) остаются ниже порога 2 MiB на
+  последовательном пути. См. [`container.md`](container.md#9-валидация) и
+  [`benchmarks.md`](benchmarks.md#валидация-при-загрузке-и-перекрытие-overlap-p6-2026-12).
+- Все три загрузчика теорий (`octant-vsop87`, `octant-elp2000`,
+  `octant-planetary`) по умолчанию используют `Verify::Payload`: `File::open*` /
+  `File::open_from_env` проверяют SHA-256 payload один раз на дескриптор
+  (кешируется в `OnceLock`) до возврата `File::dataset()`; повторные вызовы
+  `dataset()` переиспользуют дайджест, но заново выполняют
+  структурную/теоретическую валидацию. Храните возвращённый
+  `Dataset`/`Elp82b`/`Planetary`, а не вызывайте `dataset()` в горячем цикле.
+  Конструкторы `File::*_with_verify(..., Verify::HeaderOnly)` — явный
+  opt-in-путь быстрого запуска для доверенного неизменяемого каталога данных:
+  они пропускают **только** SHA-256 payload (структурный парсер, ограничение
+  путей и проверки mmap/`stat` всё ещё выполняются). В режиме `HeaderOnly`
+  `File::dataset()` не проверяет контрольную сумму, а `File::payload_verified()`
+  остаётся `false`; вызовите `File::verify_payload()` позже, чтобы проверить и
+  закешировать дайджест. `File::verify_mode()` сообщает запрошенный режим. Для
+  ручного разбора используйте `Container::parse(bytes, Verify::Payload)`.
+- Лимит на файл — 128 MiB. Это ресурсный лимит, а не граница безопасности: он
+  ограничивает адресное пространство `mmap` и работу парсера, тогда как граница
+  доверия — allowlist путей плюс контрольная сумма. Самые большие контейнеры
+  (VSOP2013 52.40 MB и VSOP2010 50.77 MB) с большим запасом укладываются в
+  него. Специальные файлы, пустые файлы и симлинки отклоняются.
+- Каждый поставляемый контейнер должен быть `format_version = 3`,
+  `term_schema = 6` revision 3. Любая другая версия формата, term schema или
+  ревизия банка отклоняется с `UnsupportedVersion`, `UnsupportedTermSchema` или
+  `UnsupportedBankVersion` при сборке набора данных; таблица общих аргументов
+  более 65 536 записей отклоняется парсером с
   `DataError::BadSharedArgumentCount { found }`.
-- Treat the data directory as immutable. Truncating a file after `mmap` can
-  raise `SIGBUS`; this is a documented residual risk. Use the `copy-fallback`
-  feature or a read-only mount if that matters.
-- On Unix the final component is opened with `O_NOFOLLOW` plus symlink checks.
-  On Windows reparse points are checked before open, but a final-component swap
-  between that check and `open` remains a documented residual
-  (`THREAT_MODEL.md` T-02); Windows is outside the release matrix.
-- No network access at build or run time.
+- Считайте каталог данных неизменяемым. Усечение файла после `mmap` может
+  вызвать `SIGBUS`; это задокументированный остаточный риск. Используйте фичу
+  `copy-fallback` или read-only монтирование, если это важно.
+- В Unix финальный компонент открывается с `O_NOFOLLOW` плюс проверки
+  симлинков. В Windows reparse points проверяются до открытия, но подмена
+  финального компонента между этой проверкой и `open` остаётся
+  задокументированным остаточным риском (`THREAT_MODEL.md` T-02); Windows вне
+  релизной матрицы.
+- Сетевого доступа во время сборки или выполнения нет.
 
-The full model, including what a local attacker outside the trust boundary can
-do, is in [`../THREAT_MODEL.md`](../THREAT_MODEL.md).
+Полная модель, включая то, что может делать локальный атакующий вне границы
+доверия, — в [`../THREAT_MODEL.md`](../THREAT_MODEL.md).
 
-## 8. Fetch-only planetary data
+## 8. Планетарные данные только для загрузки (fetch-only)
 
-VSOP2013, VSOP2010, TOP2013 and TOP2010 are **not** vendored, not in the
-archive, not in any crate and not in the fuzz corpus:
+VSOP2013, VSOP2010, TOP2013 и TOP2010 **не** вендорятся, не входят в архив,
+ни в один крейт и в фаззинг-корпус:
 
 ```bash
 ./scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
@@ -375,60 +389,65 @@ export OCTANT_DATA_DIR=/tmp/octant-planetary-out
 # export OCTANT_PLANETARY_FILE=/tmp/octant-planetary-out/vsop2013.octant
 ```
 
-`convert` writes the unified schema-6 revision-3 `OCTBANK3` bank
-(`bank_version = 3`): a 192-byte header, `time_unit = 1` (Julian millennium),
-`bank_mode = 1` (linear-shared), the deduplicated `(φ0, φ1)` table once per body
-(bounded to `1..=65 536` entries), `u16` index per term, and terms stably sorted
-by argument index. The 27 all-zero-sine sections set `ZERO_S` (cosine plane +
-index, 10 B/term); the remaining 1 910 sections use `INTERLEAVED_SC` with
-`[S_i, C_i]` pairs plus a `u16` index (18 B/term). The four containers total
+`convert` пишет единый банк `OCTBANK3` schema-6 revision-3
+(`bank_version = 3`): 192-байтный заголовок, `time_unit = 1` (юлианское
+тысячелетие), `bank_mode = 1` (linear-shared), дедуплицированную таблицу
+`(φ0, φ1)` один раз на тело (ограничена `1..=65 536` записями), `u16`-индекс на
+терм и термы, стабильно отсортированные по индексу аргумента. 27 секций с
+полностью нулевым синусом устанавливают `ZERO_S` (плоскость косинуса + индекс,
+10 B/терм); остальные 1 910 секций используют `INTERLEAVED_SC` с парами
+`[S_i, C_i]` плюс `u16`-индекс (18 B/терм). Четыре контейнера в сумме —
 115 371 456 B (110.03 MiB, 115.37 MB): VSOP2013 52 402 008 B, VSOP2010
-50 767 768 B, TOP2013 6 746 248 B, TOP2010 5 455 432 B (5 745 234 terms).
-`cargo xtask planetary check` verifies that layout and rejects any other.
-`dump <file>` prints the `term_schema` and, with `--terms`, the size of a
-section's shared table.
+50 767 768 B, TOP2013 6 746 248 B, TOP2010 5 455 432 B (5 745 234 терма).
+`cargo xtask planetary check` проверяет эту раскладку и отклоняет любую другую.
+`dump <file>` печатает `term_schema`, а с `--terms` — размер общей таблицы
+секции.
 
-Every dataset loader accepts only `format_version = 3`, `term_schema = 6`
-revision 3; older layouts are rejected at load time.
-Tests and benchmarks use `OCTANT_PLANETARY_DIR` and default to
-`/tmp/octant-planetary-out` (raw reference files: `OCTANT_PLANETARY_DATA`,
-default `/tmp/octant-planetary-data`); the scheduled workflow converts to
-revision 3 under `/tmp` as well.
+Каждый загрузчик набора данных принимает только `format_version = 3`,
+`term_schema = 6` revision 3; старые раскладки отклоняются при загрузке.
+Тесты и бенчмарки используют `OCTANT_PLANETARY_DIR` и по умолчанию
+`/tmp/octant-planetary-out` (сырые эталонные файлы: `OCTANT_PLANETARY_DATA`,
+по умолчанию `/tmp/octant-planetary-data`); плановый workflow также
+конвертирует в revision 3 в `/tmp`.
 
-The fetch script pins SHA-256 digests for all upstream files and writes only to
-the requested scratch directory. The converter refuses to write its output
-inside a repository. IMCCE requires authorisation to reproduce these data and
-restricts commercial/professional use; see [`licenses.md`](licenses.md) §4.
+Скрипт загрузки закрепляет SHA-256 дайджесты всех upstream-файлов и пишет
+только в запрошенный временный каталог. Конвертер отказывается писать вывод
+внутрь репозитория. IMCCE требует разрешения на воспроизведение этих данных и
+ограничивает коммерческое/профессиональное использование; см.
+[`licenses.md`](licenses.md) §4.
 
-### CI: synthetic in pull requests, official in the scheduled run
+### CI: синтетика в запросах на слияние, официальные данные в плановом прогоне
 
-The official series are large (~700 MB of raw files) and licence-restricted, so
-they are not a pull-request dependency. The numerical coverage is split:
+Официальные серии велики (~700 MB сырых файлов) и лицензионно ограничены,
+поэтому они не являются зависимостью pull request. Численное покрытие
+разделено:
 
-| suite | data | runs |
+| набор | данные | запуск |
 |---|---|---|
-| `crates/octant-planetary/tests/structural.rs` | generated in memory | every push/PR (`ci.yml`) |
-| `crates/octant-planetary/tests/reference_synthetic.rs` | generated in memory | every push/PR (`ci.yml`) |
-| `crates/octant-planetary/tests/schema6.rs` | generated in memory; real containers when present | every push/PR (`ci.yml`) |
-| `crates/octant-planetary/tests/reference.rs` | official `.ctl` + converted containers | `.github/workflows/planetary-reference.yml` (weekly + `workflow_dispatch`) |
+| `crates/octant-planetary/tests/structural.rs` | генерируются в памяти | каждый push/PR (`ci.yml`) |
+| `crates/octant-planetary/tests/reference_synthetic.rs` | генерируются в памяти | каждый push/PR (`ci.yml`) |
+| `crates/octant-planetary/tests/schema6.rs` | генерируются в памяти; реальные контейнеры при наличии | каждый push/PR (`ci.yml`) |
+| `crates/octant-planetary/tests/reference.rs` | официальные `.ctl` + сконвертированные контейнеры | `.github/workflows/planetary-reference.yml` (еженедельно + `workflow_dispatch`) |
 
-`reference_synthetic.rs` builds a schema-6 revision-3 container from fixed
-coefficients: one constant argument and three periodic ones, shared by 18 terms
-across all six elements (`a, l, k, h, q, p`) and both time powers. It checks
-the elements against a hand sum over the shared argument table and the state
-against an independent classical Kepler solution; the published Pluto `.ctl`
-vector pins the element convention. A regression in the argument gather or in
-`ELLXYZ` therefore fails without any IMCCE file. The structural test keeps the
-container parser, schema and validation errors covered.
+`reference_synthetic.rs` строит контейнер schema-6 revision-3 из фиксированных
+коэффициентов: один постоянный аргумент и три периодических, общие для 18
+термов по всем шести элементам (`a, l, k, h, q, p`) и обеим степеням времени.
+Он проверяет элементы против ручной суммы по таблице общих аргументов, а
+состояние — против независимого классического решения Кеплера;
+опубликованный вектор Pluto `.ctl` закрепляет конвенцию элементов. Поэтому
+регрессия в сборе аргументов или в `ELLXYZ` проваливается без какого-либо
+файла IMCCE. Структурный тест сохраняет покрытие парсера контейнеров, схемы и
+ошибок валидации.
 
-The scheduled/manual workflow exists because the official `.ctl` grids and the
-long-range Chebyshev vectors are the only external numerical oracle. It
-downloads the raw series into `/tmp`, converts them into `/tmp`, runs
-`tests/reference.rs`, and uploads nothing: no data is committed, cached or
-redistributed. `tests/reference.rs` is a no-op when the data are absent, so the
-workflow also asserts that all four containers exist.
+Плановый/ручной workflow существует потому, что официальные сетки `.ctl` и
+дальнодиапазонные векторы Чебышёва — единственный внешний численный oracle. Он
+скачивает сырые серии в `/tmp`, конвертирует их в `/tmp`, запускает
+`tests/reference.rs` и ничего не загружает: никакие данные не коммитятся, не
+кешируются и не распространяются. `tests/reference.rs` — no-op при отсутствии
+данных, поэтому workflow также проверяет, что все четыре контейнера
+существуют.
 
-Local equivalent (everything outside the repository):
+Локальный эквивалент (всё вне репозитория):
 
 ```bash
 scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
@@ -445,31 +464,32 @@ cargo test -p octant-planetary --test structural --test reference_synthetic --te
 rm -rf /tmp/octant-planetary-data /tmp/octant-planetary-out
 ```
 
-Without `OCTANT_PLANETARY_DIR` the planetary tests and benchmarks look in
-`/tmp/octant-planetary-out`; use the variable when the containers live
-elsewhere. The `.ctl` files are read from `OCTANT_PLANETARY_DATA` (default
-`/tmp/octant-planetary-data`). The `System` test/bench for `octant` defaults to
-`/tmp/opencode/planetary-out`.
+Без `OCTANT_PLANETARY_DIR` планетарные тесты и бенчмарки ищут в
+`/tmp/octant-planetary-out`; используйте переменную, когда контейнеры лежат в
+другом месте. Файлы `.ctl` читаются из `OCTANT_PLANETARY_DATA` (по умолчанию
+`/tmp/octant-planetary-data`). Тест/бенчмарк `System` для `octant` по умолчанию
+использует `/tmp/opencode/planetary-out`.
 
-## 9. Fuzzing and integrity checks
+## 9. Фаззинг и проверки целостности
 
 ```bash
 ./fuzz/run-fuzz-like.sh           # deterministic parser harness
 ./scripts/check-crate-contents.sh # no data in published crates
 ```
 
-The fuzz corpus is generated from the committed schema-6 revision-3 containers
-(five VSOP87 files and `elp82b.octant`); it never uses fetch-only data or legacy
-fixtures. `python3 fuzz/scripts/make-corpus.py` writes 4 845 seeds. Details and
-the cargo-fuzz targets (`container`, `container_v3`, `theories`) are in
-[`../fuzz/README.md`](../fuzz/README.md). Fuzz inputs and tiny synthetic
-containers are below the 2 MiB parallel-validation threshold, so they always
-exercise the sequential allocation-free parser path even with `parallel`
-enabled.
+Фаззинг-корпус генерируется из закоммиченных контейнеров schema-6 revision-3
+(пять файлов VSOP87 и `elp82b.octant`); он никогда не использует fetch-only
+данные или legacy-фикстуры. `python3 fuzz/scripts/make-corpus.py` записывает
+4 845 seed'ов. Детали и цели cargo-fuzz (`container`, `container_v3`,
+`theories`) — в [`../fuzz/README.md`](../fuzz/README.md). Фаззинг-входы и
+крошечные синтетические контейнеры ниже порога параллельной валидации 2 MiB,
+поэтому всегда упражняют последовательный путь парсера без аллокаций даже при
+включённой `parallel`.
 
-## 10. Licensing
+## 10. Лицензирование
 
-Code: `MIT OR Apache-2.0`. Data: VSOP87 and ELP2000-82B are treated as public
-domain by risk acceptance, redistributed unmodified with attribution and **not**
-relicensed. Planetary VSOP/TOP data are fetch-only. Read [`licenses.md`](licenses.md)
-and `NOTICE` before redistributing anything.
+Код: `MIT OR Apache-2.0`. Данные: VSOP87 и ELP2000-82B рассматриваются как
+общественное достояние по принятию риска, распространяются без изменений с
+атрибуцией и **не** перелицензируются. Планетарные данные VSOP/TOP — fetch-only.
+Прочитайте [`licenses.md`](licenses.md) и `NOTICE` перед распространением
+чего-либо.

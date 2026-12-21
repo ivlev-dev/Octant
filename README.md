@@ -1,61 +1,63 @@
 # Octant
 
-Analytical ephemerides in Rust, built around a single self-describing data
-container. v0.1 covers the VSOP87 A–E planetary solutions (heliocentric and
-barycentric positions plus analytic velocities, AU and radians); v0.2 adds the
-ELP2000-82B lunar theory (geocentric arcseconds/kilometres, J2000 ecliptic);
-v0.3 adds VSOP2013/VSOP2010 and TOP2013/TOP2010 (fetch-only). The shared
-`sin`/`cos` kernels live in `octant-series`.
+Аналитические эфемериды на Rust, построенные вокруг единого
+самоописывающего контейнера данных. v0.1 покрывает планетарные решения VSOP87
+A–E (гелиоцентрические и барицентрические позиции плюс аналитические скорости,
+AU и радианы); v0.2 добавляет лунную теорию ELP2000-82B (геоцентрические
+угловые секунды/километры, эклиптика J2000); v0.3 добавляет
+VSOP2013/VSOP2010 и TOP2013/TOP2010 (только fetch-only). Общие ядра
+`sin`/`cos` живут в `octant-series`.
 
-The library does not ship numerical data inside Rust crates. Data is installed
-separately (the `octant-data-v3.tar.zst` release archive, or the vendored tree
-during development) and is memory-mapped read-only, checksum-verified and
-path-restricted.
+Библиотека не поставляет численные данные внутри Rust-крейтов. Данные
+устанавливаются отдельно (релизный архив `octant-data-v3.tar.zst` или
+вендоренное дерево во время разработки) и отображаются в память только для
+чтения, проверяются по контрольной сумме и ограничиваются по пути.
 
-## Status
+## Статус
 
-v0.1 implements the VSOP87 A–E solutions: the unified `.octant` container, a
-read-only mmap loader with path allowlisting and checksums, and positions plus
-analytic velocities for the nine VSOP87 bodies (including EMB and the Sun).
-The data pipeline is reproducible and the integration suite covers the official
-`vsop87.chk` oracle.
+v0.1 реализует решения VSOP87 A–E: единый контейнер `.octant`, загрузчик
+read-only mmap с allowlist путей и контрольными суммами, а также позиции и
+аналитические скорости для девяти тел VSOP87 (включая EMB и Солнце).
+Конвейер данных воспроизводим, а интеграционный набор покрывает официальный
+oracle `vsop87.chk`.
 
-v0.2 adds `octant-elp2000`: the ELP2000-82B lunar theory from the official 36
-files (37 872 terms) in the same schema-6 revision-3 container format, with
-calibration against DE200/LE200 (the main-problem bias plane is a logical zero,
-partials remain stored and applied), the notice's Table H oracle, the shared
-AVX2+FMA kernels, a portable `no_std` + `libm` path and an optional rayon
-batch.
+v0.2 добавляет `octant-elp2000`: лунную теорию ELP2000-82B из официальных 36
+файлов (37 872 терма) в том же формате контейнера schema-6 revision-3, с
+калибровкой по DE200/LE200 (плоскость смещения main problem — логический ноль,
+партиалы остаются сохранёнными и применяются), oracle Table H из notice, общие
+ядра AVX2+FMA, переносимый путь `no_std` + `libm` и опциональный batch на
+rayon.
 
-v0.3 adds `octant-planetary`: the VSOP2013/VSOP2010 and TOP2013/TOP2010
-analytical theories of Mercury..Pluto in the schema-6 revision-3 linear
-container, with shared-argument evaluation (7.96x reuse on VSOP2013),
-interleaved `S`/`C` pair planes or logical zero planes, `u16` shared-table
-indices, shared AVX2+FMA `sin`/`cos` kernels, `no_std` + `libm` support and an
-optional rayon batch. The data are **fetch-only** (IMCCE conditions of use); see
-[`docs/planetary.md`](docs/planetary.md) for units, accuracy and provenance, and
-[`docs/architecture.md`](docs/architecture.md) for the design and
-[`docs/container.md`](docs/container.md) for the binary format.
-Developer guide: [`docs/developers.md`](docs/developers.md).
+v0.3 добавляет `octant-planetary`: аналитические теории VSOP2013/VSOP2010 и
+TOP2013/TOP2010 для Меркурия..Плутона в линейном контейнере schema-6
+revision-3, с вычислением общих аргументов (7.96x повторного использования в
+VSOP2013), interleaved-плоскостями пар `S`/`C` или логическими нулевыми
+плоскостями, общими `u16`-индексами таблиц, общими ядрами `sin`/`cos`
+AVX2+FMA, поддержкой `no_std` + `libm` и опциональным batch на rayon. Данные
+**только fetch-only** (условия использования IMCCE); см.
+[`docs/planetary.md`](docs/planetary.md) о единицах, точности и provenance, а
+[`docs/architecture.md`](docs/architecture.md) — о дизайне, и
+[`docs/container.md`](docs/container.md) — о бинарном формате.
+Руководство разработчика: [`docs/developers.md`](docs/developers.md).
 
-## Workspace
+## Рабочее пространство
 
-| Crate | Role |
+| Крейт | Роль |
 |---|---|
-| `octant-core` | Time (`JulianDate<Tdb>`), coordinates, frames, core errors. `no_std`, no dependencies. |
-| `octant-data` | `.octant` container, `DataStore`/`DataRoot`/`MmapStore`, SHA-256, path security, optional `parallel` validation/overlap for large containers. |
-| `octant-series` | Shared `sin`/`cos` kernels: AVX2 256-bit (4×`f64`) primary path, SSE4.1/scalar fallback, runtime dispatch. `no_std` works without `libm` via the portable polynomial up to `|x| <= 1e8`; `libm` is optional for platform-quality `sin`/`cos` beyond that. Holds the workspace's only SIMD `unsafe` module (`sincos/x86.rs`). |
-| `octant-vsop87` | VSOP87 semantics and evaluator, per-variant features. |
-| `octant-elp2000` | ELP2000-82B lunar theory evaluator (geocentric J2000). |
-| `octant-planetary` | VSOP2013/2010 and TOP2013/2010 planetary theories (heliocentric J2000). |
-| `octant` | Facade that re-exports the stable API. |
-| `octant-tests` | Cross-crate integration tests. |
-| `xtask` | Standalone data converter/checker (not published). |
+| `octant-core` | Время (`JulianDate<Tdb>`), координаты, системы отсчёта, базовые ошибки. `no_std`, без зависимостей. |
+| `octant-data` | Контейнер `.octant`, `DataStore`/`DataRoot`/`MmapStore`, SHA-256, безопасность путей, опциональная валидация/overlap `parallel` для больших контейнеров. |
+| `octant-series` | Общие ядра `sin`/`cos`: основной путь AVX2 256-bit (4×`f64`), fallback SSE4.1/scalar, runtime-диспетчеризация. `no_std` работает без `libm` через переносимый полином до `|x| <= 1e8`; `libm` опционален для платформенного качества `sin`/`cos` за этим пределом. Содержит единственный SIMD-модуль `unsafe` в workspace (`sincos/x86.rs`). |
+| `octant-vsop87` | Семантика и вычислитель VSOP87, фичи по вариантам. |
+| `octant-elp2000` | Вычислитель лунной теории ELP2000-82B (геоцентрическая J2000). |
+| `octant-planetary` | Планетарные теории VSOP2013/2010 и TOP2013/2010 (гелиоцентрическая J2000). |
+| `octant` | Фасад, реэкспортирующий стабильный API. |
+| `octant-tests` | Межкрейтовые интеграционные тесты. |
+| `xtask` | Автономный конвертер/проверщик данных (не публикуется). |
 
-## Build
+## Сборка
 
-Toolchain: Rust stable (verified with 1.100.1), edition 2024 (see
-`rust-toolchain.toml`; MSRV 1.85). CI pins 1.100.1 explicitly.
+Инструментарий: стабильный Rust (проверено на 1.100.1), edition 2024 (см.
+`rust-toolchain.toml`; MSRV 1.85). CI явно закрепляет 1.100.1.
 
 ```bash
 cargo build --workspace --all-features
@@ -64,9 +66,9 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-## Data
+## Данные
 
-In a checkout the generated containers are already present:
+В checkout сгенерированные контейнеры уже присутствуют:
 
 ```bash
 cargo xtask check            # VSOP87 schema-6 rev3 containers
@@ -81,14 +83,14 @@ export OCTANT_DATA_DIR="$PWD/data/elp82b/octant"
 export OCTANT_ELP82B_FILE="$PWD/data/elp82b/octant/elp82b.octant"
 ```
 
-The VSOP87 files are `data/vsop87/octant/vsop87a.octant` … `vsop87e.octant`
-(format version 3, schema-6 revision-3 linear per-term banks with `ZERO_S`;
-5 296 256 B total); the Moon is `data/elp82b/octant/elp82b.octant` (format
-version 3, schema-6 revision 3: 3 multi-argument + 33 linear sections,
-37 872 terms, 1 134 976 B).
+Файлы VSOP87 — `data/vsop87/octant/vsop87a.octant` … `vsop87e.octant`
+(версия формата 3, schema-6 revision-3 линейные per-term банки с `ZERO_S`;
+всего 5 296 256 B); Луна — `data/elp82b/octant/elp82b.octant` (версия формата
+3, schema-6 revision 3: 3 multi-argument + 33 линейные секции, 37 872 терма,
+1 134 976 B).
 
-The planetary data are **not vendored** (IMCCE conditions of use). Fetch and
-convert them into a scratch directory:
+Планетарные данные **не вендорятся** (условия использования IMCCE). Загрузите
+и сконвертируйте их во временный каталог:
 
 ```bash
 scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
@@ -99,15 +101,14 @@ export OCTANT_DATA_DIR=/tmp/octant-planetary-out
 export OCTANT_PLANETARY_FILE=/tmp/octant-planetary-out/vsop2013.octant
 ```
 
-The Moon is read from `data/elp82b/octant/elp82b.octant`; point
-`OCTANT_DATA_DIR` at its directory or keep the containers together (as in the
-release archive). An explicit `OCTANT_ELP82B_FILE` must lie inside
-`OCTANT_DATA_DIR`; without `OCTANT_DATA_DIR` the loader returns
-`LoadError::DataDirRequiredForExplicitPath`, and paths escaping the root
-(absolute/`..`/symlinks) are rejected with `PathNotAllowed` or
-`SymlinkNotAllowed`.
+Луна читается из `data/elp82b/octant/elp82b.octant`; укажите `OCTANT_DATA_DIR`
+на его каталог или держите контейнеры вместе (как в релизном архиве). Явный
+`OCTANT_ELP82B_FILE` должен лежать внутри `OCTANT_DATA_DIR`; без
+`OCTANT_DATA_DIR` загрузчик возвращает `LoadError::DataDirRequiredForExplicitPath`,
+а пути с выходом за корень (абсолютные/`..`/симлинки) отклоняются с
+`PathNotAllowed` или `SymlinkNotAllowed`.
 
-To install the release archive:
+Чтобы установить релизный архив:
 
 ```bash
 mkdir -p "$HOME/.local/share/octant"
@@ -116,30 +117,30 @@ tar --zstd -xf octant-data-v3.tar.zst -C "$HOME/.local/share/octant"
 export OCTANT_DATA_DIR="$HOME/.local/share/octant"
 ```
 
-The current archive is 2 973 500 bytes with SHA-256
-`5f5218991eb01e257bbf9d77efca1d92d7a3c879c403db9aad895e15948a8f98`; the `v3`
-suffix is the container `format_version`. Its 13 files total 6 684 654 payload
-bytes.
+Текущий архив — 2 973 500 байт с SHA-256
+`5f5218991eb01e257bbf9d77efca1d92d7a3c879c403db9aad895e15948a8f98`; суффикс
+`v3` — это `format_version` контейнера. Его 13 файлов в сумме содержат
+6 684 654 байт payload.
 
-The archive contains 13 files: six containers (`vsop87a.octant` …
-`vsop87e.octant`, `elp82b.octant`; all `format_version = 3`, `term_schema = 6`,
-`bank_version = 3`), the two theory manifests (`manifest-vsop87.toml`,
-`manifest-elp82b.toml`), the merged `manifest.toml` index, `NOTICE`, both
-`PROVENANCE` files and `SHA256SUMS`. It never contains
-VSOP2013/VSOP2010/TOP2013/TOP2010 data.
+Архив содержит 13 файлов: шесть контейнеров (`vsop87a.octant` …
+`vsop87e.octant`, `elp82b.octant`; все `format_version = 3`,
+`term_schema = 6`, `bank_version = 3`), два манифеста теорий
+(`manifest-vsop87.toml`, `manifest-elp82b.toml`), объединённый индекс
+`manifest.toml`, `NOTICE`, оба файла `PROVENANCE` и `SHA256SUMS`. Он никогда
+не содержит данных VSOP2013/VSOP2010/TOP2013/TOP2010.
 
-`OCTANT_DATA_DIR` must contain `vsop87a.octant` … `vsop87e.octant`; add
-`elp82b.octant` (and, if you converted them, the planetary containers) there
-for the Moon. The manifests are provenance and inspection aids — the library
-does not read them at run time. Explicit per-variant paths
-(`OCTANT_VSOP87A_FILE` … `E`, `OCTANT_ELP82B_FILE`, `OCTANT_PLANETARY_FILE`)
-are also accepted, but only inside the canonical `OCTANT_DATA_DIR` root:
-`OCTANT_DATA_DIR` is required whenever one is set (otherwise
-`LoadError::DataDirRequiredForExplicitPath`), and escapes/symlinks are rejected
-with `PathNotAllowed`/`SymlinkNotAllowed`. There is no implicit search and no
-network access.
+`OCTANT_DATA_DIR` должен содержать `vsop87a.octant` … `vsop87e.octant`;
+добавьте туда `elp82b.octant` (и, если вы их сконвертировали, планетарные
+контейнеры) для Луны. Манифесты — это provenance и вспомогательные средства
+инспекции; библиотека не читает их во время выполнения. Явные пути для
+вариантов (`OCTANT_VSOP87A_FILE` … `E`, `OCTANT_ELP82B_FILE`,
+`OCTANT_PLANETARY_FILE`) также принимаются, но только внутри канонического
+корня `OCTANT_DATA_DIR`: `OCTANT_DATA_DIR` обязателен всякий раз, когда задан
+такой путь (иначе `LoadError::DataDirRequiredForExplicitPath`), а выходы за
+корень/симлинки отклоняются с `PathNotAllowed`/`SymlinkNotAllowed`. Неявного
+поиска и сетевого доступа нет.
 
-Regenerate and verify the data (requires the vendored raw files):
+Перегенерировать и проверить данные (требуются вендоренные сырые файлы):
 
 ```bash
 cargo xtask convert          # writes schema-6 rev3 data/vsop87/octant/
@@ -150,7 +151,7 @@ cargo xtask elp82b check     # ELP2000-82B hashes + reproducibility
 ./scripts/verify-data.sh     # independent archive audit
 ```
 
-## Usage
+## Использование
 
 ```rust
 use octant::{
@@ -173,17 +174,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Evaluation outside a body's validity window returns
-`EvalError::OutOfRange`. Extrapolation is explicit and opt-in: all three theory
-families expose `validity(...) -> Option<(f64, f64)>` (JD, TDB; planetary takes
-the body) and `extrapolate() -> Extrapolating<'_>`, a borrowed view that skips
-the range check:
+Вычисление вне окна валидности тела возвращает `EvalError::OutOfRange`.
+Экстраполяция явная и включается отдельно: все три семейства теорий
+предоставляют `validity(...) -> Option<(f64, f64)>` (JD, TDB; планетарная
+принимает тело) и `extrapolate() -> Extrapolating<'_>` — заимствованное
+представление, которое пропускает проверку диапазона:
 
 ```rust
 let state = dataset.extrapolate().state(Body::Earth, time);
 ```
 
-Batch evaluation fills caller-provided slices and allocates nothing:
+Пакетное вычисление заполняет предоставленные вызывающим срезы и ничего не
+аллоцирует:
 
 ```rust
 // Many epochs of one body (four per pass on AVX2).
@@ -197,7 +199,7 @@ let mut states = vec![dataset.state(bodies[0], time)?; bodies.len()];
 dataset.states_for_bodies_into(&bodies, time, &mut states)?;
 ```
 
-The Moon uses the same loader and container format:
+Луна использует тот же загрузчик и формат контейнера:
 
 ```rust
 use octant::elp2000::File;
@@ -211,27 +213,27 @@ println!(
 );
 ```
 
-By default `File::dataset()` verifies the payload SHA-256 once per handle in
-all three loaders (`octant-vsop87`, `octant-elp2000`, `octant-planetary`). With
-the `parallel` feature (default in the `octant` facade) and containers of at
-least 2 MiB with at least 2 sections — the planetary containers — `octant-data`
-validates sections on a rayon pool and overlaps the payload SHA-256 with
-structural validation, keeping the same error order and priority (structural
-errors before `ChecksumMismatch`). For a trusted, immutable data directory the
-`File::*_with_verify(..., Verify::HeaderOnly)`
-constructors are an explicit opt-in fast start-up path: they still run the full
-structural parser, path confinement and mmap/`stat` checks, but **skip the
-payload checksum** (`File::payload_verified()` stays `false`; call
-`File::verify_payload()` later to hash and cache the result). The default stays
-`Verify::Payload`.
+По умолчанию `File::dataset()` один раз на дескриптор проверяет SHA-256
+payload во всех трёх загрузчиках (`octant-vsop87`, `octant-elp2000`,
+`octant-planetary`). С фичей `parallel` (по умолчанию в фасаде `octant`) и
+контейнерами не менее 2 MiB и не менее 2 секций — то есть планетарными —
+`octant-data` валидирует секции на пуле rayon и перекрывает SHA-256 payload со
+структурной валидацией, сохраняя тот же порядок и приоритет ошибок
+(структурные ошибки раньше `ChecksumMismatch`). Для доверенного неизменяемого
+каталога данных конструкторы `File::*_with_verify(..., Verify::HeaderOnly)` —
+это явный opt-in быстрого запуска: они по-прежнему выполняют полный
+структурный разбор, ограничение путей и проверки mmap/`stat`, но **пропускают
+контрольную сумму payload** (`File::payload_verified()` остаётся `false`;
+вызовите `File::verify_payload()` позже, чтобы вычислить хеш и закешировать
+результат). По умолчанию используется `Verify::Payload`.
 
-VSOP2013/VSOP2010/TOP2013/TOP2010 use `octant-planetary` with
-`OCTANT_PLANETARY_FILE` inside `OCTANT_DATA_DIR` (fetch-only, see above), or
-the bundled-name path through `OCTANT_DATA_DIR`.
+VSOP2013/VSOP2010/TOP2013/TOP2010 используют `octant-planetary` с
+`OCTANT_PLANETARY_FILE` внутри `OCTANT_DATA_DIR` (только fetch-only, см.
+выше) или путь по встроенному имени через `OCTANT_DATA_DIR`.
 
-Mixed planetary and lunar systems use `octant::system` (feature `system`,
-default): one call evaluates a target list across several theories into a
-date-major matrix.
+Смешанные планетарные и лунные системы используют `octant::system` (фича
+`system`, по умолчанию): один вызов вычисляет список целей по нескольким
+теориям в матрицу с порядком «дата — основной».
 
 ```rust
 use octant::JulianDate;
@@ -255,100 +257,102 @@ let batch = system.states_batch_vec(&targets, &dates, Parallelism::Auto)?;
 let mars_au = batch.get(0, 0).and_then(|state| state.to_cartesian_au());
 ```
 
-`System::with_planetary` files a dataset under its own `Planetary::theory()`, so the
-container cannot disagree with the target routing. `SystemBatch` owns the
-date-major matrix and indexes it with `get(date, target)`; `SystemState::units()`
-reports whether a slot is in au or in arcseconds/kilometres, and
-`SystemState::to_cartesian_au()` normalises both (the Moon through the exact
+`System::with_planetary` регистрирует набор данных под его собственным
+`Planetary::theory()`, поэтому контейнер не может разойтись с маршрутизацией
+целей. `SystemBatch` владеет матрицей с порядком «дата — основной» и
+индексирует её через `get(date, target)`; `SystemState::units()` сообщает,
+находится ли слот в au или в угловых секундах/километрах, а
+`SystemState::to_cartesian_au()` нормализует оба (Луну через точный
 `octant::AU_KM`).
 
-`Parallelism::{Auto, Sequential, Dates, Targets, Both}` spreads the work over
-rayon when the `parallel` feature is on and there are at least two dates, targets
-or pairs; `Sequential` is the deterministic single-thread reference (and what
-`Auto` picks for a `1 x 1` call), and `Dates` groups targets by theory so one
-shared workspace serves each container. See [`docs/system.md`](docs/system.md) for
-the layout, unit, error and atomicity rules.
+`Parallelism::{Auto, Sequential, Dates, Targets, Both}` распределяет работу по
+rayon, когда включена фича `parallel` и есть хотя бы две даты, цели или пары;
+`Sequential` — детерминированный однопоточный эталон (и то, что `Auto`
+выбирает для вызова `1 x 1`), а `Dates` группирует цели по теории, чтобы одно
+общее рабочее пространство обслуживало каждый контейнер. См.
+[`docs/system.md`](docs/system.md) о раскладке, единицах, ошибках и правилах
+атомарности.
 
-## Performance
+## Производительность
 
-The evaluator picks a kernel once per dataset. **AVX2 256-bit (4×`f64`) is the
-primary SIMD path** and `Strategy::Avx2` is selected first whenever the CPU has
-AVX2+FMA. SSE4.1 (2 lanes) and the portable scalar kernel are fallbacks for CPUs
-without AVX2, for `force-scalar` builds, and for arguments beyond the polynomial
-reduction limit (which take the reference path: platform `sin`/`cos`, `libm`
-when enabled, or the portable fallback without `std`/`libm`).
+Вычислитель выбирает ядро один раз на набор данных. **AVX2 256-bit
+(4×`f64`) — основной SIMD-путь**, и `Strategy::Avx2` выбирается первым, когда
+CPU поддерживает AVX2+FMA. SSE4.1 (2 полосы) и переносимое скалярное ядро —
+fallback для CPU без AVX2, для сборок `force-scalar` и для аргументов за
+пределом полиномиального сокращения (они идут эталонным путём: платформенные
+`sin`/`cos`, `libm` при включении или переносимый fallback без `std`/`libm`).
 
-Schema-6 revision-2 baseline measurements on AMD Ryzen 5 3500U (Zen+), release
-profile, `scaling_governor = performance`, ~2.3–3.4 GHz, loadavg 3–5 on 8
-logical CPUs, 2026-12. The machine is noisy, so read the ratios:
+Базовые замеры schema-6 revision-2 на AMD Ryzen 5 3500U (Zen+), release-профиль,
+`scaling_governor = performance`, ~2.3–3.4 ГГц, loadavg 3–5 на 8 логических
+CPU, декабрь 2026. Машина шумная, поэтому смотрите на отношения:
 
-| Case | Before | Current | Speed-up |
+| Случай | Было | Сейчас | Ускорение |
 |---|---:|---:|---:|
-| VSOP87A Earth, `state` | 20.88 µs | 15.09 µs | 1.38× |
+| VSOP87A Земля, `state` | 20.88 µs | 15.09 µs | 1.38× |
 | ELP2000 `state` | 168.0 µs | 143.2 µs | 1.17× |
-| Planetary Mercury, `state_with` | 938.9 µs | 725.7 µs | 1.29× |
-| Planetary Mercury, `state_batch[1]` | 1209.7 µs | 725.1 µs | 1.67× |
-| System 1 date, `Sequential` | 3.476 ms | 2.072 ms | 1.68× |
-| System 1 date, `Auto` | 2.011 ms | 1.955 ms | ~1.03× (within noise) |
-| System 64 dates, `Auto` | 82.59 ms | 73.63 ms | 1.12× |
-| System 1000 dates, `Auto` | 1.332 s | 1.127 s | 1.18× |
+| Планетарный Меркурий, `state_with` | 938.9 µs | 725.7 µs | 1.29× |
+| Планетарный Меркурий, `state_batch[1]` | 1209.7 µs | 725.1 µs | 1.67× |
+| System 1 дата, `Sequential` | 3.476 ms | 2.072 ms | 1.68× |
+| System 1 дата, `Auto` | 2.011 ms | 1.955 ms | ~1.03× (в пределах шума) |
+| System 64 даты, `Auto` | 82.59 ms | 73.63 ms | 1.12× |
+| System 1000 дат, `Auto` | 1.332 s | 1.127 s | 1.18× |
 
-Schema-6 revision-3 (interleaved/zero planes, `u16` indices, sorted planetary
-terms) vs revision 2, measured on the same machine in release mode pinned with
-`taskset`, medians (R5): VSOP2013 single-date **−10.5 %**, batch of 4
-**−12.9 %**, batch of 64 **−11.9 %**; TOP2013 stays within noise (±1–2 %).
-Term sorting alone accounts for about 12–15 % on VSOP2013, and the interleaved
-pair plane adds 1.7–3.3 % on batches; load time was unchanged within noise at
-R5 (baseline before P6).
+Schema-6 revision-3 (interleaved/zero-плоскости, `u16`-индексы, отсортированные
+планетарные термы) против revision 2, измерено на той же машине в release-режиме
+с закреплением через `taskset`, медианы (R5): VSOP2013 на одну дату
+**−10.5 %**, batch из 4 **−12.9 %**, batch из 64 **−11.9 %**; TOP2013 остаётся
+в пределах шума (±1–2 %). Только сортировка термов даёт около 12–15 % на
+VSOP2013, а interleaved-плоскость пар добавляет 1.7–3.3 % на batch-ах; время
+загрузки на R5 не изменилось в пределах шума (базовая линия до P6).
 
-P6 (parallel validation of large containers and payload SHA overlap in
-`octant-data`, `HEAD 6cbbc76`, same machine, release, `taskset`, six alternating
-rounds, medians) speeds up the planetary load paths: VSOP2013 `File::dataset`
-payload 85.46 → **52.01 ms** (1.64×), header-only 30.19 → **14.81 ms** (2.04×),
-container validation only 21.88 → **7.72 ms** (2.84×). VSOP2010/TOP2013/TOP2010
-also exceed the 2 MiB threshold; the small VSOP87 and ELP82B containers stay on
-the allocation-free sequential path within noise. See
-[`docs/benchmarks.md`](docs/benchmarks.md#load-time-validation-and-overlap-p6-2026-12).
+P6 (параллельная валидация больших контейнеров и overlap SHA payload в
+`octant-data`, `HEAD 6cbbc76`, та же машина, release, `taskset`, шесть
+чередующихся раундов, медианы) ускоряет пути загрузки планетарных данных:
+VSOP2013 `File::dataset` payload 85.46 → **52.01 ms** (1.64×), только заголовок
+30.19 → **14.81 ms** (2.04×), только валидация контейнера 21.88 → **7.72 ms**
+(2.84×). VSOP2010/TOP2013/TOP2010 также превышают порог 2 MiB; небольшие
+контейнеры VSOP87 и ELP82B остаются на последовательном пути без аллокаций в
+пределах шума. См.
+[`docs/benchmarks.md`](docs/benchmarks.md#валидация-при-загрузке-и-перекрытие-overlap-p6-2026-12).
 
-Accuracy on the current build: the official `vsop87.chk` oracle passes all 420
-A–E records, the planetary `.ctl` reference grid has a worst difference of
-5.106×10⁻¹¹ against a tolerance of 5.198×10⁻¹¹ (long-range Chebyshev vectors
-4.814×10⁻⁹ au against 10⁻⁸ au), and ELP2000-82B matches notice Table H within
-5.241×10⁻⁶ km (tolerance 10⁻⁵ km).
+Точность текущей сборки: официальный oracle `vsop87.chk` проходит все 420
+записей A–E, эталонная сетка планетарных `.ctl` имеет худшую разность
+5.106×10⁻¹¹ при допуске 5.198×10⁻¹¹ (векторы Чебышёва дальнего диапазона
+4.814×10⁻⁹ au при 10⁻⁸ au), а ELP2000-82B совпадает с Table H из notice в
+пределах 5.241×10⁻⁶ km (допуск 10⁻⁵ km).
 
-The earlier v0.1 baseline below was measured on the same laptop with
-`scaling_governor = conservative` (max 2.1 GHz, 1.1–1.5 GHz during runs), so
-its absolute numbers are not directly comparable with the table above:
+Более ранняя базовая линия v0.1 ниже измерена на том же ноутбуке с
+`scaling_governor = conservative` (макс. 2.1 ГГц, 1.1–1.5 ГГц во время
+прогонов), поэтому её абсолютные числа не сравнимы напрямую с таблицей выше:
 
-| Case | Before | After |
+| Случай | Было | Стало |
 |---|---|---|
-| Earth, `state` at J2000 | 195 µs | 32 µs (6.2×) |
-| Saturn, `state` at J2000 | 419 µs | 65 µs (6.5×) |
-| 9 bodies, batch, sequential | ~2.0 ms | 376 µs (5.3×) |
-| 9 bodies, batch, `parallel` | — | 128 µs (15.6×) |
+| Земля, `state` в J2000 | 195 µs | 32 µs (6.2×) |
+| Сатурн, `state` в J2000 | 419 µs | 65 µs (6.5×) |
+| 9 тел, batch, последовательно | ~2.0 ms | 376 µs (5.3×) |
+| 9 тел, batch, `parallel` | — | 128 µs (15.6×) |
 
-The portable kernel alone is 2.2× faster than the previous implementation
-without any `unsafe`. See [`docs/benchmarks.md`](docs/benchmarks.md) for the
-full tables, the kernel comparison, the performance gate and the accuracy
-budget.
+Переносимое ядро само по себе в 2.2× быстрее предыдущей реализации без
+какого-либо `unsafe`. См. [`docs/benchmarks.md`](docs/benchmarks.md) о полных
+таблицах, сравнении ядер, performance gate и бюджете точности.
 
-Features that affect performance: `simd` (default), `force-scalar` (never use
-SIMD, for CI and debugging), `parallel` (`rayon` for `states_for_bodies_into`
-and `octant-data`'s parallel validation/overlap SHA for containers ≥ 2 MiB with
-≥ 2 sections; default in the `octant` facade, opt-in per crate).
-The `sin`/`cos` kernels themselves live in `octant-series`, which is shared by
-VSOP87, ELP2000 and the planetary theories.
+Фичи, влияющие на производительность: `simd` (по умолчанию), `force-scalar`
+(никогда не использовать SIMD, для CI и отладки), `parallel` (`rayon` для
+`states_for_bodies_into` и параллельной валидации/overlap SHA в `octant-data`
+для контейнеров ≥ 2 MiB с ≥ 2 секциями; по умолчанию в фасаде `octant`,
+включается отдельно в каждом крейте). Сами ядра `sin`/`cos` живут в
+`octant-series`, который разделяют VSOP87, ELP2000 и планетарные теории.
 
-The workspace keeps `unsafe` to three documented files (five
-`#[allow(unsafe_code)]` attributes): `octant-data/src/mmap.rs` (the read-only
-memory map, one allow), `octant-data/src/container.rs` (the checked zero-copy
-`F64Array`/`I16Array`/`U16Array::as_slice` helpers, three allows) and
-`octant-series/src/sincos/x86.rs` (the AVX2 primary kernel and its SSE4.1
-fallback, one allow). `octant-data` and `octant-series` use
-`#![deny(unsafe_code)]` with only those exceptions; every other crate is
+Workspace сводит `unsafe` к трём документированным файлам (пять
+`#[allow(unsafe_code)]`-атрибутов): `octant-data/src/mmap.rs` (read-only
+отображение памяти, один allow), `octant-data/src/container.rs` (проверяемые
+zero-copy-хелперы `F64Array`/`I16Array`/`U16Array::as_slice`, три allow) и
+`octant-series/src/sincos/x86.rs` (первичное ядро AVX2 и его fallback SSE4.1,
+один allow). `octant-data` и `octant-series` используют
+`#![deny(unsafe_code)]` только с этими исключениями; все остальные крейты —
 `#![forbid(unsafe_code)]`.
 
-For `no_std` targets pass the container bytes directly:
+Для целей `no_std` передавайте байты контейнера напрямую:
 
 ```toml
 octant = { version = "0.1", default-features = false, features = ["vsop87a"] }
@@ -358,27 +362,28 @@ octant = { version = "0.1", default-features = false, features = ["vsop87a"] }
 let dataset = octant::vsop87::a::Dataset::from_bytes(&FLASH_DATA)?;
 ```
 
-`octant-series` and `octant-vsop87` no longer require `libm` in `no_std`:
-without `std` or `libm` the reference kernel falls back to the portable
-polynomial, accurate up to `LIMIT = 1e8` rad (the shipped VSOP87 argument
-bound is ~2.8e6). Add `libm` for platform-quality `sin`/`cos` beyond that limit.
-`octant-elp2000` and `octant-planetary` still require `libm` in `no_std`:
-their `math.rs` shims need `sqrt`/`atan2`, and the planetary crate also
-`hypot`/`powf`; both emit `compile_error!` without `std`/`libm`.
+`octant-series` и `octant-vsop87` больше не требуют `libm` в `no_std`: без
+`std` или `libm` эталонное ядро переходит на переносимый полином, точный до
+`LIMIT = 1e8` rad (поставляемая граница аргумента VSOP87 — ~2.8e6). Добавьте
+`libm` для платформенного качества `sin`/`cos` за этим пределом.
+`octant-elp2000` и `octant-planetary` по-прежнему требуют `libm` в `no_std`:
+их шимы `math.rs` нуждаются в `sqrt`/`atan2`, а планетарный крейт также в
+`hypot`/`powf`; оба выдают `compile_error!` без `std`/`libm`.
 
-See [`docs/data.md`](docs/data.md) for the data pipeline, validation rules,
-checksums and runtime security model, and [`docs/benchmarks.md`](docs/benchmarks.md)
-for performance work.
+См. [`docs/data.md`](docs/data.md) о конвейере данных, правилах валидации,
+контрольных суммах и runtime-модели безопасности, а
+[`docs/benchmarks.md`](docs/benchmarks.md) — о производительности.
 
-## Data attribution and licensing
+## Атрибуция данных и лицензирование
 
-The source code is `MIT OR Apache-2.0`. The VSOP87 and ELP2000-82B data are
-treated as public domain, attributed to Bretagnon & Francou (1988) and
-Chapront-Touzé & Chapront (1983, 1988) respectively, and distributed by IMCCE;
-they are **not** relicensed under the code licenses. VSOP2013/VSOP2010 and
-TOP2013/TOP2010 are fetch-only and are not redistributed by this project.
+Исходный код — `MIT OR Apache-2.0`. Данные VSOP87 и ELP2000-82B
+рассматриваются как общественное достояние с атрибуцией Bretagnon & Francou
+(1988) и Chapront-Touzé & Chapront (1983, 1988) соответственно и
+распространяются IMCCE; они **не** перелицензируются под лицензии кода.
+VSOP2013/VSOP2010 и TOP2013/TOP2010 доступны только fetch-only и этим проектом
+не распространяются.
 
-Read [`NOTICE`](NOTICE), [`docs/licenses.md`](docs/licenses.md) and both
-[`data/vsop87/PROVENANCE.md`](data/vsop87/PROVENANCE.md) and
-[`data/elp82b/PROVENANCE.md`](data/elp82b/PROVENANCE.md) before redistributing
-the data.
+Прочитайте [`NOTICE`](NOTICE), [`docs/licenses.md`](docs/licenses.md) и оба
+файла [`data/vsop87/PROVENANCE.md`](data/vsop87/PROVENANCE.md) и
+[`data/elp82b/PROVENANCE.md`](data/elp82b/PROVENANCE.md) перед
+распространением данных.

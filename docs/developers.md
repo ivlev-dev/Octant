@@ -153,7 +153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 |---|---|---|
 | `octant-core` | `JulianDate<Tdb>`, `Cartesian`, `Spherical`, `State`, `Frame`, `AU_KM`, `TimeError`. `no_std`, без зависимостей. | — |
 | `octant-data` | `.octant` контейнер, `Container`/`Section`/`Verify`, `DataStore`, `DataRoot`, `MmapStore`, опциональный `CopyStore`, SHA-256, path allowlist, `DataError`/`LoadError`, `parallel::physical_core_count`/`rayon_thread_limit`, параллельная валидация больших контейнеров (`parallel`). | `octant-core`, `sha2`, `memmap2` (опц.), `rayon` (опц., `=1.12.0`), `libc` (unix) |
-| `octant-series` | Общие `sin`/`cos` ядра и runtime dispatch (AVX2 256-bit основное, SSE4.1 fallback, portable scalar, reference). | `libm` (опц.) |
+| `octant-series` | Общие `sin`/`cos` ядра и диспетчеризация во время выполнения (основное ядро AVX2 256-bit, fallback SSE4.1, portable scalar, reference). | `libm` (опц.) |
 | `octant-vsop87` | VSOP87 A–E: позиции и аналитические скорости. | `octant-core`, `octant-data`, `octant-series`, `libm`/`rayon` (опц.) |
 | `octant-elp2000` | ELP2000-82B: геоцентрическая Луна. | то же + `alloc` |
 | `octant-planetary` | VSOP2013/2010, TOP2013/2010: эллиптические элементы → `ELLXYZ` → гелиоцентрические состояния. | то же + `alloc` |
@@ -221,7 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `from_store`). `File` и загрузчики по env доступны только при `std` и хотя бы
 одной из фич `mmap`/`copy-fallback`.
 
-## 4. Данные, env-контракт и проверка
+## 4. Данные, контракт переменных окружения и проверка
 
 ### Переменные окружения
 
@@ -599,7 +599,7 @@ fn sample(system: &System<'_>, targets: &[Target]) -> Result<(), SystemError> {
 `parallel`-ветки возвращают бит-идентичные результаты последовательным
 (в тестах это проверяется сравнением).
 
-### TLS / workspace
+### TLS / рабочее пространство
 
 - `octant-planetary`: при `std` `state()` и `elements()` используют
   `thread_local!` `RefCell<Workspace>` — один `Workspace` на поток, аллокаций
@@ -697,8 +697,8 @@ rayon. Чанки и staging ограничены 256 состояниями н�
 ### Выбор ядра
 
 - Каждый датасет выбирает ядро один раз при загрузке по консервативной оценке
-  максимального аргумента: `Strategy::Avx2` (4×`f64`, AVX2+FMA) — основное,
-  `Strategy::Sse41` (2×`f64`, SSE4.1+FMA) — fallback, `Strategy::Scalar`
+  максимального аргумента: `Strategy::Avx2` (4×`f64`, AVX2+FMA) — основной,
+  `Strategy::Sse41` (2×`f64`, SSE4.1+FMA) — запасной вариант, `Strategy::Scalar`
   (portable-полином) — последний, `Strategy::Reference` — platform/libm
   `sin`/`cos` при `NaN` или `|x| > LIMIT = 1e8` рад (без `std`/`libm`
   reference-ядро переходит на portable-полином до `LIMIT`).
@@ -752,7 +752,7 @@ P6 (параллельная валидация/overlap SHA, `HEAD 6cbbc76`, rel
 6 чередующихся раундов, медианы, schema-6 rev3): VSOP2013
 `container.header` 21.88 → 7.72 ms (2.84×), `container.payload` 55.12 →
 34.19 ms (1.61×), `file.header` 30.19 → 14.81 ms (2.04×), `file.payload`
-85.46 → 52.01 ms (1.64×); steady TOP2013 header 2.77 → 1.09 ms, payload
+85.46 → 52.01 ms (1.64×); в установившемся режиме TOP2013 заголовок 2.77 → 1.09 ms, полезная нагрузка
 6.88 → 4.47 ms; VSOP87A/ELP82B и `sha256` в пределах шума (их контейнеры
 < 2 MiB и остаются на последовательном пути). Аллокации: VSOP2013
 container-путь 0 → 1 аллокация / 42 624 B; tiny/VSOP87/ELP 0 → 0.
@@ -760,7 +760,7 @@ container-путь 0 → 1 аллокация / 42 624 B; tiny/VSOP87/ELP 0 → 
 суммирования, собственные полиномы `sin`/`cos`, 1 ULP); тесты сравнивают с
 допусками, а данные воспроизводятся байт-в-байт.
 
-### Запуск бенчмарков и gate
+### Запуск бенчмарков и порог
 
 ```bash
 cargo bench -p octant-tests                     # VSOP87 A-E (Criterion eval)
@@ -837,31 +837,31 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
 
 | Команда | Что делает |
 |---|---|
-| `cargo xtask convert` | VSOP87 raw → `data/vsop87/octant/vsop87a..e.octant` + manifest + SHA256SUMS (алиас `vsop87 convert6`) |
-| `cargo xtask check` | VSOP87: SHA-256 raw, разбор, пересборка в памяти, побайтовое сравнение с committed, manifest, валидация контейнеров, SHA256SUMS (алиас `vsop87 check6`) |
-| `cargo xtask elp82b convert` | ELP2000-82B raw → `data/elp82b/octant/elp82b.octant` + manifest + SHA256SUMS |
-| `cargo xtask elp82b check` | ELP2000-82B: хеши, детерминированная пересборка, структурный разбор, сверка терминов с raw-парсером, period/phi1 cross-check |
+| `cargo xtask convert` | Исходные VSOP87 → `data/vsop87/octant/vsop87a..e.octant` + манифест + SHA256SUMS (алиас `vsop87 convert6`) |
+| `cargo xtask check` | VSOP87: SHA-256 исходных файлов, разбор, пересборка в памяти, побайтовое сравнение с закоммиченными, манифест, валидация контейнеров, SHA256SUMS (алиас `vsop87 check6`) |
+| `cargo xtask elp82b convert` | Исходные ELP2000-82B → `data/elp82b/octant/elp82b.octant` + манифест + SHA256SUMS |
+| `cargo xtask elp82b check` | ELP2000-82B: хеши, детерминированная пересборка, структурный разбор, сверка терминов с парсером исходных файлов, сверка period/phi1 |
 | `cargo xtask planetary convert --raw <dir> --out <dir>` | VSOP2013/2010, TOP2013/2010 → schema-6 rev3 контейнеры; отказывается писать внутрь репозитория |
 | `cargo xtask planetary check --raw <dir> --out <dir>` | Проверка планетарного конвертера/формата |
-| `cargo xtask dump <file.octant> [--terms N]` | Просмотр header/секций/термов |
+| `cargo xtask dump <file.octant> [--terms N]` | Просмотр заголовка/секций/термов |
 | `cargo xtask elp82b dump <file>` | Просмотр ELP-контейнера |
 
 Данные и воспроизводимость:
 
-- Все контейнеры — `format_version = 3`, `term_schema = 6`, revision-3 банк
-  `OCTBANK3` (`bank_version = 3`); legacy `schema 5`/schema-6 rev1/rev2/v1 AoS
+- Все контейнеры — `format_version = 3`, `term_schema = 6`, банк ревизии 3
+  `OCTBANK3` (`bank_version = 3`); устаревшие `schema 5`/schema-6 rev1/rev2/v1 AoS
   отклоняются при загрузке (`UnsupportedVersion` для `format_version` 1/2,
   `UnsupportedTermSchema`/`UnsupportedBankVersion` для схемы/ревизии банка);
   таблица аргументов >65 536 даёт `BadSharedArgumentCount`.
 - VSOP87: 5 файлов, 208 823 терма, 726 секций, 5 296 256 B (24 B/терм:
   `C`/`phi0`/`phi1`, `S` — логический `ZERO_S`, плюс банки/выравнивание).
   ELP2000-82B: 36 секций, 37 872 терма, 1 134 976 B (payload SHA-256
-  `a586d037…146d63`). Всего committed контейнеров 6 431 232 B.
-- Планетарные контейнеры fetch-only и не вендорятся: VSOP2013 52 402 008 B
+  `a586d037…146d63`). Всего закоммиченных контейнеров 6 431 232 B.
+- Планетарные контейнеры доступны только для загрузки (fetch-only) и не вендорятся: VSOP2013 52 402 008 B
   (52.40 MB), VSOP2010 50 767 768 B (50.77 MB), TOP2013 6 746 248 B
   (6.75 MB), TOP2010 5 455 432 B (5.46 MB), всего 115 371 456 B (115.37 MB);
   27 секций с `ZERO_S`, остальные 1 910 — `INTERLEAVED_SC`;
-  `scripts/fetch-planetary-data.sh` пинит SHA-256 всех upstream-файлов.
+  `scripts/fetch-planetary-data.sh` фиксирует SHA-256 всех файлов источника.
 - `convert` пишет атомарно (временный файл + rename); `check` сравнивает
   побайтово; `A` для VSOP87 считается как `sqrt(S²+K²)` для детерминизма.
   Оценка (evaluation) не обязана быть бит-идентичной между платформами/ядрами;

@@ -1,43 +1,43 @@
 # octant-tests
 
-Workspace-level integration tests and Criterion benchmarks for Octant v0.1
-(VSOP87 A–E). The crate is private (`publish = false`) and owns only test and
-benchmark code; it does not modify the library crates or the data.
+Интеграционные тесты и бенчмарки Criterion уровня workspace для Octant v0.1
+(VSOP87 A–E). Крейт приватный (`publish = false`) и содержит только тестовый
+и бенчмарк-код; он не изменяет библиотечные крейты и данные.
 
-## Layout
+## Структура
 
-| Path | Purpose |
+| Путь | Назначение |
 |---|---|
-| `src/lib.rs` | `vsop87.chk` parser, data paths, variant/body mapping |
-| `tests/oracle.rs` | all 420 A–E `vsop87.chk` records (positions and velocities) |
-| `tests/oracle_raw.rs` | from-source replay of one raw VSOP87B series |
-| `tests/consistency.rs` | A↔B, C↔D, E(planet)−E(Sun)≈A, finiteness/continuity for `T > 0` |
-| `tests/boundaries.rs` | validity edges, `OutOfRange`, `extrapolate()`, `T = 0`, `alpha = 0` |
-| `tests/loader.rs` | truncated/empty/huge/corrupt containers, bad header/section fields, symlink/FIFO |
-| `tests/container_metadata.rs` | explicit `coordinate_system`/`coordinate` in the regenerated containers |
-| `benches/eval.rs` | Criterion `position`/`state` benchmarks |
+| `src/lib.rs` | парсер `vsop87.chk`, пути к данным, сопоставление варианта/тела |
+| `tests/oracle.rs` | все 420 записей A–E `vsop87.chk` (позиции и скорости) |
+| `tests/oracle_raw.rs` | воспроизведение из исходников одной сырой серии VSOP87B |
+| `tests/consistency.rs` | A↔B, C↔D, E(планета)−E(Солнце)≈A, конечность/непрерывность для `T > 0` |
+| `tests/boundaries.rs` | границы validity, `OutOfRange`, `extrapolate()`, `T = 0`, `alpha = 0` |
+| `tests/loader.rs` | усечённые/пустые/огромные/повреждённые контейнеры, плохие поля заголовка/секции, симлинк/FIFO |
+| `tests/container_metadata.rs` | явные `coordinate_system`/`coordinate` в перегенерированных контейнерах |
+| `benches/eval.rs` | бенчмарки Criterion для `position`/`state` |
 
-## Data
+## Данные
 
-Defaults point at the repository:
+По умолчанию пути указывают на репозиторий:
 
-* containers: `data/vsop87/octant/vsop87{a..e}.octant`;
+* контейнеры: `data/vsop87/octant/vsop87{a..e}.octant`;
 * oracle: `data/vsop87/vsop87.chk`;
-* raw series: `data/vsop87/VSOP87*.{mer,ven,ear,...}`.
+* сырые серии: `data/vsop87/VSOP87*.{mer,ven,ear,...}`.
 
-Overrides: `OCTANT_DATA_DIR` (container directory), `OCTANT_CHK_FILE`,
+Переопределения: `OCTANT_DATA_DIR` (каталог контейнеров), `OCTANT_CHK_FILE`,
 `OCTANT_RAW_DIR`.
 
-The check-file parser understands the CP/M `0x1A` end marker, the missing final
-newline and the variable line lengths. Of the 500 epoch blocks, 420 A–E records
-are evaluated and the 80 version-0 (elliptic element) blocks are counted and
-skipped.
+Парсер check-файла понимает CP/M-маркер конца `0x1A`, отсутствие финального
+перевода строки и переменную длину строк. Из 500 блоков эпох вычисляются 420
+записей A–E, а 80 блоков версии 0 (эллиптические элементы) подсчитываются и
+пропускаются.
 
-## Oracle results
+## Результаты оракула
 
-`cargo test -p octant-tests --test oracle -- --nocapture` reports:
+`cargo test -p octant-tests --test oracle -- --nocapture` сообщает:
 
-| Variant | max position error | max velocity error |
+| Вариант | макс. ошибка позиции | макс. ошибка скорости |
 |---|---:|---:|
 | VSOP87A | 3.140e-10 | 8.218e-11 |
 | VSOP87B | 3.658e-10 | 1.029e-10 |
@@ -45,53 +45,55 @@ skipped.
 | VSOP87D | 2.794e-10 | 7.934e-11 |
 | VSOP87E | 2.989e-10 | 8.219e-11 |
 
-Tolerances are `1e-8` AU/rad and `5e-10` AU/day (rad/day). All 420 records are
-within them.
+Допуски — `1e-8` AU/rad и `5e-10` AU/day (rad/day). Все 420 записей
+укладываются в них.
 
-The largest velocity error (VSOP87B Mercury, JD 2378495) is above the older
-`1e-10` figure. It is not an evaluator bug: the converter stores
-`A = sqrt(S² + K²)`, while `vsop87.chk` used the printed `A` column (11
-decimals) and prints velocities with 10 decimals. `tests/oracle_raw.rs`
-recomputes the same series from `VSOP87B.mer`:
+Наибольшая ошибка скорости (VSOP87B Меркурий, JD 2378495) выше прежней цифры
+`1e-10`. Это не баг вычислителя: конвертер хранит `A = sqrt(S² + K²)`, тогда
+как `vsop87.chk` использовал напечатанную колонку `A` (11 знаков после
+запятой) и печатает скорости с 10 знаками. `tests/oracle_raw.rs` пересчитывает
+ту же серию из `VSOP87B.mer`:
 
-* raw with `sqrt(S²+K²)` vs container: `2.4e-14` AU/day;
-* raw with printed `A` vs chk: `3.9e-11` rad/day (print rounding);
-* the two amplitude conventions differ by `6.4e-11` rad/day.
+* сырые данные с `sqrt(S²+K²)` против контейнера: `2.4e-14` AU/day;
+* сырые данные с напечатанной `A` против chk: `3.9e-11` rad/day (округление
+  при печати);
+* две конвенции амплитуды различаются на `6.4e-11` rad/day.
 
-B/D spherical longitudes are compared modulo `2π`
-(`atan2(sin Δ, cos Δ)`); the raw series is unnormalised (for example
-`−5212.92 rad`), while chk prints `2.12256 rad`.
+Сферические долготы B/D сравниваются по модулю `2π`
+(`atan2(sin Δ, cos Δ)`); сырая серия не нормализована (например,
+`−5212.92 rad`), тогда как chk печатает `2.12256 rad`.
 
-## `T > 0` consistency results
+## Результаты согласованности при `T > 0`
 
-Sampled from `T = 0` to the per-body validity edge (Jupiter/Saturn to `T = 1.9`,
-others to `T = 3.9`), including 32 deterministic pseudo-random dates per body.
-Observed maxima across the three relations (AU/rad and AU/day):
+Выборка от `T = 0` до границы validity каждого тела (Юпитер/Сатурн до
+`T = 1.9`, остальные до `T = 3.9`), включая 32 детерминированные
+псевдослучайные даты на тело. Наблюдаемые максимумы по трём соотношениям
+(AU/rad и AU/day):
 
-| Body | max position | max velocity | position threshold |
+| Тело | макс. позиция | макс. скорость | порог позиции |
 |---|---:|---:|---:|
-| Mercury | 6.5e-7 | 1.5e-8 | 2e-6 |
-| Venus | 9.1e-7 | 4.3e-9 | 2e-6 |
-| Earth | 1.8e-6 | 6.5e-9 | 4e-6 |
-| Mars | 3.7e-6 | 5.3e-8 | 1e-5 |
-| Jupiter | 1.3e-6 | 3.4e-9 | 2e-5 |
-| Saturn | 7.7e-6 | 1.2e-8 | 1e-4 |
-| Uranus | 4.5e-5 | 1.6e-8 | 2e-4 |
-| Neptune | 5.7e-5 | 9.6e-9 | 3e-4 |
+| Меркурий | 6.5e-7 | 1.5e-8 | 2e-6 |
+| Венера | 9.1e-7 | 4.3e-9 | 2e-6 |
+| Земля | 1.8e-6 | 6.5e-9 | 4e-6 |
+| Марс | 3.7e-6 | 5.3e-8 | 1e-5 |
+| Юпитер | 1.3e-6 | 3.4e-9 | 2e-5 |
+| Сатурн | 7.7e-6 | 1.2e-8 | 1e-4 |
+| Уран | 4.5e-5 | 1.6e-8 | 2e-4 |
+| Нептун | 5.7e-5 | 9.6e-9 | 3e-4 |
 
-The velocity threshold is `1e-5` AU/day. The analytic-versus-central-difference
-continuity probe uses `h = 1e-8` millennia and stays within
-`1e-9 + 1e-6·|v|`; the observed maximum is `8.9e-9`.
+Порог скорости — `1e-5` AU/day. Проба непрерывности «аналитическая против
+центральной разности» использует `h = 1e-8` тысячелетий и остаётся в пределах
+`1e-9 + 1e-6·|v|`; наблюдаемый максимум — `8.9e-9`.
 
-## Regenerated containers
+## Перегенерированные контейнеры
 
-The current `vsop87{a..e}.octant` files store `coordinate_system` at section
-offset 3 and `coordinate` at offset 11 explicitly. `tests/container_metadata.rs`
-inspects the raw section bytes and asserts offset 11 is non-zero and the legacy
-alternate slot at offset 15 is zero for every section, so loading does not rely
-on the fallback inference.
+Текущие файлы `vsop87{a..e}.octant` хранят `coordinate_system` по смещению
+секции 3 и `coordinate` по смещению 11 явно. `tests/container_metadata.rs`
+инспектирует сырые байты секции и проверяет, что смещение 11 ненулевое, а
+legacy-слот по смещению 15 равен нулю для каждой секции, так что загрузка не
+опирается на fallback-вывод.
 
-## Commands
+## Команды
 
 ```text
 cargo fmt -p octant-tests
@@ -100,17 +102,17 @@ cargo test -p octant-tests --all-features
 cargo bench -p octant-tests --no-run
 ```
 
-## Benchmark environment
+## Среда бенчмарков
 
-Recorded on 2026-12-14:
+Записано 2026-12-14:
 
 * Linux 7.3.8-1-cachyos-bore-lto (x86_64);
-* AMD Ryzen 5 3500U with Radeon Vega Mobile Gfx, 8 logical CPUs (4 cores × 2);
+* AMD Ryzen 5 3500U with Radeon Vega Mobile Gfx, 8 логических CPU (4 ядра × 2);
 * 33 GiB RAM;
 * rustc 1.100.1, cargo 1.100.1;
 * Criterion 0.7 (`default-features = false`, `cargo_bench_support`).
 
-`benches/eval.rs` benchmarks `position` and `state` for every body of every
-variant at J2000, plus Earth at J2000, +1000 and −2000 years. Data is loaded and
-validated once outside the timed region; `Throughput::Elements` is set to the
-body's term count.
+`benches/eval.rs` замеряет `position` и `state` для каждого тела каждого
+варианта в J2000, а также Землю в J2000, +1000 и −2000 лет. Данные
+загружаются и валидируются один раз вне замеряемого участка;
+`Throughput::Elements` устанавливается в число термов тела.

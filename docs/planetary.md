@@ -1,20 +1,21 @@
 # `octant-planetary`: VSOP2013, VSOP2010, TOP2013, TOP2010
 
-The crate evaluates the official IMCCE analytical planetary theories of
-Mercury..Pluto from a schema-6 revision-3 `.octant` container and converts the
-elliptic elements to heliocentric states with the reference `ELLXYZ` algorithm.
+Крейт вычисляет официальные аналитические планетарные теории IMCCE для
+Меркурия..Плутона из контейнера `.octant` schema-6 revision-3 и преобразует
+эллиптические элементы в гелиоцентрические состояния эталонным алгоритмом
+`ELLXYZ`.
 
-Schema-6 revision 3 is the only layout `octant-planetary` loads.
-`cargo xtask planetary convert` writes it; schema 5, schema-6 revision 1 and
-schema-6 revision 2 (container `format_version = 2` / `bank_version = 2`) are
-legacy layouts and are rejected when the dataset is built.
+Schema-6 revision 3 — единственная раскладка, которую загружает
+`octant-planetary`. Её пишет `cargo xtask planetary convert`; schema 5,
+schema-6 revision 1 и schema-6 revision 2 (контейнер `format_version = 2` /
+`bank_version = 2`) — legacy-раскладки, отклоняемые при сборке набора данных.
 
-| theory | fitted to | bodies | container |
+| теория | подогнана к | тела | контейнер |
 |---|---|---|---|
-| VSOP2013 | INPOP10a | Mercury, Venus, EMB, Mars, Jupiter..Pluto | `vsop2013.octant` |
-| VSOP2010 | DE405 | same | `vsop2010.octant` |
-| TOP2013 | INPOP10a | Jupiter..Pluto | `top2013.octant` |
-| TOP2010 | DE405 | Jupiter..Pluto | `top2010.octant` |
+| VSOP2013 | INPOP10a | Меркурий, Венера, EMB, Марс, Юпитер..Плутон | `vsop2013.octant` |
+| VSOP2010 | DE405 | те же | `vsop2010.octant` |
+| TOP2013 | INPOP10a | Юпитер..Плутон | `top2013.octant` |
+| TOP2010 | DE405 | Юпитер..Плутон | `top2010.octant` |
 
 ## API
 
@@ -37,46 +38,46 @@ let mut out = vec![state; dates.len() * dataset.bodies().len()];
 dataset.states_batch(&dates, &mut out)?;
 ```
 
-Main entry points:
+Основные точки входа:
 
-| item | meaning |
+| элемент | смысл |
 |---|---|
-| `Planetary::from_bytes` / `from_store` / `File::dataset` | parse and validate a container |
-| `state`, `state_with`, `state_xyz` | heliocentric ecliptic-J2000 state, au and au/day |
-| `state_icrf` | the same state rotated into the ICRF frame of the reference code |
-| `elements` | `a` (au), `l` (rad), `k, h, q, p` (dimensionless) |
-| `state_batch`, `states_batch` | caller-owned output slices, validated before writing |
-| `validity`, `has`, `bodies` | metadata (`validity(body) -> Option<(f64, f64)>`) |
-| `extrapolate` | borrowed `Extrapolating<'_>` view that evaluates outside the validity window (state/elements/batch/matrix methods) |
-| `set_strategy` | `Shared` (default) or `Dense` (reference path) |
-| `kernel`, `term_count`, `argument_count` | diagnostics |
+| `Planetary::from_bytes` / `from_store` / `File::dataset` | разбор и валидация контейнера |
+| `state`, `state_with`, `state_xyz` | гелиоцентрическое состояние эклиптики J2000, au и au/day |
+| `state_icrf` | то же состояние, повёрнутое в систему ICRF эталонного кода |
+| `elements` | `a` (au), `l` (rad), `k, h, q, p` (безразмерные) |
+| `state_batch`, `states_batch` | выходные срезы, принадлежащие вызывающему; валидируются до записи |
+| `validity`, `has`, `bodies` | метаданные (`validity(body) -> Option<(f64, f64)>`) |
+| `extrapolate` | заимствованное представление `Extrapolating<'_>`, вычисляющее вне окна validity (методы state/elements/batch/matrix) |
+| `set_strategy` | `Shared` (по умолчанию) или `Dense` (эталонный путь) |
+| `kernel`, `term_count`, `argument_count` | диагностика |
 
-Errors are [`EvalError`]: `UnsupportedBody`, `OutOfRange { start_jd, end_jd, jd }`,
-`LengthMismatch { expected, found }`, `Degenerate { body_id, jd }`. Container
-problems surface as [`octant_data::DataError`].
+Ошибки — [`EvalError`]: `UnsupportedBody`, `OutOfRange { start_jd, end_jd, jd }`,
+`LengthMismatch { expected, found }`, `Degenerate { body_id, jd }`. Проблемы
+контейнера проявляются как [`octant_data::DataError`].
 
-## Load and verification
+## Загрузка и проверка
 
-`File` opens the container read-only (mmap by default, `copy-fallback` on
-request) and validates it in two steps: a structural parse of the whole file and
-a SHA-256 digest of the payload (`bytes[128..]`). The default constructors
-always compare the digest before `dataset()` succeeds:
+`File` открывает контейнер только для чтения (по умолчанию mmap,
+`copy-fallback` по запросу) и валидирует его в два шага: структурный разбор
+всего файла и SHA-256 дайджест payload (`bytes[128..]`). Конструкторы по
+умолчанию всегда сравнивают дайджест до успешного завершения `dataset()`:
 
-| item | verification |
+| элемент | проверка |
 |---|---|
-| `File::open`, `open_path`, `open_from_env`, `open_copy`, `open_path_copy` | `Verify::Payload` (default) |
-| `File::*_with_verify(..., Verify::HeaderOnly)` | structure only; **the checksum is not checked** |
-| `File::verify_payload` | runs the payload digest once and caches the result |
-| `File::payload_verified` | whether this handle has a successful digest |
-| `File::verify_mode` | the mode requested at open time |
+| `File::open`, `open_path`, `open_from_env`, `open_copy`, `open_path_copy` | `Verify::Payload` (по умолчанию) |
+| `File::*_with_verify(..., Verify::HeaderOnly)` | только структура; **контрольная сумма не проверяется** |
+| `File::verify_payload` | один раз вычисляет дайджест payload и кеширует результат |
+| `File::payload_verified` | был ли у этого дескриптора успешный дайджест |
+| `File::verify_mode` | режим, запрошенный при открытии |
 
-`Verify::HeaderOnly` is an opt-in fast start-up path for a trusted, immutable
-data directory. It removes the SHA-256 pass only: every structural check, the
-`DataRoot` path allowlist and the mmap/`stat` TOCTOU checks run exactly as
-before, and the format and the data are untouched. In that mode `dataset()`
-does **not** check the checksum — `payload_verified()` stays `false` — so call
-`verify_payload()` once the first evaluation is running (or at any later
-point) to close the gap:
+`Verify::HeaderOnly` — явный opt-in-путь быстрого запуска для доверенного
+неизменяемого каталога данных. Он убирает только проход SHA-256: каждая
+структурная проверка, allowlist путей `DataRoot` и проверки TOCTOU mmap/`stat`
+выполняются точно как раньше, а формат и данные не меняются. В этом режиме
+`dataset()` **не** проверяет контрольную сумму — `payload_verified()` остаётся
+`false`, — поэтому вызовите `verify_payload()` один раз, когда первое
+вычисление уже идёт (или в любой более поздний момент), чтобы закрыть разрыв:
 
 ```rust
 use octant_data::Verify;
@@ -87,270 +88,278 @@ let dataset = file.dataset()?;       // structural validation only
 file.verify_payload()?;              // SHA-256, cached per handle
 ```
 
-Both paths report corruption as `DataError::ChecksumMismatch`; the difference is
-only *when* the check happens.
+Оба пути сообщают о повреждении как `DataError::ChecksumMismatch`; разница —
+только *когда* выполняется проверка.
 
-With `std` + `parallel` (default in the `octant` facade, opt-in for the
-`octant-planetary` crate), containers of at least **2 MiB** with at least
-**2 sections** validate their independent per-section checks on the rayon pool
-and overlap the payload SHA-256 with structural validation
-(`rayon::join`). All four planetary containers (VSOP2013 52.40 MB, VSOP2010
-50.77 MB, TOP2013 6.75 MB, TOP2010 5.46 MB) exceed the threshold. Error order
-and priority are unchanged: the first structural error in table order wins over
-`ChecksumMismatch`, and cross-section checks stay sequential. The sequential
-path (no `parallel`, or `no_std`) remains allocation-free; the parallel path
-allocates a small result vector and, on first use in a fresh process, the rayon
-pool's worker threads. See
-[`benchmarks.md`](benchmarks.md#load-time-validation-and-overlap-p6-2026-12).
+При `std` + `parallel` (по умолчанию в фасаде `octant`, включается отдельно в
+крейте `octant-planetary`) контейнеры не менее **2 MiB** с как минимум
+**2 секциями** валидируют независимые per-section проверки на пуле rayon и
+перекрывают SHA-256 payload со структурной валидацией (`rayon::join`). Все
+четыре планетарных контейнера (VSOP2013 52.40 MB, VSOP2010 50.77 MB, TOP2013
+6.75 MB, TOP2010 5.46 MB) превышают порог. Порядок и приоритет ошибок не
+изменились: первая структурная ошибка в порядке таблицы побеждает
+`ChecksumMismatch`, а cross-section проверки остаются последовательными.
+Последовательный путь (без `parallel` или `no_std`) остаётся без аллокаций;
+параллельный путь аллоцирует небольшой вектор результатов и при первом
+использовании в свежем процессе — рабочие потоки пула rayon. См.
+[`benchmarks.md`](benchmarks.md#валидация-при-загрузке-и-перекрытие-overlap-p6-2026-12).
 
-## Units, frame and time
+## Единицы, система отсчёта и время
 
-* **Time**: `JulianDate<Tdb>`; the internal variable is
-  `t = (JD − 2451545)/365250` Julian millennia. Every section declares
-  `time_unit = 1` (millennium); any other unit is rejected at load time.
-* **Frame**: heliocentric ecliptic J2000, the frame the theories are defined in.
-  `state_icrf` applies the rotation the official `.ctl` files use
-  (`ε = 23°26′21.41136″`, `φ = −0.05188″`; TOP2010 uses `21.40960″`/`−0.05028″`).
-* **Units**: au, au/day, radians.
-* No light-time, aberration or nutation: VSOP/TOP end at the J2000 ecliptic.
+* **Время**: `JulianDate<Tdb>`; внутренняя переменная —
+  `t = (JD − 2451545)/365250` юлианских тысячелетий. Каждая секция объявляет
+  `time_unit = 1` (тысячелетие); любая другая единица отклоняется при загрузке.
+* **Система отсчёта**: гелиоцентрическая эклиптика J2000, в которой определены
+  теории. `state_icrf` применяет вращение, используемое официальными файлами
+  `.ctl` (`ε = 23°26′21.41136″`, `φ = −0.05188″`; TOP2010 использует
+  `21.40960″`/`−0.05028″`).
+* **Единицы**: au, au/day, радианы.
+* Световое время, аберрация и нутация отсутствуют: VSOP/TOP заканчиваются на
+  эклиптике J2000.
 
-## Series, strategies and kernels
+## Серии, стратегии и ядра
 
-A schema-6 revision-3 section stores each term as
+Секция schema-6 revision-3 хранит каждый терм как
 
 ```
 S·sin(φ0 + φ1·t) + C·cos(φ0 + φ1·t)
 ```
 
-and an element is `Σ_α t^α · Σ_terms(...)`. The same `(φ0, φ1)` appears in up
-to six coordinates and several powers: measured reuse is **7.96×** for VSOP2013
-and **12.36×** for TOP2010.
+а элемент — это `Σ_α t^α · Σ_terms(...)`. Одна и та же пара `(φ0, φ1)`
+встречается до шести раз в координатах и в нескольких степенях: измеренное
+повторное использование — **7.96×** для VSOP2013 и **12.36×** для TOP2010.
 
-The `(φ0, φ1)` pairs are deduplicated in the file: one table per body
-(bounded to `1..=65 536` entries) plus a `u16` index per term. The bank is the
-192-byte `OCTBANK3` header (`bank_version = 3`, `time_unit = 1` for Julian
-millennia, `bank_mode = 1` linear-shared). Terms are stably sorted by argument
-index; the table and section order do not change. The 27 all-zero-sine sections
-set `ZERO_S` (cosine plane + `u16` index, 10 B/term); the remaining 1 910
-sections use `INTERLEAVED_SC` with `[S_i, C_i]` pairs (`s_off`, `c_off = 0`) plus
-a `u16` index, 18 B/term. The loader reads the table and `U16Array` indices
-zero-copy instead of rebuilding them; `tests/schema6.rs` covers the
-revision-3 layout, zero/interleaved planes, `u16` indices, the shared-table
-bookkeeping and the bit-identical `Shared`/`Dense` strategies.
+Пары `(φ0, φ1)` дедуплицируются в файле: одна таблица на тело (ограничена
+`1..=65 536` записями) плюс `u16`-индекс на терм. Банк — это 192-байтный
+заголовок `OCTBANK3` (`bank_version = 3`, `time_unit = 1` для юлианских
+тысячелетий, `bank_mode = 1` linear-shared). Термы стабильно отсортированы по
+индексу аргумента; порядок таблицы и секций не меняется. 27 секций с полностью
+нулевым синусом устанавливают `ZERO_S` (плоскость косинуса + `u16`-индекс,
+10 B/терм); остальные 1 910 секций используют `INTERLEAVED_SC` с парами
+`[S_i, C_i]` (`s_off`, `c_off = 0`) плюс `u16`-индекс, 18 B/терм. Загрузчик
+читает таблицу и индексы `U16Array` zero-copy вместо их пересборки;
+`tests/schema6.rs` покрывает раскладку revision-3, zero/interleaved-плоскости,
+`u16`-индексы, учёт общих таблиц и побитово идентичные стратегии
+`Shared`/`Dense`.
 
-Schema 5, schema-6 revision 1 and schema-6 revision 2 are legacy layouts and
-`octant-planetary` does not load them: `Planetary::from_bytes`/`File::dataset`
-fail with `DataError::UnsupportedVersion` (format version 1/2),
-`DataError::UnsupportedTermSchema` or `DataError::UnsupportedBankVersion`.
-A shared argument table above 65 536 entries is rejected by the parser with
-`DataError::BadSharedArgumentCount { found }`. `convert` only writes revision 3,
-so a legacy container must be rebuilt before it can be used.
+Schema 5, schema-6 revision 1 и schema-6 revision 2 — legacy-раскладки, и
+`octant-planetary` их не загружает: `Planetary::from_bytes`/`File::dataset`
+падают с `DataError::UnsupportedVersion` (версия формата 1/2),
+`DataError::UnsupportedTermSchema` или `DataError::UnsupportedBankVersion`.
+Таблица общих аргументов более 65 536 записей отклоняется парсером с
+`DataError::BadSharedArgumentCount { found }`. `convert` пишет только
+revision 3, поэтому legacy-контейнер нужно пересобрать перед использованием.
 
-| theory | terms | shared args | schema 5 | schema-6 rev 3 |
+| теория | термов | общих аргументов | schema 5 | schema-6 rev 3 |
 |---|---:|---:|---:|---:|
 | `vsop2013` | 2 607 947 | 327 677 | 83.67 MB | 52.40 MB (52 402 008 B) |
 | `vsop2010` | 2 525 121 | 318 609 | 81.02 MB | 50.77 MB (50 767 768 B) |
 | `top2013` | 336 428 | 34 538 | 10.90 MB | 6.75 MB (6 746 248 B) |
 | `top2010` | 275 738 | 22 303 | 8.96 MB | 5.46 MB (5 455 432 B) |
-| **total** | 5 745 234 | | 184.54 MB (176.0 MiB) | 115.37 MB (110.03 MiB) |
+| **итого** | 5 745 234 | | 184.54 MB (176.0 MiB) | 115.37 MB (110.03 MiB) |
 
-Sizes are decimal MB except where MiB is stated. Revision 3 is about 37%
-smaller than schema 5 and about 9% smaller than revision 2.
+Размеры — в десятичных MB, если не указано MiB. Revision 3 примерно на 37 %
+меньше schema 5 и примерно на 9 % меньше revision 2.
 
-* `Strategy::Shared` (default) evaluates `sin`/`cos` once per distinct argument
-  and gathers the value for every term.
-* `Strategy::Dense` evaluates four consecutive terms per call, reading the phase
-  planes sequentially. It is the reference path for tests and is ~3× slower.
+* `Strategy::Shared` (по умолчанию) вычисляет `sin`/`cos` один раз на каждый
+  различный аргумент и собирает значение для каждого терма.
+* `Strategy::Dense` вычисляет четыре последовательных терма на вызов, читая
+  плоскости фаз последовательно. Это эталонный путь для тестов, и он примерно в
+  3× медленнее.
 
-`KernelKind::sin_cos` is defined as lane 0 of `KernelKind::sin_cos4` for every
-kernel (scalar polynomial, AVX2+FMA four-lane, platform/libm fallback), so the
-two strategies return bit-identical results. The AVX2 kernel is selected at
-run time (`simd`, not `force-scalar`) and falls back to the 1-ULP portable
-polynomial otherwise; when the largest argument of a container could exceed
-`1e8` rad the platform implementation is used instead.
+`KernelKind::sin_cos` определён как полоса 0 `KernelKind::sin_cos4` для каждого
+ядра (скалярный полином, AVX2+FMA четырёхполосный, платформенный/libm-fallback),
+поэтому две стратегии возвращают побитово идентичные результаты. Ядро AVX2
+выбирается во время выполнения (`simd`, не `force-scalar`) и иначе переходит
+на переносимый полином 1-ULP; когда наибольший аргумент контейнера может
+превысить `1e8` rad, вместо него используется платформенная реализация.
 
-The accumulation order is per section into a local sum and then into the
-element. That is not cosmetic: at `|t| = 6.5` the mean longitude reaches
-1.5×10⁵ rad (one ULP is 3×10⁻¹¹ rad), and adding every term into the large
-accumulator instead costs ~7×10⁻¹⁰ rad and ~2×10⁻¹⁰ au in position.
+Порядок накопления — по секциям в локальную сумму, затем в элемент. Это не
+косметика: при `|t| = 6.5` средняя долгота достигает 1.5×10⁵ rad (один ULP —
+3×10⁻¹¹ rad), а сложение каждого терма в большой аккумулятор вместо этого
+стоит ~7×10⁻¹⁰ rad и ~2×10⁻¹⁰ au в позиции.
 
-### Multi-date blocking
+### Блокировка по нескольким датам
 
-The batch entry points `state_batch`, `states_for_bodies_batch` and
-`states_batch` process dates in blocks of four. With the default
-`Strategy::Shared`, each complete block is one four-lane pass: the `S`, `C` and
-`index` term planes are read once per four dates, the phase planes are read
-once to fill a `4 × arguments` phase buffer, and the shared kernel fills one
-`FourDateTrig` row `[sin(d0..d3), cos(d0..d3)]` per distinct argument. A single
-term pass (`KernelSet::sum_terms_4dates`) then accumulates the four dates with
-the same per-date four-lane grouping and fold order
-`(lane0 + lane1) + (lane2 + lane3)` as the single-date path.
+Точки входа batch `state_batch`, `states_for_bodies_batch` и `states_batch`
+обрабатывают даты блоками по четыре. При стратегии по умолчанию
+`Strategy::Shared` каждый полный блок — один четырёхполосный проход: плоскости
+термов `S`, `C` и `index` читаются один раз на четыре даты, плоскости фаз
+читаются один раз для заполнения буфера фаз `4 × arguments`, а общее ядро
+заполняет одну строку `FourDateTrig` `[sin(d0..d3), cos(d0..d3)]` на каждый
+различный аргумент. Затем один проход по термам (`KernelSet::sum_terms_4dates`)
+накапливает четыре даты с той же четырёхполосной группировкой по датам и
+порядком свёртки `(lane0 + lane1) + (lane2 + lane3)`, что и путь одной даты.
 
-`Strategy::Dense` and a trailing group of fewer than four dates use the
-single-date path. `states_for_bodies_at`/`_with` are always sequential and
-single-date. Results are bit-identical to per-date `state()` calls for the same
-strategy and kernel (tests cover blocks with tails, repeated bodies and the
-parallel matrix), so accuracy is unchanged.
+`Strategy::Dense` и хвостовая группа менее четырёх дат используют путь одной
+даты. `states_for_bodies_at`/`_with` всегда последовательны и работают по одной
+дате. Результаты побитово идентичны вызовам `state()` по одной дате для той же
+стратегии и ядра (тесты покрывают блоки с хвостами, повторяющиеся тела и
+параллельную матрицу), поэтому точность не изменилась.
 
-The public safe primitives live in `octant-series`: `FourDateTrig` (a
-64-byte-aligned row exposing `sin()`/`cos()`), `KernelSet::sin_cos_4dates`
-(four phase values per argument; every lane matches `KernelSet::sin_cos` for
-the same kernel bit-for-bit) and `KernelSet::sum_terms_4dates` (sweeps the
-`sine`/`cosine`/`index` planes once for four dates; panics on mismatched plane
-lengths or an out-of-range index).
+Публичные безопасные примитивы живут в `octant-series`: `FourDateTrig` (строка
+с выравниванием на 64 байта, открывающая `sin()`/`cos()`),
+`KernelSet::sin_cos_4dates` (четыре значения фазы на аргумент; каждая полоса
+побитово совпадает с `KernelSet::sin_cos` для того же ядра) и
+`KernelSet::sum_terms_4dates` (проходит плоскости `sine`/`cosine`/`index` один
+раз для четырёх дат; паникует при несовпадении длин плоскостей или индексе вне
+диапазона).
 
-With `--features parallel` and at least `PARALLEL_MIN_DATES` (128) dates, the
-`Shared` path builds one four-date `trig4` table in the calling thread's
-`Workspace` (phase generation and the four-date kernel are spread over
-argument chunks) and parallelises the per-section sums around that shared
-read-only table, folding sections in container order afterwards.
-`Strategy::Dense` spreads the four-date blocks over the rayon pool directly,
-each with its own thread-local workspace. Both parallel paths remain
-bit-identical to sequential evaluation.
+С `--features parallel` и как минимум `PARALLEL_MIN_DATES` (128) датами путь
+`Shared` строит одну четырёхдатную таблицу `trig4` в `Workspace` вызывающего
+потока (генерация фаз и четырёхдатное ядро распределяются по чанкам
+аргументов) и параллелит суммы по секциям вокруг этой общей таблицы только для
+чтения, а затем сворачивает секции в порядке контейнера. `Strategy::Dense`
+распределяет четырёхдневные блоки напрямую по пулу rayon, каждый со своим
+thread-local workspace. Оба параллельных пути остаются побитово идентичны
+последовательному вычислению.
 
-## Validity
+## Валидность
 
-The window comes **from the container sections**; `Theory::validity_jd` keeps the
-documented calendar-year interval and `Planetary::from_bytes` checks the stored
-window against it at runtime (no longer only a `debug_assert!`): a non-finite or
-inverted stored window returns `DataError::InvalidValidity { body_id }`, and a
-stored boundary more than **400 days** away from the documented boundary returns
-`DataError::TheoryWindowMismatch { body_id }` (the tolerance allows for
-published theory-window rounding).
+Окно берётся **из секций контейнера**; `Theory::validity_jd` хранит
+документированный интервал в календарных годах, а `Planetary::from_bytes`
+проверяет сохранённое окно против него во время выполнения (больше не только
+через `debug_assert!`): неконечное или инвертированное сохранённое окно
+возвращает `DataError::InvalidValidity { body_id }`, а сохранённая граница,
+отстоящая от документированной более чем на **400 дней**, возвращает
+`DataError::TheoryWindowMismatch { body_id }` (допуск учитывает округление
+опубликованного окна теории).
 
-| theory | planets (calendar years) | Pluto |
+| теория | планеты (календарные годы) | Плутон |
 |---|---|---|
 | VSOP2013, TOP2013 | −4000 … +8000 | 1500 … 3000 |
 | VSOP2010, TOP2010 | −3000 … +3000 | 1500 … 3000 |
 
-Pluto is published only for 1500–3000 (`VSOP2013/ephemerides/README.pdf`,
-"Remark for Pluto"), which is why every container stores that narrower window
-for Pluto. A date outside the window returns `OutOfRange`; there is no clamping.
-`dataset.extrapolate()` returns a borrowed `Extrapolating<'_>` view that
-evaluates anyway (`state`, `state_with`, `state_batch`, `states_batch`,
-`states_for_bodies_batch`, …); the original dataset still rejects out-of-window
-dates, and the caller owns the risk.
+Плутон опубликован только для 1500–3000 (`VSOP2013/ephemerides/README.pdf`,
+"Remark for Pluto"), поэтому каждый контейнер хранит для Плутона это более
+узкое окно. Дата вне окна возвращает `OutOfRange`; clamp отсутствует.
+`dataset.extrapolate()` возвращает заимствованное представление
+`Extrapolating<'_>`, которое всё равно вычисляет (`state`, `state_with`,
+`state_batch`, `states_batch`, `states_for_bodies_batch`, …); исходный набор
+данных по-прежнему отклоняет даты вне окна, а риск несёт вызывающий.
 
-## Accuracy
+## Точность
 
-Against the official `.ctl` grids (33 body/date combinations per family, 11
-dates each, elements + ecliptic XYZ and velocities + ICRF XYZ and velocities):
+Против официальных сеток `.ctl` (33 комбинации тело/дата на семейство, по 11
+дат, элементы + эклиптические XYZ и скорости + ICRF XYZ и скорости):
 
-| suite | compared values | worst difference | tolerance |
-|---|---|---:|---:|
-| official `.ctl` grids (four theories) | 308 records | **5.106×10⁻¹¹** | 5.198×10⁻¹¹ |
-| long-range Chebyshev `VSOP2013_ctl.txt` | 245 vectors | **4.814×10⁻⁹ au** | 10⁻⁸ au |
+| набор | сравнено значений | худшая разность | допуск |
+|---|---:|---:|---|
+| официальные сетки `.ctl` (четыре теории) | 308 записей | **5.106×10⁻¹¹** | 5.198×10⁻¹¹ |
+| дальнодиапазонный Чебышёв `VSOP2013_ctl.txt` | 245 векторов | **4.814×10⁻⁹ au** | 10⁻⁸ au |
 
-The `.ctl` figures are at the print precision of the reference files (ten
-decimals), i.e. indistinguishable from exact. The long-range figure is the
-Chebyshev fit itself; the series evaluation is far more accurate. Per-theory
-breakdowns are printed by `tests/reference.rs`.
+Цифры `.ctl` — на точности печати эталонных файлов (десять знаков после
+запятой), то есть неотличимы от точных. Дальнодиапазонная цифра — это сам
+фит Чебышёва; вычисление серий гораздо точнее. Разбивка по теориям печатается
+`tests/reference.rs`.
 
-This comparison needs the official IMCCE files, so it is **not** part of
-pull-request CI. It runs in the weekly/manual `planetary-reference` workflow;
-see [Data](#data-fetch-only-do-not-redistribute).
+Это сравнение требует официальных файлов IMCCE, поэтому оно **не** входит в
+pull-request CI. Оно запускается в еженедельном/ручном workflow
+`planetary-reference`; см.
+[Данные](#данные-только-для-загрузки-fetch-only-не-распространять).
 
-The pull-request gate is data-free: `tests/structural.rs` covers the container
-parser, the revision-3 bank and rejection of legacy layouts, and
-`tests/reference_synthetic.rs` evaluates a schema-6 revision-3 container with
-fixed coefficients (four shared arguments over 18 terms, all six elements and
-two time powers) against a hand-summed element table and an independent
-classical Kepler solution.
+Pull-request gate не требует данных: `tests/structural.rs` покрывает парсер
+контейнеров, банк revision-3 и отклонение legacy-раскладок, а
+`tests/reference_synthetic.rs` вычисляет контейнер schema-6 revision-3 с
+фиксированными коэффициентами (четыре общих аргумента на 18 термов, все шесть
+элементов и две степени времени) против ручной таблицы сумм элементов и
+независимого классического решения Кеплера.
 
-## Performance
+## Производительность
 
-The absolute tables below were measured on 2026-12-14 on AMD Ryzen 5 3500U
-(Zen+, 4C/8T), release profile, `scaling_governor = performance`,
-~2.3–3.4 GHz, loadavg 3–5 on 8 logical CPUs (noisy machine — read the ratios)
-on schema-6 revision-2 containers with AVX2 + FMA. Revision-3 measurements
-(R5, same machine, release, `taskset`, medians) relative to revision 2:
-VSOP2013 single-date **−10.5 %**, batch of 4 **−12.9 %**, batch of 64
-**−11.9 %**; TOP2013 stays within noise (±1–2 %). Term sorting accounts for
-about 12–15 % on VSOP2013; the interleaved pair plane adds 1.7–3.3 % on
-batches; load time is unchanged within noise at R5 (baseline before P6; see
-[P6 load-time](benchmarks.md#load-time-validation-and-overlap-p6-2026-12)).
-The full VSOP2013/TOP2013 table is in [`benchmarks.md`](benchmarks.md).
+Абсолютные таблицы ниже измерены 2026-12-14 на AMD Ryzen 5 3500U (Zen+, 4C/8T),
+release-профиль, `scaling_governor = performance`, ~2.3–3.4 GHz, loadavg 3–5 на
+8 логических CPU (шумная машина — читайте отношения) на контейнерах schema-6
+revision-2 с AVX2 + FMA. Измерения revision-3 (R5, та же машина, release,
+`taskset`, медианы) относительно revision 2: VSOP2013 на одну дату
+**−10.5 %**, batch из 4 **−12.9 %**, batch из 64 **−11.9 %**; TOP2013 в
+пределах шума (±1–2 %). Сортировка термов даёт около 12–15 % на VSOP2013;
+interleaved-плоскость пар добавляет 1.7–3.3 % на batch-ах; время загрузки не
+изменилось в пределах шума на R5 (базовая линия до P6; см.
+[P6 load-time](benchmarks.md#валидация-при-загрузке-и-перекрытие-overlap-p6-2026-12)).
+Полная таблица VSOP2013/TOP2013 — в [`benchmarks.md`](benchmarks.md).
 
-Single-date paths (`state` hot path is unchanged by P1/P2):
+Пути одной даты (горячий путь `state` не изменён P1/P2):
 
-| path | ns/term | µs per date |
+| путь | ns/терм | µs на дату |
 |---|---:|---:|
-| VSOP2013, one body (Mercury) | 3.50 | 952.8 |
-| **VSOP2013, all bodies (`Shared`)** | **3.69** | **9 620** |
-| VSOP2013, all bodies (`Dense`) | 17.24 | 44 974 |
-| **TOP2013, all bodies (`Shared`)** | **2.50** | **840.2** |
-| TOP2013, all bodies (`Dense`) | 15.03 | 5 057.9 |
+| VSOP2013, одно тело (Меркурий) | 3.50 | 952.8 |
+| **VSOP2013, все тела (`Shared`)** | **3.69** | **9 620** |
+| VSOP2013, все тела (`Dense`) | 17.24 | 44 974 |
+| **TOP2013, все тела (`Shared`)** | **2.50** | **840.2** |
+| TOP2013, все тела (`Dense`) | 15.03 | 5 057.9 |
 
-### Multi-date blocking (P1)
+### Блокировка по нескольким датам (P1)
 
-VSOP2013 schema-6 revision-2 baseline, release, thin LTO, Ryzen 5 3500U,
-2026-12-14; before/after adding four-date blocking:
+Базовая линия VSOP2013 schema-6 revision-2, release, thin LTO, Ryzen 5 3500U,
+2026-12-14; до/после добавления четырёхдатной блокировки:
 
-| case | before | after | speed-up |
+| случай | до | после | ускорение |
 |---|---:|---:|---:|
-| Mercury `state_batch[4]` | 3.12 ms | 1.49 ms | 2.09× |
-| Mercury `state_batch[11]` | 7.51 ms | 5.04 ms | 1.49× |
-| Mercury `state_batch[64]` | 44.3 ms | 23.4 ms | 1.90× |
-| all bodies `states_batch[64]` | 411.7 ms | 210.9 ms | 1.95× |
-| `parallel` Mercury `state_batch[512]` | 194.0 ms | 116.3 ms | 1.67× |
-| `parallel` all bodies `states_batch[512]` | 2.243 s | 1.060 s | 2.12× |
+| Меркурий `state_batch[4]` | 3.12 ms | 1.49 ms | 2.09× |
+| Меркурий `state_batch[11]` | 7.51 ms | 5.04 ms | 1.49× |
+| Меркурий `state_batch[64]` | 44.3 ms | 23.4 ms | 1.90× |
+| все тела `states_batch[64]` | 411.7 ms | 210.9 ms | 1.95× |
+| `parallel` Меркурий `state_batch[512]` | 194.0 ms | 116.3 ms | 1.67× |
+| `parallel` все тела `states_batch[512]` | 2.243 s | 1.060 s | 2.12× |
 
-Results remain bit-identical to per-date calls. The current schema-6
-revision-3 build has worst `.ctl` difference 5.106×10⁻¹¹ (tolerance
-5.198×10⁻¹¹) and long-range Chebyshev worst 4.814×10⁻⁹ au (tolerance 10⁻⁸ au).
+Результаты остаются побитово идентичными вызовам по датам. Текущая сборка
+schema-6 revision-3 имеет худшую разность `.ctl` 5.106×10⁻¹¹ (допуск
+5.198×10⁻¹¹) и худшее дальнодиапазонное значение Чебышёва 4.814×10⁻⁹ au
+(допуск 10⁻⁸ au).
 
-### Load time and verification (P2)
+### Время загрузки и проверка (P2)
 
-These P2 figures are the **baseline before P6**. Release, `taskset`, medians,
-2026-12, measured on the revision-2 VSOP2013 container (57.64 MB);
-revision-3 load time was unchanged within noise at R5, before P6:
+Эти цифры P2 — **базовая линия до P6**. Release, `taskset`, медианы, 2026-12,
+измерено на контейнере VSOP2013 revision-2 (57.64 MB); время загрузки
+revision-3 не изменилось в пределах шума на R5 до P6:
 
-| path | before | after | speed-up |
+| путь | до | после | ускорение |
 |---|---:|---:|---:|
 | `Container::parse`, `Verify::Payload` | 85.5 ms | 53.0 ms | 1.61× |
 | `Container::parse`, `Verify::HeaderOnly` | 51.0 ms | 18.1 ms | 2.82× |
 | `open_path_with_verify(Payload)` + `dataset()` | 150.0 ms | 80.2 ms | 1.87× |
 | `open_path_with_verify(HeaderOnly)` + `dataset()` | 63.0 ms | 26.9 ms | 2.34× |
 
-The gain comes from vectorised finite/index validation in `octant-data` (the
-semantics are unchanged); `sha2` already uses runtime SHA-NI on x86/x86-64
-(1.02 GB/s vs 0.15 GB/s with the software fallback, no `asm` feature enabled).
-`HeaderOnly` skips only the payload SHA-256, as described in
-[Load and verification](#load-and-verification). The hot `state()` path is
-unchanged.
+Прирост даёт векторизованная проверка конечности/индексов в `octant-data`
+(семантика не изменилась); `sha2` уже использует runtime SHA-NI на x86/x86-64
+(1.02 GB/s против 0.15 GB/s с программным fallback, фича `asm` не включена).
+`HeaderOnly` пропускает только SHA-256 payload, как описано в
+[Загрузка и проверка](#загрузка-и-проверка). Горячий путь `state()` не
+изменился.
 
-P6 (parallel validation + SHA overlap, schema-6 revision-3 containers, AMD
-Ryzen 5 3500U, release, `taskset`, 6 alternating rounds, medians against
-`HEAD` `6cbbc76`) measured on VSOP2013:
+P6 (параллельная валидация + overlap SHA, контейнеры schema-6 revision-3, AMD
+Ryzen 5 3500U, release, `taskset`, 6 чередующихся раундов, медианы против `HEAD`
+`6cbbc76`), измерено на VSOP2013:
 
-| scenario | before | after | speed-up |
+| сценарий | до | после | ускорение |
 |---|---:|---:|---:|
 | `container.header` | 21.88 ms | 7.72 ms | 2.84× |
 | `container.payload` | 55.12 ms | 34.19 ms | 1.61× |
 | `file.header` | 30.19 ms | 14.81 ms | 2.04× |
 | `file.payload` | 85.46 ms | 52.01 ms | 1.64× |
 
-Steady TOP2013 improved from 2.77 → 1.09 ms (header) and 6.88 → 4.47 ms
-(payload); `sha256` alone is unchanged (`sha2 = "=0.10.9"`, SHA-NI). The
-complete table, allocation counts and thread-pool notes are in
-[`benchmarks.md`](benchmarks.md#load-time-validation-and-overlap-p6-2026-12).
-Reproduce the load measurement with:
+Установившийся TOP2013 улучшился с 2.77 → 1.09 ms (header) и 6.88 → 4.47 ms
+(payload); один только `sha256` не изменился (`sha2 = "=0.10.9"`, SHA-NI).
+Полная таблица, счётчики аллокаций и заметки о пуле потоков — в
+[`benchmarks.md`](benchmarks.md#валидация-при-загрузке-и-перекрытие-overlap-p6-2026-12).
+Воспроизвести измерение загрузки:
 
 ```bash
 cargo test -p octant-planetary --release --test file_verify -- --ignored --nocapture
 ```
 
-Reproduce the throughput figures with:
+Воспроизвести цифры пропускной способности:
 
 ```bash
 cargo bench -p octant-planetary
 ```
 
-## Data: fetch-only, do not redistribute
+## Данные: только для загрузки (fetch-only), не распространять
 
-The series are IMCCE data and their use is subject to conditions
-(<https://www.imcce.fr/mentions-legales>). They are **not** in this repository,
-not in the published crates and not in any release archive of the library.
+Серии — данные IMCCE, и их использование подчинено условиям
+(<https://www.imcce.fr/mentions-legales>). Они **не** входят в этот репозиторий,
+в опубликованные крейты и ни в один релизный архив библиотеки.
 
 ```bash
 scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
@@ -360,32 +369,33 @@ export OCTANT_DATA_DIR=/tmp/octant-planetary-out
 # export OCTANT_PLANETARY_FILE=/tmp/octant-planetary-out/vsop2013.octant
 ```
 
-`convert` writes schema-6 revision-3 containers; there is no flag to write a
-legacy layout. `scripts/fetch-planetary-data.sh` pins every URL and
-SHA-256 and prints the conditions; `cargo xtask planetary convert` refuses to
-write inside a repository. See `NOTICE` for the attribution.
+`convert` пишет контейнеры schema-6 revision-3; флага для записи legacy-раскладки
+нет. `scripts/fetch-planetary-data.sh` закрепляет каждый URL и SHA-256 и
+печатает условия; `cargo xtask planetary convert` отказывается писать внутрь
+репозитория. См. `NOTICE` об атрибуции.
 
-Tests and benchmarks read `OCTANT_PLANETARY_DIR` and default to
-`/tmp/octant-planetary-out` when it is unset; point it at the
-directory you converted if you used a different `--out`.
+Тесты и бенчмарки читают `OCTANT_PLANETARY_DIR` и по умолчанию используют
+`/tmp/octant-planetary-out`, когда переменная не задана; направьте её на
+каталог, в который вы конвертировали, если использовали другой `--out`.
 
-### CI: data-free in pull requests, official in the scheduled run
+### CI: без данных в запросах на слияние, официальные данные в плановом прогоне
 
-Pull-request CI never downloads the series. It runs `tests/structural.rs`,
-`tests/schema6.rs` and `tests/reference_synthetic.rs`: the last builds a
-schema-6 revision-3 container with known coefficients (four shared arguments
-over 18 terms, all six elements and both time powers), checks the elements
-against a hand sum and the state against an independent Kepler solution.
-`tests/reference.rs` compiles but is a no-op when the data are absent.
+Pull-request CI никогда не скачивает серии. Он запускает `tests/structural.rs`,
+`tests/schema6.rs` и `tests/reference_synthetic.rs`: последний строит контейнер
+schema-6 revision-3 с известными коэффициентами (четыре общих аргумента на 18
+термов, все шесть элементов и обе степени времени), проверяет элементы против
+ручной суммы, а состояние — против независимого решения Кеплера.
+`tests/reference.rs` компилируется, но при отсутствии данных ничего не делает.
 
-The official `.ctl` comparison runs in
-`.github/workflows/planetary-reference.yml`, scheduled weekly and available via
-*Run workflow*. It fetches the raw series and converts them into schema-6
-revision-3 containers under `/tmp`, then runs `tests/reference` against the
-`.ctl` grids and the long-range Chebyshev vectors. Nothing is committed, cached
-or uploaded, because the IMCCE conditions forbid redistribution.
+Сравнение с официальными `.ctl` запускается в
+`.github/workflows/planetary-reference.yml`, еженедельно по расписанию и
+доступно через *Run workflow*. Он загружает сырые серии и конвертирует их в
+контейнеры schema-6 revision-3 в `/tmp`, затем запускает `tests/reference`
+против сеток `.ctl` и дальнодиапазонных векторов Чебышёва. Ничто не
+коммитится, не кешируется и не загружается, потому что условия IMCCE запрещают
+распространение.
 
-Local equivalent:
+Локальный эквивалент:
 
 ```bash
 scripts/fetch-planetary-data.sh /tmp/octant-planetary-data
@@ -400,48 +410,48 @@ OCTANT_PLANETARY_DATA=/tmp/octant-planetary-data \
 cargo test -p octant-planetary --test structural --test reference_synthetic --test schema6
 ```
 
-The four container names are on the `DataRoot` name allowlist
-(`octant_data::path::ALLOWED_FILE_NAMES`), so `File::open`/`open_from_env` find
-them in `OCTANT_DATA_DIR` by exact name. An explicit `OCTANT_PLANETARY_FILE` is
-confined to the canonical `OCTANT_DATA_DIR` root: `OCTANT_DATA_DIR` is required
-whenever the explicit variable is set (otherwise the loader returns
-`LoadError::DataDirRequiredForExplicitPath`), and paths outside the root
-(including absolute/`..` escapes) or symlinks are rejected with
-`LoadError::PathNotAllowed` / `LoadError::SymlinkNotAllowed`.
-`DataRoot::new` allows up to 128 MiB per file — a resource limit, not a security
-boundary — which covers every revision-3 container: TOP2010/TOP2013 (5.46 and
-6.75 MB), VSOP2010 (50.77 MB) and VSOP2013 (52.40 MB). Use
-`DataRoot::with_max_file_size` only if you want a tighter bound.
+Четыре имени контейнеров входят в name allowlist `DataRoot`
+(`octant_data::path::ALLOWED_FILE_NAMES`), поэтому `File::open`/`open_from_env`
+находят их в `OCTANT_DATA_DIR` по точному имени. Явный
+`OCTANT_PLANETARY_FILE` ограничен каноническим корнем `OCTANT_DATA_DIR`:
+`OCTANT_DATA_DIR` обязателен всякий раз, когда задана явная переменная (иначе
+загрузчик возвращает `LoadError::DataDirRequiredForExplicitPath`), а пути вне
+корня (включая абсолютные/`..`-выходы) или симлинки отклоняются с
+`LoadError::PathNotAllowed` / `LoadError::SymlinkNotAllowed`. `DataRoot::new`
+разрешает до 128 MiB на файл — это ресурсный лимит, а не граница безопасности —
+что покрывает каждый контейнер revision-3: TOP2010/TOP2013 (5.46 и 6.75 MB),
+VSOP2010 (50.77 MB) и VSOP2013 (52.40 MB). Используйте
+`DataRoot::with_max_file_size`, только если хотите более строгую границу.
 
-## Features
+## Фичи
 
-| feature | default | effect |
+| фича | по умолчанию | эффект |
 |---|---|---|
-| `std` | yes | `std` support; required by `mmap`, `simd` and `parallel` |
-| `mmap` | yes | memory-mapped file loading |
-| `copy-fallback` | no | read the file into memory instead of mapping it |
-| `simd` | yes | compile the AVX2 kernel and dispatch at run time |
-| `force-scalar` | no | never select the intrinsic kernel |
-| `parallel` | no | evaluate `state_batch` dates on a rayon pool; also enables `octant-data/parallel` (parallel validation and SHA overlap for containers ≥ 2 MiB with ≥ 2 sections, which covers all four planetary containers) |
-| `libm` | no | `sqrt`/`atan2`/`hypot`/`powf` (and platform-quality `sin`/`cos` beyond `LIMIT`) for `no_std` builds |
-| `bench-kernels` | no | cross-kernel measurement hooks (not stable) |
+| `std` | да | поддержка `std`; требуется для `mmap`, `simd` и `parallel` |
+| `mmap` | да | загрузка файла через memory mapping |
+| `copy-fallback` | нет | читать файл в память вместо отображения |
+| `simd` | да | скомпилировать ядро AVX2 и диспетчеризировать во время выполнения |
+| `force-scalar` | нет | никогда не выбирать интринсик-ядро |
+| `parallel` | нет | вычислять даты `state_batch` на пуле rayon; также включает `octant-data/parallel` (параллельная валидация и overlap SHA для контейнеров ≥ 2 MiB с ≥ 2 секциями, что покрывает все четыре планетарных контейнера) |
+| `libm` | нет | `sqrt`/`atan2`/`hypot`/`powf` (и платформенное качество `sin`/`cos` за `LIMIT`) для сборок `no_std` |
+| `bench-kernels` | нет | хуки межъядерных измерений (не стабильно) |
 
-`no_std` builds need `libm`; the shared argument table uses `alloc` in both
-modes. `octant-series` itself compiles without `std` or `libm` (portable
-`sin`/`cos` fallback up to `LIMIT = 1e8`), but this crate's `math.rs` shims
-return `NaN` for `sqrt`/`atan2`/`hypot`/`powf` without `libm`, and `lib.rs`
-rejects `no_std` without `libm` with `compile_error!` (the failure is in the
-orbit/frame math, not `sin`/`cos`). `force-scalar` only changes run-time
-selection, so the SIMD code stays compiled and linted while CI exercises the
-portable path.
+Сборкам `no_std` нужен `libm`; таблица общих аргументов использует `alloc` в
+обоих режимах. Сам `octant-series` компилируется без `std` и `libm`
+(переносимый fallback `sin`/`cos` до `LIMIT = 1e8`), но шимы `math.rs` этого
+крейта без `libm` возвращают `NaN` для `sqrt`/`atan2`/`hypot`/`powf`, а
+`lib.rs` отклоняет `no_std` без `libm` через `compile_error!` (сбой в орбитной/
+frame-математике, а не в `sin`/`cos`). `force-scalar` меняет только выбор во
+время выполнения, поэтому SIMD-код остаётся скомпилированным и проверяемым
+линтером, пока CI упражняет переносимый путь.
 
 ## `unsafe`
 
-The crate is `forbid(unsafe_code)`. The `sin`/`cos` kernels and their
-AVX2 256-bit primary (SSE4.1 fallback) dispatch live in `octant-series`, which
-owns the workspace's only SIMD `unsafe` module (`sincos/x86.rs`). The workspace
-allowlist is three files with five `#[allow(unsafe_code)]` attributes:
+Крейт — `forbid(unsafe_code)`. Ядра `sin`/`cos` и их AVX2 256-bit основная
+(SSE4.1 fallback) диспетчеризация живут в `octant-series`, который владеет
+единственным SIMD-модулем `unsafe` workspace (`sincos/x86.rs`). Allowlist
+workspace — три файла с пятью `#[allow(unsafe_code)]`-атрибутами:
 `octant-data/src/mmap.rs` (1, read-only map),
-`octant-data/src/container.rs` (3, `F64Array`/`I16Array`/`U16Array::as_slice`)
-and `octant-series/src/sincos/x86.rs` (1). `KernelKind` remains the public
-vocabulary and maps onto a shared `KernelSet`.
+`octant-data/src/container.rs` (3, `F64Array`/`I16Array`/`U16Array::as_slice`) и
+`octant-series/src/sincos/x86.rs` (1). `KernelKind` остаётся публичным
+словарём и отображается на общий `KernelSet`.

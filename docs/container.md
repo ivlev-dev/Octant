@@ -1,166 +1,167 @@
-# `.octant` container format
+# Формат контейнера `.octant`
 
-Status: the shipped format is `format_version = 3` with `term_schema = 6` and
-the revision-3 192-byte `OCTBANK3` bank (`bank_version = 3`). It is the only
-layout the reader accepts; the converter (`cargo xtask`) writes nothing else.
-VSOP87 A–E and ELP2000-82B are committed in this format, and the fetch-only
-planetary theories (VSOP2013/VSOP2010/TOP2013/TOP2010) are converted to it.
-Older containers are rejected: `format_version` 1 or 2 raises
-`DataError::UnsupportedVersion`, and a bank whose revision is not 3 raises
-`DataError::UnsupportedBankVersion`; there is no fallback reader.
+Статус: поставляемый формат — `format_version = 3` с `term_schema = 6` и
+revision-3 банком `OCTBANK3` размером 192 байта (`bank_version = 3`). Это
+единственная раскладка, которую принимает ридер; конвертер (`cargo xtask`) не
+пишет ничего другого. VSOP87 A–E и ELP2000-82B закоммичены в этом формате, а
+fetch-only планетарные теории (VSOP2013/VSOP2010/TOP2013/TOP2010)
+конвертируются в него. Старые контейнеры отклоняются: `format_version` 1 или 2
+даёт `DataError::UnsupportedVersion`, а банк, чья ревизия не равна 3, —
+`DataError::UnsupportedBankVersion`; fallback-ридера нет.
 
-The container is a self-describing, mmap-friendly, little-endian binary file.
-One file represents one theory variant (for example `vsop87a.octant` or
-`elp82b.octant`) and contains many sections. A section is one series of one
-body and one coordinate component, identified by
+Контейнер — это самоописывающий, удобный для mmap, little-endian бинарный
+файл. Один файл представляет один вариант теории (например,
+`vsop87a.octant` или `elp82b.octant`) и содержит много секций. Секция — одна
+серия одного тела и одной координатной компоненты, идентифицируемая
 `(body_id, coordinate, series_id, alpha)`.
 
-All multi-byte values are little-endian. All offsets are absolute byte offsets
-from the beginning of the file. Scalar decoders use `from_le_bytes` on byte
-slices, so the file can be read without alignment assumptions. The optional
-zero-copy `F64Array`/`I16Array`/`U16Array::as_slice` helpers in `octant-data`
-require native little-endian, whole elements and alignment; they return `None`
-otherwise, and callers fall back to the `from_le_bytes`/iterator path. Those
-three helpers are the only audited `unsafe` code in `container.rs`.
+Все многобайтовые значения — little-endian. Все смещения — абсолютные байтовые
+смещения от начала файла. Скалярные декодеры используют `from_le_bytes` по
+байтовым срезам, поэтому файл можно читать без предположений о выравнивании.
+Опциональные zero-copy-хелперы `F64Array`/`I16Array`/`U16Array::as_slice` в
+`octant-data` требуют native little-endian, целых элементов и выравнивания;
+иначе они возвращают `None`, а вызывающие переходят на путь
+`from_le_bytes`/итератора. Эти три хелпера — единственный аудированный
+`unsafe`-код в `container.rs`.
 
-## 1. Terminology
+## 1. Терминология
 
-| Term | Meaning |
+| Термин | Значение |
 |---|---|
-| container | one `.octant` file |
-| section | terms of one body, one coordinate component, one series and one time exponent |
-| term | one additive contribution of a series |
-| `T` | theory time argument from J2000 (VSOP87: Julian millennia, ELP: Julian centuries) |
-| payload | every byte after the 128-byte header |
+| контейнер | один файл `.octant` |
+| секция | термы одного тела, одной координатной компоненты, одной серии и одной степени времени |
+| терм | один аддитивный вклад серии |
+| `T` | аргумент времени теории от J2000 (VSOP87: юлианские тысячелетия, ELP: юлианские века) |
+| payload | все байты после 128-байтного заголовка |
 
-The coordinate component index (`1..3`) is stored in the section record. The
-coordinate *kind* (XYZ or LBR) is stored per section as `coordinate_system`.
+Индекс координатной компоненты (`1..3`) хранится в записи секции. *Вид*
+координат (XYZ или LBR) хранится для каждой секции в `coordinate_system`.
 
-## 2. Header (128 bytes)
+## 2. Заголовок (128 байт)
 
-| Offset | Size | Field | Value / meaning |
+| Смещение | Размер | Поле | Значение / смысл |
 |---:|---:|---|---|
 | 0 | 8 | `magic` | `OCTANT\0\0` |
 | 8 | 2 | `format_version` | `3` |
 | 10 | 2 | `header_len` | `128` |
 | 12 | 4 | `endianness` | `0x01020304` |
-| 16 | 4 | `flags` | `0`; bit 0 signals a metadata blob |
-| 20 | 2 | `theory_id` | non-zero; see §7 |
-| 22 | 2 | reserved | zero |
-| 24 | 8 | `total_len` | file length, multiple of 8 |
+| 16 | 4 | `flags` | `0`; бит 0 сигнализирует metadata-блоб |
+| 20 | 2 | `theory_id` | ненулевой; см. §7 |
+| 22 | 2 | зарезервировано | ноль |
+| 24 | 8 | `total_len` | длина файла, кратная 8 |
 | 32 | 8 | `section_table_offset` | `128` |
 | 40 | 8 | `section_table_len` | `112 * section_count` |
 | 48 | 4 | `section_count` | `> 0` |
-| 52 | 4 | reserved | zero |
-| 56 | 32 | `payload_sha256` | SHA-256 of `bytes[128..total_len]` |
-| 88 | 8 | `metadata_offset` | `0` if absent |
-| 96 | 8 | `metadata_len` | `0` if absent |
-| 104 | 24 | reserved | zero |
+| 52 | 4 | зарезервировано | ноль |
+| 56 | 32 | `payload_sha256` | SHA-256 от `bytes[128..total_len]` |
+| 88 | 8 | `metadata_offset` | `0`, если metadata отсутствует |
+| 96 | 8 | `metadata_len` | `0`, если metadata отсутствует |
+| 104 | 24 | зарезервировано | ноль |
 
-Invariants:
+Инварианты:
 
 - `header_len == 128`, `section_table_offset == 128`,
   `section_table_len == 112 * section_count`, `section_count > 0`;
 - `total_len == file length`, `total_len % 8 == 0`;
 - `terms_start = 128 + section_table_len`;
-- every `term_offset >= terms_start`, is 8-aligned, and
-  `term_offset + term_len <= metadata_offset` (or `<= total_len` without
+- каждый `term_offset >= terms_start` выровнен на 8, и
+  `term_offset + term_len <= metadata_offset` (или `<= total_len` без
   metadata);
-- `metadata_offset == 0` if and only if `metadata_len == 0`; metadata is
-  8-aligned, follows the terms, ends at `total_len` within less than 8 bytes of
-  zero padding, and its flag bit agrees with `metadata_len != 0`;
-- the header itself is not covered by `payload_sha256`; its fields are
-  validated structurally. The SHA-256 of the complete file is recorded only in
-  the external `SHA256SUMS`.
+- `metadata_offset == 0` тогда и только тогда, когда `metadata_len == 0`;
+  metadata выровнена на 8, следует за термами, заканчивается на `total_len` с
+  менее чем 8 байтами нулевого padding, и её бит флага согласован с
+  `metadata_len != 0`;
+- сам заголовок не покрывается `payload_sha256`; его поля валидируются
+  структурно. SHA-256 всего файла записывается только во внешний `SHA256SUMS`.
 
-Any other `format_version` (notably 1 and 2) is rejected with
+Любой другой `format_version` (в частности 1 и 2) отклоняется с
 `DataError::UnsupportedVersion`.
 
-## 3. Section table (112 bytes per section)
+## 3. Таблица секций (112 байт на секцию)
 
-| Offset | Size | Field |
+| Смещение | Размер | Поле |
 |---:|---:|---|
 | 0 | 2 | `body_id` |
 | 2 | 1 | `frame` |
-| 3 | 1 | `coordinate_system` (1 = XYZ, 2 = LBR, 3 = elements) |
+| 3 | 1 | `coordinate_system` (1 = XYZ, 2 = LBR, 3 = элементы) |
 | 4 | 2 | `units` |
 | 6 | 1 | `time_scale` |
 | 7 | 1 | `kind` |
-| 8 | 2 | `term_schema` (always `6`) |
+| 8 | 2 | `term_schema` (всегда `6`) |
 | 10 | 1 | `alpha` (`t_power`) |
-| 11 | 1 | `coordinate` (component index `1..3`, or `1..6` for elements) |
-| 12 | 2 | `term_size` (always `0`: terms live in a bank) |
-| 14 | 2 | reserved |
-| 16 | 8 | `validity_start` (JD in `time_scale`) |
+| 11 | 1 | `coordinate` (индекс компоненты `1..3` или `1..6` для элементов) |
+| 12 | 2 | `term_size` (всегда `0`: термы лежат в банке) |
+| 14 | 2 | зарезервировано |
+| 16 | 8 | `validity_start` (JD в `time_scale`) |
 | 24 | 8 | `validity_end` |
-| 32 | 8 | `term_offset` (absolute) |
-| 40 | 8 | `term_len` (bank length in bytes) |
+| 32 | 8 | `term_offset` (абсолютное) |
+| 40 | 8 | `term_len` (длина банка в байтах) |
 | 48 | 8 | `term_count` |
-| 56 | 8 | reserved |
+| 56 | 8 | зарезервировано |
 | 64 | 1 | `arg_count` (`0..=17`) |
 | 65 | 1 | `coef_count` (`0..=6`) |
-| 66 | 1 | `arg_set` (`0` custom, `1..=6` theory catalogs) |
-| 67 | 1 | `param_set` (`0..=6` parameter sets) |
+| 66 | 1 | `arg_set` (`0` пользовательский, `1..=6` каталоги теорий) |
+| 67 | 1 | `param_set` (`0..=6` наборы параметров) |
 | 68 | 17 | `arg_ids: [u8; 17]` |
 | 85 | 1 | `arg_max_power` (`0..=4`) |
-| 86 | 1 | `cal_kind` (`0` none, `1` ELP82B main) |
+| 86 | 1 | `cal_kind` (`0` нет, `1` главная проблема ELP82B) |
 | 87 | 1 | `cal_count` (`0..=8`) |
 | 88 | 1 | `has_period` (`0`/`1`) |
 | 89 | 8 | `cal_param_ids: [u8; 8]` |
 | 97 | 2 | `series_id` |
-| 99 | 1 | `time_unit` (`1` millennium, `2` century) |
-| 100 | 1 | `bank_mode` (`1` linear-shared, `2` linear per-term, `3` multi-argument) |
-| 101 | 11 | reserved (zero) |
+| 99 | 1 | `time_unit` (`1` тысячелетие, `2` век) |
+| 100 | 1 | `bank_mode` (`1` линейный общий, `2` линейный per-term, `3` многоаргументный) |
+| 101 | 11 | зарезервировано (ноль) |
 
-Rules:
+Правила:
 
 - `body_id != 0`; `frame`, `coordinate_system`, `units`, `time_scale`, `kind`,
-  `term_schema`, `time_unit` and `bank_mode` are known identifiers;
+  `term_schema`, `time_unit` и `bank_mode` — известные идентификаторы;
 - `term_schema == 6`, `term_size == 0`, `term_count > 0`, `term_len > 0`;
-- `term_offset` is 8-aligned and every term range lies inside the file;
-  section term ranges are disjoint and ascending in table order;
-- `alpha` is `0..=20`; `validity_start`/`validity_end` are finite and
+- `term_offset` выровнен на 8, и каждый диапазон термов лежит внутри файла;
+  диапазоны термов секций не пересекаются и возрастают в порядке таблицы;
+- `alpha` лежит в `0..=20`; `validity_start`/`validity_end` конечны и
   `start <= end`;
-- sections are sorted by `(body_id, coordinate, series_id, alpha)` and the key
-  strictly increases; bodies appear in non-decreasing order;
-- all sections of one `body_id` share `frame`, `coordinate_system`, `units`,
-  `time_scale` and the exact validity interval, but may mix series, bank modes,
-  counts and kinds.
+- секции отсортированы по `(body_id, coordinate, series_id, alpha)`, и ключ
+  строго возрастает; тела идут в неубывающем порядке;
+- все секции одного `body_id` разделяют `frame`, `coordinate_system`, `units`,
+  `time_scale` и точный интервал validity, но могут смешивать серии, режимы
+  банков, счётчики и виды.
 
-`series_id` identifies independent series of one body. ELP82B uses the ELP file
-number (`1..36`); VSOP87 and the planetary theories use `0`.
+`series_id` идентифицирует независимые серии одного тела. ELP82B использует
+номер файла ELP (`1..36`); VSOP87 и планетарные теории используют `0`.
 
-`arg_ids` names the fundamental arguments used by the terms, in the order in
-which the terms store their multipliers:
+`arg_ids` именует фундаментальные аргументы, используемые термами, в порядке, в
+котором термы хранят свои множители:
 
-| ID | Argument |
+| ID | Аргумент |
 |---:|---|
 | 0 | `D` |
 | 1 | `l'` (`lp`) |
 | 2 | `l` |
 | 3 | `F` |
-| 4 | Mercury |
-| 5 | Venus |
-| 6 | Earth–Moon barycentre |
-| 7 | Mars |
-| 8 | Jupiter |
-| 9 | Saturn |
-| 10 | Uranus |
-| 11 | Neptune |
+| 4 | Меркурий |
+| 5 | Венера |
+| 6 | барицентр Земля–Луна |
+| 7 | Марс |
+| 8 | Юпитер |
+| 9 | Сатурн |
+| 10 | Уран |
+| 11 | Нептун |
 | 12 | `ζ` (`zeta`) |
-| 13 | Vesta mean longitude |
-| 14 | Iris mean longitude |
-| 15 | Bamberga mean longitude |
-| 16 | Ceres mean longitude |
-| 17 | Pallas mean longitude |
-| 18 | Jupiter–Saturn beat frequency `μ` |
+| 13 | средняя долгота Весты |
+| 14 | средняя долгота Ириды |
+| 15 | средняя долгота Бамберги |
+| 16 | средняя долгота Цереры |
+| 17 | средняя долгота Паллады |
+| 18 | частота биений Юпитер–Сатурн `μ` |
 
-Only the first `arg_count` identifiers are used; the rest must be zero.
-Identifiers must be known and unique among the used entries.
+Используются только первые `arg_count` идентификаторов; остальные должны быть
+нулями. Используемые идентификаторы должны быть известными и уникальными.
 
-`cal_param_ids` names the calibration partial derivatives:
+`cal_param_ids` именует частные производные калибровки:
 
-| ID | Parameter |
+| ID | Параметр |
 |---:|---|
 | 0 | `DELNU` |
 | 1 | `DELNP` |
@@ -168,31 +169,31 @@ Identifiers must be known and unique among the used entries.
 | 3 | `DELE` |
 | 4 | `DELEP` |
 
-Only the first `cal_count` identifiers are used. `cal_count > 0` requires
-`cal_kind != 0`, and `cal_count == 0` requires `cal_kind == 0`.
+Используются только первые `cal_count` идентификаторов. `cal_count > 0`
+требует `cal_kind != 0`, а `cal_count == 0` требует `cal_kind == 0`.
 
-Numeric identifiers:
+Числовые идентификаторы:
 
-| Field | Values |
+| Поле | Значения |
 |---|---|
-| `frame` | 1 heliocentric ecliptic J2000; 2 heliocentric ecliptic of date; 3 barycentric ecliptic J2000; 4 geocentric ecliptic J2000 |
-| `coordinate_system` | 1 XYZ; 2 LBR; 3 elliptic elements (6 components) |
-| `units` | 1 AU + rad; 2 AU + rad + dimensionless; 3 km + rad; 4 arcsec + km (ELP) |
+| `frame` | 1 гелиоцентрическая эклиптика J2000; 2 гелиоцентрическая эклиптика даты; 3 барицентрическая эклиптика J2000; 4 геоцентрическая эклиптика J2000 |
+| `coordinate_system` | 1 XYZ; 2 LBR; 3 эллиптические элементы (6 компонент) |
+| `units` | 1 AU + rad; 2 AU + rad + безразмерные; 3 km + rad; 4 arcsec + km (ELP) |
 | `time_scale` | 1 TDB; 2 TT; 3 UTC |
-| `kind` | 1 single-argument cosine; 2 multi-argument sine, or `S·sin(F)+C·cos(F)` for a linear bank; 3 multi-argument cosine |
-| `term_schema` | `6` only |
-| `time_unit` | 1 Julian millennium; 2 Julian century |
-| `bank_mode` | 1 linear-shared; 2 linear per-term; 3 multi-argument |
-| `arg_set` | 0 custom; 1 ELP82B; 2 ELP/MPP02; 3 VSOP2013; 4 VSOP2010; 5 TOP2013; 6 TOP2010 |
-| `param_set` | 0 theory default; 1 ELP82B DE200; 2..4 ELP/MPP02 models; 5 INPOP10a masses; 6 DE405 masses |
+| `kind` | 1 одноаргументный косинус; 2 многоаргументный синус, или `S·sin(F)+C·cos(F)` для линейного банка; 3 многоаргументный косинус |
+| `term_schema` | только `6` |
+| `time_unit` | 1 юлианское тысячелетие; 2 юлианский век |
+| `bank_mode` | 1 линейный общий; 2 линейный per-term; 3 многоаргументный |
+| `arg_set` | 0 пользовательский; 1 ELP82B; 2 ELP/MPP02; 3 VSOP2013; 4 VSOP2010; 5 TOP2013; 6 TOP2010 |
+| `param_set` | 0 параметры теории по умолчанию; 1 ELP82B DE200; 2..4 модели ELP/MPP02; 5 массы INPOP10a; 6 массы DE405 |
 
-## 4. Term schema 6 — unified term bank
+## 4. Схема термов 6 — единый банк термов
 
-`term_size == 0`; the section points at one `OCTBANK3` bank of `term_len`
-bytes. The bank header is 192 bytes and is identical for every mode; the flags
-select a linear bank (shared or per-term phases) or a multi-argument bank.
+`term_size == 0`; секция указывает на один банк `OCTBANK3` размером `term_len`
+байт. Заголовок банка — 192 байта, одинаков для каждого режима; флаги выбирают
+линейный банк (общие или per-term фазы) либо многоаргументный банк.
 
-Contribution of a **linear** term `i`, multiplied by the section's `T^alpha`:
+Вклад **линейного** терма `i`, умноженный на `T^alpha` секции:
 
 ```text
 F_i = phi0_k + phi1_k*T          (shared table, k = index_i)
@@ -200,14 +201,14 @@ F_i = phi0_i + phi1_i*T          (per-term planes)
 value_i = S_i*sin(F_i) + C_i*cos(F_i)
 ```
 
-VSOP87 stores `S = 0` (as a logical zero `ZERO_S` plane), `C = A`,
-`phi0 = B`, `phi1 = C`, `time_unit = 1`, `alpha = 0..=5`. Planetary series
-store the official `S`/`C` with `time_unit = 1`, `alpha = 0..=20`; the
-reference converter interleaves `S`/`C` in one pair plane when both are
-present and uses `ZERO_S` for the all-zero sine sections. ELP82B perturbations
-store `S = A`, `C = 0` (as `ZERO_C`), `time_unit = 2`, `alpha = 0..=2`.
+VSOP87 хранит `S = 0` (как логический ноль `ZERO_S`-плоскости), `C = A`,
+`phi0 = B`, `phi1 = C`, `time_unit = 1`, `alpha = 0..=5`. Планетарные серии
+хранят официальные `S`/`C` с `time_unit = 1`, `alpha = 0..=20`; эталонный
+конвертер чередует `S`/`C` в одной плоскости пар, когда присутствуют обе, и
+использует `ZERO_S` для полностью нулевых секций синуса. Возмущения ELP82B
+хранят `S = A`, `C = 0` (как `ZERO_C`), `time_unit = 2`, `alpha = 0..=2`.
 
-Contribution of a **multi-argument** term `i`:
+Вклад **многоаргументного** терма `i`:
 
 ```text
 F_i = B_i + Σ_j m_ij * arg_j(t)
@@ -215,385 +216,389 @@ A_eff = A_i + cal.b_i + Σ_k partials_ik * Δ_k
 value_i = T^alpha * A_eff * sin_or_cos(F_i)
 ```
 
-`kind = 2` selects sine, `kind = 3` cosine. This is the ELP82B main problem:
+`kind = 2` выбирает синус, `kind = 3` — косинус. Это main problem ELP82B:
 `time_unit = 2`, `arg_max_power = 4`, `arg_ids = [D, lp, l, F]`,
-`coef_count = 6`, `cal_kind = 1`, `cal_count = 5`, no period. The shipped
-ELP82B main problem uses `ZERO_B` and `ZERO_CAL_B`: the phase and bias planes
-are logically zero (no bytes, `cal.b = 0`), while the calibration partial
-derivatives remain present and are still applied. `arg_count` and
-`arg_max_power` are shared by every term of the section.
+`coef_count = 6`, `cal_kind = 1`, `cal_count = 5`, без периода. Поставляемый
+main problem ELP82B использует `ZERO_B` и `ZERO_CAL_B`: плоскости фазы и
+смещения — логические нули (без байтов, `cal.b = 0`), тогда как плоскости
+частных производных калибровки остаются присутствующими и всё ещё
+применяются. `arg_count` и `arg_max_power` общие для всех термов секции.
 
-### 4.1 Bank header (192 bytes)
+### 4.1 Заголовок банка (192 байта)
 
-| Offset | Size | Field |
+| Смещение | Размер | Поле |
 |---:|---:|---|
-| 0 | 8 | magic `OCTBANK3` |
-| 8 | 8 | flags |
-| 16 | 8 | `count`, must equal `term_count` |
-| 24 | 8 | `args_off` (absolute; `0` = no shared table) |
-| 32 | 8 | `args_count` (`0` = no shared table; otherwise `1..=65 536`) |
+| 0 | 8 | магическое число `OCTBANK3` |
+| 8 | 8 | флаги |
+| 16 | 8 | `count`, должен равняться `term_count` |
+| 24 | 8 | `args_off` (абсолютное; `0` = нет общей таблицы) |
+| 32 | 8 | `args_count` (`0` = нет общей таблицы; иначе `1..=65 536`) |
 | 40 | 8 | `s_off` |
 | 48 | 8 | `c_off` |
-| 56 | 8 | `idx_off` (`u16 × count`; `0` = no index) |
-| 64 | 8 | `phi0_off` (per-term; `0` = shared table) |
-| 72 | 8 | `phi1_off` (per-term) |
-| 80 | 8 | `a_off` (multi-argument `A`) |
-| 88 | 8 | `b_off` (multi-argument `B`/phase) |
+| 56 | 8 | `idx_off` (`u16 × count`; `0` = нет индекса) |
+| 64 | 8 | `phi0_off` (на терм; `0` = общая таблица) |
+| 72 | 8 | `phi1_off` (на терм) |
+| 80 | 8 | `a_off` (многоаргументный `A`) |
+| 88 | 8 | `b_off` (многоаргументный `B`/фаза) |
 | 96 | 8 | `m_off` (`i16 × arg_count × count`) |
 | 104 | 8 | `coef_off` (`f64 × coef_count × count`) |
 | 112 | 8 | `cal_b_off` |
 | 120 | 8 | `cal_partials_off` (`f64 × cal_count × count`) |
 | 128 | 8 | `period_off` |
-| 136 | 8 | `bank_len`, must equal `term_len` |
+| 136 | 8 | `bank_len`, должен равняться `term_len` |
 | 144 | 2 | `bank_version = 3` |
-| 146 | 46 | reserved (zero) |
+| 146 | 46 | зарезервировано (ноль) |
 
-Flags (`BANK_FLAGS_KNOWN = 0x1FFF`; bits 13..63 must be zero):
+Флаги (`BANK_FLAGS_KNOWN = 0x1FFF`; биты 13..63 должны быть нулями):
 
-| bit | name | meaning |
+| бит | имя | смысл |
 |---:|---|---|
-| 0 | `LINEAR` | `S`/`C` planes; `F = phi0 + phi1*T` |
-| 1 | `MULTI_ARG` | `A`/`B`/`m` planes; optional coefs/cal/period |
-| 2 | `SHARED_TABLE` | `args_off`/`args_count` and `idx_off` are valid |
-| 3 | `PER_TERM_PHI` | `phi0_off`/`phi1_off` are valid |
-| 4 | `HAS_COEFS` | `coef_off` is valid |
-| 5 | `HAS_CAL` | `cal_b_off` and `cal_partials_off` are valid |
-| 6 | `HAS_PERIOD` | `period_off` is valid |
-| 7 | `ZERO_S` | linear sine amplitude `S` is logically zero; `s_off = 0` |
-| 8 | `ZERO_C` | linear cosine amplitude `C` is logically zero; `c_off = 0` |
-| 9 | `ZERO_A` | multi-argument amplitude `A` is logically zero; `a_off = 0` |
-| 10 | `ZERO_B` | multi-argument phase `B` is logically zero; `b_off = 0` |
-| 11 | `ZERO_CAL_B` | calibration bias `cal.b` is logically zero; `cal_b_off = 0`; requires `HAS_CAL` |
-| 12 | `INTERLEAVED_SC` | shared linear bank stores `[S_i, C_i]` pairs at `s_off`; `c_off = 0` |
-| 13..63 | reserved | must be zero |
+| 0 | `LINEAR` | плоскости `S`/`C`; `F = phi0 + phi1*T` |
+| 1 | `MULTI_ARG` | плоскости `A`/`B`/`m`; опциональные coefs/cal/period |
+| 2 | `SHARED_TABLE` | `args_off`/`args_count` и `idx_off` валидны |
+| 3 | `PER_TERM_PHI` | `phi0_off`/`phi1_off` валидны |
+| 4 | `HAS_COEFS` | `coef_off` валиден |
+| 5 | `HAS_CAL` | `cal_b_off` и `cal_partials_off` валидны |
+| 6 | `HAS_PERIOD` | `period_off` валиден |
+| 7 | `ZERO_S` | линейная амплитуда синуса `S` логически равна нулю; `s_off = 0` |
+| 8 | `ZERO_C` | линейная амплитуда косинуса `C` логически равна нулю; `c_off = 0` |
+| 9 | `ZERO_A` | многоаргументная амплитуда `A` логически равна нулю; `a_off = 0` |
+| 10 | `ZERO_B` | многоаргументная фаза `B` логически равна нулю; `b_off = 0` |
+| 11 | `ZERO_CAL_B` | смещение калибровки `cal.b` логически равно нулю; `cal_b_off = 0`; требует `HAS_CAL` |
+| 12 | `INTERLEAVED_SC` | общий линейный банк хранит пары `[S_i, C_i]` по `s_off`; `c_off = 0` |
+| 13..63 | зарезервировано | должны быть нулями |
 
-Exactly one of `LINEAR` and `MULTI_ARG` is set. `bank_mode` in the section must
-match: `1` with `LINEAR|SHARED_TABLE`, `2` with `LINEAR|PER_TERM_PHI`, `3`
-with `MULTI_ARG`.
+Установлен ровно один из `LINEAR` и `MULTI_ARG`. `bank_mode` в секции должен
+им соответствовать: `1` с `LINEAR|SHARED_TABLE`, `2` с
+`LINEAR|PER_TERM_PHI`, `3` с `MULTI_ARG`.
 
-- **Linear:** exactly one of `SHARED_TABLE`/`PER_TERM_PHI`; `kind = 2`;
-  `a/b/m/coefs/cal/period` offsets are zero and the section's `coef_count`,
-  `cal_count` and `has_period` are zero; the multi-argument zero flags
-  (`ZERO_A`/`ZERO_B`/`ZERO_CAL_B`) and `HAS_*` flags are clear. Each amplitude
-  plane is either present (`ZERO_*` clear, non-zero offset) or logically zero
-  (`ZERO_*` set, offset `0`). Both planes may be logically zero: a fully zero
-  section is structurally valid. If both `S` and `C` are present, they use two
-  separate planes, except that a shared linear bank may set `INTERLEAVED_SC`
-  instead (see below). `INTERLEAVED_SC` requires `SHARED_TABLE` and both
-  `ZERO_S`/`ZERO_C` clear.
-- **Multi-argument:** `m` is present, `arg_count >= 1`; `s/c/idx/args/phi`
-  offsets are zero; `HAS_COEFS` ⇔ `coef_count > 0`,
-  `HAS_CAL` ⇔ `cal_count > 0`, `HAS_PERIOD` ⇔ `has_period`; `kind` is 2 or 3.
-  The shared-table/per-term/interleaved and linear zero flags
-  (`SHARED_TABLE`, `PER_TERM_PHI`, `INTERLEAVED_SC`, `ZERO_S`, `ZERO_C`) are
-  clear. `A` and `B` are zeroable (`ZERO_A`/`ZERO_B`); with `HAS_CAL`,
-  `ZERO_CAL_B` makes the bias plane a logical zero of `count` elements while
-  `cal_partials_off` stays present.
+- **Линейный:** ровно один из `SHARED_TABLE`/`PER_TERM_PHI`; `kind = 2`;
+  смещения `a/b/m/coefs/cal/period` равны нулю, а `coef_count`, `cal_count` и
+  `has_period` секции равны нулю; многоаргументные zero-флаги
+  (`ZERO_A`/`ZERO_B`/`ZERO_CAL_B`) и флаги `HAS_*` сняты. Каждая плоскость
+  амплитуды либо присутствует (`ZERO_*` снят, ненулевое смещение), либо
+  логически нулевая (`ZERO_*` установлен, смещение `0`). Обе плоскости могут
+  быть логическими нулями: полностью нулевая секция структурно валидна. Если
+  присутствуют и `S`, и `C`, они используют две отдельные плоскости, за
+  исключением того, что общий линейный банк может вместо этого установить
+  `INTERLEAVED_SC` (см. ниже). `INTERLEAVED_SC` требует `SHARED_TABLE` и
+  снятых `ZERO_S`/`ZERO_C`.
+- **Многоаргументный:** `m` присутствует, `arg_count >= 1`; смещения
+  `s/c/idx/args/phi` равны нулю; `HAS_COEFS` ⇔ `coef_count > 0`,
+  `HAS_CAL` ⇔ `cal_count > 0`, `HAS_PERIOD` ⇔ `has_period`; `kind` равен 2 или
+  3. Флаги общей таблицы/per-term/interleaved и линейные zero-флаги
+  (`SHARED_TABLE`, `PER_TERM_PHI`, `INTERLEAVED_SC`, `ZERO_S`, `ZERO_C`) сняты.
+  `A` и `B` могут быть нулевыми (`ZERO_A`/`ZERO_B`); при `HAS_CAL` флаг
+  `ZERO_CAL_B` делает плоскость смещения логическим нулём из `count`
+  элементов, тогда как `cal_partials_off` остаётся присутствующим.
 
-**Zero planes.** An all-zero plane is represented canonically by setting its
-`ZERO_*` flag and storing offset `0` with no bytes. The plane is not scanned and
-does not enter the bank's overlapping-ranges checks; accessors still report the
-logical term count and yield `0.0`. The writer (`xtask`) guarantees
-canonicality: an all-zero plane always gets its flag. The parser checks
-structural consistency: a set flag requires offset `0`, a clear flag requires a
-non-zero offset and a present in-bank plane. A zero plane carries no bytes, so
-it cannot contain non-finite values; present `f64` planes must be finite.
-Fully zero sections are structurally valid.
+**Zero-плоскости.** Полностью нулевая плоскость канонически представляется
+установленным флагом `ZERO_*` со смещением `0` и без байтов. Плоскость не
+сканируется и не входит в проверки пересекающихся диапазонов банка; аксессоры
+по-прежнему сообщают логическое число термов и возвращают `0.0`. Writer
+(`xtask`) гарантирует каноничность: полностью нулевая плоскость всегда
+получает свой флаг. Парсер проверяет структурную согласованность: установленный
+флаг требует смещения `0`, снятый флаг — ненулевого смещения и присутствующей
+в банке плоскости. Zero-плоскость не занимает байтов, поэтому не может
+содержать неконечные значения; присутствующие `f64`-плоскости должны быть
+конечными. Полностью нулевые секции структурно валидны.
 
-**Interleaved `S`/`C`.** `INTERLEAVED_SC` is valid only for
-`LINEAR | SHARED_TABLE` with both `ZERO_S` and `ZERO_C` clear. `s_off` points
-to one contiguous pair plane of `2 * count` `f64` values laid out as
-`[S_0, C_0, S_1, C_1, ...]` (`16 * count` bytes, 16 B per term); `c_off` must
-be `0`. The views expose `S` and `C` as strided `F64Array`s over the pair
-plane, and `LinearView::pair_plane()` returns the contiguous pair plane.
-Otherwise `S` and `C` are separate SoA planes or logical zero planes (`ZERO_S`
-/ `ZERO_C`).
+**Interleaved `S`/`C`.** `INTERLEAVED_SC` валиден только для
+`LINEAR | SHARED_TABLE` со снятыми `ZERO_S` и `ZERO_C`. `s_off` указывает на
+одну непрерывную плоскость пар из `2 * count` значений `f64`, разложенных как
+`[S_0, C_0, S_1, C_1, ...]` (`16 * count` байт, 16 B на терм); `c_off` должен
+быть равен `0`. Представления открывают `S` и `C` как strided `F64Array` поверх
+плоскости пар, а `LinearView::pair_plane()` возвращает непрерывную плоскость
+пар. Иначе `S` и `C` — отдельные SoA-плоскости или логические нулевые
+плоскости (`ZERO_S` / `ZERO_C`).
 
-### 4.2 Shared argument table
+### 4.2 Общая таблица аргументов
 
-`args_off` is an absolute file offset, 8-aligned, inside the owning bank after
-the 192-byte header. It points at two contiguous `f64` planes of `args_count`
-entries: `phi0[0..n]` then `phi1[0..n]`, so exactly `16*n` bytes.
-`args_count` must be in `1..=65 536` (`MAX_SHARED_ARGUMENTS`); `0` is rejected
-as `CorruptSection` and values above `65 536` as
-`DataError::BadSharedArgumentCount { found }`.
+`args_off` — абсолютное смещение в файле, выровненное на 8, внутри
+владеющего банка после 192-байтного заголовка. Оно указывает на две
+непрерывные плоскости `f64` из `args_count` записей: `phi0[0..n]`, затем
+`phi1[0..n]`, то есть ровно `16*n` байт. `args_count` должен лежать в
+`1..=65 536` (`MAX_SHARED_ARGUMENTS`); `0` отклоняется как `CorruptSection`, а
+значения выше `65 536` — как `DataError::BadSharedArgumentCount { found }`.
 
-The index plane at `idx_off` is `u16 × count` (little-endian, 2 bytes per
-term). Every index must be `< args_count`; the reference converter returns an
-error when a body's deduplicated table exceeds `65 536` entries.
+Плоскость индексов по `idx_off` — `u16 × count` (little-endian, 2 байта на
+терм). Каждый индекс должен быть `< args_count`; эталонный конвертер возвращает
+ошибку, когда дедуплицированная таблица тела превышает `65 536` записей.
 
-The table is **per body**, stored in the bank of the first linear-shared
-section of that body in table order. Every other linear-shared section of the
-body repeats the same absolute `args_off` and `args_count`; the reader rejects a
-body that splices two different tables. Per-term and multi-argument sections
-have no table and do not participate in the equality check.
+Таблица **на тело**, хранится в банке первой linear-shared секции этого тела в
+порядке таблицы. Каждая другая linear-shared секция тела повторяет те же
+абсолютные `args_off` и `args_count`; ридер отклоняет тело, которое склеивает
+две разные таблицы. Per-term и multi-argument секции не имеют таблицы и не
+участвуют в проверке равенства.
 
-### 4.3 Planes, alignment and checksum
+### 4.3 Плоскости, выравнивание и контрольная сумма
 
-- every plane offset is a byte offset from the bank start (the shared table
-  offset `args_off` is absolute, see §4.2), 8-aligned and `>= 192`; the
-  reference converter aligns planes and banks to 64 bytes, so released plane
-  addresses are also 64-aligned and `term_len` is a multiple of 64;
-- planes must not overlap; a plane size follows from `count`, `arg_count`,
-  `coef_count`, `cal_count` and `has_period`; zero planes have no range;
-- `m` stores little-endian `i16` values as `m[j*count + i]`, coefficients as
-  `coefs[j*count + i]` and calibration partials as `partials[k*count + i]`;
-- the bank has 0..63 bytes of trailing zero padding to a 64-byte boundary; the
-  parser rejects non-zero padding and padding of 64 bytes or more;
-- every present `f64` plane and the shared table must be finite;
-- `args_count` is bounded by `65 536` but not by the section `term_count`: the
-  owning section of a body carries the whole body table;
-- there is no per-bank checksum: the header `payload_sha256` covers the section
-  table, the shared tables and every bank, and the external `SHA256SUMS` covers
-  the whole file.
+- каждое смещение плоскости — байтовое смещение от начала банка (смещение
+  общей таблицы `args_off` абсолютное, см. §4.2), выровненное на 8 и `>= 192`;
+  эталонный конвертер выравнивает плоскости и банки на 64 байта, поэтому
+  адреса плоскостей в релизе также выровнены на 64, а `term_len` кратен 64;
+- плоскости не должны перекрываться; размер плоскости следует из `count`,
+  `arg_count`, `coef_count`, `cal_count` и `has_period`; zero-плоскости не имеют
+  диапазона;
+- `m` хранит little-endian `i16` как `m[j*count + i]`, коэффициенты — как
+  `coefs[j*count + i]`, а частные производные калибровки — как
+  `partials[k*count + i]`;
+- банк имеет 0..63 байта конечного нулевого padding до границы 64 байт; парсер
+  отклоняет ненулевой padding и padding длиной 64 байта и более;
+- каждая присутствующая плоскость `f64` и общая таблица должны быть конечными;
+- `args_count` ограничен `65 536`, но не `term_count` секции: владеющая секция
+  тела несёт всю таблицу тела;
+- контрольной суммы на банк нет: `payload_sha256` из заголовка покрывает
+  таблицу секций, общие таблицы и каждый банк, а внешний `SHA256SUMS` покрывает
+  весь файл.
 
-Reading a bank is allocation-free: the shared table is resolved once at parse
-time and every plane is addressed in place. The sequential parser path is also
-allocation-free (see §9); with `std` + `parallel`, only the large-container
-validation path allocates (a small per-section result vector and the rayon pool
-on first use). The typed views are
+Чтение банка не аллоцирует: общая таблица разрешается один раз при разборе, а
+каждая плоскость адресуется на месте. Последовательный путь парсера также не
+аллоцирует (см. §9); при `std` + `parallel` аллоцирует только путь валидации
+больших контейнеров (небольшой вектор результатов по секциям и пул rayon при
+первом использовании). Типизированные представления —
 `octant_data::Schema6Bank` → `Schema6View::Linear` / `Schema6View::MultiArg`;
-`Section::schema6_bank()` returns the bank and `Section::terms_view()` returns
-the same view.
+`Section::schema6_bank()` возвращает банк, а `Section::terms_view()` возвращает
+то же представление.
 
-View API highlights:
+Основные элементы API представлений:
 
-- `F64Array` supports contiguous, **zero** (`is_zero()`, logical `len`/`get`/
-  `iter` yield zeros, `as_slice()` is `None`, `as_bytes()` is empty) and
-  **strided** layouts (every other `f64` of an interleaved pair plane;
-  `as_slice()` is `None`, logical `len`/`get`/`iter` work, and `as_bytes()`
-  returns the complete backing pair plane). `F64Array::as_bytes()` for a
-  contiguous array includes any trailing partial bytes.
-- `U16Array`/`U16Iter` are the zero-copy `u16` index views (`as_slice()`
-  requires little-endian, whole elements and alignment; otherwise `get`/`iter`
-  decode with `from_le_bytes`). `U32Array`/`U32Iter` were removed in
+- `F64Array` поддерживает непрерывную, **zero** (`is_zero()`, логические
+  `len`/`get`/`iter` возвращают нули, `as_slice()` равен `None`, `as_bytes()`
+  пуст) и **strided** раскладки (каждый второй `f64` interleaved-плоскости пар;
+  `as_slice()` равен `None`, логические `len`/`get`/`iter` работают, а
+  `as_bytes()` возвращает полную backing-плоскость пар). `F64Array::as_bytes()`
+  для непрерывного массива включает любые конечные частичные байты.
+- `U16Array`/`U16Iter` — zero-copy представления индексов `u16`
+  (`as_slice()` требует little-endian, целых элементов и выравнивания; иначе
+  `get`/`iter` декодируют через `from_le_bytes`). `U32Array`/`U32Iter` удалены в
   revision 3.
-- `LinearView` exposes `sine_plane()`, `cosine_plane()`,
+- `LinearView` открывает `sine_plane()`, `cosine_plane()`,
   `has_sine_plane()`, `has_cosine_plane()`, `is_interleaved_sc()`,
   `pair_plane() -> Option<F64Array>`, `index_plane() -> Option<U16Array>`,
   `argument_index(index) -> Option<u32>`, `argument_count()`, `phase0_plane()`
-  and `phase1_plane()`. A shared bank has `has_shared_table()` true; a
-  per-term bank has `has_per_term_phases()` true.
-- `MultiArgView` exposes zero or present `A`/`B` planes and, when `HAS_CAL` is
-  set, `calibration_bias_plane() -> Option<F64Array>` and
-  `calibration_partial_plane() -> Option<F64Array>`. With
-  `HAS_CAL | ZERO_CAL_B`, `calibration_bias_plane()` is `Some` logical zero
-  `F64Array`: `cal.b = 0.0` while the partials continue to apply.
+  и `phase1_plane()`. У общего банка `has_shared_table()` равен true; у
+  per-term банка `has_per_term_phases()` равен true.
+- `MultiArgView` открывает нулевые или присутствующие плоскости `A`/`B` и, при
+  установленном `HAS_CAL`, `calibration_bias_plane() -> Option<F64Array>` и
+  `calibration_partial_plane() -> Option<F64Array>`. При `HAS_CAL | ZERO_CAL_B`
+  `calibration_bias_plane()` — это `Some` логического нуля `F64Array`:
+  `cal.b = 0.0`, тогда как частные производные продолжают применяться.
 
-## 5. Calibration and provenance fields
+## 5. Поля калибровки и происхождение
 
-`cal.b`/`cal.partials` and `period_years` are stored for provenance and for the
-theory evaluator; the container never applies them. For ELP82B the raw
-amplitude of the main problem needs calibration (`A_eff`), while perturbation
-series usually carry `cal_count = 0`. The shipped ELP82B main problem stores
-`ZERO_CAL_B` (`cal.b = 0`) but keeps the five partial derivative planes. The
-third numeric column of the official ELP files is a period in years that the
-reference Fortran does not read; it is stored only when `has_period = 1`.
+`cal.b`/`cal.partials` и `period_years` хранятся для provenance и вычислителя
+теории; контейнер никогда не применяет их. Для ELP82B сырая амплитуда main
+problem нуждается в калибровке (`A_eff`), тогда как серии возмущений обычно
+несут `cal_count = 0`. Поставляемый main problem ELP82B хранит `ZERO_CAL_B`
+(`cal.b = 0`), но сохраняет пять плоскостей частных производных. Третий
+числовой столбец официальных файлов ELP — период в годах, который эталонный
+Fortran не читает; он хранится только при `has_period = 1`.
 
-## 6. Body identifiers
+## 6. Идентификаторы тел
 
-| `body_id` | Body |
+| `body_id` | Тело |
 |---:|---|
-| 1 | Mercury |
-| 2 | Venus |
-| 3 | Earth |
-| 4 | Mars |
-| 5 | Jupiter |
-| 6 | Saturn |
-| 7 | Uranus |
-| 8 | Neptune |
-| 9 | Earth-Moon barycenter (EMB) |
-| 10 | Sun |
-| 11 | Pluto |
-| 12 | Moon |
+| 1 | Меркурий |
+| 2 | Венера |
+| 3 | Земля |
+| 4 | Марс |
+| 5 | Юпитер |
+| 6 | Сатурн |
+| 7 | Уран |
+| 8 | Нептун |
+| 9 | барицентр Земля–Луна (EMB) |
+| 10 | Солнце |
+| 11 | Плутон |
+| 12 | Луна |
 
-The official VSOP87 body code `9` maps to EMB in version A and to the Sun in
-version E. B/C/D have no code 9.
+Официальный код тела VSOP87 `9` отображается в EMB в варианте A и в Солнце в
+варианте E. В B/C/D кода 9 нет.
 
-## 7. Theory identifiers
+## 7. Идентификаторы теорий
 
-| `theory_id` | File | Frame | Coordinates | Bodies |
+| `theory_id` | Файл | Система отсчёта | Координаты | Тела |
 |---:|---|---|---|---|
-| 1 | `vsop87a.octant` | heliocentric ecliptic J2000 | XYZ | Mercury..Neptune + EMB |
-| 2 | `vsop87b.octant` | heliocentric ecliptic J2000 | LBR | Mercury..Neptune |
-| 3 | `vsop87c.octant` | heliocentric ecliptic of date | XYZ | Mercury..Neptune |
-| 4 | `vsop87d.octant` | heliocentric ecliptic of date | LBR | Mercury..Neptune |
-| 5 | `vsop87e.octant` | barycentric ecliptic J2000 | XYZ | Sun + Mercury..Neptune |
-| 6 | `vsop2010.octant` | heliocentric ecliptic J2000 | elements (AU, rad) | Mercury..Neptune, Pluto |
-| 7 | `vsop2013.octant` | heliocentric ecliptic J2000 | elements (AU, rad) | Mercury..Neptune, Pluto |
-| 8 | `top2010.octant` | heliocentric ecliptic J2000 | elements (AU, rad) | Mercury..Neptune, Pluto |
-| 9 | `top2013.octant` | heliocentric ecliptic J2000 | elements (AU, rad) | Mercury..Neptune, Pluto |
-| 10 | `elp82b.octant` | geocentric ecliptic J2000 | LBR | Moon |
-| 11 | `elpmpp02.octant` (future) | geocentric ecliptic J2000 | LBR | Moon |
-| 12 | `jpl_de.octant` (future) | — | — | — |
+| 1 | `vsop87a.octant` | гелиоцентрическая эклиптика J2000 | XYZ | Меркурий..Нептун + EMB |
+| 2 | `vsop87b.octant` | гелиоцентрическая эклиптика J2000 | LBR | Меркурий..Нептун |
+| 3 | `vsop87c.octant` | гелиоцентрическая эклиптика даты | XYZ | Меркурий..Нептун |
+| 4 | `vsop87d.octant` | гелиоцентрическая эклиптика даты | LBR | Меркурий..Нептун |
+| 5 | `vsop87e.octant` | барицентрическая эклиптика J2000 | XYZ | Солнце + Меркурий..Нептун |
+| 6 | `vsop2010.octant` | гелиоцентрическая эклиптика J2000 | элементы (AU, rad) | Меркурий..Нептун, Плутон |
+| 7 | `vsop2013.octant` | гелиоцентрическая эклиптика J2000 | элементы (AU, rad) | Меркурий..Нептун, Плутон |
+| 8 | `top2010.octant` | гелиоцентрическая эклиптика J2000 | элементы (AU, rad) | Меркурий..Нептун, Плутон |
+| 9 | `top2013.octant` | гелиоцентрическая эклиптика J2000 | элементы (AU, rad) | Меркурий..Нептун, Плутон |
+| 10 | `elp82b.octant` | геоцентрическая эклиптика J2000 | LBR | Луна |
+| 11 | `elpmpp02.octant` (будущее) | геоцентрическая эклиптика J2000 | LBR | Луна |
+| 12 | `jpl_de.octant` (будущее) | — | — | — |
 
-VSOP87 validity windows are conservative and per body, in years around J2000:
-Mercury/Venus/Earth/Mars ±4000, Jupiter/Saturn ±2000, Uranus/Neptune ±6000,
-EMB ±4000, Sun ±4000. EMB and the Sun have no published `p0`; the conservative
-value is documented rather than invented.
+Окна validity VSOP87 консервативны и заданы по телам, в годах вокруг J2000:
+Меркурий/Венера/Земля/Марс ±4000, Юпитер/Сатурн ±2000, Уран/Нептун ±6000,
+EMB ±4000, Солнце ±4000. У EMB и Солнца нет опубликованного `p0`;
+консервативное значение задокументировано, а не выдумано.
 
-## 8. Shipped instances
+## 8. Поставляемые экземпляры
 
 ### VSOP87
 
-- `format_version = 3`, `term_schema = 6`, five files;
-- `time_unit = 1`, `bank_mode = 2` (`LINEAR|PER_TERM_PHI|ZERO_S`), 192-byte
-  header, three stored `f64` planes (`C`, `phi0`, `phi1`); `S` is a logical
-  zero plane with no bytes, no shared table;
-- section `kind = 2`, `alpha = 0..=5`, `series_id = 0`;
-- term mapping: `S = 0` (omitted via `ZERO_S`), `C = A` (recomputed
-  `sqrt(S² + K²)`), `phi0 = B`, `phi1 = C`;
-- 726 sections, 208 823 terms, 5 296 256 bytes total.
+- `format_version = 3`, `term_schema = 6`, пять файлов;
+- `time_unit = 1`, `bank_mode = 2` (`LINEAR|PER_TERM_PHI|ZERO_S`), заголовок
+  192 байта, три сохранённые плоскости `f64` (`C`, `phi0`, `phi1`); `S` —
+  логическая zero-плоскость без байтов, общей таблицы нет;
+- секции `kind = 2`, `alpha = 0..=5`, `series_id = 0`;
+- отображение термов: `S = 0` (опускается через `ZERO_S`), `C = A`
+  (пересчитанное `sqrt(S² + K²)`), `phi0 = B`, `phi1 = C`;
+- 726 секций, 208 823 терма, всего 5 296 256 байт.
 
-| file | sections | terms | bytes |
+| файл | секций | термов | байт |
 |---|---:|---:|---:|
 | `vsop87a.octant` | 154 | 42 520 | 1 081 280 |
 | `vsop87b.octant` | 135 | 35 080 | 895 424 |
 | `vsop87c.octant` | 143 | 47 766 | 1 200 448 |
 | `vsop87d.octant` | 140 | 31 577 | 813 376 |
 | `vsop87e.octant` | 154 | 51 880 | 1 305 728 |
-| **total** | **726** | **208 823** | **5 296 256** |
+| **итого** | **726** | **208 823** | **5 296 256** |
 
 ### ELP2000-82B
 
-- `theory_id = 10`, `body_id = 12` (Moon), `frame = 4`,
+- `theory_id = 10`, `body_id = 12` (Луна), `frame = 4`,
   `coordinate_system = 2` (LBR), `units = 4` (arcsec + km), `time_scale = 1`;
-- `arg_set = 1`, `param_set = 1` (DE200/LE200 constants), `time_unit = 2`;
-- one section per `(coordinate, series_id, t_power)`, `series_id` = ELP file
-  number `1..36`;
+- `arg_set = 1`, `param_set = 1` (константы DE200/LE200), `time_unit = 2`;
+- одна секция на `(coordinate, series_id, t_power)`, `series_id` = номер файла
+  ELP `1..36`;
 - main problem (ELP1–3): `arg_ids = [D, lp, l, F]`, `arg_count = 4`,
   `coef_count = 6`, `arg_max_power = 4`, `cal_kind = 1`, `cal_count = 5`;
-  `kind = 2` for longitude/latitude and `kind = 3` for the radius;
-- perturbations: `arg_count` 4–11 depending on the file, `coef_count = 0`,
-  `arg_max_power = 1`, no calibration, no period;
-- `t_power` 0 or 1 for perturbations and `2` for the solar-eccentricity files.
+  `kind = 2` для долготы/широты и `kind = 3` для радиуса;
+- возмущения: `arg_count` 4–11 в зависимости от файла, `coef_count = 0`,
+  `arg_max_power = 1`, без калибровки и периода;
+- `t_power` 0 или 1 для возмущений и `2` для файлов солнечного эксцентриситета.
 
-Layouts:
+Раскладки:
 
-| series | layout | flags | stored planes |
+| серии | раскладка | флаги | сохранённые плоскости |
 |---|---|---|---|
-| ELP1–3 | multi-argument (`bank_mode = 3`) | `MULTI_ARG \| HAS_COEFS \| HAS_CAL \| ZERO_B \| ZERO_CAL_B` | `A`, `m`, `coefs`, `cal.partials` (`B` and `cal.b` logical zero) |
-| ELP4–36 | linear per-term (`bank_mode = 2`) | `LINEAR \| PER_TERM_PHI \| ZERO_C` | `S`, `phi0`, `phi1` (`C` logical zero) |
+| ELP1–3 | multi-argument (`bank_mode = 3`) | `MULTI_ARG \| HAS_COEFS \| HAS_CAL \| ZERO_B \| ZERO_CAL_B` | `A`, `m`, `coefs`, `cal.partials` (`B` и `cal.b` логические нули) |
+| ELP4–36 | linear per-term (`bank_mode = 2`) | `LINEAR \| PER_TERM_PHI \| ZERO_C` | `S`, `phi0`, `phi1` (`C` логический ноль) |
 
-Perturbations use `S = A`, `C = 0` (logical zero), `phi0 = B + Σ m_j·c_j0` and
-`phi1 = Σ m_j·c_j1`, where `c_j0`/`c_j1` are the constant and linear
-coefficients of the official argument polynomials and `t` is in Julian
-centuries. The raw period column is *not* stored in the linear bank; the
-converter audits `2π/|phi1|` against it. The container is 1 134 976 B with
-36 sections and 37 872 terms (2 645 multi-argument, 35 227 linear); its
-payload SHA-256 is
+Возмущения используют `S = A`, `C = 0` (логический ноль), `phi0 = B + Σ m_j·c_j0`
+и `phi1 = Σ m_j·c_j1`, где `c_j0`/`c_j1` — постоянный и линейный коэффициенты
+официальных полиномов аргументов, а `t` — в юлианских веках. Сырой столбец
+периода *не* хранится в линейном банке; конвертер сверяет `2π/|phi1|` с ним.
+Контейнер — 1 134 976 B с 36 секциями и 37 872 термами (2 645
+multi-argument, 35 227 линейных); его `payload` SHA-256 —
 `a586d037ab5be58bf1c5d1649586b6381f3dd2dbe5c3e924a6138348a6146d63`.
 
-### Planetary theories (fetch-only)
+### Планетарные теории (только загрузка, fetch-only)
 
-The planetary containers are not committed. `cargo xtask planetary convert`
-writes the same 192-byte revision-3 header with `time_unit = 1`,
-`bank_mode = 1` (`LINEAR|SHARED_TABLE`): the deduplicated `(φ0, φ1)` table once
-per body, terms stably sorted by argument index (the table and section order do
-not change), and `u16` indices. The 27 sections whose sine plane is all zero
-use `LINEAR|SHARED_TABLE|ZERO_S` (cosine plane 8 B/term + `u16` index 2 B/term
-= 10 B/term); the remaining 1 910 sections store `S` and `C` interleaved as
-`[S_i, C_i]` with `LINEAR|SHARED_TABLE|INTERLEAVED_SC` (pair plane 16 B/term
-+ `u16` index 2 B/term = 18 B/term). Measured sizes:
+Планетарные контейнеры не закоммичены. `cargo xtask planetary convert` пишет
+тот же 192-байтный заголовок revision-3 с `time_unit = 1`,
+`bank_mode = 1` (`LINEAR|SHARED_TABLE`): дедуплицированная таблица `(φ0, φ1)`
+один раз на тело, термы стабильно отсортированы по индексу аргумента (порядок
+таблицы и секций не меняется) и `u16`-индексы. 27 секций, чья плоскость синуса
+полностью нулевая, используют `LINEAR|SHARED_TABLE|ZERO_S` (плоскость косинуса
+8 B/терм + `u16`-индекс 2 B/терм = 10 B/терм); остальные 1 910 секций хранят
+`S` и `C` чередующимися как `[S_i, C_i]` с
+`LINEAR|SHARED_TABLE|INTERLEAVED_SC` (плоскость пар 16 B/терм + `u16`-индекс
+2 B/терм = 18 B/терм). Измеренные размеры:
 
-| file | terms | distinct args | sections | bytes |
+| файл | термов | различных аргументов | секций | байт |
 |---|---:|---:|---:|---:|
 | `vsop2013` | 2 607 947 | 327 677 | 592 | 52 402 008 (52.40 MB, 49.97 MiB) |
 | `vsop2010` | 2 525 121 | 318 609 | 595 | 50 767 768 (50.77 MB, 48.42 MiB) |
 | `top2013` | 336 428 | 34 538 | 378 | 6 746 248 (6.75 MB, 6.43 MiB) |
 | `top2010` | 275 738 | 22 303 | 372 | 5 455 432 (5.46 MB, 5.20 MiB) |
-| **total** | 5 745 234 | | 1 937 | 115 371 456 (115.37 MB, 110.03 MiB) |
+| **итого** | 5 745 234 | | 1 937 | 115 371 456 (115.37 MB, 110.03 MiB) |
 
-The 27 `ZERO_S` sections are distributed as 8 (VSOP2013), 7 (VSOP2010),
-6 (TOP2013) and 6 (TOP2010). All four containers use `theory_id` 6–9,
-`time_unit = 1` and `bank_mode = 1`.
+27 секций `ZERO_S` распределены как 8 (VSOP2013), 7 (VSOP2010), 6 (TOP2013) и
+6 (TOP2010). Все четыре контейнера используют `theory_id` 6–9,
+`time_unit = 1` и `bank_mode = 1`.
 
-## 9. Validation
+## 9. Валидация
 
-A reader must validate, in order:
+Ридер должен проверять в следующем порядке:
 
-1. minimum length, magic, `format_version = 3`, endianness, header length;
-2. `total_len == bytes.len()`, alignment, section-table bounds, no overflow;
-3. each section: enums, `body_id`, `coordinate`, `alpha`, validity, term
-   bounds/alignment, non-overlap;
-4. the section extension (`arg_count`, `coef_count`, `arg_set`, `param_set`,
-   `arg_ids`, `arg_max_power`, calibration, `has_period`, `series_id`,
-   `time_unit`/`bank_mode` and reserved bytes);
-5. the schema-6 bank: magic, `bank_version = 3`, known flags
-   (`BANK_FLAGS_KNOWN = 0x1FFF`), `bank_len`, mode-specific plane offsets,
-   zero-plane offset invariants, `INTERLEAVED_SC` rules, non-overlap, the
-   shared-table ownership/equality rule, `args_count` in `1..=65 536`, every
-   `u16` index `< args_count`, finiteness of every present `f64` and zero
-   trailing padding shorter than 64 bytes;
-6. key ordering and per-body consistency;
+1. минимальную длину, magic, `format_version = 3`, endianness, длину заголовка;
+2. `total_len == bytes.len()`, выравнивание, границы таблицы секций, отсутствие
+   переполнения;
+3. каждую секцию: enum-значения, `body_id`, `coordinate`, `alpha`, validity,
+   границы/выравнивание термов, непересечение;
+4. расширение секции (`arg_count`, `coef_count`, `arg_set`, `param_set`,
+   `arg_ids`, `arg_max_power`, калибровку, `has_period`, `series_id`,
+   `time_unit`/`bank_mode` и зарезервированные байты);
+5. банк schema-6: magic, `bank_version = 3`, известные флаги
+   (`BANK_FLAGS_KNOWN = 0x1FFF`), `bank_len`, смещения плоскостей для режима,
+   инварианты смещений zero-плоскостей, правила `INTERLEAVED_SC`,
+   непересечение, правило владения/равенства общей таблицы, `args_count` в
+   `1..=65 536`, каждый `u16`-индекс `< args_count`, конечность каждого
+   присутствующего `f64` и конечный нулевой padding короче 64 байт;
+6. порядок ключей и согласованность по телам;
 7. `payload_sha256`;
-8. metadata bounds.
+8. границы metadata.
 
-All arithmetic must be checked; malformed input must produce a typed error, not
-a panic.
+Вся арифметика должна быть проверяемой; некорректный вход должен давать
+типизированную ошибку, а не панику.
 
-**Sequential and parallel paths.** Validation is allocation-free and sequential
-in every `no_std` build, in the default `std` build without the `parallel`
-feature, and for containers below the parallel threshold. With `std` and
-`parallel`, a container of at least **2 MiB** (`bytes.len() >= 2 * 1024 * 1024`)
-with at least **2 sections** validates its independent per-section checks
-(`validate_section`: enums/extension fields, term bounds and alignment,
-schema-6 bank flags, plane offsets/ranges, zero-plane invariants,
-`INTERLEAVED_SC` rules, shared-table structure, `u16` index bounds and finite
-`f64` values) on a rayon pool. The per-section results are collected in table
-order; cross-section checks (term-range overlap, shared-table ownership and
-equality, key ordering, per-body metadata consistency) still run sequentially.
-Therefore the reported error is exactly the first one the sequential loop would
-return. Zero planes are not scanned, and the interleaved pair plane is checked
-once as one contiguous `2 * count` `f64` plane rather than via two strided
-views. The parallel path allocates one result vector (`Vec<Result<u64,
-DataError>>`, ~42 KiB for VSOP2013's 592 sections) and, on first use in a
-process, initializes the global rayon pool sized to physical cores (unless
-`RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` is set or the application already
-created a pool); the resulting `Container` owns no heap storage. For large
-`Verify::Payload` parses, the payload SHA-256 runs concurrently with structural
-validation (`rayon::join`); structural errors still take priority over
-`DataError::ChecksumMismatch`, matching the sequential path. The digest is
-merely computed earlier; the comparison still happens only after the
-structural validation result is known.
+**Последовательный и параллельный пути.** Валидация не аллоцирует и
+последовательна во всех сборках `no_std`, в стандартной сборке `std` без фичи
+`parallel` и для контейнеров ниже порога параллелизации. При `std` и
+`parallel` контейнер не менее **2 MiB** (`bytes.len() >= 2 * 1024 * 1024`) с как
+минимум **2 секциями** валидирует свои независимые per-section проверки
+(`validate_section`: enum-значения/поля расширения, границы и выравнивание
+термов, флаги банка schema-6, смещения/диапазоны плоскостей, инварианты
+zero-плоскостей, правила `INTERLEAVED_SC`, структура общей таблицы, границы
+`u16`-индексов и конечные значения `f64`) на пуле rayon. Результаты по секциям
+собираются в порядке таблицы; cross-section проверки (пересечение диапазонов
+термов, владение и равенство общих таблиц, порядок ключей, согласованность
+метаданных по телам) всё ещё выполняются последовательно. Поэтому сообщаемая
+ошибка — ровно первая, которую вернул бы последовательный цикл. Zero-плоскости
+не сканируются, а interleaved-плоскость пар проверяется один раз как одна
+непрерывная плоскость `f64` из `2 * count` элементов, а не через два
+strided-представления. Параллельный путь аллоцирует один вектор результатов
+(`Vec<Result<u64, DataError>>`, ~42 KiB для 592 секций VSOP2013) и при первом
+использовании в процессе инициализирует глобальный пул rayon размером по
+физическим ядрам (если не заданы `RAYON_NUM_THREADS`/`RAYON_RS_NUM_CPUS` и
+приложение ещё не создало пул); полученный `Container` не владеет heap-памятью.
+Для больших разборов `Verify::Payload` SHA-256 payload выполняется одновременно
+со структурной валидацией (`rayon::join`); структурные ошибки по-прежнему
+приоритетнее `DataError::ChecksumMismatch`, как и на последовательном пути.
+Дайджест просто вычисляется раньше; сравнение всё ещё происходит только после
+того, как стал известен результат структурной валидации.
 
-The relevant `DataError` variants are `InvalidMagic`,
-`UnsupportedVersion`, `UnsupportedEndianness`, `InvalidHeader`,
-`InvalidSection`, `CorruptSection`, `UnsupportedTermSchema`,
-`UnsupportedTermSize`, `UnsupportedBankVersion`, `BadBankFlags`, `BadBankMode`,
-`BadTimeUnit`, `UnsupportedFrame`, `UnsupportedCoordinateSystem`,
-`UnsupportedUnits`, `UnsupportedTimeScale`, `UnsupportedSeriesKind`,
-`MissingTheory`, `MissingBody`,
-`BadCoordinate`, `BadArgumentCount`, `BadSharedArgumentCount`,
-`BadArgumentId`, `BadArgumentPower`, `DuplicateArgument`,
-`BadCoefficientCount`, `BadCalibrationCount`, `BadCalibrationParameter`,
-`UnsupportedCalibrationKind`, `UnsupportedArgSet`, `UnsupportedParamSet`,
-`InvalidIndex`, `SectionOverlap`, `Unaligned`, `InconsistentValidity`,
-`NonFiniteTerm`, `Truncated` and `ChecksumMismatch`.
-Legacy containers with `format_version` 1 or 2 fail step 1 with
-`UnsupportedVersion`; a container with the current format version but
-`bank_version` 1 or 2 fails step 5 with `UnsupportedBankVersion`. The
-dataset-level planetary loader additionally returns `InvalidValidity { body_id }`
-for a non-finite/inverted stored window and `TheoryWindowMismatch { body_id }`
-when a stored boundary differs from the documented theory window by more than
-400 days; the container parser rejects non-finite/inverted bounds earlier as
-`InvalidSection`.
+Соответствующие варианты `DataError`: `InvalidMagic`, `UnsupportedVersion`,
+`UnsupportedEndianness`, `InvalidHeader`, `InvalidSection`, `CorruptSection`,
+`UnsupportedTermSchema`, `UnsupportedTermSize`, `UnsupportedBankVersion`,
+`BadBankFlags`, `BadBankMode`, `BadTimeUnit`, `UnsupportedFrame`,
+`UnsupportedCoordinateSystem`, `UnsupportedUnits`, `UnsupportedTimeScale`,
+`UnsupportedSeriesKind`, `MissingTheory`, `MissingBody`, `BadCoordinate`,
+`BadArgumentCount`, `BadSharedArgumentCount`, `BadArgumentId`,
+`BadArgumentPower`, `DuplicateArgument`, `BadCoefficientCount`,
+`BadCalibrationCount`, `BadCalibrationParameter`, `UnsupportedCalibrationKind`,
+`UnsupportedArgSet`, `UnsupportedParamSet`, `InvalidIndex`, `SectionOverlap`,
+`Unaligned`, `InconsistentValidity`, `NonFiniteTerm`, `Truncated` и
+`ChecksumMismatch`. Старые контейнеры с `format_version` 1 или 2 падают на шаге
+1 с `UnsupportedVersion`; контейнер с текущей версией формата, но
+`bank_version` 1 или 2 падает на шаге 5 с `UnsupportedBankVersion`.
+Планетарный загрузчик уровня набора данных дополнительно возвращает
+`InvalidValidity { body_id }` для неконечного/инвертированного сохранённого
+окна и `TheoryWindowMismatch { body_id }`, когда сохранённая граница отличается
+от документированного окна теории более чем на 400 дней; парсер контейнера
+отклоняет неконечные/инвертированные границы раньше как `InvalidSection`.
 
-## 10. Compatibility notes
+## 10. Примечания о совместимости
 
-- One layout exists (schema-6 revision-3). A container that declares another
-  format version, term schema or bank revision is rejected; there is no
-  fallback reader.
-- Revision 3 replaced `u32` shared argument indices with `u16` indices
-  (`U32Array`/`U32Iter` removed, `U16Array`/`U16Iter` added; `args_count` limited
-  to `65 536`), added logical zero planes (`ZERO_*`), added interleaved
-  `[S_i, C_i]` pair planes (`INTERLEAVED_SC`), and sorts planetary linear-shared
-  terms by argument index.
-- `series_id = 0` makes the key equivalent to a single-series key, so
-  `Container::find(body, coordinate, alpha)` keeps working; callers that need a
-  specific ELP series use
+- Существует одна раскладка (schema-6 revision-3). Контейнер, заявляющий
+  другую версию формата, term schema или ревизию банка, отклоняется;
+  fallback-ридера нет.
+- Revision 3 заменила `u32`-индексы общих аргументов на `u16`-индексы
+  (`U32Array`/`U32Iter` удалены, `U16Array`/`U16Iter` добавлены; `args_count`
+  ограничен `65 536`), добавила логические zero-плоскости (`ZERO_*`),
+  interleaved-плоскости пар `[S_i, C_i]` (`INTERLEAVED_SC`) и сортирует
+  планетарные linear-shared термы по индексу аргумента.
+- `series_id = 0` делает ключ эквивалентным ключу одной серии, поэтому
+  `Container::find(body, coordinate, alpha)` продолжает работать; вызывающие,
+  которым нужна конкретная серия ELP, используют
   `Container::find_series(body, coordinate, series_id, alpha)`.
-- `arg_set`/`param_set` accept the values used by the shipped and fetch-only
-  converters: `0..=6`.
-- The archive name `octant-data-v3.tar.zst` refers to this container
-  `format_version = 3`; it does not encode a term schema revision.
+- `arg_set`/`param_set` принимают значения, используемые поставляемыми и
+  fetch-only конвертерами: `0..=6`.
+- Имя архива `octant-data-v3.tar.zst` относится к `format_version = 3` этого
+  контейнера и не кодирует ревизию term schema.
