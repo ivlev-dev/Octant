@@ -36,9 +36,9 @@ pub fn metadata(dataset: &Dataset, inputs: &RawInputs, theory: &Theory) -> Strin
             "    {{\"file\": \"{name}\", \"bytes\": {bytes}, \"sha256\": \"{digest}\"}}"
         );
     }
-    let bank_version = "\"bank_version\": 4,\n  ";
+    let bank_version = "\"bank_version\": 5,\n  ";
     format!(
-        "{{\n  \"format\": \"octant-v3/term_schema{}\",\n  {bank_version}\"generator\": \"xtask\",\n  \
+        "{{\n  \"format\": \"octant-v6/term_schema{}\",\n  {bank_version}\"generator\": \"xtask\",\n  \
          \"theory\": \"{}\",\n  \"theory_id\": {},\n  \"arg_set\": {},\n  \"param_set\": {},\n  \
          \"arg_count\": {},\n  \"sections\": {},\n  \"terms\": {},\n  \"max_alpha\": {},\n  \
          \"validity_policy\": \"declared\",\n  \"license\": \"IMCCE data; see NOTICE\",\n  \
@@ -67,14 +67,14 @@ pub fn render(outputs: &[TheoryOutput], inputs: &RawInputs) -> String {
         crate::container4::FORMAT_VERSION
     ));
     out.push_str("generator = \"xtask\"\n");
-    out.push_str("container = \"v5\"\n");
+    out.push_str("container = \"v6\"\n");
     let _ = writeln!(
         out,
         "term_schema = {}",
         theory::container::TERM_SCHEMA_SHARED
     );
-    out.push_str("term_layout = \"octant-v5-shared-linear-phase-interleaved\"\n");
-    out.push_str("bank_version = 4\n");
+    out.push_str("term_layout = \"octant-v6-shared-linear-phase-interleaved\"\n");
+    out.push_str("bank_version = 5\n");
     out.push_str("coordinate_system = \"elements\"\n");
     out.push_str("coordinates = [\"a\", \"l\", \"k\", \"h\", \"q\", \"p\"]\n");
     out.push_str("units = [\"au\", \"rad\", \"1\", \"1\", \"1\", \"1\"]\n");

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Build the distributable Octant data archive, version 5.
+# Build the distributable Octant data archive, version 6.
 #
 #   ./scripts/package-data.sh [--no-check]
 #
-# Produces dist/octant-data-v5.tar.zst and dist/SHA256SUMS. "v5" is the
-# container format version (`format_version = 5`); every container uses
-# `term_schema = 8` with the analytical 192-byte `OCTBANK4` bank
-# (`bank_version = 4`). The archive contains:
+# Produces dist/octant-data-v6.tar.zst and dist/SHA256SUMS. "v6" is the
+# container format version (`format_version = 6`); every container uses
+# `term_schema = 9` with the analytical 192-byte `OCTBANK5` bank
+# (`bank_version = 5`). The archive contains:
 #
 #   NOTICE                       project and data attribution
 #   PROVENANCE-vsop87.md         VSOP87 provenance, hashes and risk acceptance
@@ -15,12 +15,12 @@
 #   manifest.toml                merged index for the whole archive
 #   manifest-vsop87.toml         generated VSOP87 metadata
 #   manifest-elp82b.toml         generated ELP2000-82B metadata
-#   vsop87a.octant … vsop87e.octant   v5, OCTBANK4 linear per-term
-#   elp82b.octant                v5, OCTBANK4 (multi-arg + linear)
+#   vsop87a.octant … vsop87e.octant   v6, OCTBANK5 linear per-term
+#   elp82b.octant                v6, OCTBANK5 (multi-arg + linear)
 #
 # Container sizes are fixed and checked by scripts/verify-data.sh. Content is
-# identical to v4; v5 adds a 32-byte chunk table plus 64-byte alignment padding
-# per single-chunk analytical container (+64 B each):
+# identical to v5; v6 only changes the header/version/domain, bank magic and
+# term_schema (the chunk table and 64-byte alignment padding are unchanged):
 #   VSOP87A..E   1 083 776 + 897 600 + 1 202 752 + 815 680 + 1 308 224
 #                = 5 308 032 B
 #   ELP82B       1 135 616 B
@@ -48,7 +48,7 @@ for argument in "$@"; do
     case "$argument" in
         --no-check) run_check=0 ;;
         -h | --help)
-            echo "Build dist/octant-data-v5.tar.zst (six v5 containers)."
+            echo "Build dist/octant-data-v6.tar.zst (six v6 containers)."
             echo
             echo "usage: $0 [--no-check]"
             echo
@@ -72,7 +72,7 @@ done
 
 vsop_dir="data/vsop87/octant"
 elp_dir="data/elp82b/octant"
-archive_name="octant-data-v5.tar.zst"
+archive_name="octant-data-v6.tar.zst"
 dist_dir="dist"
 
 vsop_containers=(vsop87a.octant vsop87b.octant vsop87c.octant vsop87d.octant vsop87e.octant)
@@ -118,21 +118,21 @@ check_manifest_line() {
     done
 }
 
-echo "checking manifest revisions (octant v5)"
+echo "checking manifest revisions (octant v6)"
 check_manifest_line "$vsop_dir/manifest.toml" \
-    'format_version = 5' \
-    'container = "v5"' \
-    'term_schema = 8' \
-    'bank_version = 4' \
-    'term_layout = "octant-v5-linear-per-term"'
+    'format_version = 6' \
+    'container = "v6"' \
+    'term_schema = 9' \
+    'bank_version = 5' \
+    'term_layout = "octant-v6-linear-per-term"'
 check_manifest_line "$elp_dir/manifest.toml" \
-    'format_version = 5' \
-    'container = "v5"' \
-    'term_schema = 8' \
-    'bank_version = 4' \
-    'term_layout = "octant-v5-analytical"'
+    'format_version = 6' \
+    'container = "v6"' \
+    'term_schema = 9' \
+    'bank_version = 5' \
+    'term_layout = "octant-v6-analytical"'
 
-echo "checking container sizes (octant v5 layout)"
+echo "checking container sizes (octant v6 layout)"
 for file in "${vsop_containers[@]}"; do
     actual="$(wc -c <"$vsop_dir/$file")"
     expected="${expected_sizes[$file]}"
@@ -158,10 +158,10 @@ echo "verifying source checksums"
 )
 
 if [[ "$run_check" == 1 ]]; then
-    echo "checking VSOP87 octant v5 reproducibility"
+    echo "checking VSOP87 octant v6 reproducibility"
     cargo run --quiet --manifest-path xtask/Cargo.toml -- \
         check --raw data/vsop87 --out data/vsop87/octant
-    echo "checking ELP2000-82B octant v5 reproducibility"
+    echo "checking ELP2000-82B octant v6 reproducibility"
     cargo run --quiet --manifest-path xtask/Cargo.toml -- \
         elp82b check --raw data/elp82b --out data/elp82b/octant
 fi
@@ -184,23 +184,23 @@ cp "$elp_dir/elp82b.octant" "$staging/elp82b.octant"
 # deterministic. The two full generated manifests remain authoritative for
 # their theory; this file only indexes the containers and points at them.
 dataset_specs=(
-    "vsop87a.octant|VSOP87A|1|5|manifest-vsop87.toml"
-    "vsop87b.octant|VSOP87B|2|5|manifest-vsop87.toml"
-    "vsop87c.octant|VSOP87C|3|5|manifest-vsop87.toml"
-    "vsop87d.octant|VSOP87D|4|5|manifest-vsop87.toml"
-    "vsop87e.octant|VSOP87E|5|5|manifest-vsop87.toml"
-    "elp82b.octant|ELP2000-82B|10|5|manifest-elp82b.toml"
+    "vsop87a.octant|VSOP87A|1|6|manifest-vsop87.toml"
+    "vsop87b.octant|VSOP87B|2|6|manifest-vsop87.toml"
+    "vsop87c.octant|VSOP87C|3|6|manifest-vsop87.toml"
+    "vsop87d.octant|VSOP87D|4|6|manifest-vsop87.toml"
+    "vsop87e.octant|VSOP87E|5|6|manifest-vsop87.toml"
+    "elp82b.octant|ELP2000-82B|10|6|manifest-elp82b.toml"
 )
 {
     printf '# Generated by `scripts/package-data.sh`; do not edit by hand.\n'
-    printf '# All containers are format_version 5 with term_schema 8 and OCTBANK4.\n'
-    printf 'format_version = 5\n'
-    printf 'term_schema = 8\n'
-    printf 'term_layout = "octant-v5"\n'
-    printf 'bank_version = 4\n'
+    printf '# All containers are format_version 6 with term_schema 9 and OCTBANK5.\n'
+    printf 'format_version = 6\n'
+    printf 'term_schema = 9\n'
+    printf 'term_layout = "octant-v6"\n'
+    printf 'bank_version = 5\n'
     printf 'archive = "%s"\n' "$archive_name"
     printf 'generator = "xtask"\n'
-    printf 'container_format_versions = [5]\n'
+    printf 'container_format_versions = [6]\n'
     printf 'dataset_count = %d\n' "${#dataset_specs[@]}"
     printf 'manifests = ["manifest-vsop87.toml", "manifest-elp82b.toml"]\n'
     for spec in "${dataset_specs[@]}"; do
@@ -212,8 +212,8 @@ dataset_specs=(
         printf 'theory = "%s"\n' "$theory"
         printf 'theory_id = %s\n' "$theory_id"
         printf 'container_format = %s\n' "$container_format"
-        printf 'term_schema = 8\n'
-        printf 'bank_version = 4\n'
+        printf 'term_schema = 9\n'
+        printf 'bank_version = 5\n'
         printf 'bytes = %s\n' "$size"
         printf 'sha256 = "%s"\n' "$digest"
         printf 'manifest = "%s"\n' "$manifest"

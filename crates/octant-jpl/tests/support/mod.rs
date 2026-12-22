@@ -1,4 +1,4 @@
-//! Test-only builder for valid numerical v4 containers.
+//! Test-only builder for valid numerical v6 containers.
 
 #![allow(dead_code)]
 #![allow(
@@ -9,7 +9,7 @@
 
 use octant_data::ids::{BankKind, NumericEncoding, TermSchema, TimeUnit};
 use octant_data::{
-    CHUNK_SIZE, ENDIANNESS_MARKER, FORMAT_VERSION_V5, HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN,
+    CHUNK_SIZE, ENDIANNESS_MARKER, FORMAT_VERSION_V6, HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN,
     MAGIC, NUMERIC_BANK_HEADER_LEN, NUMERIC_BANK_MAGIC, NUMERIC_BANK_VERSION,
     NUMERIC_DESCRIPTOR_LEN, NUMERIC_FLAG_DERIVED_VELOCITY, NUMERIC_FLAG_HAS_BLOCK_INDEX,
     NUMERIC_FLAG_NORMALIZED_KM, NUMERIC_FLAG_STORED_VELOCITY, NUMERIC_FLAG_UNIFORM_GRID,
@@ -30,7 +30,7 @@ pub fn align(value: usize, alignment: usize) -> usize {
     value.div_ceil(alignment) * alignment
 }
 
-fn chunk_digests_v5(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
+fn chunk_digests_v6(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
     let mut digests = Vec::new();
     let mut start = HEADER_LEN;
     while start < chunk_table_offset {
@@ -41,7 +41,7 @@ fn chunk_digests_v5(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
     digests
 }
 
-fn root_digest_v5(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
+fn root_digest_v6(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
     let mut data = Vec::new();
     data.extend_from_slice(ROOT_DOMAIN);
     data.extend_from_slice(&(CHUNK_SIZE as u64).to_le_bytes());
@@ -53,16 +53,16 @@ fn root_digest_v5(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
     octant_data::sha256(&data)
 }
 
-fn seal_v5(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
+fn seal_v6(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
     let hashed_len = chunk_table_offset as u64 - HEADER_LEN as u64;
-    let digests = chunk_digests_v5(bytes, chunk_table_offset);
+    let digests = chunk_digests_v6(bytes, chunk_table_offset);
     let total_len = (chunk_table_offset + digests.len() * 32).div_ceil(64) * 64;
     bytes.resize(total_len, 0);
     for (index, digest) in digests.iter().enumerate() {
         let base = chunk_table_offset + index * 32;
         bytes[base..base + 32].copy_from_slice(digest);
     }
-    let root = root_digest_v5(hashed_len, &digests);
+    let root = root_digest_v6(hashed_len, &digests);
     bytes[56..88].copy_from_slice(&root);
     w64(bytes, 24, total_len as u64);
     w64(bytes, 120, chunk_table_offset as u64);
@@ -307,7 +307,7 @@ pub fn assemble(sections: &mut [SectionSpec]) -> Vec<u8> {
     bytes.resize(content_len, 0);
 
     bytes[..8].copy_from_slice(&MAGIC);
-    w16(&mut bytes, 8, FORMAT_VERSION_V5);
+    w16(&mut bytes, 8, FORMAT_VERSION_V6);
     w16(&mut bytes, 10, HEADER_LEN as u16);
     w32(&mut bytes, 12, ENDIANNESS_MARKER);
     w16(&mut bytes, 20, 12);
@@ -324,7 +324,7 @@ pub fn assemble(sections: &mut [SectionSpec]) -> Vec<u8> {
         w16(&mut bytes, base + 4, 3); // KmRad
         bytes[base + 6] = 1; // TDB
         bytes[base + 7] = section.encoding.series_kind().id();
-        w16(&mut bytes, base + 8, TermSchema::Universal.id());
+        w16(&mut bytes, base + 8, TermSchema::UniversalV6.id());
         bytes[base + 10] = BankKind::Numerical.id();
         bytes[base + 11] = 1;
         wi32(&mut bytes, base + 12, section.frame_id);
@@ -353,7 +353,7 @@ pub fn assemble(sections: &mut [SectionSpec]) -> Vec<u8> {
         }
         bytes[offsets[index]..offsets[index] + section.bank.len()].copy_from_slice(&section.bank);
     }
-    seal_v5(&mut bytes, content_len);
+    seal_v6(&mut bytes, content_len);
     bytes
 }
 

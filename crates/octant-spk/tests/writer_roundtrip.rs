@@ -22,6 +22,9 @@ mod sha256;
 
 mod spk;
 
+// `xtask` declares `crate::catalog` at its crate root; mirror that path here.
+use spk::catalog;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -439,7 +442,8 @@ fn all_type_segments() -> Vec<SyntheticSegment> {
     ]);
     segments.push(SyntheticSegment::new(16, 0, 1, 20, 0.0, 200.0, t20));
 
-    // Type 1 MDA (DLSIZE 71, 1 record) and type 21 MDA (DLSIZE 71).
+    // Type 1 MDA (DLSIZE 71, 1 record) and type 21 MDA (MAXDIM 15,
+    // DLSIZE 71, 1 record).
     // maxdim = (71-11)/4 = 15; KQMAX1=2 and KQ=(1,1,1) exercise the minimal
     // SPKE01/SPKE21 record layout.
     let mda_record = |tl: f64| {
@@ -464,7 +468,7 @@ fn all_type_segments() -> Vec<SyntheticSegment> {
     t1.extend_from_slice(&[100.0, 1.0]);
     segments.push(SyntheticSegment::new(17, 0, 1, 1, 0.0, 100.0, t1));
     let mut t21 = mda_record(200.0);
-    t21.extend_from_slice(&[200.0, 71.0, 1.0]);
+    t21.extend_from_slice(&[200.0, 15.0, 1.0]);
     segments.push(SyntheticSegment::new(18, 0, 1, 21, 100.0, 200.0, t21));
 
     segments
@@ -475,7 +479,7 @@ fn convert_and_check(label: &str, segments: &[SyntheticSegment], order: Order) -
     let file = dir.join("input.bsp");
     let out = dir.join("output.octant");
     std::fs::write(&file, build_daf(order, segments)).unwrap();
-    let report = convert::convert(std::slice::from_ref(&file), &out, &[], false).unwrap();
+    let report = convert::convert(std::slice::from_ref(&file), &out, &[], false, None).unwrap();
     let bytes = std::fs::read(&out).unwrap();
     // Parser contract: full payload verification.
     let container = Container::parse(&bytes, Verify::Payload).unwrap();
@@ -550,7 +554,7 @@ fn converted_states_match_synthetic_source_values() {
     let file = dir.join("input.bsp");
     let out = dir.join("output.octant");
     std::fs::write(&file, build_daf(Order::Little, &segments)).unwrap();
-    convert::convert(&[file], &out, &[], false).unwrap();
+    convert::convert(&[file], &out, &[], false, None).unwrap();
     let bytes = std::fs::read(&out).unwrap();
     Container::parse(&bytes, Verify::Payload).unwrap();
     let ep = Ephemeris::from_bytes(&bytes).unwrap();
@@ -673,7 +677,7 @@ fn convert_parse_evaluate_frames_and_elements_roundtrip() {
     let file = dir.join("frames.bsp");
     std::fs::write(&file, build_daf(Order::Little, &[ecl, de405])).unwrap();
     let out = dir.join("frames.octant");
-    let report = convert::convert(&[file], &out, &[], false).unwrap();
+    let report = convert::convert(&[file], &out, &[], false, None).unwrap();
     assert!(report.contains("sections=2"), "{report}");
     let bytes = std::fs::read(&out).unwrap();
     Container::parse(&bytes, Verify::Payload).unwrap();
@@ -699,7 +703,7 @@ fn convert_parse_evaluate_frames_and_elements_roundtrip() {
     let custom_file = dir.join("custom.bsp");
     std::fs::write(&custom_file, build_daf(Order::Little, &[custom])).unwrap();
     let custom_out = dir.join("custom.octant");
-    convert::convert(&[custom_file], &custom_out, &[frame], false).unwrap();
+    convert::convert(&[custom_file], &custom_out, &[frame], false, None).unwrap();
     let bytes = std::fs::read(&custom_out).unwrap();
     Container::parse(&bytes, Verify::Payload).unwrap();
     let ephemeris = Ephemeris::from_bytes(&bytes).unwrap();
@@ -714,7 +718,7 @@ fn converter_writes_compact_fixed_record_strides() {
     let file = dir.join("input.bsp");
     let out = dir.join("output.octant");
     std::fs::write(&file, build_daf(Order::Little, &all_type_segments())).unwrap();
-    convert::convert(&[file], &out, &[], false).unwrap();
+    convert::convert(&[file], &out, &[], false, None).unwrap();
     let bytes = std::fs::read(&out).unwrap();
     let container = Container::parse(&bytes, Verify::Payload).unwrap();
     let mut seen = [0_usize; 3];
@@ -775,7 +779,7 @@ fn optional_real_kernels_convert_parse_evaluate() {
         let dir = temp_dir(&format!("real-{name}"));
         let out = dir.join("out.octant");
         let start = std::time::Instant::now();
-        let report = convert::convert(&[path.clone()], &out, &[], true)
+        let report = convert::convert(&[path.clone()], &out, &[], true, None)
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         let convert_elapsed = start.elapsed();
         let bytes = std::fs::read(&out).unwrap();

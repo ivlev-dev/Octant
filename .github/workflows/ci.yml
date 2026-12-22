@@ -146,9 +146,9 @@ jobs:
       - run: ./scripts/package-data.sh --no-check
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: octant-data-v5
+          name: octant-data-v6
           path: |
-            dist/octant-data-v5.tar.zst
+            dist/octant-data-v6.tar.zst
             dist/SHA256SUMS
 
   feature-matrix:
@@ -168,6 +168,16 @@ jobs:
             cmd: cargo test -p octant --no-default-features --features mmap,copy-fallback,vsop87a --locked
           - name: data no_std
             cmd: cargo test -p octant-data --no-default-features --locked
+          - name: small-body catalog no_std
+            cmd: cargo test -p octant-catalog --no-default-features --locked
+          - name: small-body catalog std only
+            cmd: cargo test -p octant-catalog --no-default-features --features std --locked
+          - name: small-body catalog mmap
+            cmd: cargo test -p octant-catalog --no-default-features --features std,mmap --locked
+          - name: small-body catalog copy fallback
+            cmd: cargo test -p octant-catalog --no-default-features --features std,copy-fallback --locked
+          - name: facade small-bodies
+            cmd: cargo test -p octant --no-default-features --features small-bodies --locked
           - name: integration oracle
             cmd: cargo test -p octant-tests --test oracle --locked
           - name: vsop87 libm smoke test
@@ -220,6 +230,8 @@ jobs:
       - run: cargo build -p octant-elp2000 --no-default-features --features libm --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant-planetary --no-default-features --features libm --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant-jpl --no-default-features --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant-catalog --no-default-features --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant --no-default-features --features small-bodies --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant-time --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant-frames --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features frames --target thumbv7em-none-eabihf --locked
@@ -266,6 +278,12 @@ jobs:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: ./scripts/check-crate-contents.sh
+      - name: shell scripts pass bash -n
+        run: |
+          set -euo pipefail
+          for script in scripts/*.sh fuzz/run-fuzz-like.sh; do
+            bash -n "$script"
+          done
 
   unsafe-audit:
     name: unsafe audit
@@ -328,6 +346,7 @@ jobs:
           grep -q 'forbid(unsafe_code)' crates/octant-elp2000/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-planetary/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-jpl/src/lib.rs
+          grep -q 'forbid(unsafe_code)' crates/octant-catalog/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-time/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-frames/src/lib.rs
           grep -q 'deny(unsafe_code)' crates/octant-data/src/lib.rs

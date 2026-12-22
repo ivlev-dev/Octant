@@ -7,10 +7,11 @@
 //! `Planetary::from_bytes`, `Elp82b::from_bytes` or `Dataset::from_bytes`
 //! panic while decoding sections, tables or kernel bounds.
 //!
-//! The generated corpus contains the committed v4 VSOP87A/ELP82B containers,
-//! a synthetic v4 shared-table planetary container with interleaved S/C pairs,
-//! `u16` indices, zero planes and an `OCTIDX1` index, plus synthetic `OCTNUM4`
-//! numerical seeds for every encoding (see `scripts/make-corpus.py`).
+//! The generated corpus contains the committed v6 VSOP87A/ELP82B containers,
+//! a synthetic v6 shared-table planetary container with interleaved S/C pairs,
+//! `u16` indices, zero planes and an `OCTIDX1` index, plus synthetic `OCTNUM5`
+//! numerical seeds for every encoding (including SPK type 1/21 MDA layouts;
+//! see `scripts/make-corpus.py`). Legacy v5 seeds live in the negative group.
 //! LibFuzzer mutates those seeds, so every accepted mutation is walked here
 //! without evaluating a date.
 

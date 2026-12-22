@@ -1,11 +1,12 @@
-//! Streaming DAF/SPK → Octant v5 `OCTNUM4` converter.
+//! Streaming DAF/SPK → Octant v6 `OCTNUM5` converter.
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 
 use crate::container4::{
@@ -18,6 +19,7 @@ use crate::container4::{
 use crate::sha256::{self, Sha256};
 use crate::spk::daf::{self, Endian, SegmentSummary};
 use crate::spk::mmap;
+use crate::spk::source_manifest::{self, SourceManifest};
 
 const JD_J2000: f64 = 2_451_545.0;
 const SECONDS_PER_DAY: f64 = 86_400.0;
@@ -307,6 +309,7 @@ enum SegLayout {
         data_byte: usize,
         epochs_byte: usize,
         dlsize: usize,
+        maxdim: u8,
         n: u64,
     },
     Kepler {
@@ -416,58 +419,37 @@ fn parse_layouts(
     };
     let mut out = Vec::new();
     match summary.spk_type {
-        1 | 21 => {
+        1 => {
             check_rotation_supported(&rotation, summary)?;
-            if words < 2 {
-                return Err(format!(
-                    "SPK type {} segment {}<-{} is too short",
-                    summary.spk_type, summary.target, summary.center
-                ));
-            }
-            let n = int_at(words - 1, "MDA record count")?;
-            if n == 0 {
-                return Err("MDA segment has zero records".to_string());
-            }
-            let (dlsize, extra_tail) = if summary.spk_type == 21 {
-                if words < 3 {
-                    return Err("type 21 segment is too short".to_string());
-                }
-                let dlsize = int_at(words - 2, "type 21 DLSIZE")?;
-                if !(71..=4096).contains(&dlsize) {
-                    return Err(format!("type 21 DLSIZE {dlsize} is out of range"));
-                }
-                (dlsize as usize, 2_u64)
-            } else {
-                (71_usize, 1_u64)
-            };
-            let needed = n
-                .checked_mul((dlsize as u64) + 1)
-                .and_then(|value| value.checked_add(extra_tail))
-                .ok_or("MDA segment size overflow")?;
-            if needed > words as u64 {
-                return Err(format!(
-                    "MDA segment {}<-{} is truncated",
-                    summary.target, summary.center
-                ));
-            }
-            let directory = words as u64 - needed;
-            if directory != n / 100 && directory != n.saturating_sub(1) / 100 {
-                return Err(format!(
-                    "MDA segment {}<-{} has an inconsistent directory size {directory}",
-                    summary.target, summary.center
-                ));
-            }
-            let epochs_byte = start_byte
-                .checked_add(usize::try_from(n * dlsize as u64).map_err(|_| "offset overflow")? * 8)
-                .ok_or("epoch offset overflow")?;
-            validate_epochs(data, endian, epochs_byte, n, "MDA epochs")?;
+            let layout =
+                daf::parse_type1(data, endian, summary).map_err(|error| error.to_string())?;
+            let dlsize = usize::from(layout.dlsize);
             out.push(make(
                 SegLayout::Mda {
                     endian,
-                    data_byte: start_byte,
-                    epochs_byte,
+                    data_byte: layout.start_byte,
+                    epochs_byte: layout.epochs_byte,
                     dlsize,
-                    n,
+                    maxdim: layout.maxdim,
+                    n: layout.records,
+                },
+                summary.start_sec,
+                summary.end_sec,
+            ));
+        }
+        21 => {
+            check_rotation_supported(&rotation, summary)?;
+            let layout =
+                daf::parse_type21(data, endian, summary).map_err(|error| error.to_string())?;
+            let dlsize = usize::from(layout.dlsize);
+            out.push(make(
+                SegLayout::Mda {
+                    endian,
+                    data_byte: layout.start_byte,
+                    epochs_byte: layout.epochs_byte,
+                    dlsize,
+                    maxdim: layout.maxdim,
+                    n: layout.records,
                 },
                 summary.start_sec,
                 summary.end_sec,
@@ -1297,6 +1279,7 @@ struct PlannedBank {
     producer: Producer,
     original_frames: Vec<i32>,
     spk_types: Vec<i32>,
+    mda_maxdim: Option<u8>,
 }
 
 fn add_unique(target: &mut Vec<i32>, value: i32) {
@@ -1615,6 +1598,7 @@ fn plan_banks(raw: &[RawSeg]) -> Result<Vec<PlannedBank>, String> {
                 producer: Producer::Uniform(pieces),
                 original_frames: frames,
                 spk_types: types,
+                mda_maxdim: None,
             });
         }
     }
@@ -1632,6 +1616,10 @@ fn plan_banks(raw: &[RawSeg]) -> Result<Vec<PlannedBank>, String> {
             ..NumericBankHeader::default()
         };
         let (validity_start, validity_end, record_count);
+        let mda_maxdim = match &seg.layout {
+            SegLayout::Mda { maxdim, .. } => Some(*maxdim),
+            _ => None,
+        };
         match &seg.layout {
             SegLayout::ChebTable { kp, n, .. } => {
                 let stride = align(3 * 2 * kp * 8, 64);
@@ -1649,7 +1637,7 @@ fn plan_banks(raw: &[RawSeg]) -> Result<Vec<PlannedBank>, String> {
                 header.record_count = *n;
                 // ChebTable coefficients are addressed through descriptor
                 // offsets; the direct data / fixed-stride header fields stay
-                // zero per the OCTNUM4 contract.
+                // zero per the OCTNUM5 contract.
                 header.data_off = 0;
                 header.data_len = 0;
                 header.record_stride = 0;
@@ -1810,6 +1798,7 @@ fn plan_banks(raw: &[RawSeg]) -> Result<Vec<PlannedBank>, String> {
             producer: Producer::Single(raw_index),
             original_frames: vec![seg.original_frame],
             spk_types: vec![seg.spk_type],
+            mda_maxdim,
         });
     }
     // Deterministic ordering and series ids.
@@ -1849,6 +1838,126 @@ fn plan_banks(raw: &[RawSeg]) -> Result<Vec<PlannedBank>, String> {
     Ok(banks)
 }
 
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Removes a temporary output file unless explicitly disarmed after rename.
+struct TempOutput {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempOutput {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempOutput {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Creates a new temporary file next to `output` without following symlinks
+/// or reusing an existing path (`create_new`). The returned guard removes the
+/// file on every error path until [`TempOutput::disarm`] is called after a
+/// successful rename.
+fn create_temp_output(output: &Path) -> Result<(TempOutput, File), String> {
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
+    let file_name = output
+        .file_name()
+        .ok_or_else(|| format!("{}: output path has no file name", output.display()))?;
+    for _ in 0..32 {
+        let attempt = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut temp_name = file_name.to_os_string();
+        temp_name.push(format!(".tmp{}-{attempt}", std::process::id()));
+        let temp_path = parent.map_or_else(
+            || PathBuf::from(&temp_name),
+            |parent| parent.join(&temp_name),
+        );
+        match OpenOptions::new()
+            .write(true)
+            .read(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => return Ok((TempOutput::new(temp_path), file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("{}: {error}", temp_path.display())),
+        }
+    }
+    Err(format!(
+        "{}: cannot create a unique temporary output file",
+        output.display()
+    ))
+}
+
+/// Reopens the finished temporary file read-only and re-validates the complete
+/// v6 container (header, chunked payload SHA-256/root, section table, numeric
+/// bank layout and finite values, metadata JSON) before it may replace
+/// `output`.
+fn validate_written_container(
+    path: &Path,
+    expected_sections: usize,
+    expected_len: u64,
+) -> Result<(), String> {
+    let (_file, map) = mmap::map_file(path)
+        .map_err(|error| format!("cannot reopen {} for verification: {error}", path.display()))?;
+    let bytes: &[u8] = &map;
+    if bytes.len() as u64 != expected_len {
+        return Err(format!(
+            "verification of {} failed: length {} != expected {expected_len}",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    let view = container4::parse(bytes)
+        .map_err(|error| format!("verification of {} failed: {error}", path.display()))?;
+    if view.sections.len() != expected_sections {
+        return Err(format!(
+            "verification of {} failed: {} sections != expected {expected_sections}",
+            path.display(),
+            view.sections.len()
+        ));
+    }
+    if view.header.metadata_len != 0 {
+        let start = usize::try_from(view.header.metadata_offset)
+            .map_err(|_| "verification: metadata offset too large".to_string())?;
+        let len = usize::try_from(view.header.metadata_len)
+            .map_err(|_| "verification: metadata length too large".to_string())?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| "verification: metadata range overflow".to_string())?;
+        let metadata = bytes
+            .get(start..end)
+            .ok_or_else(|| "verification: metadata lies outside the container".to_string())?;
+        let text = std::str::from_utf8(metadata)
+            .map_err(|_| "verification: metadata is not valid UTF-8".to_string())?;
+        let parsed = crate::catalog::json::parse(text.as_bytes())
+            .map_err(|error| format!("verification: metadata JSON is invalid: {error}"))?;
+        if !matches!(parsed, crate::catalog::json::Value::Object(_)) {
+            return Err("verification: metadata JSON must be an object".to_string());
+        }
+    }
+    Ok(())
+}
+
 fn json_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -1873,13 +1982,14 @@ fn build_metadata(
     banks: &[PlannedBank],
     summary_count: usize,
     skipped: &[(i32, i32, i32)],
+    provenance: Option<&SourceManifest>,
 ) -> String {
     let mut out = String::new();
-    out.push_str("{\"format\":\"octant-v5/numeric\",\"generator\":\"octant xtask spk convert\",");
+    out.push_str("{\"format\":\"octant-v6/numeric\",\"generator\":\"octant xtask spk convert\",");
     let _ = write!(
         out,
-        "\"container\":\"v5\",\"format_version\":{},\"term_schema\":{},\"theory_id\":{THEORY_ID},\
-         \"bank_magic\":\"OCTNUM4\",\"bank_version\":{},\"frame\":\"ICRF/J2000 equatorial\",\
+        "\"container\":\"v6\",\"format_version\":{},\"term_schema\":{},\"theory_id\":{THEORY_ID},\
+         \"bank_magic\":\"OCTNUM5\",\"bank_version\":{},\"frame\":\"ICRF/J2000 equatorial\",\
          \"frame_scheme\":{FRAME_SCHEME_OCTANT},\"frame_id\":{FRAME_ICRF_J2000},\
          \"units\":\"km, km/s\",\"time_scale\":\"TDB\",\"input_segments\":{summary_count},\
          \"skipped_segments\":{},",
@@ -1888,6 +1998,56 @@ fn build_metadata(
         container4::NUM_BANK_VERSION,
         skipped.len(),
     );
+    let mut spk_types = banks.iter().flat_map(|bank| bank.spk_types.iter().copied());
+    if let Some(first) = spk_types.next() {
+        if spk_types.all(|value| value == first) {
+            let _ = write!(out, "\"spk_type\":{first},");
+        }
+    }
+    if let Some(first_bank) = banks.first() {
+        if first_bank.encoding == NUM_ENCODING_MDA {
+            let dlsize = first_bank.header.degree_or_window;
+            let maxdim = first_bank.mda_maxdim;
+            if maxdim.is_some()
+                && banks.iter().all(|bank| {
+                    bank.encoding == NUM_ENCODING_MDA
+                        && bank.header.degree_or_window == dlsize
+                        && bank.mda_maxdim == maxdim
+                })
+            {
+                if let Some(maxdim) = maxdim {
+                    let _ = write!(out, "\"dlsize\":{dlsize},\"maxdim\":{maxdim},");
+                }
+            }
+        }
+    }
+    if let Some(first_bank) = banks.first() {
+        let start_jd = banks
+            .iter()
+            .map(|bank| bank.validity_start)
+            .fold(f64::INFINITY, f64::min);
+        let end_jd = banks
+            .iter()
+            .map(|bank| bank.validity_end)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if start_jd.is_finite()
+            && end_jd.is_finite()
+            && start_jd <= end_jd
+            && first_bank.validity_start.is_finite()
+        {
+            let _ = write!(
+                out,
+                "\"coverage\":{{\"start_jd\":{start_jd:.12},\"end_jd\":{end_jd:.12}}},"
+            );
+        }
+    }
+    if let Some(provenance) = provenance {
+        if !provenance.canonical_json.is_empty() {
+            out.push_str(&provenance.canonical_json);
+            out.push(',');
+        }
+        let _ = write!(out, "\"provenance\":{{{}}},", provenance.provenance_json);
+    }
     out.push_str("\"sources\":[");
     for (index, input) in inputs.iter().enumerate() {
         if index > 0 {
@@ -1921,8 +2081,7 @@ fn build_metadata(
         let _ = write!(
             out,
             "{{\"body_id\":{},\"series_id\":{},\"target\":{},\"center\":{},\"encoding\":{},\
-             \"kind\":{},\"priority\":{},\"records\":{},\"spk_type\":{spk_type},\
-             \"original_frame\":{original_frame},\"spk_types\":[",
+             \"kind\":{},\"priority\":{},\"records\":{},\"spk_type\":{spk_type},",
             bank.body_id,
             bank.series_id,
             bank.target,
@@ -1932,6 +2091,14 @@ fn build_metadata(
             bank.priority,
             bank.record_count,
         );
+        if let Some(maxdim) = bank.mda_maxdim {
+            let _ = write!(
+                out,
+                "\"dlsize\":{},\"maxdim\":{maxdim},",
+                bank.header.degree_or_window
+            );
+        }
+        let _ = write!(out, "\"original_frame\":{original_frame},\"spk_types\":[",);
         for (i, value) in bank.spk_types.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -2476,6 +2643,7 @@ fn write_bank(
                 data_byte,
                 epochs_byte,
                 dlsize,
+                maxdim: _,
                 n,
             } = &seg.layout
             else {
@@ -2588,16 +2756,28 @@ fn write_bank(
     Ok(())
 }
 
-/// Converts one or more SPK files into one v4 container at `output`.
+/// Converts one or more SPK files into one v6 container at `output`.
 pub fn convert(
     inputs_spec: &[PathBuf],
     output: &Path,
     custom_frames: &[FixedFrame],
     skip_unsupported_frames: bool,
+    source_manifest: Option<&Path>,
 ) -> Result<String, String> {
     if inputs_spec.is_empty() {
         return Err("at least one --raw SPK file is required".to_string());
     }
+    let provenance = if let Some(path) = source_manifest {
+        let bytes = fs::read(path)
+            .map_err(|error| format!("{}: cannot read source manifest: {error}", path.display()))?;
+        let digest = sha256::to_hex(&sha256::hash(&bytes));
+        Some(
+            source_manifest::parse(&bytes, &digest)
+                .map_err(|error| format!("{}: {error}", path.display()))?,
+        )
+    } else {
+        None
+    };
     let mut inputs = Vec::with_capacity(inputs_spec.len());
     for path in inputs_spec {
         inputs.push(open_input(path)?);
@@ -2646,6 +2826,42 @@ pub fn convert(
             return Err("no supported SPK segments were found".to_string());
         }
         let mut banks = plan_banks(&raw)?;
+        if let Some(provenance) = &provenance {
+            if let Some(target) = provenance.target {
+                let target = i32::try_from(target)
+                    .map_err(|_| "source manifest target is outside the i32 range".to_string())?;
+                if banks.iter().any(|bank| bank.target != target) {
+                    return Err(format!(
+                        "source manifest target {target} disagrees with the SPK segments"
+                    ));
+                }
+            }
+            if let Some(center) = provenance.center {
+                let center = i32::try_from(center)
+                    .map_err(|_| "source manifest center is outside the i32 range".to_string())?;
+                if banks.iter().any(|bank| bank.center != center) {
+                    return Err(format!(
+                        "source manifest center {center} disagrees with the SPK segments"
+                    ));
+                }
+            }
+            if let Some(frame_id) = provenance.frame_id {
+                if frame_id != i64::from(FRAME_NAIF_J2000) {
+                    return Err(format!(
+                        "source manifest frame_id {frame_id} is not supported (expected NAIF 1 / ICRF)"
+                    ));
+                }
+            }
+            if let Some(spk_type) = provenance.spk_type {
+                let spk_type = i32::try_from(spk_type)
+                    .map_err(|_| "source manifest spk_type is outside the i32 range".to_string())?;
+                if banks.iter().any(|bank| !bank.spk_types.contains(&spk_type)) {
+                    return Err(format!(
+                        "source manifest spk_type {spk_type} disagrees with the SPK segments"
+                    ));
+                }
+            }
+        }
         // Assign absolute offsets.
         let table_len = 128_usize
             .checked_mul(banks.len())
@@ -2667,19 +2883,12 @@ pub fn convert(
             align(cursor, 8)
         };
 
-        if let Some(parent) = output.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-            }
-        }
-        let temp = output.with_extension(format!("tmp{}", std::process::id()));
-        let file = File::create(&temp).map_err(|error| format!("{}: {error}", temp.display()))?;
+        let (mut temp, file) = create_temp_output(output)?;
         let mut file = file;
         file.write_all(&[0_u8; 128])
-            .map_err(|error| format!("{}: {error}", temp.display()))?;
-        let mut writer =
-            PayloadWriter::new(file).map_err(|error| format!("{}: {error}", temp.display()))?;
+            .map_err(|error| format!("{}: {error}", temp.path().display()))?;
+        let mut writer = PayloadWriter::new(file)
+            .map_err(|error| format!("{}: {error}", temp.path().display()))?;
         // Section table bytes.
         let mut table = Vec::with_capacity(table_len);
         for bank in &banks {
@@ -2733,7 +2942,14 @@ pub fn convert(
                     .map_err(|_| "input hashing thread panicked".to_string())?,
             );
         }
-        let metadata = build_metadata(&inputs, &digests, &banks, summary_count, &skipped);
+        let metadata = build_metadata(
+            &inputs,
+            &digests,
+            &banks,
+            summary_count,
+            &skipped,
+            provenance.as_ref(),
+        );
         let metadata_len = metadata.len() as u64;
         let total_len = align(
             usize::try_from(
@@ -2780,15 +2996,20 @@ pub fn convert(
         for digest in &chunk_digests {
             table.extend_from_slice(digest);
         }
-        file.write_all(&table)
-            .map_err(|error| format!("cannot write chunk table {}: {error}", temp.display()))?;
+        file.write_all(&table).map_err(|error| {
+            format!(
+                "cannot write chunk table {}: {error}",
+                temp.path().display()
+            )
+        })?;
         let pad = usize::try_from(final_total_len - chunk_table_end)
             .map_err(|_| "padding length overflow")?;
         if pad > 0 {
-            file.write_all(&vec![0_u8; pad])
-                .map_err(|error| format!("cannot write padding {}: {error}", temp.display()))?;
+            file.write_all(&vec![0_u8; pad]).map_err(|error| {
+                format!("cannot write padding {}: {error}", temp.path().display())
+            })?;
         }
-        let header = container4::encode_header_v5(
+        let header = container4::encode_header_v6(
             THEORY_ID,
             banks.len() as u32,
             final_total_len,
@@ -2800,24 +3021,24 @@ pub fn convert(
             payload_sha,
         );
         file.flush()
-            .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
+            .map_err(|error| format!("cannot flush {}: {error}", temp.path().display()))?;
         file.seek(SeekFrom::Start(0))
-            .map_err(|error| format!("cannot seek {}: {error}", temp.display()))?;
+            .map_err(|error| format!("cannot seek {}: {error}", temp.path().display()))?;
         file.write_all(&header)
-            .map_err(|error| format!("cannot write header {}: {error}", temp.display()))?;
+            .map_err(|error| format!("cannot write header {}: {error}", temp.path().display()))?;
         file.sync_all()
-            .map_err(|error| format!("cannot sync {}: {error}", temp.display()))?;
+            .map_err(|error| format!("cannot sync {}: {error}", temp.path().display()))?;
         drop(file);
-        fs::rename(&temp, output).map_err(|error| {
-            let _ = fs::remove_file(&temp);
-            format!("cannot rename {}: {error}", output.display())
-        })?;
+        validate_written_container(temp.path(), banks.len(), final_total_len)?;
+        fs::rename(temp.path(), output)
+            .map_err(|error| format!("cannot rename {}: {error}", output.display()))?;
+        temp.disarm();
 
         let mut report = String::new();
-        let _ = writeln!(report, "SPK v5 container written: {}", output.display());
+        let _ = writeln!(report, "SPK v6 container written: {}", output.display());
         let _ = writeln!(
             report,
-            "  format_version=5 term_schema=8 theory_id={THEORY_ID} sections={} sources={}",
+            "  format_version=6 term_schema=9 theory_id={THEORY_ID} sections={} sources={}",
             banks.len(),
             inputs.len()
         );
@@ -2861,244 +3082,4 @@ pub fn convert(
         }
         Ok(report)
     })
-}
-
-/// Rewraps a legacy format-version-4 `.octant` container into format v5
-/// without changing any content byte.
-///
-/// The v4 content `bytes[128..old_total_len)` becomes the v5 content
-/// `[128..chunk_table_offset)` unchanged; a chunk digest table and zero
-/// alignment padding are appended, and the header is updated (version 5,
-/// chunk flag bit 2, `chunk_table_offset`, total length and root digest).
-/// The old v4 payload SHA-256 is verified first. The input is memory-mapped
-/// and processed in chunks so multi-GB containers use bounded memory.
-pub fn rewrap_v4_to_v5(input: &Path, output: &Path) -> Result<String, String> {
-    use std::io::Read as _;
-
-    let mut source =
-        File::open(input).map_err(|error| format!("cannot open {}: {error}", input.display()))?;
-    let metadata = source
-        .metadata()
-        .map_err(|error| format!("cannot stat {}: {error}", input.display()))?;
-    if !metadata.is_file() {
-        return Err(format!("{}: not a regular file", input.display()));
-    }
-    let file_len = metadata.len();
-    if file_len < 128 {
-        return Err(format!(
-            "{}: truncated v4 container ({file_len} bytes)",
-            input.display()
-        ));
-    }
-    let mut bytes = [0_u8; 128];
-    source
-        .read_exact(&mut bytes)
-        .map_err(|error| format!("{}: cannot read header: {error}", input.display()))?;
-    let bytes: &[u8] = &bytes;
-    if &bytes[..8] != b"OCTANT\0\0" {
-        return Err(format!("{}: invalid container magic", input.display()));
-    }
-    let version = container4::read_u16(bytes, 8).ok_or("truncated header")?;
-    if version != 4 {
-        return Err(format!(
-            "{}: expected format_version 4, found {version}",
-            input.display()
-        ));
-    }
-    if container4::read_u16(bytes, 10) != Some(128) {
-        return Err(format!("{}: unexpected header length", input.display()));
-    }
-    if container4::read_u32(bytes, 12) != Some(container4::ENDIANNESS_MARKER) {
-        return Err(format!(
-            "{}: unsupported endianness marker",
-            input.display()
-        ));
-    }
-    if bytes[22..24].iter().any(|&byte| byte != 0) {
-        return Err(format!(
-            "{}: non-zero reserved header bytes",
-            input.display()
-        ));
-    }
-    let flags = container4::read_u32(bytes, 16).ok_or("truncated header")?;
-    if flags & !(container4::HEADER_FLAG_METADATA | container4::HEADER_FLAG_INDEX) != 0 {
-        return Err(format!(
-            "{}: unexpected v4 flags {flags:#x}",
-            input.display()
-        ));
-    }
-    if container4::read_u64(bytes, 120) != Some(0) {
-        return Err(format!(
-            "{}: v4 reserved header word is not zero",
-            input.display()
-        ));
-    }
-    let total_len = container4::read_u64(bytes, 24).ok_or("truncated header")?;
-    if total_len != file_len {
-        return Err(format!(
-            "{}: total_len {total_len} does not match file size {file_len}",
-            input.display()
-        ));
-    }
-    if total_len % 64 != 0 {
-        return Err(format!(
-            "{}: total_len {total_len} is not 64-aligned",
-            input.display()
-        ));
-    }
-    if container4::read_u64(bytes, 32) != Some(128) {
-        return Err(format!(
-            "{}: section_table_offset is not 128",
-            input.display()
-        ));
-    }
-    let table_len = container4::read_u64(bytes, 40).ok_or("truncated header")?;
-    let section_count = container4::read_u32(bytes, 48).ok_or("truncated header")?;
-    if container4::read_u32(bytes, 52) != Some(0) || section_count == 0 {
-        return Err(format!("{}: invalid section table header", input.display()));
-    }
-    if table_len != u64::from(section_count) * container4::SECTION_LEN as u64 {
-        return Err(format!(
-            "{}: section table length mismatch",
-            input.display()
-        ));
-    }
-    let metadata_offset = container4::read_u64(bytes, 88).ok_or("truncated header")?;
-    let metadata_len = container4::read_u64(bytes, 96).ok_or("truncated header")?;
-    let index_offset = container4::read_u64(bytes, 104).ok_or("truncated header")?;
-    let index_len = container4::read_u64(bytes, 112).ok_or("truncated header")?;
-    if (metadata_offset == 0) != (metadata_len == 0)
-        || (flags & container4::HEADER_FLAG_METADATA != 0) != (metadata_len != 0)
-        || (index_offset == 0) != (index_len == 0)
-        || (flags & container4::HEADER_FLAG_INDEX != 0) != (index_len != 0)
-    {
-        return Err(format!(
-            "{}: metadata/index flag or offset mismatch",
-            input.display()
-        ));
-    }
-    let table_end = 128_u64 + table_len;
-    for (name, offset, len, align) in [
-        ("metadata", metadata_offset, metadata_len, 8_u64),
-        ("index", index_offset, index_len, 64_u64),
-    ] {
-        if len == 0 {
-            continue;
-        }
-        let end = offset.checked_add(len).ok_or("special region overflow")?;
-        if offset % align != 0 || offset < table_end || end > total_len {
-            return Err(format!(
-                "{}: {name} range is invalid or outside the payload",
-                input.display()
-            ));
-        }
-    }
-    if metadata_len != 0 && index_len != 0 {
-        let metadata_end = metadata_offset + metadata_len;
-        let index_end = index_offset + index_len;
-        if metadata_offset < index_end && index_offset < metadata_end {
-            return Err(format!("{}: metadata and index overlap", input.display()));
-        }
-    }
-
-    let mut stored = [0_u8; 32];
-    stored.copy_from_slice(&bytes[56..88]);
-    let hashed_len = total_len - 128;
-    let chunk_count = container4::chunk_count_for(hashed_len);
-    if chunk_count == 0 {
-        return Err(format!("{}: empty payload", input.display()));
-    }
-    let chunk_table_offset = total_len;
-    let chunk_table_end = chunk_table_offset
-        .checked_add(chunk_count * container4::CHUNK_DIGEST_LEN as u64)
-        .ok_or("chunk table end overflow")?;
-    let new_total_len = chunk_table_end
-        .checked_add(63)
-        .map(|value| value & !63)
-        .ok_or("container length overflow")?;
-
-    if let Some(parent) = output.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-        }
-    }
-    let temp = output.with_extension(format!("tmp{}", std::process::id()));
-    let mut digests: Vec<[u8; 32]> = Vec::with_capacity(chunk_count as usize);
-    let result = (|| -> Result<(), String> {
-        let mut file = File::create(&temp)
-            .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
-        file.write_all(&[0_u8; 128])
-            .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
-        let mut old_hasher = Sha256::new();
-        let mut buffer = vec![0_u8; container4::CHUNK_SIZE];
-        let mut remaining = hashed_len;
-        while remaining > 0 {
-            let take = remaining.min(container4::CHUNK_SIZE as u64) as usize;
-            source
-                .read_exact(&mut buffer[..take])
-                .map_err(|error| format!("cannot read {}: {error}", input.display()))?;
-            old_hasher.update(&buffer[..take]);
-            digests.push(sha256::hash(&buffer[..take]));
-            file.write_all(&buffer[..take])
-                .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
-            remaining -= take as u64;
-        }
-        if old_hasher.finish() != stored {
-            return Err(format!(
-                "{}: v4 payload SHA-256 mismatch (header {})",
-                input.display(),
-                sha256::to_hex(&stored)
-            ));
-        }
-        let root = container4::root_digest(hashed_len, &digests);
-        let mut header = [0_u8; 128];
-        header.copy_from_slice(bytes);
-        header[8..10].copy_from_slice(&5_u16.to_le_bytes());
-        header[16..20]
-            .copy_from_slice(&(flags | container4::HEADER_FLAG_CHUNKED_SHA256).to_le_bytes());
-        header[24..32].copy_from_slice(&new_total_len.to_le_bytes());
-        header[56..88].copy_from_slice(&root);
-        header[120..128].copy_from_slice(&chunk_table_offset.to_le_bytes());
-        let mut table = Vec::with_capacity(digests.len() * container4::CHUNK_DIGEST_LEN);
-        for digest in &digests {
-            table.extend_from_slice(digest);
-        }
-        file.write_all(&table)
-            .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
-        let pad = usize::try_from(new_total_len - chunk_table_end)
-            .map_err(|_| "padding length overflow")?;
-        if pad > 0 {
-            file.write_all(&vec![0_u8; pad])
-                .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
-        }
-        file.seek(SeekFrom::Start(0))
-            .map_err(|error| format!("cannot seek {}: {error}", temp.display()))?;
-        file.write_all(&header)
-            .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
-        file.flush()
-            .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
-        file.sync_all()
-            .map_err(|error| format!("cannot sync {}: {error}", temp.display()))?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
-    }
-    fs::rename(&temp, output).map_err(|error| {
-        let _ = fs::remove_file(&temp);
-        format!("cannot rename {}: {error}", output.display())
-    })?;
-
-    let root = container4::root_digest(hashed_len, &digests);
-    let mut report = String::new();
-    let _ = writeln!(report, "rewrapped v4 -> v5: {}", output.display());
-    let _ = writeln!(
-        report,
-        "  content: {hashed_len} bytes, chunks: {chunk_count}, chunk_table_offset: {chunk_table_offset}"
-    );
-    let _ = writeln!(report, "  total_bytes: {new_total_len}");
-    let _ = writeln!(report, "  payload_root_sha256: {}", sha256::to_hex(&root));
-    Ok(report)
 }

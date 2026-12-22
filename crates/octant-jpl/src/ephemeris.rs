@@ -12,10 +12,10 @@ use crate::error::EvalError;
 
 /// `theory_id` of JPL DE containers.
 pub const THEORY_ID: u16 = 12;
-/// `term_schema` of universal v4 containers.
-pub const TERM_SCHEMA: u16 = 8;
+/// `term_schema` of universal v6 containers.
+pub const TERM_SCHEMA: u16 = octant_data::TERM_SCHEMA_V6;
 /// Container format version accepted by this crate.
-pub const FORMAT_VERSION: u16 = 5;
+pub const FORMAT_VERSION: u16 = octant_data::FORMAT_VERSION_V6;
 /// Default file name inside `OCTANT_DATA_DIR`.
 pub const FILE_NAME: &str = "jpl_de.octant";
 /// Environment variable selecting an explicit container inside
@@ -24,7 +24,7 @@ pub const FILE_ENV: &str = "OCTANT_JPL_FILE";
 /// Reference frame of all states: ICRF/J2000 mean equator and equinox.
 pub const FRAME: octant_core::Frame = octant_core::Frame::IcrfEquatorialJ2000;
 
-/// A validated, borrowed JPL DE container (numeric v4 through `octant-spk`).
+/// A validated, borrowed JPL DE container (numeric v6 through `octant-spk`).
 #[derive(Debug)]
 pub struct Ephemeris<'a> {
     inner: SpkEphemeris<'a>,

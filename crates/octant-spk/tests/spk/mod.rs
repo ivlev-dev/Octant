@@ -3,8 +3,14 @@
 #[path = "../../../../xtask/src/spk/daf.rs"]
 pub mod daf;
 
+/// Test-only catalog JSON reader used by the SPK converter sources.
+pub mod catalog;
+
 #[path = "../../../../xtask/src/spk/convert.rs"]
 pub mod convert;
+
+#[path = "../../../../xtask/src/spk/source_manifest.rs"]
+pub mod source_manifest;
 
 /// Test-only in-memory replacement for the xtask mmap helper.
 pub mod mmap {

@@ -1,10 +1,12 @@
-//! Synthetic v4 tests for the DE facade: body mapping, chains, coverage, units,
+//! Synthetic v6 tests for the DE facade: body mapping, chains, coverage, units,
 //! batches and errors.
 #![allow(clippy::needless_range_loop)]
 
 mod support;
 
 use octant_core::{AU_KM, Cartesian, JulianDate, State, Tdb};
+use octant_data::DataError;
+use octant_data::FORMAT_VERSION_V6;
 use octant_data::ids::NumericEncoding;
 use octant_jpl::{Body, Center, Ephemeris, EvalError, Target};
 use support::{SectionSpec, assemble, enc1_bank, jd_from_et};
@@ -50,6 +52,19 @@ fn fixture() -> Vec<u8> {
 
 fn approx(a: f64, b: f64, tol: f64) {
     assert!((a - b).abs() <= tol, "expected {b}, got {a}");
+}
+
+#[test]
+fn legacy_v5_container_is_rejected_with_supported_v6() {
+    let mut bytes = fixture();
+    bytes[8..10].copy_from_slice(&5_u16.to_le_bytes());
+    match Ephemeris::from_bytes(&bytes) {
+        Err(EvalError::Container(DataError::UnsupportedVersion { found, supported })) => {
+            assert_eq!(found, 5);
+            assert_eq!(supported, FORMAT_VERSION_V6);
+        }
+        other => panic!("expected UnsupportedVersion, got {other:?}"),
+    }
 }
 
 #[test]

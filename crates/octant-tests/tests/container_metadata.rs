@@ -1,14 +1,14 @@
-//! Shipped containers use the explicit format-4 layout.
+//! Shipped containers use the explicit format-6 layout.
 //!
-//! Every section is a linear per-term analytical bank (`term_schema = 8`,
+//! Every section is a linear per-term analytical bank (`term_schema = 9`,
 //! `bank_kind = 1`, `bank_mode = 2`, `time_unit = millennium`, `S = 0`, `C = A`,
 //! `phi0 = B`, `phi1 = C`). The checks inspect the raw section records as well
 //! as the decoded bank so that an accidental fallback to the v1 AoS layout
 //! cannot hide.
 
 use octant_data::{
-    Container, FORMAT_VERSION_V5, HEADER_LEN, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION,
-    SECTION_LEN, Schema6View, Verify,
+    Container, FORMAT_VERSION_V6, HEADER_LEN, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION,
+    SECTION_LEN, Schema6View, TERM_SCHEMA_V6, Verify,
 };
 use octant_tests::{Variant, a, b, c, d, e, load_bytes};
 
@@ -76,7 +76,7 @@ fn section_metadata_is_explicit_and_consistent() {
         let bytes = load_bytes(expected.variant);
         let container =
             Container::parse(&bytes, Verify::Payload).expect("container parses with checksum");
-        assert_eq!(container.header().format_version, FORMAT_VERSION_V5);
+        assert_eq!(container.header().format_version, FORMAT_VERSION_V6);
         assert_eq!(container.header().theory_id, expected.theory_id);
         assert_eq!(container.section_count(), expected.section_count);
         assert_eq!(container.header().total_len as usize, bytes.len());
@@ -129,7 +129,7 @@ fn section_metadata_is_explicit_and_consistent() {
             assert_eq!(section.units, 1);
             assert_eq!(section.time_scale, 1);
             assert_eq!(section.kind, 2);
-            assert_eq!(section.term_schema, 8);
+            assert_eq!(section.term_schema, TERM_SCHEMA_V6);
             assert_eq!(section.bank_kind, 1);
             assert_eq!(section.target, 0);
             assert_eq!(section.center, 0);

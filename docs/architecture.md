@@ -1,14 +1,17 @@
 # Octant — архитектура
 
 Статус: архитектурный документ текущего рабочего дерева. Формат данных —
-универсальный `.octant` v5 (`format_version = 5`, `term_schema = 8`, чанковый
-SHA-256): аналитический банк `OCTBANK4` (`bank_kind = 1`,
-`bank_version = 4`) и численный банк `OCTNUM4` (`bank_kind = 2`,
-`bank_version = 4`), раскладка банков не изменилась относительно v4.
-Релизный архив — `octant-data-v5.tar.zst` (VSOP87 + ELP2000-82B).
+универсальный `.octant` v6 (`format_version = 6`, `term_schema = 9`, чанковый
+SHA-256): аналитический банк `OCTBANK5` (`bank_kind = 1`,
+`bank_version = 5`), численный банк `OCTNUM5` (`bank_kind = 2`,
+`bank_version = 5`) и каталог малых тел `OCTCAT1` (`bank_kind = 3`,
+`bank_version = 1`); служебный `OCTAUX1` (`bank_kind = 4`) зарезервирован и
+отклоняется `UnsupportedBankKind`. Раскладки полезной нагрузки аналитических
+и численных банков не изменились, добавлены поля расширения и TLV `OCTEXT1`.
+Релизный архив — `octant-data-v6.tar.zst` (VSOP87 + ELP2000-82B).
 VSOP2013/VSOP2010/TOP2013/TOP2010, ELP/MPP02, INPOP21a,
-EPM2021/EPM2021H и JPL DE/SPK доступны только через загрузку, в репозиторий
-и архив не входят.
+EPM2021/EPM2021H, JPL DE/SPK, Horizons SPK и каталог малых тел (MPCORB/SBDB)
+доступны только через загрузку, в репозиторий и архив не входят.
 
 Ключевые решения:
 
@@ -24,20 +27,20 @@ EPM2021/EPM2021H и JPL DE/SPK доступны только через загр
   `OCTANT_DATA_DIR` и ограничены им.
 - **B8:** отдельный архив данных `tar.zst` + манифест + `SHA256SUMS`; данные не
   входят в `.crate`.
-- **Универсальный v5:** один контейнер для аналитических и численных эфемерид;
-  заголовок 128 Б, секции 128 Б, `OCTBANK4`/`OCTNUM4` (`bank_version = 4`) и
-  их полезная нагрузка/флаги/плоскости не изменились; v5 заменяет единый
-  SHA-256 полезной нагрузки на чанковый SHA-256 (`CHUNK_SIZE = 4 MiB`,
-  32-байтовые дайджесты в таблице чанков после содержимого, корень с
-  разделением домена в `payload_sha256`, бит 2 флага заголовка
-  `CHUNKED_SHA256` обязателен, `chunk_table_offset` в байтах 120..128).
-  Аналитическая полезная нагрузка совпадает со schema-6 rev3 (в v4
-  изменились magic/версия/секция/`term_schema`), численная — `OCTNUM4`
-  (7 кодировок, SPK-типы 1/2/3/5/8/9/12/13/14/15/17/18/19/20/21). Старые
-  v1..v4 и `OCTBANK3`/`OCTCHEB1` удалены (явные типизированные ошибки,
-  двойного читателя нет).
+- **Универсальный v6:** один контейнер для аналитических, численных
+  эфемерид и каталога; заголовок 128 Б, секции 128 Б, чанковый SHA-256
+  (`CHUNK_SIZE = 4 MiB`, `OCTANT-V6-CHUNKED-SHA256`, бит 2 флага заголовка
+  обязателен, `chunk_table_offset` в байтах 120..128, `required_features` u32
+  по 52 = 0). Банки: `OCTBANK5`/`OCTNUM5` (`bank_version = 5`, раскладка
+  полезной нагрузки как раньше, поля `ext_off`/`ext_len`/`required_features`
+  и TLV `OCTEXT1`), `OCTCAT1` (`bank_kind = 3`) и зарезервированный
+  `OCTAUX1` (`bank_kind = 4`, отклоняется). Численный слой — 7 кодировок,
+  SPK-типы 1/2/3/5/8/9/12/13/14/15/17/18/19/20/21; type 21 хранится как MDA
+  encoding 5 (`MAXDIM` 15..=25, `DLSIZE = 4*MAXDIM + 11`). Старые v1..v5 и
+  `OCTBANK4`/`OCTNUM4` отклоняются типизированными ошибками; двойного
+  читателя и `rewrap-v5` нет (`rewrap-v6` не реализован).
 - **Универсальный численный слой:** `octant-spk` — общий графовый читатель
-  `OCTNUM4` с произвольными `Target(i32)`/`Center(i32)`, прямыми/обратными
+  `OCTNUM5` с произвольными `Target(i32)`/`Center(i32)`, прямыми/обратными
   рёбрами, `preferred`/приоритетом/серией, покрытием, батчами, `Workspace`,
   SIMD Чебышёва; `octant-jpl` — фасад DE (`Body`, а. е./а. е.-сутки и км/км-с).
 - **Потоковый конвертер:** `xtask spk convert` (псевдоним `jpl convert`)
@@ -47,9 +50,16 @@ EPM2021/EPM2021H и JPL DE/SPK доступны только через загр
   SHA-256 через закреплённый `sha2 = "=0.10.9"` (SHA-NI во время выполнения;
   `PayloadWriter` хеширует каждый 4-MiB чанк за один проход с записью, затем
   пишет таблицу чанков/дополнение/корень; RAM не зависит от размера входа).
-  Плюс `xtask spk rewrap-v5 --in <v4> --out <v5>` — потоковая переупаковка
-  v4→v5 без потерь (проверяет старый SHA полезной нагрузки v4, копирует
-  содержимое, пишет таблицу чанков/корень).
+  Поддерживает `--source-manifest` (provenance Horizons) и корректный
+  type 21 (`MAXDIM`/`DLSIZE`/`N`/каталог); `rewrap-v5` удалён, `rewrap-v6`
+  не реализован.
+- **Малые тела:** `octant-catalog` — allocation-free резолвер `OCTCAT1`
+  (`Catalog`, `SmallBody`, `Elements`, `Lookup`, `TargetId`, `BodyName`,
+  `ResolveError`, `File`) с фичей фасада `small-bodies` (выкл. по
+  умолчанию); `scripts/fetch-horizons-spk.sh` (Horizons API, чанки ≤ 200 лет,
+  кэш/retry/User-Agent/`manifest.json`), `scripts/fetch-small-body-catalog.sh`
+  (MPCORB/SBDB, `--accept-license`, fetch-only); `xtask catalog
+  build|verify|inspect`; см. [`small-bodies.md`](small-bodies.md).
 - **Астрономический слой (MVP):** `octant-time` (двухчастные `Epoch<S>`,
   шкалы Tai/Tt/Tdb/Tcg/Tcb/Utc/Ut1, календарь Julian/Gregorian и ISO 8601,
   `LeapTable`, `EopTable` с интерполяцией `UT1−TAI`, полная геоцентрическая
@@ -77,22 +87,23 @@ Octant/
 ├── README.md, CHANGELOG.md, NOTICE, LICENSE-MIT, LICENSE-APACHE
 ├── THREAT_MODEL.md, SECURITY.md, docs/, fuzz/, scripts/, dist/
 ├── data/
-│   ├── vsop87/                 # raw byte-exact + octant/ (v5, OCTBANK4)
-│   ├── elp82b/                 # raw byte-exact + octant/ (v5, OCTBANK4)
+│   ├── vsop87/                 # raw byte-exact + octant/ (v6, OCTBANK5)
+│   ├── elp82b/                 # raw byte-exact + octant/ (v6, OCTBANK5)
 │   └── erfa/                   # вендоренный ERFA v2.0.1 (LICENSE, dat.c, dtdb.c, nut00b.c, s06.c, SHA256SUMS, PROVENANCE.md)
 ├── crates/
 │   ├── octant-core/            # время, координаты, Frame, State, ошибки
-│   ├── octant-data/            # контейнер v5, OCTBANK4/OCTNUM4/OCTIDX1, DataRoot, Verify
+│   ├── octant-data/            # контейнер v6, OCTBANK5/OCTNUM5/OCTCAT1/OCTEXT1/OCTIDX1, DataRoot, Verify
 │   ├── octant-series/          # sin/cos + Chebyshev SIMD-ядра (x86.rs, chebyshev.rs), ValidatedTermIndices
 │   ├── octant-vsop87/          # VSOP87 A–E
 │   ├── octant-elp2000/         # ELP2000-82B
 │   ├── octant-elpmpp02/        # ELP/MPP02, LLR/DE405 (fetch-only данные)
 │   ├── octant-planetary/       # VSOP2013/2010, TOP2013/2010 (fetch-only данные)
-│   ├── octant-spk/             # generic численный OCTNUM4 reader/evaluator
+│   ├── octant-spk/             # generic численный OCTNUM5 reader/evaluator (MDA/type 21)
 │   ├── octant-jpl/             # DE-фасад над octant-spk
+│   ├── octant-catalog/         # резолвер малых тел OCTCAT1 (no_std, forbid unsafe)
 │   ├── octant-time/            # двухчастные эпохи, шкалы времени, календарь, leap/EOP, TDB-TT
 │   ├── octant-frames/          # кадры, P03+2000B, ERA/GAST, GCRS<->TIRS/ITRS, WGS84
-│   ├── octant/                 # фасад; features spk/jpl/elpmpp02/time/frames/frames-iau2000a опциональны
+│   ├── octant/                 # фасад; features spk/jpl/elpmpp02/time/frames/frames-iau2000a/small-bodies опциональны
 │   ├── octant-tests/           # интеграционные тесты и бенчмарки
 │   └── (xtask — отдельный workspace, publish = false)
 └── xtask/
@@ -100,8 +111,9 @@ Octant/
         ├── main.rs, config.rs, container4.rs, dump.rs, inputs.rs, parse.rs,
         │   sha256.rs (sha2/SHA-NI), spec.rs, sums.rs, validate.rs
         ├── vsop87/, elp82b/, elpmpp02/, planetary/
+        ├── catalog/{mod.rs, json.rs, model.rs, mpcorb.rs, reader.rs, sbdb.rs, writer.rs, tests.rs}
         ├── erfa/{mod.rs, parse.rs, tables.rs}
-        └── spk/{mod.rs, daf.rs, convert.rs, mmap.rs, tests.rs}
+        └── spk/{mod.rs, daf.rs, convert.rs, source_manifest.rs, mmap.rs, tests.rs}
 ```
 
 Граф зависимостей:
@@ -116,9 +128,10 @@ octant (facade)
  ├─ octant-planetary ── octant-data, octant-series
  ├─ octant-spk ── octant-data, octant-series
  ├─ octant-jpl ── octant-spk
+ ├─ octant-catalog ── octant-data
  ├─ octant-time ── octant-core (безусловно no_std, без libm/alloc)
  ├─ octant-frames ── octant-core, octant-time (безусловно no_std, без libm/alloc)
- ├─ octant-elp2000? / octant-elpmpp02? / octant-planetary? / octant-spk? / octant-jpl? / octant-time? / octant-frames?
+ ├─ octant-elp2000? / octant-elpmpp02? / octant-planetary? / octant-spk? / octant-jpl? / octant-catalog? / octant-time? / octant-frames?
  └─ octant-system
 ```
 
@@ -139,7 +152,8 @@ octant (facade)
   `UniformRecord`, `ChebTableRecord`, `StatePlanes`, `ContainerIndex`,
   `F64Array`/`I16Array`/`U16Array`, `DataStore`, `DataRoot::new`/
   `new_numeric`/`from_env`, `Store`, `MmapStore`, `CopyStore`, `Verify`,
-  `DataError`, `LoadError`, `sha256`, `verify_sha256`.
+  `DataError`, `LoadError`, `CatalogBank`, `CatalogEntry`, `CatalogElements`,
+  `MdaLayout`, `TlvHeader`, `TlvEntryHeader`, `sha256`, `verify_sha256`.
 - `octant-vsop87`: варианты `a`..`e`, `Body`, `Dataset` (`position`, `state`,
   `states_into`, `states_for_bodies_into`, `validity`, `extrapolate`), `File`.
 - `octant-elp2000`: `Elp82b` (`state`, `state_cartesian`, `state_batch`,
@@ -161,6 +175,9 @@ octant (facade)
   барицентр/гелио/гео, батчи, `coverage(body)`, `validity`, `segments`,
   `container`, `spk`), `File`, `EvalError`; реэкспорт `octant_spk` как `spk`,
   типов `Target`/`Center`/`SSB`/`Query`/`Workspace`.
+- `octant-catalog`: `Catalog` (`from_bytes`/`from_store`/`from_file`, `get`,
+  `resolve*`), `SmallBody`, `Elements`, `Lookup`, `TargetId`, `BodyName`,
+  `ResolveError`, `File` (`open`/`open_path`/`open_from_env` + `*_with_verify`).
 - `octant-time`: `Epoch<S>`, `TimeDelta`, шкалы `Tai`/`Tt`/`Tdb`/`Tcg`/
   `Tcb`/`Utc`/`Ut1`, `Calendar`, `CivilDate`, `CivilDateTime`,
   `parse_iso8601`/`format_iso8601`, `LeapEntry`/`LeapTable`,
@@ -181,37 +198,39 @@ octant (facade)
 - `octant`: `DataRoot`, `Verify`, `JulianDate`, `Tdb`, `Frame`, `State`,
   `Vsop87`, `vsop87`, `elp2000`, `elpmpp02` (фича `elpmpp02`),
   `planetary`, `system`, `spk` (фича `spk`), `jpl` (фича `jpl`),
-  `time` (фича `time`), `frames` (фича `frames`).
+  `time` (фича `time`), `frames` (фича `frames`), `catalog` (фича
+  `small-bodies`).
 
 ---
 
 ## 2. `octant-data`: контейнер и загрузка
 
-### 2.1. Формат v5 (подробно — [`container.md`](container.md))
+### 2.1. Формат v6 (подробно — [`container.md`](container.md))
 
-- Заголовок 128 Б: magic `OCTANT\0\0`, `format_version = 5`,
+- Заголовок 128 Б: magic `OCTANT\0\0`, `format_version = 6`,
   `header_len = 128`, `endianness = 0x01020304`, `flags` (бит 0 — метаданные,
   бит 1 — индекс, бит 2 — `CHUNKED_SHA256` обязателен, остальные нулевые),
   `theory_id` (информационный), `total_len` (`% 64 == 0`),
   `section_table_offset = 128`, `section_table_len = 128 * section_count`,
-  `section_count > 0`, `payload_sha256` (корень по дайджестам 4-MiB чанков),
-  `metadata_offset/len`, `index_offset/len`, `chunk_table_offset` (байты
-  120..128, `% 64 == 0`).
+  `section_count > 0`, `required_features` (u32 по 52; `0` в v6 core,
+  ненулевое → `UnsupportedFeature`), `payload_sha256` (корень по дайджестам
+  4-MiB чанков), `metadata_offset/len`, `index_offset/len`,
+  `chunk_table_offset` (байты 120..128, `% 64 == 0`).
 - Чанковый SHA-256: содержимое `bytes[128..chunk_table_offset)`
   (`hashed_len > 0`), `chunk_count = ceil(hashed_len / 4 194 304)`; по
   `chunk_table_offset` таблица `chunk_count × 32 Б` дайджестов SHA-256 чанков,
   затем нулевое дополнение до
   `total_len = align64(chunk_table_offset + 32 * chunk_count)`. Корень =
-  `SHA-256(DOMAIN b"OCTANT-V5-CHUNKED-SHA256" || u64 LE CHUNK_SIZE || u64 LE
-  hashed_len || u64 LE chunk_count || digest[0..count])`. Содержимое
-  побайтово равно v4 (раскладка банков не менялась).
+  `SHA-256(DOMAIN b"OCTANT-V6-CHUNKED-SHA256" || u64 LE CHUNK_SIZE || u64 LE
+  hashed_len || u64 LE chunk_count || digest[0..count])`.
 - Секция 128 Б: `body_id` (`0..=12`), `frame_scheme` (0 Octant / 1 NAIF),
-  `coordinate_system`, `units`, `time_scale`, `kind`, `term_schema = 8`,
-  `bank_kind` (1/2), `coordinate`, `frame_id: i32`, `validity_start/end`,
-  `term_offset` (выровнен по 64), `term_len` (`% 64 == 0`), `term_count`,
-  `target: i32`, `center: i32`, `series_id: u32`, `bank_mode: u16`, `alpha`,
-  `time_unit`, `flags` (бит 0 — алиас, бит 1 — `preferred`), аналитическое
-  расширение (`arg_count`..`cal_param_ids`). `term_size` удалён.
+  `coordinate_system`, `units`, `time_scale`, `kind`, `term_schema = 9`
+  (`UniversalV6`), `bank_kind` (1/2/3/4), `coordinate`, `frame_id: i32`,
+  `validity_start/end`, `term_offset` (выровнен по 64), `term_len` (`% 64 ==
+  0`), `term_count`, `target: i32`, `center: i32`, `series_id: u32`
+  (service_id для служебных секций), `bank_mode: u16`, `alpha`, `time_unit`,
+  `flags` (бит 0 — алиас, бит 1 — `preferred`), аналитическое расширение
+  (`arg_count`..`cal_param_ids`). `term_size` удалён.
 - Ключ сортировки:
   `(body_id, target, center, frame_scheme, frame_id, coordinate, series_id, alpha)`.
 - Аналитические секции: `target = center = 0`, `frame_scheme = 0`,
@@ -221,41 +240,53 @@ octant (facade)
   (секунды TDB от J2000), `kind` 4..8, `bank_mode = encoding`,
   `target != center` (произвольные `i32`, включая отрицательные); расширение
   нулевое; допускается несколько банков на пару `(target, center)`.
-- `OCTBANK4`: заголовок 192 Б, `bank_version = 4`, magic `OCTBANK4`, флаги
+- Служебные секции: `bank_kind = 3` (каталог `OCTCAT1`, `series_id = 1`,
+  `bank_mode = 1`) или `4` (`OCTAUX1`, отклоняется `UnsupportedBankKind`);
+  все поля секции/расширение нулевые, кроме `series_id`, `bank_mode`,
+  `term_count`, `term_len`, `validity_start/end`, `term_schema = 9`.
+- `OCTBANK5`: заголовок 192 Б, `bank_version = 5`, magic `OCTBANK5`, флаги
   `0x1FFF` (LINEAR/MULTI_ARG/SHARED_TABLE/PER_TERM_PHI/HAS_COEFS/HAS_CAL/
   HAS_PERIOD/ZERO_S/ZERO_C/ZERO_A/ZERO_B/ZERO_CAL_B/INTERLEAVED_SC),
-  плоскости, zero/stride `F64Array`, общие индексы `u16`, общая таблица на
-  тело. Раскладка и полезная нагрузка идентичны schema-6 rev3.
-- `OCTNUM4`: заголовок 256 Б, magic `OCTNUM4\0`, `bank_version = 4`,
+  `ext_off` (152), `ext_len` (160), `required_features` (168), плоскости,
+  zero/stride `F64Array`, общие индексы `u16`, общая таблица на тело.
+  Раскладка и полезная нагрузка идентичны `OCTBANK4` / schema-6 rev3.
+- `OCTNUM5`: заголовок 256 Б, magic `OCTNUM5\0`, `bank_version = 5`,
   `encoding` 1..7, биты флагов 0..8 (`UNIFORM_GRID`, `STORED_VELOCITY`,
   `DERIVED_VELOCITY`, `LAGRANGE`, `SPLIT_HERMITE`, `VELOCITY_ONLY`,
   `HAS_BLOCK_INDEX`, `NORMALIZED_KM`, `LAGRANGE18`), `target/center/priority`,
   `bank_len/record_count/data_off/data_len`, сетка, счётчики, шаги, смещения
-  дескрипторов/временных меток/индекса/aux, `gm/dscale/tscale`.
+  дескрипторов/временных меток/индекса/aux, `gm/dscale/tscale`,
+  `ext_off/ext_len/required_features` (168/176/184).
 - Кодировки: 1 `ChebUniformFixed` (SPK 2/3), 2 `ChebTable` (14), 3
-  `ChebVelocity` (20), 4 `Tabular` (8/9/12/13/18/19-раскрытый), 5 `MDA` (1/21),
-  6 `Kepler` (5), 7 `Elements` (15/17). Фиксированные кодировки 1/3/5 пишутся
-  компактно: `record_stride == payload` (кратно 8, без 64-байтового
-  заполнения на запись), устаревшие дополненные записи принимаются с нулевым
-  хвостом; области/плоскости/`time_tags`/`aux` и конец банка остаются
-  выровненными по 64 байтам.
+  `ChebVelocity` (20), 4 `Tabular` (8/9/12/13/18/19-раскрытый), 5 `MDA` (1/21;
+  `MAXDIM` 15..=25, `DLSIZE = 4*MAXDIM+11`, `MdaLayout`), 6 `Kepler` (5), 7
+  `Elements` (15/17). Фиксированные кодировки 1/3/5 пишутся компактно:
+  `record_stride == payload` (кратно 8, без 64-байтового заполнения на
+  запись), устаревшие дополненные записи принимаются с нулевым хвостом;
+  области/плоскости/`time_tags`/`aux` и конец банка остаются выровненными по
+  64 байтам.
+- `OCTCAT1`: заголовок 256 Б, `bank_version = 1`, `schema = 1`, SoA-записи,
+  отсортированные key/id-индексы, UTF-8 строковый пул; `OCTEXT1` TLV —
+  необязательное расширение в `OCTBANK5`/`OCTNUM5`/`OCTCAT1` (версия 1,
+  критический неизвестный тег → `UnsupportedExtensionTag`).
 - `OCTIDX1`: заголовок 64 Б + записи пар 32 Б + записи рёбер 16 Б;
   интервальный поиск пар с десятками тысяч банков.
 - Метаданные: опциональный blob (JSON у `spk convert`), не разбирается
   библиотекой.
-- Устаревшие v1..v4 отклоняются с `UnsupportedVersion { found, supported: 5 }`,
+- Устаревшие v1..v5 отклоняются с `UnsupportedVersion { found, supported: 6 }`,
   старые схемы членов / ревизии банков / численные кодировки — типизированными
-  ошибками; запасного читателя/двойного читателя нет.
+  ошибками; запасного читателя/двойного читателя нет, `rewrap-v6` не
+  реализован.
 
 ### 2.2. Валидация и параллелизм
 
 Последовательный путь (все `no_std`, `std` без `parallel`, контейнеры < 2 МиБ
 или < 2 секций, одночанковая полезная нагрузка) не выделяет память. Порядок
-проверок — `docs/container.md` §8: заголовок v5 (`format_version = 5`, бит 2
+проверок — `docs/container.md` §8: заголовок v6 (`format_version = 6`, бит 2
 флагов, `chunk_table_offset`, `chunk_count`/`total_len`, нулевое хвостовое
 дополнение), границы (содержимое/метаданные/индекс заканчиваются не позже
 `chunk_table_offset`), enum/система/координата/валидность/границы членов по
-секциям, расширение, банк (`OCTBANK4` или `OCTNUM4`:
+секциям, расширение, банк (`OCTBANK5`, `OCTNUM5` или `OCTCAT1`:
 смещения/шаг/дескриптор/метки/блочный индекс/aux/плоскости/конечность/нулевое
 дополнение), межсекционные проверки (непересечение диапазонов членов,
 владение/равенство общей таблицы, порядок ключей, метаданные по телам),
@@ -294,17 +325,18 @@ octant (facade)
 - `OCTANT_DATA_DIR` — канонический корень; `DataRoot::from_env` требуется явным
   `OCTANT_*_FILE` (иначе `DataDirRequiredForExplicitPath`).
 - `OCTANT_VSOP87A_FILE`…`E`, `OCTANT_ELP82B_FILE`, `OCTANT_ELPMPP02_FILE`,
-  `OCTANT_PLANETARY_FILE`, `OCTANT_SPK_FILE`, `OCTANT_JPL_FILE`
-  (`OCTANT_SPK_FILE` приоритетнее `OCTANT_JPL_FILE` для численных загрузчиков;
+  `OCTANT_PLANETARY_FILE`, `OCTANT_SPK_FILE`, `OCTANT_JPL_FILE`,
+  `OCTANT_CATALOG_FILE`/`OCTANT_SMALL_BODIES_FILE` (каталог; явный путь внутри
+  `OCTANT_DATA_DIR`; `OCTANT_SPK_FILE` приоритетнее `OCTANT_JPL_FILE` для численных загрузчиков;
   затем `OCTANT_DATA_DIR/jpl_de.octant`; `octant-elpmpp02` без явной
   переменной открывает `elpmpp02.octant` или файл варианта).
 - Белый список путей: `vsop87a.octant`…`vsop87e.octant`, `elp82b.octant`,
   `elpmpp02.octant`, `elpmpp02-llr.octant`, `elpmpp02-de405.octant`,
   `vsop2013.octant`, `vsop2010.octant`, `top2013.octant`, `top2010.octant`,
-  `jpl_de.octant`. Выходы из корня → `PathNotAllowed`, симлинк/точка
-  повторного разбора → `SymlinkNotAllowed`.
+  `jpl_de.octant`, `small-bodies.octant`. Выходы из корня → `PathNotAllowed`,
+  симлинк/точка повторного разбора → `SymlinkNotAllowed`.
 - Все загрузчики по умолчанию используют `Verify::Payload` (таблица чанков +
-  корень для v5); `*_with_verify(HeaderOnly)` — опциональный пропуск только
+  корень для v6); `*_with_verify(HeaderOnly)` — опциональный пропуск только
   контрольной суммы с отложенным `verify_payload()`.
   Аналитические `File::dataset()` в режиме `Payload` **один раз** разбирают и
   валидируют `Container` и строят набор данных из него (`from_container`),
@@ -377,8 +409,8 @@ octant (facade)
 ### 4.1. VSOP87 (`octant-vsop87`)
 
 - Варианты A–E, `theory_id` 1–5, 42 исходных файла, 726 секций, 208 823 члена,
-  5 308 032 Б v5 (+320 Б к v4 = +64 Б на файл: 32 Б дайджест чанка + 32 Б
-  дополнение; полезная нагрузка банков побайтово без изменений).
+  5 308 032 Б (размер не изменился от v5; полезная нагрузка банков та же,
+  изменились версия/магия/схема/домен корня и SHA-256).
 - Секции `LINEAR | PER_TERM_PHI | ZERO_S`, `bank_mode = 2`, `time_unit = 1`
   (юлианское тысячелетие), плоскости `C`, `phi0`, `phi1` (24 Б/член; `S = 0`).
 - `Dataset` кэширует `Container` и выбранный `KernelSet`; `state`/`position`
@@ -398,9 +430,9 @@ octant (facade)
 
 - `theory_id = 10`, Луна `body_id = 12`, система 4 (геоцентрическая эклиптика
   J2000), LBR, угл. сек+км, `time_unit = 2`, 36 секций, 37 872 члена,
-  1 135 616 Б (+64 Б к v4; SHA-256 файла `2a027855…43440ae0`, корень
-  полезной нагрузки `6c35f1db…8efd59`).
-- ELP1–3: с несколькими аргументами (`OCTBANK4`, `MULTI_ARG|HAS_COEFS|HAS_CAL|ZERO_B|
+  1 135 616 Б (размер v5 сохранён; SHA-256 файла `c43c9353…200ba4a3`, корень
+  полезной нагрузки `f1fd0e5e…f6b228d`).
+- ELP1–3: с несколькими аргументами (`OCTBANK5`, `MULTI_ARG|HAS_COEFS|HAS_CAL|ZERO_B|
   ZERO_CAL_B`; `A`, `m`, `B1..B6`, 5 частных производных; `B`/`cal.b` —
   логические нули, частные производные применяются); ELP4–36: линейные
   по-членные (`LINEAR|PER_TERM_PHI|ZERO_C`; `S=A`, `phi0`, `phi1`).
@@ -415,9 +447,10 @@ octant (facade)
 - `theory_id = 11`, Луна `body_id = 12`, система 4 (геоцентрическая эклиптика
   J2000), LBR, units 4 (угл. сек + км), TDB, `time_unit = 2`, `arg_set = 2`,
   `param_set = 2` (LLR) / `3` (DE405), `bank_mode = 3` (несколько аргументов),
-  `arg_max_power = 4`, `term_schema = 8`, `OCTBANK4` v4. 14 секций, 35 901
+  `arg_max_power = 4`, `term_schema = 9`, `OCTBANK5` v5. 14 секций, 35 901
   член (основные 2 645 + возмущения 33 256), 1 444 928 Б на вариант (данные
-  только через загрузку, не коммитятся). Побайтовая раскладка v5 не менялась.
+  только через загрузку, не коммитятся; конвертер пишет v6, прежние v5-кэши
+  требуется переконвертировать). Раскладка полезной нагрузки не менялась.
 - Основная задача: 3 секции с 4 аргументами `[D, lp, l, F]`, синус
   долготы/широты и косинус расстояния (`kind = 3`), `ZERO_B`, калиброванные
   `A_eff` (включая `−2A·DELNU/3` в расстоянии) материализуются конвертером;
@@ -482,12 +515,11 @@ octant (facade)
   8/94 552 Б; остаточные — `Planetary::bodies()` `Vec`, parallel-batch 4–5
   вызовов/6–7,6 КБ (rayon). Загрузчик `File::dataset()` разбирает `Container`
   один раз в режиме `Payload` (см. §2.3).
-- Планетарные контейнеры доступны только через загрузку; измеренные размеры v4
-  (VSOP2013 52 411 520 Б, VSOP2010 50 777 280 Б, TOP2013 6 752 320 Б, TOP2010
-  5 461 440 Б; всего 115 402 560 Б; 27 секций `ZERO_S`, 1 910
-  `INTERLEAVED_SC`). Конвертер пишет v5: то же содержимое + таблица
-  чанков/дополнение (переконвертировать; локальный кэш
-  `~/.cache/v5-planetary`).
+- Планетарные контейнеры доступны только через загрузку; размеры не меняются
+  между v4/v5/v6 (VSOP2013 52 411 520 Б, VSOP2010 50 777 280 Б, TOP2013
+  6 752 320 Б, TOP2010 5 461 440 Б; всего 115 402 560 Б; 27 секций `ZERO_S`,
+  1 910 `INTERLEAVED_SC`). Конвертер пишет v6 (изменились версия/магия/схема/
+  домен корня и SHA-256; локальные v5-кэши переконвертировать).
 - Валидность из секций + проверка во время выполнения
   `InvalidValidity`/`TheoryWindowMismatch`; `.ctl` худшее 5,106e-11 (допуск
   5,198e-11), дальний диапазон 4,814e-9 а. е. (допуск 1e-8).
@@ -573,7 +605,7 @@ steady-state — 0/0; производительность на 64/1000 — па
 
 ### 5.1. `octant-spk`
 
-- Читает только численные секции v5 (`bank_kind = 2`, каноническая система
+- Читает только численные секции v6 (`bank_kind = 2`, каноническая система
   `frame_scheme = 0`, `frame_id = 5`, XYZ, км/км-с, TDB); отклоняет чужие
   системы/единицы/координаты/шкалы времени на этапе `Ephemeris::build`.
 - Граф `(target, center)`: BFS с обратными рёбрами (обратный шаг вычитает
@@ -630,7 +662,7 @@ steady-state — 0/0; производительность на 64/1000 — па
   SPK type 20 velocity Chebyshev + TT−TDB + 9 малых тел, 22 секции) и
   EPM2021H (ИПА РАН, входной SPK 10 977 106 944 Б, type 20/2, 22 сегмента,
   покрытие JD −3 100 000 … 8 000 000; полностью скачан и потоково преобразован
-  в v5-контейнер 10 941 680 064 Б, 22 секции, 81,626 с; MaxRSS 10 728 292 КБ
+  в v6-контейнер 10 941 680 064 Б, 22 секции, 81,626 с; MaxRSS 10 728 292 КБ
   включает mmap-страницы 11 ГиБ входа; сквозная проверка parse/state в release
   выполнена интегратором: `real_numerical_sources` с
   `OCTANT_EPM_SPK=…/epm2021h.octant` прошёл, 2 passed — геоцентрическая Луна
@@ -685,52 +717,54 @@ steady-state — 0/0; производительность на 64/1000 — па
    затем пишет таблицу чанков, нулевое дополнение и корень; входной SHA-256
    считается в фоновых ограниченных потоках параллельно разбору/записи; seek
    заголовка; `sync_all`; атомарное `rename`;
-6. `spk rewrap-v5 --in <v4> --out <v5>`: потоково читает заголовок/содержимое
-   v4, проверяет старый SHA-256 полезной нагрузки, копирует содержимое
-   побайтово и пишет заголовок/таблицу/корень/дополнение v5 (RSS ~7,6 МБ;
-   DE441 9,04 с);
-7. `spk inspect`, `spk dump` для просмотра SPK/контейнеров; псевдоним `jpl`.
+6. `spk inspect`, `spk dump` для просмотра SPK/контейнеров; псевдоним `jpl`;
+   `spk convert --source-manifest FILE` переносит provenance Horizons;
+   `rewrap-v5` удалён, `rewrap-v6` не реализован.
 
 ### 5.4. Аналитические конвертеры `xtask`
 
 - `convert`/`check` = `vsop87 convert6`/`check6`; `elp82b convert/check`/
   `convert6`/`check6`/`dump`; `elpmpp02 convert/check` (только через загрузку,
   отказ писать в git-репозиторий, Table 8); `planetary convert/check`; общий
-  `xtask/src/container4.rs` (запись заголовка/секции/`OCTBANK4`/`OCTNUM4` v5,
-  чанковый SHA-256 `seal_container_v5`, атомарная запись). `check`
+  `xtask/src/container4.rs` (запись заголовка/секции/`OCTBANK5`/`OCTNUM5` v6,
+  чанковый SHA-256 v6 `seal_container_v6`, атомарная запись). `check`
   пересобирает побайтово, сверяет manifest/SHA256SUMS и побитовое совпадение
   членов.
 - `scripts/fetch-elpmpp02.sh` (9 файлов, 3 674 705 Б,
-  SHA-256/Content-Length) и `scripts/{fetch,convert}-numerical-sources.sh`
+  SHA-256/Content-Length), `scripts/fetch-horizons-spk.sh` (Horizons SPK
+  малых тел, чанки ≤ 200 лет, `manifest.json`), `scripts/fetch-small-body-catalog.sh`
+  (MPCORB/SBDB, `--accept-license`, fetch-only) и
+  `scripts/{fetch,convert}-numerical-sources.sh`
   (INPOP21a/EPM2021/EPM2021H, возобновление `.part`,
   SHA256SUMS.<source>, безопасная распаковка tar, уведомления о лицензиях;
   TLS fallback `-k` только для EPM-хостов при ошибке сертификата/обрыве с
   предупреждением в stderr и проверкой размера/SHA-256,
   `OCTANT_FETCH_INSECURE_TLS=1`; конвертация через `xtask spk convert`).
-- Все аналитические конвертеры пишут `format_version = 5`, `term_schema = 8`,
-  `OCTBANK4` `bank_version = 4`, `CHUNKED_SHA256`, таблицу чанков/корень;
-  содержимое не изменилось относительно v4.
+- Все аналитические конвертеры пишут `format_version = 6`, `term_schema = 9`,
+  `OCTBANK5` `bank_version = 5`, `CHUNKED_SHA256`, таблицу чанков/корень;
+  раскладка полезной нагрузки не изменилась.
 
 ---
 
 ## 6. Данные и поставка
 
 - Закоммиченные данные: VSOP87 5 308 032 Б + ELP82B 1 135 616 Б = 6 443 648 Б;
-  футер v5 (секции 128 Б, таблица чанков + дополнение). SHA-256 файлов v5 и
-  корень полезной нагрузки ELP — `docs/container.md` §9. Архив:
-  `dist/octant-data-v5.tar.zst` — 2 976 228 Б, SHA-256
-  `ffda0bac9e6683f61fdf2ac8adb14091e32388d4ab8b14d33e472e8697893478`,
+  футер v6 (секции 128 Б, таблица чанков + дополнение). SHA-256 файлов v6 и
+  корни полезной нагрузки — `docs/container.md` §9. Архив:
+  `dist/octant-data-v6.tar.zst` — 2 978 176 Б, SHA-256
+  `e021663cec476564595869cb4d4e8aa11ccb7c278e47279770796db69d944498`,
   13 файлов (6 контейнеров, 3 манифеста, NOTICE, 2 PROVENANCE, SHA256SUMS;
-  архив v4 удалён); детерминированный ustar + `zstd -19 -T1`, двойная сборка
+  архив v5 удалён); детерминированный ustar + `zstd -19 -T1`, двойная сборка
   + `cmp`.
-- `scripts/package-data.sh` проверяет размеры/поля манифестов v5 и вызывает
+- `scripts/package-data.sh` проверяет размеры/поля манифестов v6 и вызывает
   `verify-data.sh --quiet`; `verify-data.sh` проверяет белый список,
-  метаданные, `SHA256SUMS`, заголовок v5 (`format_version = 5`,
-  `CHUNKED_SHA256`, `chunk_table_offset`), таблицу чанков/корень, нулевое
-  дополнение, секции 128 Б, `OCTBANK4` v4, инварианты флагов/плоскостей,
-  размеры и манифесты (v5 `container = "v5"`, `term_layout`,
-  `format_version = 5`); `check-crate-contents.sh` проверяет отсутствие данных
-  в `.crate` (включая `octant-spk` и `octant-elpmpp02`).
+  метаданные, `SHA256SUMS`, заголовок v6 (`format_version = 6`,
+  `required_features = 0`, `CHUNKED_SHA256`, `chunk_table_offset`), таблицу
+  чанков/корень, нулевое дополнение, секции 128 Б, `OCTBANK5` v5, инварианты
+  флагов/плоскостей, размеры и манифесты (v6 `container = "v6"`,
+  `term_layout`, `format_version = 6`); `check-crate-contents.sh` проверяет
+  отсутствие данных в `.crate` (включая `octant-spk`, `octant-catalog` и
+  `octant-elpmpp02`).
 - `data/erfa/` — вендоренные исходники ERFA v2.0.1 (BSD-3-Clause) для
   генерации таблиц `octant-time`/`octant-frames`; 5 файлов, 108 431 Б,
   `SHA256SUMS`/`PROVENANCE.md`, в `.crate` и релизный архив не входят;
@@ -746,20 +780,22 @@ steady-state — 0/0; производительность на 64/1000 — па
   `scripts/convert-jpl-ephemeris.sh` + `xtask spk convert`). Конвертеры
   отказываются писать планетарный/ELP-MPP02 вывод в репозиторий;
   JPL/INPOP/EPM-контейнеры в репозиторий не коммитятся. Закоммиченные данные
-  и архив не менялись (`octant-data-v5.tar.zst` 2 976 228 Б); OPT-A/B/C
-  меняли только код/тесты/документацию, раскладка банков и закоммиченные
-  контейнеры те же.
-- `fuzz/`: `container`, `container_v4` (имя сохранено; заменил
-  `container_v3`), `theories`; корпус **1 264 сида** ~13 МБ (таблица чанков
-  v5, 7 численных кодировок, `OCTIDX1`, синтетика,
-  `elpmpp02-synthetic.octant`); `fuzz_like` 200 мутаций/сид (100 OK).
-  Артефакт CI `octant-data-v5`.
+  истёк — текущие данные/архив пересобраны в v6 (`octant-data-v6.tar.zst`
+  2 978 176 Б); исторические OPT-A/B/C меняли только код/тесты/документацию,
+  раскладка банков была та же.
+- `fuzz/`: `container`, `container_v6`, `theories`; `container_v4` удалена;
+  корпус генерируется `make-corpus.py` (валидные v6-семена, синтетика,
+  негативные v5-семена, префиксы; 7 численных кодировок, MDA/type 21,
+  `OCTIDX1`, `OCTEXT1`, `elpmpp02-synthetic.octant`); `fuzz_like` проверяет
+  детерминированные мутации; артефакт CI `octant-data-v6`.
 - Лицензии: код MIT/Apache; VSOP87/ELP82B — принятие риска общественного
   достояния, не перелицензируются; VSOP/TOP только через загрузку (IMCCE);
   ELP/MPP02 только через загрузку (IMCCE/SYRTE, явной открытой лицензии нет);
   INPOP21a только через загрузку (IMCCE Legal Notice); EPM2021/EPM2021H
   только через загрузку (IAA RAS Terms of Use); JPL/SPK только через загрузку
-  (NASA/JPL-Caltech/NAIF). См. `NOTICE`, `docs/licenses.md`.
+  (NASA/JPL-Caltech/NAIF); MPCORB (MPC, copyright/атрибуция), SBDB/Horizons
+  (NASA/JPL SSD Fair Use) — только через загрузку. См. `NOTICE`,
+  `docs/licenses.md`.
 
 ---
 
@@ -784,8 +820,8 @@ steady-state — 0/0; производительность на 64/1000 — па
 `octant-data` и `octant-series` — `#![deny(unsafe_code)]` только с этим белым
 списком; `octant-core`, `octant-vsop87`, `octant-elp2000`,
 `octant-elpmpp02`, `octant-planetary`, `octant-spk`, `octant-jpl`,
-`octant-time`, `octant-frames`, `octant`, `octant-system` —
-`#![forbid(unsafe_code)]`. Оба новых крейта не добавляют файлов/атрибутов
+`octant-catalog`, `octant-time`, `octant-frames`, `octant`, `octant-system` —
+`#![forbid(unsafe_code)]`. Новые крейты не добавляют файлов/атрибутов
 `unsafe`; `unsafe-audit` в CI проверяет и их `forbid(unsafe_code)`.
 
 `xtask`: отдельное **1 разрешение** в `xtask/src/spk/mmap.rs` (mmap входов SPK
@@ -796,7 +832,7 @@ steady-state — 0/0; производительность на 64/1000 — па
 
 - Парсер/валидация: проверяемая арифметика, `get(..)`, никаких паник на
   произвольных байтах; fuzz-lite и модульные тесты.
-- Чанковый `payload_sha256` v5 (корень по дайджестам 4-MiB чанков, с
+- Чанковый `payload_sha256` v6 (корень по дайджестам 4-MiB чанков, с
   разделением домена) + внешний `SHA256SUMS` + `verify-data.sh`; проверяются
   все чанки, корень и приоритет структурных ошибок; SHA-NI через закреплённый
   `sha2 = "=0.10.9"` (включая xtask); контрольная сумма — целостность, а не
@@ -814,11 +850,17 @@ steady-state — 0/0; производительность на 64/1000 — па
 
 ## 8. Тесты, CI, бенчмарки
 
-- `octant-data`: `tests/{v2_container,numeric,schema6_rev3}.rs` —
-  заголовок/секции/ключи/отклонение устаревших, `OCTBANK4`
-  нулевые/чередующиеся/общие, `OCTNUM4` все 7 кодировок/флаги/дескриптор/
-  метки/индекс/aux, `OCTIDX1`, `Verify::Payload/HeaderOnly`, параллельный
-  против последовательного.
+- `octant-data`: `tests/{v2_container,numeric,schema6_rev3,catalog,v6_contract}.rs`
+  — заголовок/секции/ключи/отклонение устаревших (v1..v5), `OCTBANK5`
+  нулевые/чередующиеся/общие, `OCTNUM5` все 7 кодировок (включая MDA/type 21)
+  /флаги/дескриптор/метки/индекс/aux, `OCTCAT1` SoA/индексы/строки,
+  `OCTEXT1` TLV, `OCTAUX1` отказ, `OCTIDX1`, `Verify::Payload/HeaderOnly`,
+  параллельный против последовательного.
+- `octant-catalog`: `tests/catalog.rs` — контракт `OCTCAT1`, резолвинг по
+  имени/алиасу/NAIF/legacy/MPC/packed, приоритеты/неоднозначность,
+  `std`-загрузчик и ошибки; `octant-spk/tests/type21.rs` — MDA layout,
+  Chiron env-gated, мутации; `xtask/src/spk/tests.rs` — type 21 DAF,
+  `--source-manifest`; `xtask/src/catalog/tests.rs` — MPCORB/SBDB/build/verify.
 - `octant-elpmpp02`: `structural.rs`, `table8.rs` (Table 8 LLR/DE405, допуск
   1e-3), `fortran_grid.rs` (опционально, `ELPMPP02_REFERENCE_DIR`),
   `file_env.rs`, `fixtures.rs` (включая бит-идентичность `state_batch` и
@@ -855,21 +897,21 @@ steady-state — 0/0; производительность на 64/1000 — па
   `property.rs` (ортонормальность/`det = +1` на сетке дат, производные против
   конечных разностей, композиция/обращение `Rot3`/`Transform`, единицы
   `per_day`/`per_second`, обратимость WGS84 и домен/ориентация).
-- `xtask`: `spk/tests.rs` (DAF/SPK LE/BE все поддерживаемые типы, слияние,
-  системы координат, ошибки), тесты разбора/пересборки аналитики; генератор
-  таблиц ERFA (`erfa gen/check`) проверяется в CI (`erfa check`, расхождение
-  с `tables.rs` — ошибка).
+- `xtask`: `spk/tests.rs` (DAF/SPK LE/BE все поддерживаемые типы включая
+  type 21, слияние, системы координат, ошибки, `--source-manifest`),
+  `catalog/tests.rs` (MPCORB, SBDB JSON/CSV, build/verify/inspect), тесты
+  разбора/пересборки аналитики; генератор таблиц ERFA (`erfa gen/check`)
+  проверяется в CI (`erfa check`, расхождение с `tables.rs` — ошибка).
 - `octant-vsop87`/`octant-elp2000`/`octant-planetary`/`octant-tests`: оракул
   `vsop87.chk` 420/420, согласованность, производные, границы, ядра,
   `table_h`, `fortran_grid`, `reference_synthetic`, `reference`
   (запланированный workflow), системные тесты; тест `System`
   `plan_spills_long_target_lists_to_the_heap`.
-- Фаззинг: `container`, `container_v4`, `theories`; `run-fuzz-like.sh`.
-  Текущие прогоны: `cargo test --workspace --all-features --locked` — 812
-  passed / 0 failed / 2 ignored, `xtask` 103, `fuzz_like` 1264 seeds,
-  fmt/clippy/rustdoc/`no_std` зелёные; биты 14/14 хешей base/current совпали.
+- Фаззинг: `container`, `container_v6`, `theories`; `run-fuzz-like.sh`.
+  `octant-catalog` и фасад `small-bodies` включены в матрицу `no_std` CI
+  (`thumbv7em-none-eabihf`); подробности корпуса — `fuzz/README.md`.
 - CI: fmt, clippy, тесты, документация, проверка данных
-  (`xtask check`/`elp82b`/`erfa check`), упаковка v5, матрица фич, `no_std`
+  (`xtask check`/`elp82b`/`erfa check`), упаковка v6, матрица фич, `no_std`
   (включая `octant-time`, `octant-frames` и фасад с `frames`/
   `frames-iau2000a` для `thumbv7em-none-eabihf`), MSRV, компиляция
   бенчмарков, размер пакета, `unsafe-audit`, `generated-constants`,
@@ -884,7 +926,7 @@ steady-state — 0/0; производительность на 64/1000 — па
 
 - v0.1 VSOP87 A–E, v0.2 ELP2000-82B, v0.3 VSOP2013/TOP2013, v0.4 общие ядра
   `octant-series`, v0.5 ELP/MPP02 (только через загрузку, `octant-elpmpp02`,
-  LLR/DE405), v0.6 JPL DE — реализовано поверх универсального v5
+  LLR/DE405), v0.6 JPL DE — реализовано поверх универсального v6 (ранее v5)
   (`octant-spk` + `octant-jpl`); INPOP21a / EPM2021 / EPM2021H идут через тот
   же SPK-конвейер (только через загрузку; EPM2021H полностью скачан и
   преобразован в 22-секционный контейнер, сквозная проверка parse/state в
@@ -903,18 +945,19 @@ steady-state — 0/0; производительность на 64/1000 — па
 - Астрономический слой MVP: добавлены `octant-time` и `octant-frames`
   (двухчастные эпохи/шкалы/календарь/leap/EOP/TDB−TT; кадры IAU 2006
   P03+2000B, ERA/GMST/GAST/CIO, GCRS↔ITRS, WGS84, `observer_gcrs`) и
-  фичи фасада `time`/`frames`/`frames-iau2000a`. Следующие этапы: IAU
-  2006/2000A (`PnModel::Iau2006_2000A`, таблицы 2000A), топоцентрическая
-  TDB−TT, видимые места/наблюдатель (`octant-observer`/`octant-apparent` в
-  дизайне), контейнер v6/SPK type 21/каталог малых тел — см.
-  [`astronomy.md`](astronomy.md), [`design/time-frames.md`](design/time-frames.md),
+  фичи фасада `time`/`frames`/`frames-iau2000a`. Реализованы контейнер v6,
+  `OCTBANK5`/`OCTNUM5`/`OCTCAT1`/`OCTEXT1`, SPK type 21/MDA, Horizons SPK,
+  каталог малых тел и фича фасада `small-bodies` ([`small-bodies.md`](small-bodies.md)).
+  Следующие этапы: IAU 2006/2000A (`PnModel::Iau2006_2000A`, таблицы 2000A),
+  топоцентрическая TDB−TT, видимые места/наблюдатель (`octant-observer`/
+  `octant-apparent` в дизайне), `OCTAUX1` (EOP/leap/PCK/звёздные каталоги) —
+  см. [`astronomy.md`](astronomy.md), [`design/time-frames.md`](design/time-frames.md),
   [`design/v6-small-bodies.md`](design/v6-small-bodies.md),
-  [`design/security-astronomy.md`](design/security-astronomy.md); v6 и малые
-  тела в текущей ветке не реализованы.
+  [`design/security-astronomy.md`](design/security-astronomy.md).
 - Документация: [`astronomy.md`](astronomy.md), [`container.md`](container.md),
   [`jpl.md`](jpl.md),
   [`numerical-sources.md`](numerical-sources.md), [`data.md`](data.md),
   [`benchmarks.md`](benchmarks.md), [`developers.md`](developers.md),
   [`planetary.md`](planetary.md), [`elp2000.md`](elp2000.md),
-  [`elpmpp02.md`](elpmpp02.md), [`system.md`](system.md),
-  [`licenses.md`](licenses.md).
+  [`elpmpp02.md`](elpmpp02.md), [`small-bodies.md`](small-bodies.md),
+  [`system.md`](system.md), [`licenses.md`](licenses.md).

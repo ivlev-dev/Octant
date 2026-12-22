@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use octant_data::ids::{BankKind, BankMode, SeriesKind, TermSchema, TimeUnit, theory_id};
 use octant_data::{
-    BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, CHUNK_SIZE, Container, DataError, FORMAT_VERSION_V5,
+    BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, CHUNK_SIZE, Container, DataError, FORMAT_VERSION_V6,
     HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, INDEX_EDGE_LEN, INDEX_HEADER_LEN, INDEX_MAGIC,
     INDEX_PAIR_LEN, INDEX_VERSION, ROOT_DOMAIN, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION,
     SECTION_LEN, SHARED_BANK_MAGIC, Schema6View, TermView, Verify,
@@ -98,7 +98,7 @@ impl SectionSpec {
             alpha,
             kind: SeriesKind::Sine.id(),
             bank_kind: BankKind::Analytical.id(),
-            term_schema: TermSchema::Universal.id(),
+            term_schema: TermSchema::UniversalV6.id(),
             time_unit: TimeUnit::Millennium.id(),
             bank_mode: u16::from(BankMode::LinearPerTerm.id()),
             validity: VALIDITY,
@@ -240,7 +240,7 @@ fn build_with_order(sections: &[SectionSpec], metadata: &[u8], sort: bool) -> Ve
     let content_len = total_len;
     let mut bytes = vec![0_u8; content_len];
     bytes[..8].copy_from_slice(&octant_data::MAGIC);
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V6);
     write_u16(&mut bytes, 10, HEADER_LEN as u16);
     write_u32(&mut bytes, 12, octant_data::ENDIANNESS_MARKER);
     write_u32(&mut bytes, 16, u32::from(!metadata.is_empty()));
@@ -360,7 +360,7 @@ fn attach_index(
 fn header_dispatches_on_version() {
     let bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
     let container = Container::parse(&bytes, Verify::Payload).expect("v5 container");
-    assert_eq!(container.header().format_version, FORMAT_VERSION_V5);
+    assert_eq!(container.header().format_version, FORMAT_VERSION_V6);
     assert_eq!(container.header().section_len, SECTION_LEN);
     assert_eq!(container.header().theory_id, theory_id::ELP2000_82B);
     assert!(container.find_series(BODY_MERCURY, 1, 0, 0).is_some());
@@ -373,7 +373,7 @@ fn parses_analytical_v5_bank() {
     let section = container.section(0).expect("section");
 
     assert_eq!(section.body_id, BODY_MERCURY);
-    assert_eq!(section.term_schema, TermSchema::Universal.id());
+    assert_eq!(section.term_schema, TermSchema::UniversalV6.id());
     assert_eq!(section.bank_kind, BankKind::Analytical.id());
     assert_eq!(section.term_count, TERMS.len() as u64);
     assert_eq!(section.key(), (BODY_MERCURY, 0, 0, 0, 1, 1, 0, 0));
@@ -426,20 +426,20 @@ fn checksum_is_enforced() {
 
 #[test]
 fn unsupported_versions_are_rejected() {
-    for version in [1_u16, 2, 3, 4, 99] {
+    for version in [1_u16, 2, 3, 4, 5, 99] {
         let mut bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
         write_u16(&mut bytes, 8, version);
         assert!(matches!(
             Container::parse(&bytes, Verify::HeaderOnly),
             Err(DataError::UnsupportedVersion { found, supported })
-                if found == version && supported == FORMAT_VERSION_V5
+                if found == version && supported == FORMAT_VERSION_V6
         ));
     }
 }
 
 #[test]
 fn rejects_removed_term_schemas() {
-    for schema in [1_u16, 2, 3, 5, 6, 7] {
+    for schema in [1_u16, 2, 3, 5, 6, 7, 8] {
         let mut section = SectionSpec::linear(BODY_MERCURY, 1, 0);
         section.term_schema = schema;
         let bytes = build(&[section], &[]);
@@ -452,7 +452,7 @@ fn rejects_removed_term_schemas() {
 
 #[test]
 fn rejects_old_and_unknown_bank_versions() {
-    for version in [1_u16, 2, 3, 5, 99] {
+    for version in [1_u16, 2, 3, 4, 99] {
         let mut bytes = build(&[SectionSpec::linear(BODY_MERCURY, 1, 0)], &[]);
         let term_offset = Container::parse(&bytes, Verify::Payload)
             .expect("v4 container")
@@ -726,19 +726,19 @@ fn real_vsop87_v5_containers_parse_when_present() {
                 .try_into()
                 .expect("version slice"),
         );
-        if version != FORMAT_VERSION_V5 {
+        if version != FORMAT_VERSION_V6 {
             assert!(matches!(
                 Container::parse(&bytes, Verify::Payload),
                 Err(DataError::UnsupportedVersion { found, supported })
-                    if found == version && supported == FORMAT_VERSION_V5
+                    if found == version && supported == FORMAT_VERSION_V6
             ));
             legacy += 1;
             continue;
         }
         let container = Container::parse(&bytes, Verify::Payload).expect("valid v5 container");
-        assert_eq!(container.header().format_version, FORMAT_VERSION_V5);
+        assert_eq!(container.header().format_version, FORMAT_VERSION_V6);
         for section in container.sections() {
-            assert_eq!(section.term_schema, TermSchema::Universal.id());
+            assert_eq!(section.term_schema, TermSchema::UniversalV6.id());
             assert_eq!(section.bank_kind, BankKind::Analytical.id());
             let bank = section.schema6_bank().expect("analytical bank");
             assert_eq!(bank.revision(), SCHEMA6_BANK_VERSION);
@@ -764,11 +764,11 @@ fn real_elp_container_parses_when_present() {
             .try_into()
             .expect("version slice"),
     );
-    if version != FORMAT_VERSION_V5 {
+    if version != FORMAT_VERSION_V6 {
         return;
     }
     let container = Container::parse(&bytes, Verify::Payload).expect("valid v5 container");
-    assert_eq!(container.header().format_version, FORMAT_VERSION_V5);
+    assert_eq!(container.header().format_version, FORMAT_VERSION_V6);
     for section in container.sections() {
         let bank = section.schema6_bank().expect("analytical bank");
         assert_eq!(bank.revision(), SCHEMA6_BANK_VERSION);

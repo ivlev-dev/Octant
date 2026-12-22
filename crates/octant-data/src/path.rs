@@ -26,6 +26,7 @@ pub const ALLOWED_FILE_NAMES: &[&str] = &[
     "top2013.octant",
     "top2010.octant",
     "jpl_de.octant",
+    "small-bodies.octant",
 ];
 
 /// Returns whether `name` is one of the bundled container file names.
@@ -99,6 +100,7 @@ mod tests {
             "elpmpp02.octant",
             "elpmpp02-llr.octant",
             "elpmpp02-de405.octant",
+            "small-bodies.octant",
         ] {
             assert!(is_allowed_file_name(name), "rejected {name:?}");
             assert!(validate_file_name(name).is_ok(), "invalid {name:?}");
@@ -118,6 +120,10 @@ mod tests {
             "manifest.toml",
             "manifest-vsop87.toml",
             "manifest-elp82b.toml",
+            "small-bodies.octant.bak",
+            "small-bodies.octant.tmp",
+            "small-bodies.bin",
+            "Small-Bodies.octant",
         ] {
             assert!(!is_allowed_file_name(name), "accepted {name:?}");
         }

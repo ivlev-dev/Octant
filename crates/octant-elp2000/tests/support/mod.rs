@@ -1,6 +1,6 @@
 //! Shared helpers for the ELP2000 integration tests.
 //!
-//! Provides the v4 synthetic container builder used by the kernel-selection
+//! Provides the v6 synthetic container builder used by the kernel-selection
 //! and zero-plane tests, plus the data-path resolver that honours
 //! `OCTANT_ELP82B_FILE` and `OCTANT_DATA_DIR`.
 
@@ -16,7 +16,7 @@ use octant_data::{
     ANALYTICAL_BANK_MAGIC, BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS, BANK_FLAG_LINEAR,
     BANK_FLAG_MULTI_ARG, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B,
     BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S, CHUNK_SIZE, ENDIANNESS_MARKER,
-    FORMAT_VERSION_V5, HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, MAGIC, ROOT_DOMAIN,
+    FORMAT_VERSION_V6, HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, MAGIC, ROOT_DOMAIN,
     SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN, sha256,
 };
 use octant_elp2000::FRAME;
@@ -50,7 +50,7 @@ fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-fn chunk_digests_v5(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
+fn chunk_digests_v6(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
     let mut digests = Vec::new();
     let mut start = HEADER_LEN;
     while start < chunk_table_offset {
@@ -61,7 +61,7 @@ fn chunk_digests_v5(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
     digests
 }
 
-fn root_digest_v5(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
+fn root_digest_v6(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
     let mut data = Vec::new();
     data.extend_from_slice(ROOT_DOMAIN);
     data.extend_from_slice(&(CHUNK_SIZE as u64).to_le_bytes());
@@ -73,16 +73,16 @@ fn root_digest_v5(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
     sha256(&data)
 }
 
-fn seal_v5(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
+fn seal_v6(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
     let hashed_len = chunk_table_offset as u64 - HEADER_LEN as u64;
-    let digests = chunk_digests_v5(bytes, chunk_table_offset);
+    let digests = chunk_digests_v6(bytes, chunk_table_offset);
     let total_len = (chunk_table_offset + digests.len() * 32).div_ceil(64) * 64;
     bytes.resize(total_len, 0);
     for (index, digest) in digests.iter().enumerate() {
         let base = chunk_table_offset + index * 32;
         bytes[base..base + 32].copy_from_slice(digest);
     }
-    let root = root_digest_v5(hashed_len, &digests);
+    let root = root_digest_v6(hashed_len, &digests);
     bytes[56..88].copy_from_slice(&root);
     write_u64(bytes, 24, total_len as u64);
     write_u64(bytes, 120, chunk_table_offset as u64);
@@ -285,7 +285,7 @@ pub fn linear_section(
     }
 }
 
-/// Serialises a v4 ELP container from the given sections.
+/// Serialises a v6 ELP container from the given sections.
 pub fn build(mut sections: Vec<SectionSpec>, validity: (f64, f64)) -> Vec<u8> {
     sections.sort_by_key(|section| (body_id::MOON, section.coordinate, section.series_id, 0_u8));
 
@@ -301,7 +301,7 @@ pub fn build(mut sections: Vec<SectionSpec>, validity: (f64, f64)) -> Vec<u8> {
     let mut bytes = vec![0_u8; content_len];
 
     bytes[..8].copy_from_slice(&MAGIC);
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V6);
     write_u16(&mut bytes, 10, HEADER_LEN as u16);
     bytes[12..16].copy_from_slice(&ENDIANNESS_MARKER.to_le_bytes());
     write_u16(&mut bytes, 20, theory_id::ELP2000_82B);
@@ -318,7 +318,7 @@ pub fn build(mut sections: Vec<SectionSpec>, validity: (f64, f64)) -> Vec<u8> {
         write_u16(&mut bytes, base + 4, 4); // arcsec + km
         bytes[base + 6] = 1; // TDB
         bytes[base + 7] = section.kind;
-        write_u16(&mut bytes, base + 8, TermSchema::Universal.id());
+        write_u16(&mut bytes, base + 8, TermSchema::UniversalV6.id());
         bytes[base + 10] = octant_data::ids::BankKind::Analytical.id();
         bytes[base + 11] = section.coordinate;
         write_u32(&mut bytes, base + 12, u32::from(FRAME.id()));
@@ -345,6 +345,6 @@ pub fn build(mut sections: Vec<SectionSpec>, validity: (f64, f64)) -> Vec<u8> {
             .copy_from_slice(&section.payload);
     }
 
-    seal_v5(&mut bytes, content_len);
+    seal_v6(&mut bytes, content_len);
     bytes
 }

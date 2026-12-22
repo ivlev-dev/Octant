@@ -7,6 +7,102 @@
 
 ## [Не выпущено]
 
+### 2026-12-22 — контейнер v6, SPK type 21/MDA, Horizons и каталог малых тел (ломающее изменение)
+
+#### Изменено (breaking)
+
+- **Формат `.octant` v6** (`format_version = 6`, `term_schema = 9`):
+  контейнеры v1..v5, старые схемы членов и банки `OCTBANK4`/`OCTNUM4`
+  отклоняются `UnsupportedVersion { found, supported: 6 }` /
+  `UnsupportedTermSchema` / `UnsupportedBankVersion`; v5-ридера и двойного
+  читателя нет. 128-байтовые заголовок и записи секций, размеры и раскладка
+  полезной нагрузки аналитического/численного банков сохранены.
+  - `OCTBANK5` (`bank_version = 5`) и `OCTNUM5` (`bank_version = 5`), magic и
+    версии обновлены; в зарезервированных хвостах заголовков добавлены
+    `ext_off`/`ext_len`/`required_features` (`SUPPORTED_BANK_FEATURES_V6 = 0`);
+    в заголовке контейнера `required_features: u32` по смещению 52
+    (`SUPPORTED_FEATURES_V6 = 0`, ненулевое → `UnsupportedFeature`).
+  - Домен корня чанкового SHA-256 — `OCTANT-V6-CHUNKED-SHA256`.
+  - Необязательное TLV-расширение `OCTEXT1` (версия 1, 16-байтовый заголовок,
+    записи с `tag`/`flags`/`len`/value и 8-байтовым padding; неизвестный
+    критический тег → `UnsupportedExtensionTag`, битые данные →
+    `CorruptExtension`).
+  - `OCTIDX1` сохранён; служебные виды банков: `bank_kind = 3` — каталог
+    `OCTCAT1` (`bank_version = 1`, `schema = 1`), `bank_kind = 4` (`OCTAUX1`)
+    распознаётся, но не реализован и отклоняется `UnsupportedBankKind`.
+  - Удалены `cargo xtask spk rewrap-v5` и цель фаззинга `container_v4`;
+    `rewrap-v6` не реализован — старые контейнеры пересобираются конвертерами
+    из исходных данных.
+- **Данные v6:** шесть закоммиченных аналитических контейнеров пересобраны с
+  теми же размерами (VSOP87 всего 5 308 032 Б, ELP82B 1 135 616 Б) и новыми
+  SHA-256:
+  VSOP87A `dd619432a03b1dad5d79841e8b451ccba6fb5b0c405603053267acba6714451e`,
+  B `115cf8fa7549237d2e92d8cae65847b38d2bd0e943cf647e8811ea51b95f6557`,
+  C `0f941a41c7f88bff757eb820263b779131c1a5ffc2bb83ecbd87840ec816ea4a`,
+  D `8f18b6f5d11b144fcdecbd4d62f1dada9187fdada56d342d0fd4a6daa34a2e99`,
+  E `358574c16b60cbd5fd7d20b5228ce5555aa062abb4885690776269e354a68b06`,
+  ELP82B `c43c93537b06da61a36508a103d87068dfe3404ddf8315e13959e717200ba4a3`;
+  манифесты `0a86be37…9fecb27` (VSOP87) и `fcc9a88a…c760e06c31` (ELP82B).
+  Релизный архив — `dist/octant-data-v6.tar.zst`, **2 978 176 Б**, SHA-256
+  `e021663cec476564595869cb4d4e8aa11ccb7c278e47279770796db69d944498`
+  (13 файлов; v5-архив заменён и удалён). Численные кэши fetch-only
+  (INPOP21a/EPM2021/EPM2021H/JPL/ELP-MPP02) требуют повторной конвертации в
+  v6; их прежние v5-хеши не относятся к v6-контейнерам.
+- **Крейты и фасад:** новый `octant-catalog` (v0.1, `no_std`, zero-alloc,
+  `forbid(unsafe_code)`) и опциональная фича фасада `small-bodies`
+  (реэкспорт `octant::catalog`); фичи `time`, `frames`, `frames-iau2000a`
+  остаются опциональными и описанными в `docs/astronomy.md`.
+
+#### Добавлено
+
+- **SPK type 21 / MDA:** исправлен разбор трейлера type 21 (`MAXDIM`
+  15..=25 по последнему слову, `DLSIZE = 4*MAXDIM + 11`, `N`, каталог
+  `floor(N/100)`, проверка точного числа слов/эпох/`G`/`KQMAX1`/`KQ`),
+  хранение в `OCTNUM5` encoding 5 компактным шагом `DLSIZE*8`
+  (`MdaLayout`, `MAXDIM = (DLSIZE-11)/4`), рантайм-проверки `MdaLayout` и
+  `mda_record`; `eval_mda` исправлен (`MAXDIM ≤ 25`, `KQMAX1 = 26`-совместимые
+  буферы, `Workspace`-кэш bracket/записи, no_std/libm-free, без аллокаций).
+  Нового SIMD нет (короткие циклы `MAXDIM ≤ 25` не окупают AVX2); оптимизации
+  — кэш bracket/record и бинарный поиск. Тесты: `octant-spk/tests/type21.rs`,
+  `octant-data/tests/numeric.rs`, `xtask/src/spk/tests.rs`.
+- **Horizons SPK малых тел:** `scripts/fetch-horizons-spk.sh` (Horizons API,
+  `--command 2060/95P`, `--des 20002060`, чанки ≤ 200 лет с перекрытием,
+  HTTPS/TLS, ретраи с `Retry-After`/backoff, `User-Agent`, кэш вне
+  репозитория, `manifest.json` с `target`/`center`/`frame`/`spk_type`/
+  `coverage`/`solution`/`model_pars`/SHA-256; Fair Use). Проверка на реальном
+  Chiron: `chunk-0001.bsp` 71 680 Б, `target = 20002060`, `center = 10`,
+  `frame = 1`, `type = 21`, `solution = "JPL#171"`,
+  `model_pars.small_body_perturbers = "SB441-N16"`.
+  `cargo xtask spk convert --source-manifest FILE` проверяет JSON (≤ 1 MiB,
+  глубина ≤ 32, без дублей/нефинитов) и переносит provenance в метаданные,
+  отклоняя несоответствие target/center/frame/type.
+- **Каталог малых тел `OCTCAT1`:** парсер/валидатор в `octant-data`
+  (`CatalogBank`, SoA-entry, key/id-индексы, строковый пул UTF-8, `OCTEXT1`),
+  новый крейт `octant-catalog` (`Catalog`/`File`, `TargetId`, `BodyName`,
+  `Lookup`, `ResolveError`, `SmallBody`, `Elements`, `File::open_from_env` по
+  `OCTANT_CATALOG_FILE`/`OCTANT_SMALL_BODIES_FILE`, env-путь внутри
+  `OCTANT_DATA_DIR`), `scripts/fetch-small-body-catalog.sh` (MPCORB и/или
+  SBDB, `--accept-license`/`--force`/`--no-build`/`--sbdb-file`/`--dry-run`,
+  fetch-only, manifest) и `cargo xtask catalog build --mpcorb FILE --sbdb FILE
+  --provenance FILE --out FILE`, `verify --in FILE`, `inspect --in FILE
+  [--resolve QUERY]`. MPCORB: только нумерованные (`spk_id = 20 000 000 +
+  number`, legacy `2 000 000 + number`); SBDB: JSON/CSV адаптер, алиасы
+  только из полей источника (реальный SBDB Chiron не даёт `95P`/`95P/Chiron`
+  без явных aliases); `packed_designation` — O(K) на `get` (известное
+  ограничение); полный MPCORB не прогонялся. `small-bodies.octant` входит в
+  `ALLOWED_FILE_NAMES`, поэтому `File::open_from_env`/`open` находят его и по
+  имени, и по явному env-пути/`open_path`.
+- **Документация:** новый [`docs/small-bodies.md`](docs/small-bodies.md);
+  обновлены `README.md`, `NOTICE`, `SECURITY.md`, `THREAT_MODEL.md`,
+  `docs/{architecture,astronomy,benchmarks,container,data,developers,elp2000,elpmpp02,jpl,licenses,numerical-sources,planetary}.md`
+  и `fuzz/README.md`.
+- **Фаззинг:** цель `container_v6` заменила `container_v4`; корпус
+  `make-corpus.py` (1 591 файл, ~9,3 МБ; 28 валидных корневых семян, включая
+  `catalog-chiron.octant`, 4 v5-негативных) содержит валидные v6-семена,
+  синтетику (включая MDA/type 1/21) и негативные v5-семена; `fuzz_like`
+  проверяет их отклонение/отсутствие паник.
+
+
 ### Астрономический слой: время и системы отсчёта (`octant-time`, `octant-frames`, MVP)
 
 #### Добавлено
@@ -103,9 +199,9 @@
 - Нет переносов начала координат (барицентр/геоцентр/топоцентр), светового
   времени, аберрации, отклонения света и рефракции; видимые места и
   `octant-observer`/`octant-apparent` — в планах.
-- Контейнер `.octant` v6, SPK type 21, каталог малых тел и Horizons —
-  только архитектурный проект `docs/design/v6-small-bodies.md`, в этой ветке
-  не реализованы.
+- Контейнер `.octant` v6, SPK type 21, каталог малых тел и Horizons были
+  только архитектурным проектом `docs/design/v6-small-bodies.md` на момент
+  этого этапа; они реализованы отдельным разделом от 2026-12-22 выше.
 
 ### Оптимизации OPT-A, OPT-B, OPT-C: ELP/MPP02 SIMD-фазы, SPK/JPL/INPOP/EPM, аналитика и аллокации
 

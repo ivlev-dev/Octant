@@ -1,8 +1,8 @@
-//! Parser and validator for the `.octant` container format v5.
+//! Parser and validator for the `.octant` container format v6.
 //!
-//! Format v5 keeps the v4 header (128 B), section table (128 B records),
-//! analytical `OCTBANK4` and numerical `OCTNUM4` bank layouts unchanged and
-//! replaces the single payload SHA-256 with a chunked integrity tree: payload
+//! Format v6 keeps the v5 header (128 B) and section table (128 B records)
+//! layouts, updates the format version, term schema, bank magics/revisions and
+//! integrity domain, and adds reserved feature/extension fields: payload
 //! content `bytes[128..chunk_table_offset)` is split into 4 MiB chunks, their
 //! SHA-256 digests form the chunk table at `chunk_table_offset`, and the header
 //! stores a domain-separated root digest over the chunk digests. The layout is
@@ -23,14 +23,18 @@
 //! [`U16Array::as_slice`], each of which requires native little-endian, a whole
 //! number of elements and the target alignment and otherwise returns `None`.
 //!
-//! Only `format_version = 5` with a 128-byte header, 128-byte sections,
-//! `term_schema = 8` and header flags bit 2 (`CHUNKED_SHA256`) is supported:
-//!  * `bank_kind = 1`: the 192-byte [`Schema6Bank`] header (`OCTBANK4`,
-//!    `bank_version = 4`) for analytical trigonometric series;
-//!  * `bank_kind = 2`: the 256-byte [`NumericBank`] header (`OCTNUM4`,
-//!    `bank_version = 4`) for numerical ephemeris encodings 1..=7.
+//! Only `format_version = 6` with a 128-byte header, 128-byte sections,
+//! `term_schema = 9` and header flags bit 2 (`CHUNKED_SHA256`) is supported:
+//!  * `bank_kind = 1`: the 192-byte [`Schema6Bank`] header (`OCTBANK5`,
+//!    `bank_version = 5`) for analytical trigonometric series;
+//!  * `bank_kind = 2`: the 256-byte [`NumericBank`] header (`OCTNUM5`,
+//!    `bank_version = 5`) for numerical ephemeris encodings 1..=7;
+//!  * `bank_kind = 3`: the 256-byte [`CatalogBank`] header (`OCTCAT1`,
+//!    `bank_version = 1`, schema 1) for small-body catalogs;
+//!  * `bank_kind = 4` (`OCTAUX1`): recognized service-section shell rejected
+//!    with [`DataError::UnsupportedBankKind`].
 //!
-//! Legacy container versions v1..v4, old term schemas and older bank revisions
+//! Legacy container versions v1..v5, old term schemas and older bank revisions
 //! are rejected. The full byte layout is documented in
 //! [docs/container.md](../../../docs/container.md).
 //!
@@ -40,8 +44,8 @@
 //! records, an optional metadata blob and an optional [`ContainerIndex`]. Each
 //! section identifies one series/bank by `(body_id, target, center,
 //! frame_scheme, frame_id, coordinate, series_id, alpha)`. Its
-//! [`Section::terms`] slice points at either an analytical `OCTBANK4` bank
-//! ([`LinearView`] or [`MultiArgView`]) or a numerical `OCTNUM4` bank
+//! [`Section::terms`] slice points at either an analytical `OCTBANK5` bank
+//! ([`LinearView`] or [`MultiArgView`]) or a numerical `OCTNUM5` bank
 //! ([`NumericBank`]). All views are zero-copy borrows of the input byte slice;
 //! no allocation or data copy happens after parsing.
 //!
@@ -54,8 +58,10 @@
 //! Numerical banks store km/km/s (or encoding-specific scaled units) over TDB
 //! seconds past J2000.
 
+use crate::catalog::CatalogBank;
 use crate::checksum::{CHUNK_DIGEST_LEN, CHUNK_SIZE, RootHasher, sha256};
 use crate::error::DataError;
+use crate::extension::{SUPPORTED_BANK_FEATURES_V6, SUPPORTED_FEATURES_V6, validate_extension};
 use crate::ids::{
     BankKind, BankMode, CoordinateSystem, NumericEncoding, SeriesKind, TermSchema, TimeScale,
     TimeUnit, Units,
@@ -66,18 +72,45 @@ use crate::numeric::{NumericBank, parse_numeric_bank};
 /// Container magic bytes.
 pub const MAGIC: [u8; 8] = *b"OCTANT\0\0";
 
-/// Container format version 5 (128-byte header, section records and chunked
-/// SHA-256 integrity).
+/// Container format version 3 (legacy, rejected with `UnsupportedVersion`).
+pub const FORMAT_VERSION_V3: u16 = 3;
+
+/// Container format version 4 (legacy, rejected with `UnsupportedVersion`).
+pub const FORMAT_VERSION_V4: u16 = 4;
+
+/// Container format version 5 (legacy, rejected with `UnsupportedVersion`).
 pub const FORMAT_VERSION_V5: u16 = 5;
 
-/// Legacy alias for [`FORMAT_VERSION_V5`] kept for source compatibility.
-pub const FORMAT_VERSION_V4: u16 = FORMAT_VERSION_V5;
+/// Container format version 6 (128-byte header, 128-byte section records,
+/// `term_schema = 9`, chunked SHA-256 integrity and extension fields).
+pub const FORMAT_VERSION_V6: u16 = 6;
 
-/// Legacy alias for [`FORMAT_VERSION_V5`] kept for source compatibility.
-pub const FORMAT_VERSION_V3: u16 = FORMAT_VERSION_V5;
+/// Format version accepted by this crate.
+pub const SUPPORTED_VERSION: u16 = FORMAT_VERSION_V6;
 
 /// Newest format version understood by this crate.
-pub const LATEST_FORMAT_VERSION: u16 = FORMAT_VERSION_V5;
+pub const LATEST_FORMAT_VERSION: u16 = FORMAT_VERSION_V6;
+
+/// Term schema identifier required by format v6 (`UniversalV6`).
+pub const TERM_SCHEMA_V6: u16 = 9;
+
+/// Maximum number of sections in one container (65 536).
+pub const MAX_SECTIONS: usize = 65_536;
+
+/// Maximum number of records/terms in one bank (10 000 000).
+pub const MAX_RECORDS_PER_BANK: u64 = 10_000_000;
+
+/// Section `bank_kind` value for analytical banks (`OCTBANK5`).
+pub const BANK_KIND_ANALYTICAL: u16 = 1;
+
+/// Section `bank_kind` value for numerical banks (`OCTNUM5`).
+pub const BANK_KIND_NUMERICAL: u16 = 2;
+
+/// Section `bank_kind` value for small-body catalog banks (`OCTCAT1`).
+pub const BANK_KIND_CATALOG: u16 = 3;
+
+/// Section `bank_kind` value for auxiliary table banks (`OCTAUX1`).
+pub const BANK_KIND_AUX_TABLE: u16 = 4;
 
 /// Size of the fixed header in bytes.
 pub const HEADER_LEN: usize = 128;
@@ -94,10 +127,10 @@ pub const HEADER_FLAG_METADATA: u32 = 1 << 0;
 /// Header flag bit 1: an optional container index (`OCTIDX1`) is present.
 pub const HEADER_FLAG_INDEX: u32 = 1 << 1;
 
-/// Header flag bit 2: chunked SHA-256 integrity (required in format v5).
+/// Header flag bit 2: chunked SHA-256 integrity (required in format v6).
 pub const HEADER_FLAG_CHUNKED_SHA256: u32 = 1 << 2;
 
-/// All header flag bits defined by format v5.
+/// All header flag bits defined by format v6.
 pub const HEADER_FLAGS_KNOWN: u32 =
     HEADER_FLAG_METADATA | HEADER_FLAG_INDEX | HEADER_FLAG_CHUNKED_SHA256;
 
@@ -107,23 +140,66 @@ pub const SECTION_FLAG_BODY_ID_ALIAS: u32 = 1 << 0;
 /// Section flag bit 1: preferred bank when several cover the same pair/time.
 pub const SECTION_FLAG_PREFERRED: u32 = 1 << 1;
 
-/// All section flag bits defined by format v4.
+/// All section flag bits defined by format v6.
 pub const SECTION_FLAGS_KNOWN: u32 = SECTION_FLAG_BODY_ID_ALIAS | SECTION_FLAG_PREFERRED;
 
 /// Size of the unified analytical bank header in bytes.
 pub const SCHEMA6_BANK_HEADER_LEN: usize = 192;
 
-/// Bank revision stored at offset 144 of an analytical bank.
-pub const SCHEMA6_BANK_VERSION: u16 = 4;
+/// Bank revision stored at offset 144 of an analytical bank (`OCTBANK5`).
+pub const SCHEMA6_BANK_VERSION: u16 = 5;
 
-/// Revision of a v4 analytical bank (`OCTBANK4`).
+/// Revision of a v6 analytical bank (`OCTBANK5`).
 pub const ANALYTICAL_BANK_VERSION: u16 = SCHEMA6_BANK_VERSION;
 
-/// Magic bytes at the start of a v4 analytical bank.
-pub const ANALYTICAL_BANK_MAGIC: [u8; 8] = *b"OCTBANK4";
+/// Magic bytes at the start of a v6 analytical bank.
+pub const ANALYTICAL_BANK_MAGIC: [u8; 8] = *b"OCTBANK5";
 
 /// Alias for [`ANALYTICAL_BANK_MAGIC`] kept for source compatibility.
 pub const SHARED_BANK_MAGIC: [u8; 8] = ANALYTICAL_BANK_MAGIC;
+
+/// Magic bytes at the start of a catalog bank (`OCTCAT1`).
+pub const CATALOG_BANK_MAGIC: [u8; 8] = *b"OCTCAT1\0";
+
+/// Revision of a catalog bank (`OCTCAT1`).
+pub const CATALOG_BANK_VERSION: u16 = 1;
+
+/// Size of a catalog bank header in bytes.
+pub const CATALOG_BANK_HEADER_LEN: usize = 256;
+
+/// Magic bytes at the start of an auxiliary table bank (`OCTAUX1`).
+pub const AUX_BANK_MAGIC: [u8; 8] = *b"OCTAUX1\0";
+
+/// Revision of an auxiliary table bank (`OCTAUX1`).
+pub const AUX_BANK_VERSION: u16 = 1;
+
+/// Size of an auxiliary table bank header in bytes.
+pub const AUX_BANK_HEADER_LEN: usize = 128;
+
+/// Parsed bank envelope shared by v6 bank headers.
+///
+/// Concrete bank headers store these fields at different offsets; the
+/// structure is the common logical view used by future bank validators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BankEnvelope {
+    /// Bank magic bytes.
+    pub magic: [u8; 8],
+    /// Bank revision.
+    pub bank_version: u16,
+    /// Bank header length in bytes.
+    pub header_len: u16,
+    /// Bank kind (`1` analytical, `2` numerical, `3` catalog, `4` aux).
+    pub bank_kind: u16,
+    /// Total bank length in bytes; equals `section.term_len` and is a
+    /// multiple of 64.
+    pub bank_len: u64,
+    /// Bank-relative offset of the optional extension block, or zero.
+    pub ext_off: u64,
+    /// Length of the optional extension block, or zero.
+    pub ext_len: u64,
+    /// Required feature bits; must be zero in the v6 core.
+    pub required_features: u64,
+}
 
 /// Bank flag: linear `S`/`C` planes with `F = phi0 + phi1*T`.
 pub const BANK_FLAG_LINEAR: u64 = 1 << 0;
@@ -168,7 +244,7 @@ pub const BANK_FLAG_ZERO_CAL_B: u64 = 1 << 11;
 /// valid for linear-shared banks with both planes present.
 pub const BANK_FLAG_INTERLEAVED_SC: u64 = 1 << 12;
 
-/// All analytical bank flag bits defined by `OCTBANK4`.
+/// All analytical bank flag bits defined by `OCTBANK5`.
 pub const BANK_FLAGS_KNOWN: u64 = BANK_FLAG_LINEAR
     | BANK_FLAG_MULTI_ARG
     | BANK_FLAG_SHARED_TABLE
@@ -289,7 +365,7 @@ pub enum Verify {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
-    /// Container format version (always `5`).
+    /// Container format version (always `6`).
     pub format_version: u16,
     /// Size of one section record in bytes (128).
     pub section_len: usize,
@@ -305,6 +381,9 @@ pub struct Header {
     pub section_table_len: u64,
     /// Number of sections.
     pub section_count: u32,
+    /// Required feature bits checked against
+    /// [`SUPPORTED_FEATURES_V6`](crate::SUPPORTED_FEATURES_V6).
+    pub required_features: u32,
     /// Root SHA-256 digest over the chunk digests (chunked integrity tree).
     pub payload_sha256: [u8; 32],
     /// Offset of optional metadata, or zero.
@@ -421,9 +500,10 @@ pub struct Section<'a> {
     pub time_scale: u8,
     /// Series kind identifier (`1..=3` analytical, `4..=8` numerical).
     pub kind: u8,
-    /// Term schema identifier (always `8` in v4).
+    /// Term schema identifier (always `9` in v6).
     pub term_schema: u16,
-    /// Bank kind: `1` analytical (`OCTBANK4`), `2` numerical (`OCTNUM4`).
+    /// Bank kind: `1` analytical (`OCTBANK5`), `2` numerical (`OCTNUM5`),
+    /// `3` catalog (`OCTCAT1`), `4` aux table (`OCTAUX1`).
     pub bank_kind: u8,
     /// Power of `T` applied to the whole analytical series (`t_power`).
     pub alpha: u8,
@@ -469,7 +549,7 @@ pub struct Section<'a> {
     pub cal: Calibration,
     /// Whether each term stores an optional period in years.
     pub has_period: bool,
-    /// Raw bank bytes (analytical `OCTBANK4` or numerical `OCTNUM4`).
+    /// Raw bank bytes (analytical `OCTBANK5` or numerical `OCTNUM5`).
     pub terms: &'a [u8],
     /// Body-level `(phi0, phi1)` argument table shared by analytical banks.
     ///
@@ -528,7 +608,7 @@ impl<'a> Section<'a> {
         let len = usize::try_from(term_len).ok()?;
         let terms = bytes.get(start..start.checked_add(len)?)?;
 
-        let shared_args = if term_schema == TermSchema::Universal.id()
+        let shared_args = if term_schema == TermSchema::UniversalV6.id()
             && bank_kind == BankKind::Analytical.id()
         {
             schema6_shared_table(bytes, terms)
@@ -660,7 +740,7 @@ impl<'a> Section<'a> {
     /// [`DataError::UnsupportedBankKind`] for an unknown bank kind and the
     /// errors of [`Section::schema6_bank`] or [`Section::numeric_bank`].
     pub fn terms_view(&self) -> Result<TermView<'a>, DataError> {
-        if self.term_schema != TermSchema::Universal.id() {
+        if self.term_schema != TermSchema::UniversalV6.id() {
             return Err(DataError::UnsupportedTermSchema {
                 found: self.term_schema,
             });
@@ -671,13 +751,14 @@ impl<'a> Section<'a> {
                 let bank = self.numeric_bank().ok_or(DataError::CorruptSection)?;
                 Ok(TermView::Numeric(bank))
             }
-            None => Err(DataError::UnsupportedBankKind {
+            Some(BankKind::Catalog) => Ok(TermView::Catalog(self.catalog_bank()?)),
+            Some(BankKind::AuxTable) | None => Err(DataError::UnsupportedBankKind {
                 found: self.bank_kind,
             }),
         }
     }
 
-    /// Returns the unified analytical bank (`OCTBANK4`) of this section.
+    /// Returns the unified analytical bank (`OCTBANK5`) of this section.
     ///
     /// The bank is exposed as either [`LinearView`] or [`MultiArgView`] via
     /// [`Schema6Bank::view`]. The returned value borrows the same bytes as
@@ -693,7 +774,7 @@ impl<'a> Section<'a> {
     /// count and [`DataError::CorruptSection`] (or another specific variant)
     /// when the bank header, magic, planes or padding are inconsistent.
     pub fn schema6_bank(&self) -> Result<Schema6Bank<'a>, DataError> {
-        if self.term_schema != TermSchema::Universal.id() {
+        if self.term_schema != TermSchema::UniversalV6.id() {
             return Err(DataError::UnsupportedTermSchema {
                 found: self.term_schema,
             });
@@ -706,14 +787,14 @@ impl<'a> Section<'a> {
         Schema6Bank::parse(self)
     }
 
-    /// Returns the validated numerical bank (`OCTNUM4`) of this section, or
+    /// Returns the validated numerical bank (`OCTNUM5`) of this section, or
     /// `None` when the section is analytical or its header cannot be decoded.
     ///
     /// Containers produced by [`Container::parse`] have already validated the
     /// bank, so this is a fast O(1) header decode without rescans.
     #[must_use]
     pub fn numeric_bank(&self) -> Option<NumericBank<'a>> {
-        if self.term_schema != TermSchema::Universal.id()
+        if self.term_schema != TermSchema::UniversalV6.id()
             || self.bank_kind != BankKind::Numerical.id()
         {
             return None;
@@ -729,7 +810,7 @@ impl<'a> Section<'a> {
     /// [`DataError::UnsupportedBankKind`] when the section is not numerical,
     /// or the header errors of the numeric bank decoder.
     pub fn try_numeric_bank(&self) -> Result<NumericBank<'a>, DataError> {
-        if self.term_schema != TermSchema::Universal.id() {
+        if self.term_schema != TermSchema::UniversalV6.id() {
             return Err(DataError::UnsupportedTermSchema {
                 found: self.term_schema,
             });
@@ -740,6 +821,22 @@ impl<'a> Section<'a> {
             });
         }
         NumericBank::decode(self)
+    }
+
+    /// Returns the validated small-body catalog bank (`OCTCAT1`) of this
+    /// section.
+    ///
+    /// Containers produced by [`Container::parse`] have already validated the
+    /// bank, so this re-decodes the header and returns a zero-copy view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataError::UnsupportedTermSchema`] for an unknown schema,
+    /// [`DataError::UnsupportedBankKind`] when the section is not a catalog,
+    /// or the catalog validation errors documented on
+    /// [`CatalogBank::from_section`].
+    pub fn catalog_bank(&self) -> Result<CatalogBank<'a>, DataError> {
+        CatalogBank::from_section(self)
     }
 }
 
@@ -1002,7 +1099,7 @@ impl<'a> Container<'a> {
     ///
     /// The lookup scans the contiguous run of sections of `body_id`. Passing
     /// `series_id = 0` addresses single-series data. Returns `None` when the
-    /// key is absent. For the full v4 key use [`Container::find_key`].
+    /// key is absent. For the full v6 key use [`Container::find_key`].
     #[must_use]
     pub fn find_series(
         &self,
@@ -1018,7 +1115,7 @@ impl<'a> Container<'a> {
         })
     }
 
-    /// Finds a section by its full sorted v4 key.
+    /// Finds a section by its full sorted v6 key.
     ///
     /// The key is `(body_id, target, center, frame_scheme, frame_id,
     /// coordinate, series_id, alpha)`. The lookup is a binary search.
@@ -1105,6 +1202,21 @@ impl<'a> Container<'a> {
     pub fn index(&self) -> Option<ContainerIndex<'a>> {
         let bytes = self.index_bytes()?;
         ContainerIndex::parse(bytes, self).ok()
+    }
+
+    /// Returns the validated catalog bank (`OCTCAT1`) of section
+    /// `section_index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataError::InvalidSection`] when `section_index` is out of
+    /// bounds, [`DataError::UnsupportedBankKind`] when the section is not a
+    /// catalog, or any error of [`Section::catalog_bank`].
+    pub fn catalog_bank(&self, section_index: usize) -> Result<CatalogBank<'a>, DataError> {
+        let section = self
+            .section(section_index)
+            .ok_or(DataError::InvalidSection)?;
+        section.catalog_bank()
     }
 
     fn validate_index(&self) -> Result<(), DataError> {
@@ -1336,6 +1448,29 @@ impl<'a> Container<'a> {
         if section.body_id > 12 {
             return Err(DataError::InvalidSection);
         }
+        let bank_kind =
+            BankKind::from_id(section.bank_kind).ok_or(DataError::UnsupportedBankKind {
+                found: section.bank_kind,
+            })?;
+        if matches!(bank_kind, BankKind::Catalog | BankKind::AuxTable) {
+            let section_term_end =
+                self.validate_service_section(section, terms_start, terms_end)?;
+            match bank_kind {
+                BankKind::Catalog => {
+                    if section.series_id != crate::ids::service_id::CATALOG {
+                        return Err(DataError::InvalidSection);
+                    }
+                    let _bank = CatalogBank::from_section(section)?;
+                    return Ok(section_term_end);
+                }
+                BankKind::AuxTable => {
+                    return Err(DataError::UnsupportedBankKind {
+                        found: section.bank_kind,
+                    });
+                }
+                _ => return Err(DataError::InvalidSection),
+            }
+        }
         let coordinate_system = CoordinateSystem::from_id(section.coordinate_system).ok_or(
             DataError::UnsupportedCoordinateSystem {
                 found: section.coordinate_system,
@@ -1370,14 +1505,11 @@ impl<'a> Container<'a> {
         SeriesKind::from_id(section.kind).ok_or(DataError::UnsupportedSeriesKind {
             found: section.kind,
         })?;
-        let _schema =
-            TermSchema::from_id(section.term_schema).ok_or(DataError::UnsupportedTermSchema {
+        if section.term_schema != TermSchema::UniversalV6.id() {
+            return Err(DataError::UnsupportedTermSchema {
                 found: section.term_schema,
-            })?;
-        let bank_kind =
-            BankKind::from_id(section.bank_kind).ok_or(DataError::UnsupportedBankKind {
-                found: section.bank_kind,
-            })?;
+            });
+        }
         TimeUnit::from_id(section.time_unit).ok_or(DataError::BadTimeUnit {
             found: section.time_unit,
         })?;
@@ -1412,7 +1544,10 @@ impl<'a> Container<'a> {
         {
             return Err(DataError::InvalidSection);
         }
-        if section.term_count == 0 || section.term_len == 0 {
+        if section.term_count == 0
+            || section.term_len == 0
+            || section.term_count > MAX_RECORDS_PER_BANK
+        {
             return Err(DataError::InvalidSection);
         }
         if section.term_offset % 64 != 0 {
@@ -1529,9 +1664,113 @@ impl<'a> Container<'a> {
                 }
                 let _bank = parse_numeric_bank(section, chunk_parallel)?;
             }
+            BankKind::Catalog | BankKind::AuxTable => {
+                // Service kinds are handled before the analytical/numerical
+                // common checks; reaching this arm would require a new
+                // BankKind variant without an update here.
+                return Err(DataError::UnsupportedBankKind {
+                    found: section.bank_kind,
+                });
+            }
         }
 
         Ok(section_term_end)
+    }
+
+    fn validate_service_section(
+        &self,
+        section: &Section<'a>,
+        terms_start: u64,
+        terms_end: u64,
+    ) -> Result<u64, DataError> {
+        if section.term_schema != TermSchema::UniversalV6.id() {
+            return Err(DataError::UnsupportedTermSchema {
+                found: section.term_schema,
+            });
+        }
+        if section.flags != 0
+            || section.body_id != 0
+            || section.target != 0
+            || section.center != 0
+            || section.frame_scheme != 0
+            || section.frame_id != 0
+            || section.coordinate_system != 0
+            || section.coordinate != 0
+            || section.units != 0
+            || section.time_scale != 0
+            || section.time_unit != 0
+            || section.kind != 0
+            || section.alpha != 0
+        {
+            return Err(DataError::InvalidSection);
+        }
+        if section
+            .raw
+            .get(76..80)
+            .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
+            || section
+                .raw
+                .get(80..113)
+                .is_none_or(|extension| extension.iter().any(|byte| *byte != 0))
+            || section
+                .raw
+                .get(113..SECTION_LEN)
+                .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
+        {
+            return Err(DataError::CorruptSection);
+        }
+        if section.series_id == 0 {
+            return Err(DataError::InvalidSection);
+        }
+        let expected_mode = match BankKind::from_id(section.bank_kind) {
+            Some(BankKind::Catalog) => Some(1_u16..=1_u16),
+            Some(BankKind::AuxTable) => Some(1_u16..=4_u16),
+            _ => None,
+        };
+        match expected_mode {
+            Some(range)
+                if section.bank_mode >= *range.start() && section.bank_mode <= *range.end() => {}
+            _ => {
+                let found = if section.bank_mode > u16::from(u8::MAX) {
+                    u8::MAX
+                } else {
+                    section.bank_mode as u8
+                };
+                return Err(DataError::BadBankMode { found });
+            }
+        }
+        if !section.validity_start.is_finite()
+            || !section.validity_end.is_finite()
+            || section.validity_start > section.validity_end
+        {
+            return Err(DataError::InvalidSection);
+        }
+        if section.term_count == 0
+            || section.term_len == 0
+            || section.term_count > MAX_RECORDS_PER_BANK
+        {
+            return Err(DataError::InvalidSection);
+        }
+        if section.term_offset % 64 != 0 {
+            return Err(DataError::Unaligned);
+        }
+        if section.term_offset < terms_start {
+            return Err(DataError::InvalidSection);
+        }
+        let end = section
+            .term_offset
+            .checked_add(section.term_len)
+            .ok_or(DataError::InvalidSection)?;
+        if end > terms_end {
+            return Err(DataError::InvalidSection);
+        }
+        if self.range_overlaps_special(section.term_offset, end) {
+            return Err(DataError::SectionOverlap);
+        }
+        if section.term_len % 64 != 0 {
+            return Err(DataError::CorruptSection);
+        }
+        Ok(end)
     }
 }
 
@@ -2408,11 +2647,13 @@ fn all_indices_below(indices: U16Array<'_>, argument_count: usize) -> bool {
 #[non_exhaustive]
 pub enum TermView<'a> {
     /// `bank_kind = 1`: analytical linear or multi-argument bank
-    /// (`OCTBANK4`). The variant name is kept for compatibility with the
+    /// (`OCTBANK5`). The variant name is kept for compatibility with the
     /// previous schema-6 API.
     Schema6(Schema6Bank<'a>),
-    /// `bank_kind = 2`: numerical ephemeris bank (`OCTNUM4`).
+    /// `bank_kind = 2`: numerical ephemeris bank (`OCTNUM5`).
     Numeric(NumericBank<'a>),
+    /// `bank_kind = 3`: small-body catalog bank (`OCTCAT1`).
+    Catalog(CatalogBank<'a>),
 }
 
 /// Resolves one `count`-element plane that must start at or after `min_offset`.
@@ -2475,9 +2716,9 @@ fn optional_f64_plane<'a>(
     }
 }
 
-/// Zero-copy analytical bank (`OCTBANK4`, `bank_version = 4`).
+/// Zero-copy analytical bank (`OCTBANK5`, `bank_version = 5`).
 ///
-/// The 192-byte `OCTBANK3` header stores either a linear layout with a shared
+/// The 192-byte `OCTBANK5` header stores either a linear layout with a shared
 /// body-level argument table or per-term phases, or a multi-argument bank with
 /// `A`, `B`, `m` and optional coefficients, calibration and period planes.
 /// All planes are borrowed directly from the section's [`Section::terms`]
@@ -2558,8 +2799,21 @@ impl<'a> Schema6Bank<'a> {
         if version != SCHEMA6_BANK_VERSION {
             return Err(DataError::UnsupportedBankVersion { found: version });
         }
-        if header.get(146..SCHEMA6_BANK_HEADER_LEN) != Some([0_u8; 46].as_slice()) {
+        if header
+            .get(146..152)
+            .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
+            || header
+                .get(176..SCHEMA6_BANK_HEADER_LEN)
+                .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
+        {
             return Err(DataError::CorruptSection);
+        }
+        let required_features =
+            read_u64(header, 168).ok_or(DataError::CorruptSection)? & !SUPPORTED_BANK_FEATURES_V6;
+        if required_features != 0 {
+            return Err(DataError::UnsupportedFeature {
+                feature: required_features,
+            });
         }
         if read_u64(header, 16) != Some(section.term_count) {
             return Err(DataError::CorruptSection);
@@ -2578,6 +2832,9 @@ impl<'a> Schema6Bank<'a> {
         if bank_len != bytes.len() || bank_len < SCHEMA6_BANK_HEADER_LEN || bank_len % 64 != 0 {
             return Err(DataError::CorruptSection);
         }
+        let ext_off = read_u64(header, 152).ok_or(DataError::CorruptSection)?;
+        let ext_len = read_u64(header, 160).ok_or(DataError::CorruptSection)?;
+        let extension = validate_extension(bytes, ext_off, ext_len, SCHEMA6_BANK_HEADER_LEN)?;
 
         let expected_mode = if multi_arg {
             BankMode::MultiArg
@@ -2593,6 +2850,11 @@ impl<'a> Schema6Bank<'a> {
         }
 
         let mut ranges = BankRanges::new();
+        if let Some((start, end)) = extension {
+            ranges
+                .push((start, end))
+                .map_err(|_| DataError::CorruptExtension)?;
+        }
         let kind = if linear {
             Schema6Kind::Linear(LinearView::parse(
                 section,
@@ -2616,15 +2878,14 @@ impl<'a> Schema6Bank<'a> {
             return Err(DataError::CorruptSection);
         }
         // The bank is padded to 64 bytes; the specification requires that
-        // trailing padding to be zero, not merely short.
-        if bytes[end..].iter().any(|byte| *byte != 0) {
-            return Err(DataError::CorruptSection);
-        }
+        // every gap between header/planes/extension and the trailing padding
+        // to be zero, not merely short.
+        ranges.check_gaps_zero(bytes)?;
 
         Ok(Self { bank_len, kind })
     }
 
-    /// Returns the bank revision (`4`).
+    /// Returns the bank revision (`5`).
     ///
     /// The value is [`SCHEMA6_BANK_VERSION`]; parsing rejects any other
     /// revision with [`DataError::UnsupportedBankVersion`].
@@ -3664,10 +3925,9 @@ struct BankRanges {
 
 impl BankRanges {
     fn new() -> Self {
-        Self {
-            ranges: [None; 16],
-            used: 0,
-        }
+        let mut ranges = [None; 16];
+        ranges[0] = Some((0, SCHEMA6_BANK_HEADER_LEN));
+        Self { ranges, used: 1 }
     }
 
     fn push(&mut self, range: (usize, usize)) -> Result<(), DataError> {
@@ -3693,6 +3953,44 @@ impl BankRanges {
             .max()
             .unwrap_or(SCHEMA6_BANK_HEADER_LEN)
     }
+
+    fn check_gaps_zero(&self, bytes: &[u8]) -> Result<(), DataError> {
+        let mut sorted = [(0_usize, 0_usize); 16];
+        let mut count = 0_usize;
+        for range in self.ranges.iter().flatten() {
+            let slot = sorted.get_mut(count).ok_or(DataError::CorruptSection)?;
+            *slot = *range;
+            count += 1;
+        }
+        let slice = &mut sorted[..count];
+        for i in 1..slice.len() {
+            let mut j = i;
+            while j > 0 && slice[j - 1].0 > slice[j].0 {
+                slice.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        let mut cursor = 0_usize;
+        for &(start, end) in slice.iter() {
+            if start < cursor || end > bytes.len() || start > end {
+                return Err(DataError::CorruptSection);
+            }
+            if bytes
+                .get(cursor..start)
+                .is_none_or(|gap| gap.iter().any(|byte| *byte != 0))
+            {
+                return Err(DataError::CorruptSection);
+            }
+            cursor = end;
+        }
+        if bytes
+            .get(cursor..)
+            .is_none_or(|tail| tail.iter().any(|byte| *byte != 0))
+        {
+            return Err(DataError::CorruptSection);
+        }
+        Ok(())
+    }
 }
 
 impl Header {
@@ -3709,10 +4007,10 @@ impl Header {
         }
 
         let format_version = read_u16(bytes, 8).ok_or(DataError::InvalidHeader)?;
-        if format_version != FORMAT_VERSION_V5 {
+        if format_version != FORMAT_VERSION_V6 {
             return Err(DataError::UnsupportedVersion {
                 found: format_version,
-                supported: LATEST_FORMAT_VERSION,
+                supported: SUPPORTED_VERSION,
             });
         }
         let section_len = SECTION_LEN;
@@ -3727,7 +4025,7 @@ impl Header {
         if flags & !HEADER_FLAGS_KNOWN != 0 || flags & HEADER_FLAG_CHUNKED_SHA256 == 0 {
             return Err(DataError::InvalidHeader);
         }
-        // theory_id is informational in v5; the reserved u16 must be zero.
+        // theory_id is informational (v6; v5 legacy field); the reserved u16 must be zero.
         let theory_id = read_u16(bytes, 20).ok_or(DataError::InvalidHeader)?;
         if read_u16(bytes, 22) != Some(0) {
             return Err(DataError::InvalidHeader);
@@ -3757,8 +4055,17 @@ impl Header {
         }
         let section_table_len = read_u64(bytes, 40).ok_or(DataError::InvalidHeader)?;
         let section_count = read_u32(bytes, 48).ok_or(DataError::InvalidHeader)?;
-        if section_count == 0 || read_u32(bytes, 52) != Some(0) {
+        if section_count == 0
+            || usize::try_from(section_count).map_or(true, |count| count > MAX_SECTIONS)
+        {
             return Err(DataError::InvalidHeader);
+        }
+        let required_features = read_u32(bytes, 52).ok_or(DataError::InvalidHeader)?;
+        let unsupported = required_features & !SUPPORTED_FEATURES_V6;
+        if unsupported != 0 {
+            return Err(DataError::UnsupportedFeature {
+                feature: u64::from(unsupported),
+            });
         }
         let expected_table_len = u64::from(section_count)
             .checked_mul(section_len as u64)
@@ -3862,6 +4169,7 @@ impl Header {
             section_table_offset,
             section_table_len,
             section_count,
+            required_features,
             payload_sha256,
             metadata_offset,
             metadata_len,
@@ -4011,7 +4319,7 @@ mod tests {
         write_u16(bytes, base + 4, Units::AuRad.id());
         bytes[base + 6] = TimeScale::Tdb.id();
         bytes[base + 7] = SeriesKind::Sine.id();
-        write_u16(bytes, base + 8, TermSchema::Universal.id());
+        write_u16(bytes, base + 8, TermSchema::UniversalV6.id());
         bytes[base + 10] = BankKind::Analytical.id();
         bytes[base + 11] = coordinate;
         write_u32(bytes, base + 12, 1);
@@ -4072,7 +4380,7 @@ mod tests {
 
         let mut bytes = vec![0_u8; total_len];
         bytes[..8].copy_from_slice(&MAGIC);
-        write_u16(&mut bytes, 8, FORMAT_VERSION_V4);
+        write_u16(&mut bytes, 8, FORMAT_VERSION_V6);
         write_u16(&mut bytes, 10, HEADER_LEN as u16);
         write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
         write_u32(&mut bytes, 16, u32::from(!metadata.is_empty()));
@@ -4143,7 +4451,7 @@ mod tests {
 
         let mut bytes = vec![0_u8; total_len];
         bytes[..8].copy_from_slice(&MAGIC);
-        write_u16(&mut bytes, 8, FORMAT_VERSION_V4);
+        write_u16(&mut bytes, 8, FORMAT_VERSION_V6);
         write_u16(&mut bytes, 10, HEADER_LEN as u16);
         write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
         write_u32(&mut bytes, 16, u32::from(!metadata.is_empty()));
@@ -4183,7 +4491,7 @@ mod tests {
     fn parses_minimal_container() {
         let bytes = build(1, &[one_section()]);
         let container = Container::parse(&bytes, Verify::Payload).expect("valid container");
-        assert_eq!(container.header().format_version, FORMAT_VERSION_V4);
+        assert_eq!(container.header().format_version, FORMAT_VERSION_V6);
         assert_eq!(container.header().theory_id, 1);
         assert_eq!(container.section_count(), 1);
 

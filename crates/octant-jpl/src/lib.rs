@@ -1,11 +1,11 @@
-//! JPL DE numerical ephemerides read from universal v4 containers.
+//! JPL DE numerical ephemerides read from universal v6 containers.
 //!
 //! This crate is a DE-specific facade over [`octant_spk`]: it maps the
 //! [`Body`] enum to NAIF targets and centers, resolves planet/barycentre
 //! chains, and returns AU/AU-day or km/km-s states in the ICRF/J2000
 //! equatorial frame. Containers are produced by `cargo xtask spk convert`
 //! from NAIF DAF/SPK DE kernels (`de440s.bsp`, `de440.bsp`, DE441, …) and hold
-//! one or more numerical `OCTNUM4` banks per `(target, center)` pair.
+//! one or more numerical `OCTNUM5` banks per `(target, center)` pair.
 //!
 //! # Bodies, barycentres and chains
 //!
@@ -83,7 +83,7 @@ pub use error::EvalError;
 pub use file::File;
 pub use octant_spk::{Center, Query, QueryEt, SSB, SegmentInfo, Segments, Target, Workspace};
 
-/// Re-export of the generic numerical v4 reader crate.
+/// Re-export of the generic numerical v6 reader crate.
 pub use octant_spk as spk;
 
 /// State in km and km/s returned by the `*_km` methods.

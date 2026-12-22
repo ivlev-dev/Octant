@@ -1,12 +1,12 @@
-//! A tiny in-memory `.octant` v4 + `term_schema = 8` builder for the tests.
+//! A tiny in-memory `.octant` v6 + `term_schema = 9` builder for the tests.
 //!
-//! The builder writes the canonical v4 bank: a 192-byte `OCTBANK4`
-//! header (`bank_version = 4`), one body-level `(phi0, phi1)` table, `u16`
+//! The builder writes the canonical v6 bank: a 192-byte `OCTBANK5`
+//! header (`bank_version = 5`), one body-level `(phi0, phi1)` table, `u16`
 //! argument indices, an interleaved `[S_i, C_i]` pair plane when both
 //! amplitudes are present, and logical zero flags when one plane is all zero.
 //! That is exactly the layout `cargo xtask planetary convert` produces by
 //! default. [`Layout::SoA`] and [`Layout::ExplicitZeros`] force separate `S`/`C`
-//! planes to test the other accepted v4 layouts.
+//! planes to test the other accepted v6 layouts.
 //!
 //! The IMCCE containers are licence-restricted and live outside the repository,
 //! so the structural, batch and boundary tests build their own containers with
@@ -21,7 +21,7 @@ use octant_data::ids::{
 };
 use octant_data::{
     ANALYTICAL_BANK_MAGIC, BANK_FLAG_INTERLEAVED_SC, BANK_FLAG_LINEAR, BANK_FLAG_SHARED_TABLE,
-    BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_S, CHUNK_SIZE, FORMAT_VERSION_V5, HEADER_FLAG_CHUNKED_SHA256,
+    BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_S, CHUNK_SIZE, FORMAT_VERSION_V6, HEADER_FLAG_CHUNKED_SHA256,
     ROOT_DOMAIN, SCHEMA6_BANK_VERSION, sha256,
 };
 
@@ -34,7 +34,7 @@ const TIME_UNIT_MILLENNIUM: u8 = 1;
 /// Section `bank_mode`: linear shared.
 const BANK_MODE_LINEAR_SHARED: u8 = 1;
 
-/// Which v4 amplitude layout the builder writes.
+/// Which v6 amplitude layout the builder writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
     /// Canonical xtask layout: interleaved pair plane when both `S` and `C`
@@ -97,7 +97,7 @@ pub struct Section {
     pub terms: Vec<Term>,
 }
 
-/// Builds a canonical v4 container from sections.
+/// Builds a canonical v6 container from sections.
 #[must_use]
 pub fn build(theory_id: u16, arg_set_id: u8, param_set_id: u8, sections: &[Section]) -> Vec<u8> {
     build_with(theory_id, arg_set_id, param_set_id, sections, |_| {})
@@ -125,7 +125,7 @@ pub fn build_with(
     )
 }
 
-/// Builds a container with an explicit v4 amplitude layout.
+/// Builds a container with an explicit v6 amplitude layout.
 #[must_use]
 pub fn build_with_layout(
     theory_id: u16,
@@ -194,7 +194,7 @@ pub fn build_with_layout(
     let mut bytes = vec![0_u8; content_len];
 
     bytes[0..8].copy_from_slice(b"OCTANT\0\0");
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V6);
     write_u16(&mut bytes, 10, HEADER as u16);
     write_u32(&mut bytes, 12, 0x0102_0304);
     write_u16(&mut bytes, 20, theory_id);
@@ -214,7 +214,7 @@ pub fn build_with_layout(
         write_u16(&mut record, 4, Units::AuRadElements.id());
         record[6] = TimeScale::Tdb.id();
         record[7] = SeriesKind::Sine.id();
-        write_u16(&mut record, 8, TermSchema::Universal.id());
+        write_u16(&mut record, 8, TermSchema::UniversalV6.id());
         record[10] = octant_data::ids::BankKind::Analytical.id();
         record[11] = section.coordinate;
         write_u32(
@@ -263,11 +263,11 @@ pub fn build_with_layout(
         );
     }
 
-    seal_v5(&mut bytes, content_len);
+    seal_v6(&mut bytes, content_len);
     bytes
 }
 
-/// Bank length for a canonical v4 shared bank with both planes present
+/// Bank length for a canonical v6 shared bank with both planes present
 /// (interleaved pair layout), including alignment and padding.
 #[must_use]
 pub fn bank_len6(count: usize, arguments: Option<usize>) -> usize {
@@ -379,7 +379,7 @@ fn align(value: usize, alignment: usize) -> usize {
     value.div_ceil(alignment) * alignment
 }
 
-fn chunk_digests_v5(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
+fn chunk_digests_v6(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
     let mut digests = Vec::new();
     let mut start = 128usize;
     while start < chunk_table_offset {
@@ -390,7 +390,7 @@ fn chunk_digests_v5(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
     digests
 }
 
-fn root_digest_v5(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
+fn root_digest_v6(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
     let mut data = Vec::new();
     data.extend_from_slice(ROOT_DOMAIN);
     data.extend_from_slice(&(CHUNK_SIZE as u64).to_le_bytes());
@@ -402,16 +402,16 @@ fn root_digest_v5(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
     sha256(&data)
 }
 
-fn seal_v5(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
+fn seal_v6(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
     let hashed_len = chunk_table_offset as u64 - 128u64;
-    let digests = chunk_digests_v5(bytes, chunk_table_offset);
+    let digests = chunk_digests_v6(bytes, chunk_table_offset);
     let total_len = (chunk_table_offset + digests.len() * 32).div_ceil(64) * 64;
     bytes.resize(total_len, 0);
     for (index, digest) in digests.iter().enumerate() {
         let base = chunk_table_offset + index * 32;
         bytes[base..base + 32].copy_from_slice(digest);
     }
-    let root = root_digest_v5(hashed_len, &digests);
+    let root = root_digest_v6(hashed_len, &digests);
     bytes[56..88].copy_from_slice(&root);
     write_u64(bytes, 24, total_len as u64);
     write_u64(bytes, 120, chunk_table_offset as u64);

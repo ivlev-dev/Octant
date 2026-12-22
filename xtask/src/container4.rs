@@ -1,25 +1,26 @@
-//! Shared `.octant` v5 container machinery (analytical `OCTBANK4`, numeric `OCTNUM4`).
+//! Shared `.octant` v6 container machinery (analytical `OCTBANK5`, numeric `OCTNUM5`).
 //!
-//! The module owns the wire format of universal `.octant` v4 containers so that
+//! The module owns the wire format of universal `.octant` v6 containers so that
 //! every converter (VSOP87, VSOP/TOP, ELP and SPK) writes the same header,
-//! 128-byte section records, `OCTBANK4` analytical banks / `OCTNUM4` numeric
-//! banks and checksums. The layout is specified in `docs/container.md`:
+//! 128-byte section records, `OCTBANK5` analytical banks / `OCTNUM5` numeric
+//! banks and checksums. The layout is specified in
+//! `docs/design/v6-small-bodies.md`:
 //!
 //! ```text
-//! header        128 B, format_version = 5, term_schema = 8 (Universal)
+//! header        128 B, format_version = 6, term_schema = 9 (UniversalV6)
 //! section table 128 B * N
 //! banks         64-byte aligned:
-//!               - OCTBANK4 (bank_version = 4): analytical linear/multi-arg
+//!               - OCTBANK5 (bank_version = 5): analytical linear/multi-arg
 //!                 banks, same plane layout as schema-6 rev3;
-//!               - OCTNUM4 (bank_version = 4): numeric Chebyshev / tabular /
+//!               - OCTNUM5 (bank_version = 5): numeric Chebyshev / tabular /
 //!                 MDA / Kepler / Elements banks with 256-byte headers
-//! index         optional OCTIDX1 binary pair/edge index, 64-byte aligned
+//! index         optional OCTIDX1 binary pair/edge index, 8-byte aligned
 //! metadata      optional UTF-8 JSON, 8-byte aligned, inside content
 //! chunk table   32 B * ceil(content_len / 4 MiB), at chunk_table_offset (64-aligned)
 //! padding       zero to 64-byte total_len
 //! ```
 //!
-//! Only `format_version = 5` / `term_schema = 8` is written and accepted. The
+//! Only `format_version = 6` / `term_schema = 9` is written and accepted. The
 //! writer is deterministic: the same inputs always produce the same bytes.
 
 use crate::sha256;
@@ -27,20 +28,20 @@ use crate::sha256;
 /// Container magic.
 pub const MAGIC: [u8; 8] = *b"OCTANT\0\0";
 /// Container format version written by this module.
-pub const FORMAT_VERSION: u16 = 5;
+pub const FORMAT_VERSION: u16 = 6;
 /// Size of one hashed payload chunk in bytes (4 MiB).
 pub const CHUNK_SIZE: usize = 4 * 1024 * 1024;
 /// Size of one chunk digest in bytes.
 pub const CHUNK_DIGEST_LEN: usize = 32;
-/// Domain separator of the v5 chunk-digest root.
-pub const ROOT_DOMAIN: &[u8; 24] = b"OCTANT-V5-CHUNKED-SHA256";
+/// Domain separator of the v6 chunk-digest root.
+pub const ROOT_DOMAIN: &[u8; 24] = b"OCTANT-V6-CHUNKED-SHA256";
 /// Header flag: metadata blob present.
 pub const HEADER_FLAG_METADATA: u32 = 1 << 0;
 /// Header flag: `OCTIDX1` index present.
 pub const HEADER_FLAG_INDEX: u32 = 1 << 1;
-/// Header flag: chunked SHA-256 integrity (required in v5).
+/// Header flag: chunked SHA-256 integrity (required in v6).
 pub const HEADER_FLAG_CHUNKED_SHA256: u32 = 1 << 2;
-/// All header flag bits defined by v5.
+/// All header flag bits defined by v6.
 pub const HEADER_FLAGS_KNOWN: u32 =
     HEADER_FLAG_METADATA | HEADER_FLAG_INDEX | HEADER_FLAG_CHUNKED_SHA256;
 /// Header length.
@@ -49,14 +50,14 @@ pub const HEADER_LEN: usize = 128;
 pub const SECTION_LEN: usize = 128;
 /// Endianness marker.
 pub const ENDIANNESS_MARKER: u32 = 0x0102_0304;
-/// v4 section `term_schema`.
-pub const TERM_SCHEMA: u16 = 8;
+/// v6 section `term_schema` (`UniversalV6`).
+pub const TERM_SCHEMA: u16 = 9;
 /// Schema-6 bank magic.
-pub const SHARED_BANK_MAGIC: [u8; 8] = *b"OCTBANK4";
+pub const SHARED_BANK_MAGIC: [u8; 8] = *b"OCTBANK5";
 /// Schema-6 bank header length.
 pub const SCHEMA6_BANK_HEADER_LEN: usize = 192;
 /// Schema-6 `bank_version`.
-pub const SCHEMA6_BANK_VERSION: u16 = 4;
+pub const SCHEMA6_BANK_VERSION: u16 = 5;
 /// Bank flag: linear `S`/`C` terms.
 pub const BANK_FLAG_LINEAR: u64 = 1 << 0;
 /// Bank flag: multi-argument `A`/`B`/`m` terms.
@@ -117,7 +118,7 @@ pub enum BankLayout {
     LinearPerTerm,
     /// Multi-argument terms.
     MultiArg,
-    /// Numeric `OCTNUM4` bank.
+    /// Numeric `OCTNUM5` bank.
     Numeric,
 }
 
@@ -132,10 +133,10 @@ impl BankLayout {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::LinearShared => "v4 linear-shared",
-            Self::LinearPerTerm => "v4 linear-per-term",
-            Self::MultiArg => "v4 multi-argument",
-            Self::Numeric => "v4 numeric OCTNUM4",
+            Self::LinearShared => "v6 linear-shared",
+            Self::LinearPerTerm => "v6 linear-per-term",
+            Self::MultiArg => "v6 multi-argument",
+            Self::Numeric => "v6 numeric OCTNUM5",
         }
     }
 
@@ -425,7 +426,7 @@ pub fn chunk_digests(content: &[u8]) -> Vec<[u8; 32]> {
     content.chunks(CHUNK_SIZE).map(sha256::hash).collect()
 }
 
-/// Computes the v5 root digest over ordered chunk digests.
+/// Computes the v6 root digest over ordered chunk digests.
 #[must_use]
 pub fn root_digest(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
     let mut hasher = sha256::Sha256::new();
@@ -444,11 +445,11 @@ pub fn root_digest(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
 /// header root, flags, total length and chunk-table offset.
 ///
 /// Returns `(root_digest, chunk_count)`.
-pub fn seal_container_v5(bytes: &mut Vec<u8>) -> Result<([u8; 32], u64), String> {
+pub fn seal_container_v6(bytes: &mut Vec<u8>) -> Result<([u8; 32], u64), String> {
     let chunk_table_offset = bytes.len();
     if chunk_table_offset < HEADER_LEN + 1 || chunk_table_offset % 64 != 0 {
         return Err(format!(
-            "content length {chunk_table_offset} is not a valid v5 content end"
+            "content length {chunk_table_offset} is not a valid v6 content end"
         ));
     }
     let hashed_len = (chunk_table_offset - HEADER_LEN) as u64;
@@ -476,7 +477,7 @@ pub fn seal_container_v5(bytes: &mut Vec<u8>) -> Result<([u8; 32], u64), String>
 
 type SectionKey = (u16, i32, i32, u8, i32, u8, u32, u8);
 
-/// Builds a v4 container from already ordered sections.
+/// Builds a v6 container from already ordered sections.
 ///
 /// The caller owns ordering and the per-body shared-table plan: every section
 /// must appear in strictly increasing `(body_id, coordinate, series_id, alpha)`
@@ -725,7 +726,7 @@ pub fn build(
     }
 
     let chunk_table_offset = total_len;
-    let (payload_sha256, _chunk_count) = seal_container_v5(&mut bytes)?;
+    let (payload_sha256, _chunk_count) = seal_container_v6(&mut bytes)?;
     let _ = chunk_table_offset;
     let file_sha256 = sha256::hash(&bytes);
 
@@ -1018,7 +1019,7 @@ fn multi_arg_geometry(bank: &MultiArgBank<'_>) -> BankGeometry {
     geometry.finish()
 }
 
-/// Generic v4 section header fields for numeric and analytical sections.
+/// Generic v6 section header fields for numeric and analytical sections.
 #[derive(Clone, Copy, Debug)]
 pub struct SectionHeaderV4 {
     /// Global body id (0 generic NAIF target).
@@ -1123,7 +1124,7 @@ impl Default for SectionHeaderV4 {
     }
 }
 
-/// Encodes a 128-byte v4 section record.
+/// Encodes a 128-byte v6 section record.
 #[must_use]
 pub fn encode_section_v4(section: &SectionHeaderV4) -> [u8; SECTION_LEN] {
     let mut out = [0_u8; SECTION_LEN];
@@ -1162,10 +1163,10 @@ pub fn encode_section_v4(section: &SectionHeaderV4) -> [u8; SECTION_LEN] {
     out
 }
 
-/// Encodes a 128-byte v5 container header.
+/// Encodes a 128-byte v6 container header.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
-pub fn encode_header_v5(
+pub fn encode_header_v6(
     theory_id: u16,
     section_count: u32,
     total_len: u64,
@@ -1685,11 +1686,11 @@ fn write_bank_header(
 }
 
 /// Numeric bank magic.
-pub const NUM_MAGIC: [u8; 8] = *b"OCTNUM4\0";
+pub const NUM_MAGIC: [u8; 8] = *b"OCTNUM5\0";
 /// Numeric bank header length.
 pub const NUM_HEADER_LEN: usize = 256;
 /// Numeric `bank_version`.
-pub const NUM_BANK_VERSION: u16 = 4;
+pub const NUM_BANK_VERSION: u16 = 5;
 /// Numeric bank flag: uniform grid.
 pub const NUM_FLAG_UNIFORM_GRID: u32 = 1 << 0;
 /// Numeric bank flag: stored velocity.
@@ -1720,7 +1721,7 @@ pub const NUM_FLAGS_KNOWN: u32 = NUM_FLAG_UNIFORM_GRID
     | NUM_FLAG_NORMALIZED_KM
     | NUM_FLAG_LAGRANGE18;
 
-/// Encoding ids of `OCTNUM4`.
+/// Encoding ids of `OCTNUM5`.
 pub const NUM_ENCODING_CHEB_UNIFORM_FIXED: u8 = 1;
 /// Chebyshev table (variable intervals).
 pub const NUM_ENCODING_CHEB_TABLE: u8 = 2;
@@ -1735,7 +1736,7 @@ pub const NUM_ENCODING_KEPLER: u8 = 6;
 /// Analytic orbital elements.
 pub const NUM_ENCODING_ELEMENTS: u8 = 7;
 
-/// Header of a numeric `OCTNUM4` bank.
+/// Header of a numeric `OCTNUM5` bank.
 #[derive(Clone, Copy, Debug)]
 pub struct NumericBankHeader {
     /// Encoding 1..=7.
@@ -1826,7 +1827,7 @@ impl Default for NumericBankHeader {
 }
 
 impl NumericBankHeader {
-    /// Encodes the 256-byte `OCTNUM4` header.
+    /// Encodes the 256-byte `OCTNUM5` header.
     ///
     /// # Errors
     ///
@@ -1888,7 +1889,8 @@ impl NumericBankHeader {
         write_f64(&mut out, 144, self.gm_km3_s2);
         write_f64(&mut out, 152, self.dscale);
         write_f64(&mut out, 160, self.tscale);
-        // 168..256 reserved zero
+        // 168..192 extension fields (ext_off, ext_len, required_features) zero;
+        // 192..256 reserved zero
         Ok(out)
     }
 }
@@ -1936,7 +1938,7 @@ fn parse_numeric_bank(bank: &[u8], section: &SectionView) -> Result<NumericBankV
         return Err("numeric bank length is not 64-aligned".to_string());
     }
     if bank[0..8] != NUM_MAGIC {
-        return Err("bad OCTNUM4 bank magic".to_string());
+        return Err("bad OCTNUM5 bank magic".to_string());
     }
     if read_u16(bank, 8) != Some(NUM_BANK_VERSION) {
         return Err(format!(
@@ -2001,7 +2003,9 @@ fn parse_numeric_bank(bank: &[u8], section: &SectionView) -> Result<NumericBankV
     let dscale = read_f64(bank, 152).ok_or("truncated numeric header")?;
     let tscale = read_f64(bank, 160).ok_or("truncated numeric header")?;
     if bank[168..NUM_HEADER_LEN].iter().any(|&byte| byte != 0) {
-        return Err("reserved numeric header bytes are not zero".to_string());
+        return Err(
+            "numeric extension/feature fields and reserved header bytes are not zero".to_string(),
+        );
     }
     for (value, name) in [
         (grid_init_sec, "grid_init_sec"),
@@ -2636,7 +2640,7 @@ pub(crate) fn read_f64(bytes: &[u8], offset: usize) -> Option<f64> {
     Some(f64::from_le_bytes(slice.try_into().ok()?))
 }
 
-/// Parsed header of a v4 container.
+/// Parsed header of a v6 container.
 #[derive(Clone, Debug)]
 pub struct HeaderView {
     /// `format_version`.
@@ -2702,7 +2706,7 @@ pub struct BankView {
     pub arg_table_count: u64,
 }
 
-/// Parsed numeric `OCTNUM4` bank header.
+/// Parsed numeric `OCTNUM5` bank header.
 #[derive(Clone, Copy, Debug)]
 pub struct NumericBankView {
     /// Encoding 1..=7.
@@ -2848,7 +2852,7 @@ pub struct ContainerView {
     pub sections: Vec<SectionView>,
 }
 
-/// Parses and structurally validates a v4 container.
+/// Parses and structurally validates a v6 container.
 pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
     if bytes.len() < HEADER_LEN {
         return Err("file is shorter than the header".to_string());
@@ -2893,7 +2897,10 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
     let table_len = read_u64(bytes, 40).ok_or("truncated header")?;
     let section_count = read_u32(bytes, 48).ok_or("truncated header")?;
     if read_u32(bytes, 52) != Some(0) {
-        return Err("header reserved word at 52 is not zero".to_string());
+        return Err(format!(
+            "unsupported required_features {:?}: UnsupportedFeature in v6 core",
+            read_u32(bytes, 52)
+        ));
     }
     if section_count == 0 {
         return Err("container has no sections".to_string());
@@ -3013,8 +3020,8 @@ pub fn parse(bytes: &[u8]) -> Result<ContainerView, String> {
     }
     let mut index_range: Option<(usize, usize)> = None;
     if index_offset != 0 {
-        if index_offset % 64 != 0 {
-            return Err("index offset is not 64-aligned".to_string());
+        if index_offset % 8 != 0 {
+            return Err("index offset is not 8-aligned".to_string());
         }
         let start = usize::try_from(index_offset).map_err(|_| "index offset too large")?;
         let end = start
@@ -3501,7 +3508,7 @@ fn validate_numeric_section(section: &SectionView) -> Result<(), String> {
     Ok(())
 }
 
-/// Maps an `OCTNUM4` encoding to the section `kind`.
+/// Maps an `OCTNUM5` encoding to the section `kind`.
 pub fn numeric_kind_for_encoding(encoding: u8) -> Result<u8, String> {
     match encoding {
         1..=3 => Ok(4),
@@ -3519,7 +3526,7 @@ fn parse_analytical_bank(bank: &[u8], section: &SectionView) -> Result<BankView,
         return Err("analytical bank is shorter than its header".to_string());
     }
     if bank[0..8] != SHARED_BANK_MAGIC {
-        return Err("bad OCTBANK4 bank magic".to_string());
+        return Err("bad OCTBANK5 bank magic".to_string());
     }
     if bank.len() % 64 != 0 {
         return Err("analytical bank length is not 64-aligned".to_string());
@@ -3532,8 +3539,13 @@ fn parse_analytical_bank(bank: &[u8], section: &SectionView) -> Result<BankView,
             "unsupported analytical bank_version {bank_version} (expected {SCHEMA6_BANK_VERSION})"
         ));
     }
-    if bank[146..header_len].iter().any(|&byte| byte != 0) {
-        return Err("reserved analytical bank header bytes are not zero".to_string());
+    if bank[146..152].iter().any(|&byte| byte != 0)
+        || bank[152..header_len].iter().any(|&byte| byte != 0)
+    {
+        return Err(
+            "analytical extension/feature fields and reserved bank header bytes are not zero"
+                .to_string(),
+        );
     }
     if read_u64(bank, 16) != Some(section.term_count) {
         return Err("analytical bank count does not match the section".to_string());
@@ -4622,6 +4634,35 @@ mod tests {
     }
 
     #[test]
+    fn rejects_v5_header_and_unknown_required_features() {
+        let terms = [LinearTerm {
+            s: 1.0,
+            c: 0.0,
+            phi0: 0.5,
+            phi1: 1.5,
+        }];
+        let spec = spec(1, 1, 0, BANK_MODE_LINEAR_PER_TERM);
+        let input = SectionInput {
+            spec: &spec,
+            bank: BankData::LinearPerTerm { terms: &terms },
+        };
+        let built = build(1, "", &[input]).expect("build");
+        let mut v5 = built.bytes.clone();
+        write_u16(&mut v5, 8, 5);
+        reseal(&mut v5);
+        let error = parse(&v5).expect_err("v5 rejected");
+        assert!(
+            error.contains("UnsupportedVersion { found: 5, supported: 6 }"),
+            "{error}"
+        );
+        let mut features = built.bytes.clone();
+        write_u32(&mut features, 52, 1);
+        reseal(&mut features);
+        let error = parse(&features).expect_err("unsupported feature");
+        assert!(error.contains("UnsupportedFeature"), "{error}");
+    }
+
+    #[test]
     fn rejects_revision_2_header_and_bank() {
         let terms = [LinearTerm {
             s: 1.0,
@@ -4635,10 +4676,10 @@ mod tests {
             bank: BankData::LinearPerTerm { terms: &terms },
         };
         let built = build(7, "", &[input]).expect("build");
-        assert_eq!(read_u16(&built.bytes, 8), Some(5));
+        assert_eq!(read_u16(&built.bytes, 8), Some(6));
         let view = parse(&built.bytes).expect("parse");
         let offset = view.sections[0].term_offset as usize;
-        assert_eq!(read_u16(&built.bytes, offset + 144), Some(4));
+        assert_eq!(read_u16(&built.bytes, offset + 144), Some(5));
 
         let mut old_header = built.bytes.clone();
         write_u16(&mut old_header, 8, 3);
@@ -4648,10 +4689,10 @@ mod tests {
         assert!(error.contains("format_version 3"), "{error}");
 
         let mut old_bank = built.bytes.clone();
-        write_u16(&mut old_bank, offset + 144, 3);
+        write_u16(&mut old_bank, offset + 144, 4);
         reseal(&mut old_bank);
         let error = parse(&old_bank).expect_err("old bank");
-        assert!(error.contains("bank_version 3"), "{error}");
+        assert!(error.contains("bank_version 4"), "{error}");
         assert!(
             detect_layout(&old_bank).is_ok(),
             "layout ignores bank version"
@@ -5062,7 +5103,7 @@ mod tests {
         let bank = &built.bytes[bank_base..bank_base + section.term_len as usize];
         assert_eq!(section.term_offset % 64, 0);
         assert_eq!(section.term_len % 64, 0);
-        assert_eq!(read_u16(bank, 144), Some(4));
+        assert_eq!(read_u16(bank, 144), Some(5));
         assert!(bank[146..192].iter().all(|&byte| byte == 0));
         let count = section.term_count as usize;
         let last_end = [

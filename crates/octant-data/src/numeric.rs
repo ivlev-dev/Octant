@@ -1,4 +1,4 @@
-//! Numerical ephemeris bank (`OCTNUM4`, `bank_kind = 2`).
+//! Numerical ephemeris bank (`OCTNUM5`, `bank_kind = 2`).
 //!
 //! A numerical bank is a 256-byte little-endian header followed by regions
 //! (descriptor tables, time tags, block indexes, auxiliary parameters and
@@ -10,16 +10,18 @@
 //! invariant without allocating.
 
 use crate::container::{
-    F64Array, Section, f64_plane_all_finite, read_f64, read_i32, read_u16, read_u32, read_u64,
+    F64Array, MAX_RECORDS_PER_BANK, Section, f64_plane_all_finite, read_f64, read_i32, read_u16,
+    read_u32, read_u64,
 };
 use crate::error::DataError;
+use crate::extension::{SUPPORTED_BANK_FEATURES_V6, validate_extension};
 use crate::ids::NumericEncoding;
 
 /// Magic bytes at the start of a numerical bank header.
-pub const NUMERIC_BANK_MAGIC: [u8; 8] = *b"OCTNUM4\0";
+pub const NUMERIC_BANK_MAGIC: [u8; 8] = *b"OCTNUM5\0";
 
 /// Bank revision stored at offset 8 of a numerical bank header.
-pub const NUMERIC_BANK_VERSION: u16 = 4;
+pub const NUMERIC_BANK_VERSION: u16 = 5;
 
 /// Size in bytes of a numerical bank header.
 pub const NUMERIC_BANK_HEADER_LEN: usize = 256;
@@ -29,6 +31,124 @@ pub const NUMERIC_DESCRIPTOR_LEN: usize = 32;
 
 /// Maximum number of Chebyshev coefficients per component/record.
 pub const MAX_NUMERIC_COEFFICIENTS: usize = 64;
+
+/// Minimum difference-line size (`DLSIZE = 4 * MAXDIM + 11`) accepted for
+/// modified-difference-array banks (encoding 5, SPK types 1 and 21).
+pub const MDA_MIN_DLSIZE: u16 = 71;
+
+/// Maximum difference-line size (`DLSIZE = 4 * MAXDIM + 11`) accepted for
+/// modified-difference-array banks (encoding 5, SPK types 1 and 21).
+pub const MDA_MAX_DLSIZE: u16 = 111;
+
+/// Minimum `MAXDIM` accepted for modified-difference-array banks.
+pub const MDA_MIN_MAXDIM: u8 = 15;
+
+/// Maximum `MAXDIM` accepted for modified-difference-array banks.
+pub const MDA_MAX_MAXDIM: u8 = 25;
+
+/// Julian date of J2000.0 (TDB), used to relate section validity windows to
+/// MDA final epochs (seconds past J2000 TDB).
+const JD_J2000: f64 = 2_451_545.0;
+
+/// Seconds per Julian day.
+const SECONDS_PER_DAY: f64 = 86_400.0;
+
+/// Tolerance (seconds) for comparing MDA epochs with section validity dates.
+///
+/// Validity windows are stored as Julian dates while MDA epochs are seconds
+/// past J2000; converting a Julian date back to seconds loses up to a few
+/// tens of microseconds near J2000. The tolerance only absorbs that
+/// representation round-trip noise.
+const MDA_EPOCH_TOLERANCE_SEC: f64 = 1.0e-3;
+
+/// Validated layout of an MDA bank (encoding 5, SPK types 1 and 21).
+///
+/// The difference-line size is `DLSIZE = 4 * MAXDIM + 11` with
+/// `MAXDIM` in `15..=25`; the type is not stored separately, so type 1
+/// (`MAXDIM = 15`, `DLSIZE = 71`) and type 21 (`MAXDIM` 15 through 25) share
+/// this layout. The stored record stride is the exact payload size
+/// `DLSIZE * 8` for compact v6 banks, with legacy 8-byte-aligned padded
+/// strides accepted when the tail bytes are zero.
+///
+/// # Example
+///
+/// ```
+/// use octant_data::MdaLayout;
+///
+/// let layout = MdaLayout::from_dlsize(71).expect("valid DLSIZE");
+/// assert_eq!(layout.maxdim(), 15);
+/// assert_eq!(layout.dlsize(), 71);
+/// assert_eq!(layout.record_stride(), 71 * 8);
+/// assert!(MdaLayout::from_dlsize(67).is_none()); // MAXDIM = 14
+/// assert!(MdaLayout::from_dlsize(115).is_none()); // MAXDIM = 26
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MdaLayout {
+    dlsize: u16,
+    maxdim: u8,
+    record_stride: u32,
+}
+
+impl MdaLayout {
+    /// Builds the compact layout for a difference-line size `DLSIZE`.
+    ///
+    /// Returns `None` unless `DLSIZE` is in `71..=111`, congruent to `3`
+    /// modulo `4` (so `MAXDIM = (DLSIZE - 11) / 4` is an integer in
+    /// `15..=25`). The returned record stride is the exact payload length
+    /// `DLSIZE * 8`.
+    #[must_use]
+    pub const fn from_dlsize(dlsize: u16) -> Option<Self> {
+        if dlsize < MDA_MIN_DLSIZE || dlsize > MDA_MAX_DLSIZE || (dlsize - 11) % 4 != 0 {
+            return None;
+        }
+        let maxdim = ((dlsize - 11) / 4) as u8;
+        if maxdim < MDA_MIN_MAXDIM || maxdim > MDA_MAX_MAXDIM {
+            return None;
+        }
+        Some(Self {
+            dlsize,
+            maxdim,
+            record_stride: dlsize as u32 * 8,
+        })
+    }
+
+    /// Builds a layout from a bank header, accepting a compact or
+    /// 8-byte-aligned padded record stride of at least `DLSIZE * 8` bytes.
+    fn from_header(dlsize: u16, record_stride: u32) -> Option<Self> {
+        let mut layout = Self::from_dlsize(dlsize)?;
+        let min_stride = layout.record_stride;
+        if record_stride == 0 || record_stride % 8 != 0 || record_stride < min_stride {
+            return None;
+        }
+        layout.record_stride = record_stride;
+        Some(layout)
+    }
+
+    /// Returns `DLSIZE`, the number of `f64` values in one difference line.
+    #[must_use]
+    pub const fn dlsize(self) -> u16 {
+        self.dlsize
+    }
+
+    /// Returns `MAXDIM = (DLSIZE - 11) / 4`, in `15..=25`.
+    #[must_use]
+    pub const fn maxdim(self) -> u8 {
+        self.maxdim
+    }
+
+    /// Returns the validated record stride in bytes (at least `DLSIZE * 8`).
+    #[must_use]
+    pub const fn record_stride(self) -> u32 {
+        self.record_stride
+    }
+
+    /// Returns the exact compact difference-line payload in bytes
+    /// (`DLSIZE * 8`).
+    #[must_use]
+    pub const fn payload_len(self) -> usize {
+        self.dlsize as usize * 8
+    }
+}
 
 /// Numeric bank flag: uniform time grid (`grid_init_sec`/`grid_step_sec`).
 pub const NUMERIC_FLAG_UNIFORM_GRID: u32 = 1 << 0;
@@ -148,6 +268,8 @@ struct BankHeader {
     gm_km3_s2: f64,
     dscale: f64,
     tscale: f64,
+    ext_off: u64,
+    ext_len: u64,
 }
 
 fn decode_header(section: &Section<'_>) -> Result<BankHeader, DataError> {
@@ -206,10 +328,13 @@ fn decode_header(section: &Section<'_>) -> Result<BankHeader, DataError> {
         return Err(DataError::CorruptSection);
     }
     let record_count_raw = read_u64(header, 40).ok_or(DataError::CorruptSection)?;
-    let record_count = usize::try_from(record_count_raw).map_err(|_| DataError::CorruptSection)?;
-    if record_count == 0 || section.term_count != record_count_raw {
+    if record_count_raw == 0
+        || record_count_raw > MAX_RECORDS_PER_BANK
+        || section.term_count != record_count_raw
+    {
         return Err(DataError::CorruptSection);
     }
+    let record_count = usize::try_from(record_count_raw).map_err(|_| DataError::CorruptSection)?;
 
     let data_off = read_u64(header, 48).ok_or(DataError::CorruptSection)?;
     let data_len = read_u64(header, 56).ok_or(DataError::CorruptSection)?;
@@ -236,8 +361,17 @@ fn decode_header(section: &Section<'_>) -> Result<BankHeader, DataError> {
     if !gm_km3_s2.is_finite() || !dscale.is_finite() || !tscale.is_finite() {
         return Err(DataError::CorruptSection);
     }
+    let ext_off = read_u64(header, 168).ok_or(DataError::CorruptSection)?;
+    let ext_len = read_u64(header, 176).ok_or(DataError::CorruptSection)?;
+    let required_features = read_u64(header, 184).ok_or(DataError::CorruptSection)?;
+    let unsupported = required_features & !SUPPORTED_BANK_FEATURES_V6;
+    if unsupported != 0 {
+        return Err(DataError::UnsupportedFeature {
+            feature: unsupported,
+        });
+    }
     if header
-        .get(168..NUMERIC_BANK_HEADER_LEN)
+        .get(192..NUMERIC_BANK_HEADER_LEN)
         .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
     {
         return Err(DataError::CorruptSection);
@@ -287,6 +421,8 @@ fn decode_header(section: &Section<'_>) -> Result<BankHeader, DataError> {
         gm_km3_s2,
         dscale,
         tscale,
+        ext_off,
+        ext_len,
     })
 }
 
@@ -582,12 +718,14 @@ fn validate_finite_region_parallel(
 }
 
 /// Validates an array of `n` ascending finite time tags at `offset`.
+///
+/// Returns the bank-relative `[start, end)` byte range of the tags.
 fn validate_time_tags(
     bytes: &[u8],
     offset: u64,
     count: usize,
     ranges: &mut Ranges,
-) -> Result<(), DataError> {
+) -> Result<(usize, usize), DataError> {
     if offset == 0 || offset % 64 != 0 {
         return Err(DataError::CorruptSection);
     }
@@ -609,7 +747,8 @@ fn validate_time_tags(
         }
         previous = Some(value);
     }
-    ranges.push(start, end)
+    ranges.push(start, end)?;
+    Ok((start, end))
 }
 
 /// Validates the optional block index against block-maximum epochs/tags.
@@ -664,6 +803,16 @@ pub(crate) fn parse_numeric_bank<'a>(
     let bytes = section.terms;
     let mut ranges = Ranges::new();
     ranges.push(0, NUMERIC_BANK_HEADER_LEN)?;
+    if let Some((start, end)) = validate_extension(
+        bytes,
+        header.ext_off,
+        header.ext_len,
+        NUMERIC_BANK_HEADER_LEN,
+    )? {
+        ranges
+            .push(start, end)
+            .map_err(|_| DataError::CorruptExtension)?;
+    }
 
     let bank = match header.encoding {
         NumericEncoding::ChebUniformFixed => {
@@ -1129,7 +1278,7 @@ fn validate_times(
         }
         Ok(TimeLayout { tags_start: None })
     } else {
-        validate_time_tags(
+        let _ = validate_time_tags(
             section.terms,
             header.time_tags_off,
             header.record_count,
@@ -1318,6 +1467,60 @@ fn validate_tabular<'a>(
     )
 }
 
+fn validate_mda_order(value: f64, min: u64, max: u64) -> Option<u64> {
+    if !value.is_finite() || value < min as f64 || value > max as f64 {
+        return None;
+    }
+    let integer = value as u64;
+    if integer as f64 != value {
+        return None;
+    }
+    Some(integer)
+}
+
+/// Validates the `KQMAX1`, `G` and `KQ` fields of one finite MDA record.
+///
+/// The caller has already verified that every `f64` in `record` is finite and
+/// that `record` is exactly `DLSIZE * 8` bytes long.
+fn validate_mda_record_fields(record: &[u8], maxdim: usize) -> Result<(), DataError> {
+    let value_at = |index: usize| -> Result<f64, DataError> {
+        index
+            .checked_mul(8)
+            .and_then(|offset| read_f64(record, offset))
+            .ok_or(DataError::CorruptSection)
+    };
+    let tl = value_at(0)?;
+    if !tl.is_finite() {
+        return Err(DataError::CorruptSection);
+    }
+    let kqmax1_index = maxdim
+        .checked_mul(4)
+        .and_then(|value| value.checked_add(7))
+        .ok_or(DataError::CorruptSection)?;
+    let maxdim_u64 = u64::try_from(maxdim).map_err(|_| DataError::CorruptSection)?;
+    let max_kqmax1 = maxdim_u64.checked_add(1).ok_or(DataError::CorruptSection)?;
+    let kqmax1 = validate_mda_order(value_at(kqmax1_index)?, 2, max_kqmax1)
+        .ok_or(DataError::CorruptSection)?;
+    let used_g = usize::try_from(kqmax1 - 2).map_err(|_| DataError::CorruptSection)?;
+    for j in 1..=used_g {
+        let step = value_at(j)?;
+        if !step.is_finite() || step == 0.0 {
+            return Err(DataError::CorruptSection);
+        }
+    }
+    for component in 0..3 {
+        let kq_index = kqmax1_index
+            .checked_add(1)
+            .and_then(|value| value.checked_add(component))
+            .ok_or(DataError::CorruptSection)?;
+        let order = value_at(kq_index)?;
+        if validate_mda_order(order, 1, maxdim_u64).is_none() {
+            return Err(DataError::CorruptSection);
+        }
+    }
+    Ok(())
+}
+
 fn validate_mda<'a>(
     section: &Section<'a>,
     header: &BankHeader,
@@ -1329,24 +1532,44 @@ fn validate_mda<'a>(
             found: u64::from(header.flags),
         });
     }
-    let dlsize = usize::from(header.degree_or_window);
-    if dlsize == 0 {
+    if header.component_count != 6
+        || header.pos_coeffs != 0
+        || header.vel_coeffs != 0
+        || header.grid_init_sec != 0.0
+        || header.grid_step_sec != 0.0
+        || header.grid_inv_step_sec != 0.0
+    {
         return Err(DataError::CorruptSection);
     }
-    let payload = dlsize.checked_mul(8).ok_or(DataError::CorruptSection)?;
-    let stride = fixed_record_stride(header.record_stride, payload)?;
+    let layout = MdaLayout::from_header(header.degree_or_window, header.record_stride)
+        .ok_or(DataError::CorruptSection)?;
+    let maxdim = usize::from(layout.maxdim());
+    let payload = layout.payload_len();
+    let stride = layout.record_stride() as usize;
     if header.descriptor_off != 0 || header.descriptor_stride != 0 || header.aux_off != 0 {
         return Err(DataError::CorruptSection);
     }
     if header.data_off == 0 || header.time_tags_off == 0 {
         return Err(DataError::CorruptSection);
     }
-    validate_time_tags(
+    let (tags_start, tags_end) = validate_time_tags(
         section.terms,
         header.time_tags_off,
         header.record_count,
         ranges,
     )?;
+    let first_epoch = read_f64(section.terms, tags_start).ok_or(DataError::CorruptSection)?;
+    let last_offset = tags_end.checked_sub(8).ok_or(DataError::CorruptSection)?;
+    let last_epoch = read_f64(section.terms, last_offset).ok_or(DataError::CorruptSection)?;
+    let start_et = (section.validity_start - JD_J2000) * SECONDS_PER_DAY;
+    let end_et = (section.validity_end - JD_J2000) * SECONDS_PER_DAY;
+    if !start_et.is_finite()
+        || !end_et.is_finite()
+        || first_epoch < start_et - MDA_EPOCH_TOLERANCE_SEC
+        || last_epoch < end_et - MDA_EPOCH_TOLERANCE_SEC
+    {
+        return Err(DataError::CorruptSection);
+    }
     let data_len = header
         .record_count
         .checked_mul(stride)
@@ -1356,7 +1579,7 @@ fn validate_mda<'a>(
     if data_start < NUMERIC_BANK_HEADER_LEN {
         return Err(DataError::CorruptSection);
     }
-    let _ = chunk_parallel;
+    ranges.push(data_start, data_end)?;
     if record_payloads_parallel_enabled(header.record_count, stride, chunk_parallel) {
         validate_record_payloads_parallel(
             section.terms,
@@ -1365,15 +1588,35 @@ fn validate_mda<'a>(
             stride,
             payload,
         )?;
+        for index in 0..header.record_count {
+            let record_start = data_start
+                .checked_add(index.checked_mul(stride).ok_or(DataError::CorruptSection)?)
+                .ok_or(DataError::CorruptSection)?;
+            let record_end = record_start
+                .checked_add(payload)
+                .ok_or(DataError::CorruptSection)?;
+            let record = section
+                .terms
+                .get(record_start..record_end)
+                .ok_or(DataError::CorruptSection)?;
+            validate_mda_record_fields(record, maxdim)?;
+        }
     } else {
         for index in 0..header.record_count {
             let record_start = data_start
                 .checked_add(index.checked_mul(stride).ok_or(DataError::CorruptSection)?)
                 .ok_or(DataError::CorruptSection)?;
-            check_finite_slice(section.terms, record_start, payload)?;
-            let tail_start = record_start
+            let record_end = record_start
                 .checked_add(payload)
                 .ok_or(DataError::CorruptSection)?;
+            let record = section
+                .terms
+                .get(record_start..record_end)
+                .ok_or(DataError::CorruptSection)?;
+            if !f64_plane_all_finite(F64Array::new(record)) {
+                return Err(DataError::CorruptSection);
+            }
+            let tail_start = record_end;
             let tail_end = record_start
                 .checked_add(stride)
                 .ok_or(DataError::CorruptSection)?;
@@ -1384,17 +1627,11 @@ fn validate_mda<'a>(
             {
                 return Err(DataError::CorruptSection);
             }
+            validate_mda_record_fields(record, maxdim)?;
         }
     }
     validate_block_index_absent(header.index_off, header.index_len, header.flags)?;
-    finish_bank(
-        section,
-        header,
-        header.data_off,
-        data_len,
-        Some((data_start, data_end)),
-        ranges,
-    )
+    finish_bank(section, header, header.data_off, data_len, None, ranges)
 }
 
 fn validate_kepler<'a>(
@@ -1893,17 +2130,44 @@ impl<'a> NumericBank<'a> {
         })
     }
 
-    /// Returns MDA record `index` (encoding 5): `degree_or_window` raw `f64`s.
+    /// Returns the validated MDA layout (`DLSIZE`, `MAXDIM`, record stride),
+    /// or `None` for other encodings (encoding 5 only).
+    ///
+    /// For a bank parsed from a validated container this is always `Some`
+    /// when [`Self::encoding`] is [`NumericEncoding::Mda`]. The layout exposes
+    /// `DLSIZE = 4 * MAXDIM + 11` without duplicating `MAXDIM` in the record.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_data::MdaLayout;
+    ///
+    /// let layout = MdaLayout::from_dlsize(111).expect("MAXDIM = 25");
+    /// assert_eq!(layout.maxdim(), 25);
+    /// assert_eq!(layout.record_stride(), 111 * 8);
+    /// ```
     #[must_use]
-    pub fn mda_record(&self, index: usize) -> Option<F64Array<'a>> {
-        if self.encoding != NumericEncoding::Mda || index >= self.record_count {
+    pub fn mda_layout(&self) -> Option<MdaLayout> {
+        if self.encoding != NumericEncoding::Mda {
             return None;
         }
-        let dlsize = usize::from(self.degree_or_window);
-        let start = self
-            .data_off
-            .checked_add(index.checked_mul(self.record_stride as usize)?)?;
-        self.f64_region(start, dlsize.checked_mul(8)?)
+        MdaLayout::from_header(self.degree_or_window, self.record_stride)
+    }
+
+    /// Returns MDA record `index` (encoding 5): `DLSIZE` raw `f64` values.
+    ///
+    /// The returned array has exactly `layout.dlsize()` elements; all of them
+    /// are guaranteed finite for a validated bank. The record does not repeat
+    /// `MAXDIM`; derive it from [`Self::mda_layout`].
+    #[must_use]
+    pub fn mda_record(&self, index: usize) -> Option<F64Array<'a>> {
+        let layout = self.mda_layout()?;
+        if index >= self.record_count {
+            return None;
+        }
+        let stride = usize::try_from(layout.record_stride()).ok()?;
+        let start = self.data_off.checked_add(index.checked_mul(stride)?)?;
+        self.f64_region(start, layout.payload_len())
     }
 
     /// Returns the epoch of record `index` when the bank has a time layout

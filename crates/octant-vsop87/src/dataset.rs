@@ -5,7 +5,7 @@
 //! with typed `Body` enums and coordinate types.
 //!
 //! A VSOP87 section is a universal analytical linear per-term bank
-//! (`term_schema = 8`, `OCTBANK4`, `bank_version = 4`): the
+//! (`term_schema = 9`, `OCTBANK5`, `bank_version = 5`): the
 //! container stores one `(phi0, phi1)` pair and one cosine amplitude `C` per
 //! term. The sine amplitude plane `S` is logically zero and omitted through
 //! `BANK_FLAG_ZERO_S`; the cosine plane may likewise be omitted through
@@ -16,7 +16,7 @@
 use octant_core::{JulianDate, Tdb};
 use octant_data::ids::{BankMode, SeriesKind, TermSchema, TimeUnit};
 use octant_data::{
-    Container, DataError, FORMAT_VERSION_V5, LinearView, SCHEMA6_BANK_VERSION, Schema6View,
+    Container, DataError, FORMAT_VERSION_V6, LinearView, SCHEMA6_BANK_VERSION, Schema6View,
 };
 use octant_series::KernelSet;
 
@@ -39,10 +39,10 @@ pub(crate) struct TheorySpec {
 /// Checks the container header against the variant.
 fn validate_header(container: &Container<'_>, spec: &TheorySpec) -> Result<(), DataError> {
     let header = container.header();
-    if header.format_version != FORMAT_VERSION_V5 {
+    if header.format_version != FORMAT_VERSION_V6 {
         return Err(DataError::UnsupportedVersion {
             found: header.format_version,
-            supported: FORMAT_VERSION_V5,
+            supported: FORMAT_VERSION_V6,
         });
     }
     if header.theory_id != spec.theory_id {
@@ -84,7 +84,7 @@ fn validate_section_meta(
             found: section.kind,
         });
     }
-    if section.term_schema != TermSchema::Universal.id() {
+    if section.term_schema != TermSchema::UniversalV6.id() {
         return Err(DataError::UnsupportedTermSchema {
             found: section.term_schema,
         });
@@ -397,7 +397,7 @@ pub(crate) fn time_argument(time: JulianDate<Tdb>) -> f64 {
 
 /// Test fixture builder shared by the variant modules.
 ///
-/// The builder writes the same v4 universal linear per-term layout as
+/// The builder writes the same v6 universal linear per-term layout as
 /// `xtask vsop87 convert6`: one bank per section with `S = 0` (normally a
 /// `ZERO_S` plane), `C = A` (or `ZERO_C` for a zero-cosine section),
 /// `phi0 = B`, `phi1 = C`, `time_unit = millennium` and `bank_mode = 2`.
@@ -406,7 +406,7 @@ pub(crate) mod fixture {
     use octant_data::ids::TermSchema;
     use octant_data::{
         ANALYTICAL_BANK_MAGIC, BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_ZERO_C,
-        BANK_FLAG_ZERO_S, CHUNK_SIZE, ENDIANNESS_MARKER, FORMAT_VERSION_V5,
+        BANK_FLAG_ZERO_S, CHUNK_SIZE, ENDIANNESS_MARKER, FORMAT_VERSION_V6,
         HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, MAGIC, ROOT_DOMAIN, SCHEMA6_BANK_HEADER_LEN,
         SCHEMA6_BANK_VERSION, SECTION_LEN, sha256,
     };
@@ -479,7 +479,7 @@ pub(crate) mod fixture {
         sections
     }
 
-    fn chunk_digests_v5(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
+    fn chunk_digests_v6(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
         let mut digests = Vec::new();
         let mut start = HEADER_LEN;
         while start < chunk_table_offset {
@@ -490,7 +490,7 @@ pub(crate) mod fixture {
         digests
     }
 
-    fn root_digest_v5(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
+    fn root_digest_v6(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
         let mut data = Vec::new();
         data.extend_from_slice(ROOT_DOMAIN);
         data.extend_from_slice(&(CHUNK_SIZE as u64).to_le_bytes());
@@ -502,16 +502,16 @@ pub(crate) mod fixture {
         sha256(&data)
     }
 
-    fn seal_v5(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
+    fn seal_v6(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
         let hashed_len = chunk_table_offset as u64 - HEADER_LEN as u64;
-        let digests = chunk_digests_v5(bytes, chunk_table_offset);
+        let digests = chunk_digests_v6(bytes, chunk_table_offset);
         let total_len = (chunk_table_offset + digests.len() * 32).div_ceil(64) * 64;
         bytes.resize(total_len, 0);
         for (index, digest) in digests.iter().enumerate() {
             let base = chunk_table_offset + index * 32;
             bytes[base..base + 32].copy_from_slice(digest);
         }
-        let root = root_digest_v5(hashed_len, &digests);
+        let root = root_digest_v6(hashed_len, &digests);
         bytes[56..88].copy_from_slice(&root);
         write_u64(bytes, 24, total_len as u64);
         write_u64(bytes, 120, chunk_table_offset as u64);
@@ -551,7 +551,7 @@ pub(crate) mod fixture {
         offset as u64
     }
 
-    /// Serialises one revision-4 (`OCTBANK4`) linear per-term bank.
+    /// Serialises one revision-5 (`OCTBANK5`) linear per-term bank.
     fn bank(terms: &[(f64, f64, f64)], zero_sine: bool, zero_cosine: bool) -> Vec<u8> {
         let mut out = vec![0_u8; SCHEMA6_BANK_HEADER_LEN];
         let mut flags = BANK_FLAG_LINEAR | BANK_FLAG_PER_TERM_PHI;
@@ -622,7 +622,7 @@ pub(crate) mod fixture {
         let mut bytes = vec![0_u8; content_len];
 
         bytes[..8].copy_from_slice(&MAGIC);
-        write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
+        write_u16(&mut bytes, 8, FORMAT_VERSION_V6);
         write_u16(&mut bytes, 10, HEADER_LEN as u16);
         write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
         write_u16(&mut bytes, 20, theory_id);
@@ -639,7 +639,7 @@ pub(crate) mod fixture {
             write_u16(&mut bytes, base + 4, section.units);
             bytes[base + 6] = section.time_scale;
             bytes[base + 7] = 2; // SeriesKind::Sine for a linear bank.
-            write_u16(&mut bytes, base + 8, TermSchema::Universal.id());
+            write_u16(&mut bytes, base + 8, TermSchema::UniversalV6.id());
             bytes[base + 10] = octant_data::ids::BankKind::Analytical.id();
             bytes[base + 11] = section.coordinate;
             write_u32(&mut bytes, base + 12, u32::from(section.frame));
@@ -657,7 +657,7 @@ pub(crate) mod fixture {
             bytes[offsets[index]..offsets[index] + payload.len()].copy_from_slice(payload);
         }
 
-        seal_v5(&mut bytes, content_len);
+        seal_v6(&mut bytes, content_len);
         bytes
     }
 }

@@ -28,6 +28,19 @@ fn empty() -> octant_elpmpp02::LunarState {
 }
 
 #[test]
+fn legacy_v5_container_is_rejected_with_supported_v6() {
+    let mut bytes = support::build(support::minimal_sections(Variant::Llr), VALIDITY);
+    bytes[8..10].copy_from_slice(&5_u16.to_le_bytes());
+    match Elpmpp02::from_bytes(&bytes) {
+        Err(DataError::UnsupportedVersion { found, supported }) => {
+            assert_eq!(found, 5);
+            assert_eq!(supported, octant_data::FORMAT_VERSION_V6);
+        }
+        other => panic!("expected UnsupportedVersion, got {other:?}"),
+    }
+}
+
+#[test]
 fn synthetic_container_evaluates() {
     let bytes = support::build(support::minimal_sections(Variant::Llr), VALIDITY);
     let dataset = Elpmpp02::from_bytes(&bytes).expect("synthetic container");

@@ -275,6 +275,7 @@ dependencies = [
 name = "octant"
 version = "0.1.0"
 dependencies = [
+ "octant-catalog",
  "octant-core",
  "octant-data",
  "octant-elp2000",
@@ -286,6 +287,13 @@ dependencies = [
  "octant-time",
  "octant-vsop87",
  "rayon",
+]
+
+[[package]]
+name = "octant-catalog"
+version = "0.1.0"
+dependencies = [
+ "octant-data",
 ]
 
 [[package]]

@@ -199,18 +199,21 @@ convert`).
 
 `data/vsop87/octant/*.octant` и `data/elp82b/octant/elp82b.octant` — это
 воспроизводимые побайтово преобразования сырых серий VSOP87 и ELP2000-82B,
-созданные `xtask`. Они используют универсальный контейнер v5
-(`format_version = 5`, `term_schema = 8`, чанковый SHA-256) и содержат те же
-числовые коэффициенты, что и исходные данные (см. `docs/container.md`), и
-покрываются той же атрибуцией и тем же заявлением о риске общественного
-достояния выше. Они не перелицензируются под MIT/Apache-2.0.
+созданные `xtask`. Они используют универсальный контейнер v6
+(`format_version = 6`, `term_schema = 9`, банк `OCTBANK5`,
+`bank_version = 5`, чанковый SHA-256 с доменом `OCTANT-V6-CHUNKED-SHA256`) и
+содержат те же числовые коэффициенты, что и исходные данные (см.
+`docs/container.md`), и покрываются той же атрибуцией и тем же заявлением о
+риске общественного достояния выше. Они не перелицензируются под
+MIT/Apache-2.0.
 
-Релизный архив `octant-data-v5.tar.zst` содержит эти шесть контейнеров, оба
+Релизный архив `octant-data-v6.tar.zst` содержит эти шесть контейнеров, оба
 манифеста теорий, объединённый индекс `manifest.toml`, оба файла
-`PROVENANCE`, `SHA256SUMS` и этот NOTICE (без изменений: 2 976 228 B). Он
-**не** содержит данные VSOP2013/VSOP2010/TOP2013/TOP2010, ELP/MPP02, INPOP21a,
+`PROVENANCE`, `SHA256SUMS` и этот NOTICE (2 977 851 B). Он **не** содержит
+данные VSOP2013/VSOP2010/TOP2013/TOP2010, ELP/MPP02, INPOP21a,
 EPM2021/EPM2021H, доступные только через загрузку серии IMCCE, ни одного
-ядра JPL/NAIF SPK или преобразованного DE/численного контейнера, ни какого-либо
+ядра JPL/NAIF SPK или преобразованного DE/численного контейнера, ни Horizons
+SPK малых тел, ни каталог MPCORB/SBDB (`small-bodies.octant`), ни какой-либо
 эталонный код на Fortran, ни какой-либо исполняемый файл. Точный список файлов
 см. в `docs/data.md`, а чек-лист распространения — в `docs/licenses.md`.
 
@@ -233,6 +236,28 @@ xtask spk convert`. Ядра являются произведениями NASA/
 на ядра не заявляется. Это также относится к доступным только через загрузку
 ядрам INPOP21a и EPM2021/EPM2021H и любым преобразованным из них контейнерам
 (см. разделы выше).
+
+## Малые тела: MPCORB, SBDB и JPL Horizons (только загрузка)
+
+Выгрузки **MPCORB** (Minor Planet Center, <https://minorplanetcenter.net/>),
+**JPL Small-Body Database (SBDB)** и **JPL Horizons**
+(<https://ssd.jpl.nasa.gov/>) и любые производные контейнеры
+`small-bodies.octant` (`OCTCAT1`) или SPK малых тел **не** входят в этот
+репозиторий, ни в один опубликованный крейт и ни в один релизный архив. Они
+загружаются по запросу скриптами `scripts/fetch-small-body-catalog.sh` и
+`scripts/fetch-horizons-spk.sh` в кэш вне репозитория и собираются/конвертируются
+локально (`cargo xtask catalog build`, `cargo xtask spk convert
+--source-manifest`).
+
+Атрибуция и условия:
+
+- MPCORB — Minor Planet Center; использование и распространение подчиняются
+  условиям MPC с указанием источника (Minor Planet Center).
+- SBDB и Horizons — NASA/JPL Solar System Dynamics; использование подчиняется
+  NASA/JPL/Caltech и JPL SSD Fair Use; требуется атрибуция NASA/JPL.
+- Алиасы каталога берутся только из полей источника; Octant не придумывает
+  обозначения и не перелицензирует данные. Лицензии MIT/Apache-2.0 применяются
+  только к коду (`octant-catalog`, скрипты, `xtask`).
 
 ## Сгенерированные численные константы
 

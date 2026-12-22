@@ -12,7 +12,7 @@
 //! `xtask check` compares generated files byte-for-byte against the committed
 //! containers.
 //!
-//! Format v5 stores a chunked payload integrity tree. The payload content is
+//! Format v6 stores a chunked payload integrity tree. The payload content is
 //! split into fixed [`CHUNK_SIZE`] (4 MiB) chunks; the header stores the
 //! SHA-256 root over a domain-separated encoding of the chunk digests
 //! (`payload_sha256`), and the chunk digest table is stored after the content.
@@ -29,10 +29,10 @@ pub const CHUNK_SIZE: usize = 4 * 1024 * 1024;
 /// Size of one chunk (or root) SHA-256 digest in bytes.
 pub const CHUNK_DIGEST_LEN: usize = 32;
 
-/// Domain separator used when hashing the v5 chunk-digest root.
-pub const ROOT_DOMAIN: &[u8; 24] = b"OCTANT-V5-CHUNKED-SHA256";
+/// Domain separator used when hashing the v6 chunk-digest root.
+pub const ROOT_DOMAIN: &[u8; 24] = b"OCTANT-V6-CHUNKED-SHA256";
 
-/// Streaming hasher for the v5 chunk-tree root digest.
+/// Streaming hasher for the v6 chunk-tree root digest.
 ///
 /// The hashed byte string is [`ROOT_DOMAIN`], then `CHUNK_SIZE` as a
 /// little-endian `u64`, `hashed_len`, `chunk_count`, and every 32-byte chunk

@@ -19,7 +19,7 @@ pub fn run(config: &convert::Config) -> Result<String, String> {
     let rebuilt = convert::build_outputs(&config.raw_dir, &config.variants)?;
     for (left, right) in output.variants.iter().zip(&rebuilt.variants) {
         if left.built.bytes != right.built.bytes {
-            return Err("v5 conversion is not deterministic".to_string());
+            return Err("v6 conversion is not deterministic".to_string());
         }
     }
     if output.manifest != rebuilt.manifest || output.checksums != rebuilt.checksums {

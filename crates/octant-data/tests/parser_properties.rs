@@ -13,7 +13,7 @@ use octant_data::ids::{BankMode, SeriesKind, TermSchema, TimeUnit, theory_id};
 use octant_data::{
     BANK_FLAG_INTERLEAVED_SC, BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE,
     BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_S, CHUNK_SIZE, Container, ENDIANNESS_MARKER,
-    FORMAT_VERSION_V5, HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, MAGIC, ROOT_DOMAIN,
+    FORMAT_VERSION_V6, HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, MAGIC, ROOT_DOMAIN,
     SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2, SHARED_BANK_MAGIC, Schema6View,
     TermView, Verify,
 };
@@ -134,7 +134,7 @@ fn valid_container(metadata: &[u8]) -> Vec<u8> {
 
     let mut bytes = vec![0_u8; total_len];
     bytes[..8].copy_from_slice(&MAGIC);
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V6);
     write_u16(&mut bytes, 10, HEADER_LEN as u16);
     write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
     write_u32(
@@ -155,7 +155,7 @@ fn valid_container(metadata: &[u8]) -> Vec<u8> {
     write_u16(&mut bytes, base + 4, 1);
     bytes[base + 6] = 1;
     bytes[base + 7] = SeriesKind::Sine.id();
-    write_u16(&mut bytes, base + 8, TermSchema::Universal.id());
+    write_u16(&mut bytes, base + 8, TermSchema::UniversalV6.id());
     bytes[base + 10] = octant_data::ids::BankKind::Analytical.id();
     bytes[base + 11] = 1;
     bytes[base + 12..base + 16].copy_from_slice(&1_i32.to_le_bytes());
@@ -257,7 +257,7 @@ fn rev3_feature_container() -> Vec<u8> {
     let total_len = align(second_offset + second_bank.len(), 64);
     let mut bytes = vec![0_u8; total_len];
     bytes[..8].copy_from_slice(&MAGIC);
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V6);
     write_u16(&mut bytes, 10, HEADER_LEN as u16);
     write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
     write_u32(&mut bytes, 16, HEADER_FLAG_CHUNKED_SHA256);
@@ -292,7 +292,7 @@ fn rev3_feature_container() -> Vec<u8> {
         write_u16(&mut bytes, base + 4, 1);
         bytes[base + 6] = 1;
         bytes[base + 7] = SeriesKind::Sine.id();
-        write_u16(&mut bytes, base + 8, TermSchema::Universal.id());
+        write_u16(&mut bytes, base + 8, TermSchema::UniversalV6.id());
         bytes[base + 10] = octant_data::ids::BankKind::Analytical.id();
         bytes[base + 11] = coordinate;
         bytes[base + 12..base + 16].copy_from_slice(&1_i32.to_le_bytes());
@@ -590,7 +590,8 @@ fn structural_field_mutations_never_panic() {
         80, 81, 82, 83, 101, 102, 103, 104, 113, 120, 127,
     ];
     let bank_offsets = [
-        8usize, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 146,
+        8usize, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 146, 152,
+        160, 168, 176, 184,
     ];
 
     let mut interesting: Vec<usize> = header_offsets.to_vec();
@@ -681,7 +682,7 @@ fn random_buffers_never_panic() {
         }
         if case % 4 == 0 && bytes.len() >= HEADER_LEN {
             bytes[..8].copy_from_slice(&MAGIC);
-            write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
+            write_u16(&mut bytes, 8, FORMAT_VERSION_V6);
             write_u16(&mut bytes, 10, HEADER_LEN as u16);
             write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
         }
@@ -777,6 +778,9 @@ fn huge_declared_sizes_are_rejected_without_allocating() {
         ("bank.term_count", bank_base + 16, u64::MAX),
         ("bank.shared_offset", bank_base + 24, u64::MAX),
         ("bank.shared_count", bank_base + 32, u64::MAX),
+        ("bank.ext_off", bank_base + 152, u64::MAX),
+        ("bank.ext_len", bank_base + 160, u64::MAX),
+        ("bank.required_features", bank_base + 168, u64::MAX),
     ];
     for (name, offset, value) in cases {
         let mut bytes = seed.clone();

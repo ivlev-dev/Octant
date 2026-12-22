@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-description = "Generic reader and evaluator for numerical OCTNUM4 SPK-style banks in Octant v4 containers"
+description = "Generic reader and evaluator for numerical OCTNUM5 SPK-style banks in Octant v6 containers"
 keywords = ["astronomy", "ephemeris", "spk", "simd", "no-std"]
 categories = ["science", "no-std"]
 

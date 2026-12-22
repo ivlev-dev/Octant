@@ -1,10 +1,10 @@
-//! Errors produced by the numerical v4 reader and evaluators.
+//! Errors produced by the numerical v6 reader and evaluators.
 
 use core::fmt;
 
 use octant_data::DataError;
 
-/// Errors produced while parsing or evaluating a numerical v4 container.
+/// Errors produced while parsing or evaluating a numerical v6 container.
 ///
 /// The enum is `#[non_exhaustive]`.
 #[non_exhaustive]

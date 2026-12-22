@@ -1,4 +1,4 @@
-//! `cargo xtask spk` — streaming DAF/SPK → Octant v5 converter and tools.
+//! `cargo xtask spk` — streaming DAF/SPK → Octant v6 converter and tools.
 //!
 //! `jpl` is retained as an alias of `spk`; `cargo xtask jpl convert` behaves
 //! identically to `cargo xtask spk convert`.
@@ -6,6 +6,7 @@
 pub mod convert;
 pub mod daf;
 mod mmap;
+mod source_manifest;
 #[cfg(test)]
 mod tests;
 
@@ -15,10 +16,8 @@ const USAGE: &str = "\
 usage: cargo xtask spk <command> [options]
 
 commands:
-  convert                 stream one or more DAF/SPK files into a v5 .octant
-  rewrap-v5 --in <v4> --out <v5>
-                          losslessly rewrap a v4 .octant container into v5
-  inspect <file|dir>...   print DAF summaries/names of SPK files
+  convert                 stream one or more DAF/SPK files into a v6 .octant
+  inspect <file|dir>...   print DAF summaries/names and MDA type 1/21 metadata
   dump <file.octant>      print the sections and numeric banks of a container
 
 convert options:
@@ -31,6 +30,8 @@ convert options:
   --skip-unsupported-frames
                           skip segments whose frame is dynamic/unknown instead
                           of returning UnsupportedDynamicFrame
+  --source-manifest FILE  optional JSON provenance manifest (Horizons fetch
+                          script); its key fields are copied into metadata
   -h, --help              print this help
 
 Supported SPK types: 1, 2, 3, 5, 8, 9, 12, 13, 14, 15, 17, 18, 19, 20, 21.
@@ -53,7 +54,6 @@ pub fn run_cli(arguments: &[String]) -> Result<String, String> {
     match command {
         "-h" | "--help" => Ok(USAGE.to_string()),
         "convert" => run_convert(&arguments[1..]),
-        "rewrap-v5" => run_rewrap_v5(&arguments[1..]),
         "inspect" => run_inspect(&arguments[1..]),
         "dump" => run_dump(&arguments[1..]),
         other => Err(format!("unknown spk command '{other}'\n\n{USAGE}")),
@@ -93,6 +93,7 @@ fn run_convert(arguments: &[String]) -> Result<String, String> {
     let mut output: Option<PathBuf> = None;
     let mut fixed_frames = Vec::new();
     let mut skip_frames = false;
+    let mut source_manifest: Option<PathBuf> = None;
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
@@ -125,52 +126,28 @@ fn run_convert(arguments: &[String]) -> Result<String, String> {
                     .ok_or_else(|| "--fixed-frame requires a specification".to_string())?;
                 fixed_frames.push(convert::parse_fixed_frame(value)?);
             }
+            "--source-manifest" => {
+                index += 1;
+                let value = arguments
+                    .get(index)
+                    .ok_or_else(|| "--source-manifest requires a path".to_string())?;
+                if source_manifest.is_some() {
+                    return Err("--source-manifest was given more than once".to_string());
+                }
+                source_manifest = Some(PathBuf::from(value));
+            }
             other => return Err(format!("unknown spk convert argument '{other}'\n\n{USAGE}")),
         }
         index += 1;
     }
     let output = output.ok_or_else(|| "--out <file.octant> is required".to_string())?;
-    convert::convert(&raw, &output, &fixed_frames, skip_frames)
-}
-
-fn run_rewrap_v5(arguments: &[String]) -> Result<String, String> {
-    let mut input: Option<PathBuf> = None;
-    let mut output: Option<PathBuf> = None;
-    let mut index = 0;
-    while index < arguments.len() {
-        match arguments[index].as_str() {
-            "-h" | "--help" => return Ok(USAGE.to_string()),
-            "--in" => {
-                index += 1;
-                let value = arguments
-                    .get(index)
-                    .ok_or_else(|| "--in requires a path".to_string())?;
-                if input.is_some() {
-                    return Err("--in was given more than once".to_string());
-                }
-                input = Some(PathBuf::from(value));
-            }
-            "--out" => {
-                index += 1;
-                let value = arguments
-                    .get(index)
-                    .ok_or_else(|| "--out requires a path".to_string())?;
-                if output.is_some() {
-                    return Err("--out was given more than once".to_string());
-                }
-                output = Some(PathBuf::from(value));
-            }
-            other => {
-                return Err(format!(
-                    "unknown spk rewrap-v5 argument '{other}'\n\n{USAGE}"
-                ));
-            }
-        }
-        index += 1;
-    }
-    let input = input.ok_or_else(|| "rewrap-v5 requires --in <v4.octant>".to_string())?;
-    let output = output.ok_or_else(|| "rewrap-v5 requires --out <v5.octant>".to_string())?;
-    convert::rewrap_v4_to_v5(&input, &output)
+    convert::convert(
+        &raw,
+        &output,
+        &fixed_frames,
+        skip_frames,
+        source_manifest.as_deref(),
+    )
 }
 
 fn run_inspect(arguments: &[String]) -> Result<String, String> {
@@ -237,6 +214,26 @@ fn run_inspect(arguments: &[String]) -> Result<String, String> {
                 summary.start_word + 1,
                 summary.end_word + 1,
                 summary.name,
+            ));
+            let layout = match summary.spk_type {
+                1 => daf::parse_type1(&map, info.endian, summary),
+                21 => daf::parse_type21(&map, info.endian, summary),
+                _ => continue,
+            }
+            .map_err(|error| {
+                format!(
+                    "{}: target {} center {} type {}: {error}",
+                    path.display(),
+                    summary.target,
+                    summary.center,
+                    summary.spk_type
+                )
+            })?;
+            let start_jd = 2_451_545.0 + summary.start_sec / 86_400.0;
+            let end_jd = 2_451_545.0 + summary.end_sec / 86_400.0;
+            out.push_str(&format!(
+                "       mda: spk_type={} maxdim={} dlsize={} n={} coverage_jd={start_jd:.6}..{end_jd:.6}\n",
+                layout.spk_type, layout.maxdim, layout.dlsize, layout.records,
             ));
         }
     }

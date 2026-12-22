@@ -1,8 +1,8 @@
 //! ELP2000-82B lunar theory: geocentric positions and analytical velocities.
 //!
 //! The crate evaluates the official ELP2000-82B series (36 files, 37 872 terms)
-//! from a format-version-4 `elp82b.octant` container (`term_schema = 8`,
-//! `OCTBANK4`, `bank_version = 4`) and reproduces the
+//! from a format-version-6 `elp82b.octant` container (`term_schema = 9`,
+//! `OCTBANK5`, `bank_version = 5`) and reproduces the
 //! reference Fortran (`ELP82B_1`/`ELP82B_2`, BDL MCJCGF.9601). It is `no_std`
 //! compatible (with `libm` and an allocator) and performs no allocations while
 //! evaluating a state.

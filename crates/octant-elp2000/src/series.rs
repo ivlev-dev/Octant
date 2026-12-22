@@ -1,6 +1,6 @@
 //! Decoded series and the public audit view.
 //!
-//! The universal v4 container stores the theory in two shapes:
+//! The universal v6 container stores the theory in two shapes:
 //!
 //! * the main problem (ELP1–3) as one multi-argument bank per section: raw `A`,
 //!   phase `B`, `i16` multipliers, the six source coefficients `B1..B6`,

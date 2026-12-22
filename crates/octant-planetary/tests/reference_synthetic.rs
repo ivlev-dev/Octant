@@ -1,4 +1,4 @@
-//! A synthetic universal v4 reference: known coefficients, independent
+//! A synthetic universal v6 reference: known coefficients, independent
 //! Kepler.
 //!
 //! The PR CI cannot use the official VSOP2013/VSOP2010/TOP2013/TOP2010 series:

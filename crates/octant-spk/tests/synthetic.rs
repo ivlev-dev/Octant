@@ -1,4 +1,4 @@
-//! Synthetic v4 numerical container tests for all seven encodings, graph
+//! Synthetic v6 numerical container tests for all seven encodings, graph
 //! resolution, priority/coverage, batch atomicity and evaluator errors.
 #![allow(
     clippy::approx_constant,
@@ -12,8 +12,8 @@ mod support;
 use octant_core::{Cartesian, State};
 use octant_data::ids::NumericEncoding;
 use octant_data::{
-    DataError, NUMERIC_FLAG_LAGRANGE, NUMERIC_FLAG_LAGRANGE18, NUMERIC_FLAG_SPLIT_HERMITE,
-    NUMERIC_FLAG_STORED_VELOCITY, Verify,
+    DataError, FORMAT_VERSION_V6, NUMERIC_FLAG_LAGRANGE, NUMERIC_FLAG_LAGRANGE18,
+    NUMERIC_FLAG_SPLIT_HERMITE, NUMERIC_FLAG_STORED_VELOCITY, Verify,
 };
 use octant_spk::{Center, Ephemeris, EvalError, QueryEt, Target, Workspace};
 use support::{
@@ -57,6 +57,31 @@ fn approx(a: f64, b: f64, tol: f64) {
         "expected {b}, got {a}, diff {}",
         (a - b).abs()
     );
+}
+
+#[test]
+fn legacy_v5_container_is_rejected_with_supported_v6() {
+    let pos = sample_cheb_record(1, 0.0);
+    let bank = enc1_bank(1, 0, 0, 0.0, 100.0, false, &[(pos, None)]);
+    let mut sections = vec![SectionSpec::new(
+        1,
+        0,
+        0,
+        jd_from_et(0.0),
+        jd_from_et(100.0),
+        NumericEncoding::ChebUniformFixed,
+        1,
+        bank,
+    )];
+    let mut bytes = assemble(&mut sections);
+    bytes[8..10].copy_from_slice(&5_u16.to_le_bytes());
+    match Ephemeris::from_bytes(&bytes) {
+        Err(EvalError::Container(DataError::UnsupportedVersion { found, supported })) => {
+            assert_eq!(found, 5);
+            assert_eq!(supported, FORMAT_VERSION_V6);
+        }
+        other => panic!("expected UnsupportedVersion, got {other:?}"),
+    }
 }
 
 #[test]

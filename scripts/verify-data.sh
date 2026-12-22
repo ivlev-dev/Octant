@@ -3,14 +3,14 @@
 #
 #   ./scripts/verify-data.sh [--quiet] [archive]
 #
-# Default archive: dist/octant-data-v5.tar.zst.
+# Default archive: dist/octant-data-v6.tar.zst.
 #
 # Checks performed:
 #
 #   1. the tar stream is well formed and decompresses cleanly;
 #   2. the member set is exactly the expected one: five VSOP87 containers and
-#      elp82b.octant (all `format_version = 5`, `term_schema = 8`, 128-byte
-#      sections, analytical `OCTBANK4` banks with `bank_version = 4`, chunked
+#      elp82b.octant (all `format_version = 6`, `term_schema = 9`, 128-byte
+#      sections, analytical `OCTBANK5` banks with `bank_version = 5`, chunked
 #      SHA-256 table/root),
 #      NOTICE, both PROVENANCE files, the two theory manifests, the merged
 #      `manifest.toml` index and SHA256SUMS; no fetch-only
@@ -19,19 +19,19 @@
 #      0644, uid/gid 0, mtime 0 and empty owner names (deterministic archive);
 #   4. every digest in SHA256SUMS matches the archived bytes, and SHA256SUMS
 #      lists exactly the nine payload files (six containers, three manifests);
-#   5. every `.octant` file has a valid v5 header: magic, `format_version = 5`,
+#   5. every `.octant` file has a valid v6 header: magic, `format_version = 6`,
 #      128-byte header and section records, endianness marker, flags bit 2,
 #      4 MiB chunk table/root digests, zero trailing padding, bounds, theory
 #      identifier and the full chunked payload SHA-256; every section record declares
-#      `term_schema = 8`, sorted keys and analytical-only fields, and every
-#      `OCTBANK4` bank has `bank_version = 4`, a matching `bank_len`, a known
+#      `term_schema = 9`, sorted keys and analytical-only fields, and every
+#      `OCTBANK5` bank has `bank_version = 5`, a matching `bank_len`, a known
 #      flag set (`BANK_FLAGS_KNOWN = 0x1FFF`), valid zero/interleaved offset
 #      invariants, 64-byte aligned planes, `u16` argument indices in range and
 #      zero trailing padding;
-#   6. the container sizes match the committed v5 layout (VSOP87 5 308 032 B
+#   6. the container sizes match the committed v6 layout (VSOP87 5 308 032 B
 #      across five files, ELP82B 1 135 616 B) and the merged `manifest.toml` /
 #      theory manifests agree with the archived files (names, sizes, digests,
-#      theory ids, `format_version = 5`, `bank_version = 4`, `term_schema = 8`,
+#      theory ids, `format_version = 6`, `bank_version = 5`, `term_schema = 9`,
 #      `term_layout`);
 #   7. the archive file itself is reported with its SHA-256.
 #
@@ -51,7 +51,7 @@ for argument in "$@"; do
     case "$argument" in
         --quiet | -q) quiet=1 ;;
         -h | --help)
-            echo "Verify a packaged Octant data archive (default: dist/octant-data-v5.tar.zst)."
+            echo "Verify a packaged Octant data archive (default: dist/octant-data-v6.tar.zst)."
             echo
             echo "usage: $0 [--quiet] [archive]"
             echo
@@ -73,7 +73,7 @@ for argument in "$@"; do
     esac
 done
 
-archive="${archive:-dist/octant-data-v5.tar.zst}"
+archive="${archive:-dist/octant-data-v6.tar.zst}"
 
 for tool in python3 zstd sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || {
@@ -125,16 +125,16 @@ FORBIDDEN = ("vsop2013", "vsop2010", "top2013", "top2010")
 HEADER_LEN = 128
 MAGIC = b"OCTANT\x00\x00"
 ENDIANNESS = 0x01020304
-FORMAT_VERSION = 5
+FORMAT_VERSION = 6
 SECTION_LEN = 128
-TERM_SCHEMA = 8
+TERM_SCHEMA = 9
 BANK_HEADER_LEN = 192
-BANK_VERSION = 4
-BANK_MAGIC = b"OCTBANK4"
+BANK_VERSION = 5
+BANK_MAGIC = b"OCTBANK5"
 BANK_FLAGS_KNOWN = 0x1FFF
 CHUNK_SIZE = 4 * 1024 * 1024
 CHUNK_DIGEST_LEN = 32
-ROOT_DOMAIN = b"OCTANT-V5-CHUNKED-SHA256"
+ROOT_DOMAIN = b"OCTANT-V6-CHUNKED-SHA256"
 HEADER_FLAG_CHUNKED = 1 << 2
 
 FLAG_LINEAR = 1 << 0
@@ -803,10 +803,10 @@ for manifest in sorted(MANIFESTS):
         fail(f"{manifest}: bank_version is not {BANK_VERSION}")
 
     if manifest == "manifest-vsop87.toml":
-        if theory_manifest.get("container") != "v5":
-            fail(f"{manifest}: container is not v5")
-        if theory_manifest.get("term_layout") != "octant-v5-linear-per-term":
-            fail(f"{manifest}: term_layout is not octant-v5-linear-per-term")
+        if theory_manifest.get("container") != "v6":
+            fail(f"{manifest}: container is not v6")
+        if theory_manifest.get("term_layout") != "octant-v6-linear-per-term":
+            fail(f"{manifest}: term_layout is not octant-v6-linear-per-term")
         entries = theory_manifest.get("dataset")
         if not isinstance(entries, list) or len(entries) != len(VSOP):
             fail(f"{manifest}: expected one dataset per VSOP87 variant")
@@ -836,10 +836,10 @@ for manifest in sorted(MANIFESTS):
         if listed_files != set(VSOP):
             fail(f"{manifest}: dataset set does not match the VSOP87 containers")
     else:
-        if theory_manifest.get("container") != "v5":
-            fail(f"{manifest}: container is not v5")
-        if theory_manifest.get("term_layout") != "octant-v5-analytical":
-            fail(f"{manifest}: term_layout is not octant-v5-analytical")
+        if theory_manifest.get("container") != "v6":
+            fail(f"{manifest}: container is not v6")
+        if theory_manifest.get("term_layout") != "octant-v6-analytical":
+            fail(f"{manifest}: term_layout is not octant-v6-analytical")
         if theory_manifest.get("theory") != "ELP2000-82B":
             fail(f"{manifest}: theory is not ELP2000-82B")
         if theory_manifest.get("file") != "elp82b.octant":
@@ -865,8 +865,8 @@ if index.get("format_version") != FORMAT_VERSION:
     fail(f"{MERGED}: format_version is not {FORMAT_VERSION}")
 if index.get("term_schema") != TERM_SCHEMA:
     fail(f"{MERGED}: term_schema is not {TERM_SCHEMA}")
-if index.get("term_layout") != "octant-v5":
-    fail(f"{MERGED}: term_layout is not octant-v5")
+if index.get("term_layout") != "octant-v6":
+    fail(f"{MERGED}: term_layout is not octant-v6")
 if index.get("bank_version") != BANK_VERSION:
     fail(f"{MERGED}: bank_version is not {BANK_VERSION}")
 if index.get("archive") != os.path.basename(archive_path):
@@ -914,7 +914,7 @@ archive_size = len(open(archive_path, "rb").read())
 if not quiet:
     print(f"  payload: {sum(sizes.values())} bytes across {len(sizes)} files")
     print(f"  archive: {archive_size} bytes, sha256 {sha256(open(archive_path, 'rb').read())}")
-print(f"ok: {archive_path} is a valid Octant data archive v5 ({len(sizes)} files, {archive_size} bytes)")
+print(f"ok: {archive_path} is a valid Octant data archive v6 ({len(sizes)} files, {archive_size} bytes)")
 PY
 
 if [[ "$quiet" != 1 ]]; then

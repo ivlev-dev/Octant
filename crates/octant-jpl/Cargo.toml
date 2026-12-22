@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-description = "JPL DE numerical ephemerides read from universal v4 OCTNUM4 containers through octant-spk"
+description = "JPL DE numerical ephemerides read from universal v6 OCTNUM5 containers through octant-spk"
 keywords = ["astronomy", "ephemeris", "jpl", "de440", "no-std"]
 categories = ["science", "no-std"]
 

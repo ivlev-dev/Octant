@@ -1,4 +1,4 @@
-//! Optional real-kernel checks for INPOP21a and EPM2021 v5 containers.
+//! Optional real-kernel checks for INPOP21a and EPM2021 v6 containers.
 //!
 //! These tests never download or ship external ephemerides. Convert a kernel
 //! with `scripts/convert-numerical-sources.sh` and point the matching variable
@@ -43,8 +43,8 @@ fn load(path: &Path) -> (usize, Ephemeris<'static>) {
     // Leak only in this test process so the returned ephemeris can borrow the
     // bytes without self-referential plumbing.
     let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-    let container = Container::parse(leaked, Verify::Payload).expect("v5 container parse/verify");
-    let ephemeris = Ephemeris::from_bytes(leaked).expect("v5 SPK ephemeris");
+    let container = Container::parse(leaked, Verify::Payload).expect("v6 container parse/verify");
+    let ephemeris = Ephemeris::from_bytes(leaked).expect("v6 SPK ephemeris");
     assert_eq!(ephemeris.segment_count(), container.sections().count());
     assert!(ephemeris.payload_verified());
     (len, ephemeris)
@@ -130,7 +130,7 @@ fn assert_main_bodies(ephemeris: &Ephemeris<'_>, label: &str) {
 #[test]
 fn optional_inpop21a_moon_matches_de440s() {
     let Some(path) = std::env::var_os("OCTANT_INPOP_SPK") else {
-        eprintln!("skipping: set OCTANT_INPOP_SPK to a converted INPOP21a v5 container");
+        eprintln!("skipping: set OCTANT_INPOP_SPK to a converted INPOP21a v6 container");
         return;
     };
     let (len, ephemeris) = load(Path::new(&path));
@@ -154,7 +154,7 @@ fn optional_inpop21a_moon_matches_de440s() {
         "INPOP21a 2025",
     );
     eprintln!(
-        "INPOP21a v5 container: {} bytes, {} sections, J2000+2025 Moon within {} m of DE440s",
+        "INPOP21a v6 container: {} bytes, {} sections, J2000+2025 Moon within {} m of DE440s",
         len,
         ephemeris.segment_count(),
         LUNAR_POSITION_TOLERANCE_KM * 1000.0
@@ -164,7 +164,7 @@ fn optional_inpop21a_moon_matches_de440s() {
 #[test]
 fn optional_epm2021_moon_matches_de440s() {
     let Some(path) = std::env::var_os("OCTANT_EPM_SPK") else {
-        eprintln!("skipping: set OCTANT_EPM_SPK to a converted EPM2021 v5 container");
+        eprintln!("skipping: set OCTANT_EPM_SPK to a converted EPM2021 v6 container");
         return;
     };
     let (len, ephemeris) = load(Path::new(&path));
@@ -189,7 +189,7 @@ fn optional_epm2021_moon_matches_de440s() {
         "EPM2021 2025",
     );
     eprintln!(
-        "EPM2021 v5 container: {} bytes, {} sections, J2000+2025 Moon within {} m of DE440s",
+        "EPM2021 v6 container: {} bytes, {} sections, J2000+2025 Moon within {} m of DE440s",
         len,
         ephemeris.segment_count(),
         LUNAR_POSITION_TOLERANCE_KM * 1000.0

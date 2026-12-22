@@ -21,7 +21,7 @@
 //!   `planetary::EvalError`).
 //! * [`system`] — planets and the Moon in one call (feature `system`, default;
 //!   enables `std`, `planetary` and `elp2000`).
-//! * `octant_spk` — the generic numerical v4 `OCTNUM4` reader, re-exported as
+//! * `octant_spk` — the generic numerical v6 `OCTNUM5` reader, re-exported as
 //!   [`spk`] (feature `spk`, off by default).
 //! * `octant_jpl` — the JPL DE facade over `octant-spk`, re-exported as
 //!   [`jpl`] (feature `jpl`, off by default). States are ICRF/J2000
@@ -33,6 +33,9 @@
 //!   sidereal time, GCRS↔ITRS and WGS84, re-exported as [`frames`] (feature
 //!   `frames`, off by default; `frames-iau2000a` reserves the IAU
 //!   2006/2000A tables).
+//! * `octant_catalog` — the allocation-free small-body catalog reader and
+//!   resolver over `OCTCAT1` banks, re-exported as [`catalog`] (feature
+//!   `small-bodies`, off by default).
 //!
 //! The data are not bundled into the crate. Download/unpack the data archive
 //! (or use the vendored checkout tree), set `OCTANT_DATA_DIR` to the directory
@@ -220,11 +223,12 @@
 //! | `elpmpp02` | no | re-export `octant-elpmpp02` (fetch-only ELP/MPP02 data) |
 //! | `planetary` | yes | re-export `octant-planetary` |
 //! | `system` | yes | mixed-theory [`system`] module (`std` + `planetary` + `elp2000`) |
-//! | `spk` | no | re-export `octant-spk` as [`spk`] (generic numerical v4 reader) |
+//! | `spk` | no | re-export `octant-spk` as [`spk`] (generic numerical v6 reader) |
 //! | `jpl` | no | re-export `octant-jpl` as [`jpl`] (JPL DE facade over `octant-spk`) |
 //! | `time` | no | re-export `octant-time` as [`time`] (epochs, scales, calendar, EOP) |
 //! | `frames` | no | re-export `octant-frames` as [`frames`] (implies `time`) |
 //! | `frames-iau2000a` | no | enable `octant-frames/iau2000a` (reserved 2000A tables; implies `frames`) |
+//! | `small-bodies` | no | re-export `octant-catalog` as [`catalog`] (small-body resolver) |
 //!
 //! Default features are `std`, `mmap`, `simd`, all five VSOP87 variants,
 //! `elp2000`, `planetary`, `system` and `parallel`.
@@ -317,6 +321,9 @@ pub use octant_time as time;
 
 #[cfg(feature = "frames")]
 pub use octant_frames as frames;
+
+#[cfg(feature = "small-bodies")]
+pub use octant_catalog as catalog;
 
 #[cfg(feature = "system")]
 pub mod system;
@@ -436,7 +443,8 @@ mod tests {
     #[test]
     fn jpl_is_reexported() {
         assert_eq!(jpl::THEORY_ID, 12);
-        assert_eq!(jpl::TERM_SCHEMA, 8);
+        assert_eq!(jpl::TERM_SCHEMA, octant_data::TERM_SCHEMA_V6);
+        assert_eq!(jpl::FORMAT_VERSION, octant_data::FORMAT_VERSION_V6);
         assert_eq!(jpl::Body::Moon.id(), 12);
         assert_eq!(jpl::FRAME, Frame::IcrfEquatorialJ2000);
     }
@@ -465,6 +473,18 @@ mod tests {
                 .is_orthonormal(1e-15)
         );
         let _ = frames::PnModel::default();
+    }
+
+    #[cfg(feature = "small-bodies")]
+    #[test]
+    fn catalog_is_reexported() {
+        let _ = catalog::TargetId::Naif(20_002_060);
+        let _ = catalog::BodyName("Chiron");
+        assert_eq!(
+            catalog::Lookup::Name(catalog::BodyName("Chiron")),
+            catalog::Lookup::Name(catalog::BodyName("Chiron"))
+        );
+        assert!(catalog::Catalog::from_bytes(&[]).is_err());
     }
 
     #[cfg(feature = "planetary")]

@@ -1,6 +1,6 @@
-//! Generic numeric SPK-style reader for numerical Octant v4 containers.
+//! Generic numeric SPK-style reader for numerical Octant v6 containers.
 //!
-//! `octant-spk` reads the numeric `OCTNUM4` banks of universal `.octant` v4
+//! `octant-spk` reads the numeric `OCTNUM5` banks of universal `.octant` v6
 //! containers: uniform and descriptor-selectable Chebyshev banks (SPK types
 //! 2/3/14), velocity-only Chebyshev (type 20), tabular Lagrange/Hermite
 //! histories (types 8/9/12/13/18, and type 19 expanded by the converter),

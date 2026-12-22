@@ -1,12 +1,12 @@
 //! Structural checks against the shipped `elp82b.octant`.
 //!
 //! These tests document the data contract the evaluator relies on: 36
-//! v4 sections (128-byte header, `term_schema = 8`), 37 872 terms, one section per ELP file,
+//! v6 sections (128-byte header, `term_schema = 9`), 37 872 terms, one section per ELP file,
 //! `arg_ids` in the canonical basis, the published validity window and the std
 //! file loader.
 
 use octant_core::JulianDate;
-use octant_data::{DataError, DataStore};
+use octant_data::{DataError, DataStore, SCHEMA6_BANK_VERSION, TERM_SCHEMA_V6};
 use octant_elp2000::{BODY_ID, Elp82b, FILE_NAME, FRAME, THEORY_ID};
 
 mod support;
@@ -56,7 +56,7 @@ fn official_structure() {
 }
 
 #[test]
-fn every_section_is_schema6_revision3() {
+fn every_section_uses_the_v6_bank_schema() {
     let Some(bytes) = load() else {
         return;
     };
@@ -64,9 +64,18 @@ fn every_section_is_schema6_revision3() {
     let container = dataset.container();
     assert_eq!(container.section_count(), 36);
     for section in container.sections() {
-        assert_eq!(section.term_schema, 8, "ELP{}", section.series_id);
+        assert_eq!(
+            section.term_schema, TERM_SCHEMA_V6,
+            "ELP{}",
+            section.series_id
+        );
         let bank = section.schema6_bank().expect("schema-6 bank");
-        assert_eq!(bank.revision(), 4, "ELP{}", section.series_id);
+        assert_eq!(
+            bank.revision(),
+            SCHEMA6_BANK_VERSION,
+            "ELP{}",
+            section.series_id
+        );
         if section.series_id <= 3 {
             assert!(bank.is_multi_arg(), "ELP{}", section.series_id);
         } else {

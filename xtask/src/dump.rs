@@ -1,4 +1,4 @@
-//! `dump`: print the v5 header, section table and terms/records of a `.octant`.
+//! `dump`: print the v6 header, section table and terms/records of a `.octant`.
 
 use std::fs;
 use std::path::Path;
@@ -70,7 +70,7 @@ pub fn run(path: &Path, terms_section: Option<usize>) -> Result<String, String> 
             .ok_or_else(|| format!("section index {index} is out of range"))?;
         if section.term_schema != container4::TERM_SCHEMA {
             return Err(format!(
-                "section {index} has term_schema {}; only schema 8 is dumped",
+                "section {index} has term_schema {}; only schema 9 is dumped",
                 section.term_schema
             ));
         }
@@ -272,7 +272,7 @@ mod tests {
     };
 
     #[test]
-    fn dumps_v4_linear_terms_with_zero_s() {
+    fn dumps_v6_linear_terms_with_zero_s() {
         let terms = [LinearTerm {
             s: 0.0,
             c: 1.25,
@@ -310,11 +310,11 @@ mod tests {
         };
         let built = build(1, "", &[input]).expect("build");
         let path =
-            std::env::temp_dir().join(format!("octant-dump-v4-{}.octant", std::process::id()));
+            std::env::temp_dir().join(format!("octant-dump-v6-{}.octant", std::process::id()));
         std::fs::write(&path, &built.bytes).expect("write fixture");
         let output = run(&path, Some(0)).expect("dump");
         let _ = std::fs::remove_file(&path);
-        assert!(output.contains("format_version: 5\n"));
+        assert!(output.contains("format_version: 6\n"));
         assert!(output.contains("linear terms of section 0"));
         assert!(output.contains("0.00000000000e0"));
         assert!(output.contains("1.25000000000e0"));

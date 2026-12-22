@@ -2,13 +2,14 @@
 //!
 //! Commands:
 //!
-//! - `convert` — raw VSOP87 → schema-6 rev3 `.octant` + `manifest.toml` + `SHA256SUMS`;
+//! - `convert` — raw VSOP87 → v6 `.octant` + `manifest.toml` + `SHA256SUMS`;
 //! - `check`   — verify raw hashes and byte-for-byte reproducibility;
 //! - `dump`    — inspect a generated container;
 //! - `elp82b`  — ELP2000-82B converter;
 //! - `elpmpp02` — ELP/MPP02 converter (fetch-only);
 //! - `planetary` — VSOP2013/2010 and TOP2013/2010 converters;
-//! - `spk`       — streaming NAIF DAF/SPK → v5 `.octant` (`jpl` is an alias);
+//! - `spk`       — streaming NAIF DAF/SPK → v6 `.octant` (`jpl` is an alias);
+//! - `catalog`   — fetch-only small-body catalog (`OCTCAT1`) build/verify/inspect;
 //! - `erfa`      — ERFA v2.0.1 vendored-data check and Rust table generator.
 //!
 //! The tool is deliberately independent from the library crates so it can run
@@ -16,6 +17,7 @@
 
 #![deny(unsafe_code)]
 
+mod catalog;
 mod config;
 mod container4;
 mod dump;
@@ -40,15 +42,16 @@ const USAGE: &str = "\
 usage: cargo xtask <command> [options]
 
 commands:
-  convert                 convert raw VSOP87 data into v5 containers
+  convert                 convert raw VSOP87 data into v6 containers
   check                   verify raw hashes and byte-for-byte reproducibility
   dump <file.octant>      print the header and section table
   elp82b <command>        ELP2000-82B converter (convert, check, convert6, check6, dump)
   elpmpp02 <command>      ELP/MPP02 converter (fetch-only; convert, check)
   planetary <command>     VSOP/TOP converter (convert, check, dump)
-  vsop87 <command>        VSOP87 octant v5 converter (convert6, check6)
-  spk <command>           streaming DAF/SPK → v5 converter (convert, rewrap-v5, inspect, dump)
+  vsop87 <command>        VSOP87 octant v6 converter (convert6, check6)
+  spk <command>           streaming DAF/SPK → v6 converter (convert, inspect, dump)
   jpl <command>           alias of spk (convert)
+  catalog <command>       small-body catalog OCTCAT1 (build, verify, inspect)
   erfa <command>          ERFA v2.0.1 table generator (gen, check)
 
 options:
@@ -102,6 +105,12 @@ fn run() -> Result<(), String> {
         Some("spk") | Some("jpl")
     ) {
         let report = spk::run_cli(&arguments[1..])?;
+        print!("{report}");
+        return Ok(());
+    }
+
+    if arguments.first().map(String::as_str) == Some("catalog") {
+        let report = catalog::run_cli(&arguments[1..])?;
         print!("{report}");
         return Ok(());
     }
@@ -200,13 +209,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn usage_mentions_v5_commands() {
-        assert!(USAGE.contains("v5"));
+    fn usage_mentions_v6_commands() {
+        assert!(USAGE.contains("v6"));
         assert!(USAGE.contains("planetary"));
         assert!(USAGE.contains("vsop87"));
         assert!(USAGE.contains("elp82b"));
         assert!(USAGE.contains("elpmpp02"));
         assert!(USAGE.contains("jpl"));
+        assert!(USAGE.contains("catalog"));
         assert!(USAGE.contains("erfa"));
     }
 }

@@ -1,15 +1,16 @@
 //! Shared helpers for the ELP/MPP02 integration tests.
 //!
-//! Provides an independent v5 synthetic container builder (multi-argument
-//! `OCTBANK4` sections) and paths to the fetch-only converted containers.
+//! Provides an independent v6 synthetic container builder (multi-argument
+//! `OCTBANK5` sections) and paths to the fetch-only converted containers.
 
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 
+use octant_data::ids::TermSchema;
 use octant_data::{
     ANALYTICAL_BANK_MAGIC, BANK_FLAG_MULTI_ARG, BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B, CHUNK_SIZE,
-    ENDIANNESS_MARKER, FORMAT_VERSION_V5, HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, MAGIC,
+    ENDIANNESS_MARKER, FORMAT_VERSION_V6, HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, MAGIC,
     ROOT_DOMAIN, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN, sha256,
 };
 use octant_elpmpp02::Variant;
@@ -155,7 +156,7 @@ fn align64(value: usize) -> usize {
     value.div_ceil(64) * 64
 }
 
-/// Builds one multi-argument `OCTBANK4` bank.
+/// Builds one multi-argument `OCTBANK5` bank.
 pub fn multi_arg_bank(spec: &SectionSpec) -> Vec<u8> {
     let count = spec.amplitudes.len();
     assert_eq!(spec.phases.len(), count);
@@ -207,7 +208,7 @@ pub fn multi_arg_bank(spec: &SectionSpec) -> Vec<u8> {
     out
 }
 
-fn chunk_digests_v5(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
+fn chunk_digests_v6(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
     let mut digests = Vec::new();
     let mut start = HEADER_LEN;
     while start < chunk_table_offset {
@@ -218,7 +219,7 @@ fn chunk_digests_v5(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
     digests
 }
 
-fn root_digest_v5(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
+fn root_digest_v6(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
     let mut data = Vec::new();
     data.extend_from_slice(ROOT_DOMAIN);
     data.extend_from_slice(&(CHUNK_SIZE as u64).to_le_bytes());
@@ -230,16 +231,16 @@ fn root_digest_v5(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
     sha256(&data)
 }
 
-fn seal_v5(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
+fn seal_v6(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
     let hashed_len = chunk_table_offset as u64 - HEADER_LEN as u64;
-    let digests = chunk_digests_v5(bytes, chunk_table_offset);
+    let digests = chunk_digests_v6(bytes, chunk_table_offset);
     let total_len = (chunk_table_offset + digests.len() * 32).div_ceil(64) * 64;
     bytes.resize(total_len, 0);
     for (index, digest) in digests.iter().enumerate() {
         let base = chunk_table_offset + index * 32;
         bytes[base..base + 32].copy_from_slice(digest);
     }
-    let root = root_digest_v5(hashed_len, &digests);
+    let root = root_digest_v6(hashed_len, &digests);
     bytes[56..88].copy_from_slice(&root);
     write_u64(bytes, 24, total_len as u64);
     write_u64(bytes, 120, chunk_table_offset as u64);
@@ -247,7 +248,7 @@ fn seal_v5(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
     write_u32(bytes, 16, flags | HEADER_FLAG_CHUNKED_SHA256);
 }
 
-/// Builds a complete v5 container from synthetic sections.
+/// Builds a complete v6 container from synthetic sections.
 ///
 /// Sections are sorted by the container key. All sections must use the same
 /// variant.
@@ -267,7 +268,7 @@ pub fn build(mut sections: Vec<SectionSpec>, validity: (f64, f64)) -> Vec<u8> {
     let content_len = align64(cursor);
     let mut bytes = vec![0_u8; content_len];
     bytes[..8].copy_from_slice(&MAGIC);
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V6);
     write_u16(&mut bytes, 10, HEADER_LEN as u16);
     bytes[12..16].copy_from_slice(&ENDIANNESS_MARKER.to_le_bytes());
     write_u16(&mut bytes, 20, 11);
@@ -284,7 +285,7 @@ pub fn build(mut sections: Vec<SectionSpec>, validity: (f64, f64)) -> Vec<u8> {
         write_u16(&mut bytes, base + 4, 4);
         bytes[base + 6] = 1;
         bytes[base + 7] = section.kind;
-        write_u16(&mut bytes, base + 8, 8);
+        write_u16(&mut bytes, base + 8, TermSchema::UniversalV6.id());
         bytes[base + 10] = 1;
         bytes[base + 11] = section.coordinate;
         write_u32(&mut bytes, base + 12, 4);
@@ -307,7 +308,7 @@ pub fn build(mut sections: Vec<SectionSpec>, validity: (f64, f64)) -> Vec<u8> {
         bytes[offsets[index]..offsets[index] + payloads[index].len()]
             .copy_from_slice(&payloads[index]);
     }
-    seal_v5(&mut bytes, content_len);
+    seal_v6(&mut bytes, content_len);
     bytes
 }
 

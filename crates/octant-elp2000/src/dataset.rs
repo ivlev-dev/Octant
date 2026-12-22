@@ -1,7 +1,7 @@
 //! Validated ELP2000-82B dataset and its public evaluation API.
 //!
-//! The container is a `format_version = 5` file whose 36 sections use
-//! `term_schema = 8` and `OCTBANK4` (`bank_version = 4`): `theory_id = 10`,
+//! The container is a `format_version = 6` file whose 36 sections use
+//! `term_schema = 9` and `OCTBANK5` (`bank_version = 5`): `theory_id = 10`,
 //! `frame = 4` (geocentric
 //! ecliptic J2000), `coordinate_system = 2` (LBR), `units = 4` (arcsec,
 //! arcsec, km), `time_scale = 1` (TDB), `time_unit = 2` (Julian century),
@@ -23,7 +23,7 @@ use octant_data::ids::{
     body_id, param_set, theory_id,
 };
 use octant_data::{
-    Container, DataError, DataStore, FORMAT_VERSION_V5, SCHEMA6_BANK_VERSION, Schema6View, Verify,
+    Container, DataError, DataStore, FORMAT_VERSION_V6, SCHEMA6_BANK_VERSION, Schema6View, Verify,
 };
 use octant_series::{KernelSet, LIMIT};
 
@@ -203,7 +203,7 @@ impl<'a> Elp82b<'a> {
     /// Returns [`DataError`] for a malformed container, checksum mismatch, a
     /// wrong theory/body/frame/coordinate system/units/time scale/time
     /// unit/argument set/parameter set, a missing Moon body, a term layout other
-    /// than the universal v4 analytical bank (including `UnsupportedTermSchema`
+    /// than the universal v6 analytical bank (including `UnsupportedTermSchema`
     /// and `UnsupportedBankVersion`), or a missing/duplicated/invalid ELP series or
     /// calibration block.
     ///
@@ -262,10 +262,10 @@ impl<'a> Elp82b<'a> {
 
     fn build(container: Container<'a>) -> Result<Self, DataError> {
         let header = container.header();
-        if header.format_version != FORMAT_VERSION_V5 {
+        if header.format_version != FORMAT_VERSION_V6 {
             return Err(DataError::UnsupportedVersion {
                 found: header.format_version,
-                supported: FORMAT_VERSION_V5,
+                supported: FORMAT_VERSION_V6,
             });
         }
         if header.theory_id != THEORY_ID {
@@ -844,7 +844,7 @@ fn validate_section(section: &octant_data::Section<'_>) -> Result<(), DataError>
             found: section.param_set,
         });
     }
-    if section.term_schema != TermSchema::Universal.id() {
+    if section.term_schema != TermSchema::UniversalV6.id() {
         return Err(DataError::UnsupportedTermSchema {
             found: section.term_schema,
         });

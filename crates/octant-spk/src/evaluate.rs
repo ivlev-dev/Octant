@@ -2560,36 +2560,47 @@ fn eval_tabular(
 
 // ------------------------------------------------------------------------ MDA
 
+fn mda_order(value: f64, min: i64, max: i64) -> Result<i64, EvalError> {
+    if !value.is_finite() || value < min as f64 || value > max as f64 {
+        return Err(EvalError::InvalidRecord);
+    }
+    let integer = value as i64;
+    if integer as f64 != value {
+        return Err(EvalError::InvalidRecord);
+    }
+    Ok(integer)
+}
+
 fn eval_mda(
     bank: &NumericBank<'_>,
     et: f64,
     workspace: &mut Workspace,
 ) -> Result<RawState, EvalError> {
-    let dlsize = usize::from(bank.degree_or_window());
-    if dlsize < 71 || (dlsize - 11) % 4 != 0 {
-        return Err(EvalError::InvalidRecord);
+    if !et.is_finite() {
+        return Err(EvalError::NonFiniteTime);
     }
-    let maxdim = (dlsize - 11) / 4;
-    if maxdim == 0 || maxdim > 25 {
-        return Err(EvalError::InvalidRecord);
-    }
+    let layout = bank.mda_layout().ok_or(EvalError::InvalidRecord)?;
+    let dlsize = usize::from(layout.dlsize());
+    let maxdim = usize::from(layout.maxdim());
     let tags = bank.time_tags().ok_or(EvalError::InvalidRecord)?;
     let n = bank.record_count();
+    if n == 0 {
+        return Err(EvalError::InvalidRecord);
+    }
     let bank_ptr = bank.bank_bytes().as_ptr() as usize;
-    let cached = workspace
+    let cached_bracket = workspace
         .mda
         .filter(|cache: &crate::workspace::MdaBracket| {
             cache.bank_ptr == bank_ptr && et > cache.low_epoch && et <= cache.epoch
         });
     // First final epoch >= et.
-    let mut low = 0_usize;
-    if let Some(cache) = cached {
-        low = cache.index;
+    let low = if let Some(cache) = cached_bracket {
+        cache.index
     } else {
-        let tag_slice = tags.as_slice();
-        if let Some(values) = tag_slice {
+        let mut low = 0_usize;
+        let mut high = n;
+        if let Some(values) = tags.as_slice() {
             let values = values.get(..n).ok_or(EvalError::InvalidRecord)?;
-            let mut high = n;
             while low < high {
                 let mid = low + (high - low) / 2;
                 if values[mid] < et {
@@ -2599,7 +2610,6 @@ fn eval_mda(
                 }
             }
         } else {
-            let mut high = n;
             while low < high {
                 let mid = low + (high - low) / 2;
                 let epoch = tags.get(mid).ok_or(EvalError::InvalidRecord)?;
@@ -2625,24 +2635,11 @@ fn eval_mda(
             epoch,
             low_epoch,
         });
-    }
-    let record = bank.mda_record(low).ok_or(EvalError::InvalidRecord)?;
-    let mut rec_buf = [0.0_f64; 111];
-    let rec: &[f64] = if let Some(slice) = record.as_slice() {
-        slice.get(..dlsize).ok_or(EvalError::InvalidRecord)?
-    } else {
-        if dlsize > rec_buf.len() {
-            return Err(EvalError::InvalidRecord);
-        }
-        for i in 0..dlsize {
-            rec_buf[i] = record.get(i).ok_or(EvalError::InvalidRecord)?;
-        }
-        &rec_buf[..dlsize]
+        low
     };
-    // The record excludes the implicit MAXDIM element of SPKE21's array:
-    //   rec[0]=TL, rec[1..=maxdim]=G, rec[maxdim+1..maxdim+7]=refpos/refvel,
-    //   rec[maxdim+7..4maxdim+7]=DT (3*maxdim), rec[4maxdim+7]=KQMAX1,
-    //   rec[4maxdim+8..4maxdim+11]=KQ.
+    if low >= n {
+        return Err(EvalError::InvalidRecord);
+    }
     let hit_record =
         workspace
             .mda_record
@@ -2651,34 +2648,46 @@ fn eval_mda(
                 cache.bank_ptr == bank_ptr && cache.index == low && cache.dlsize == dlsize
             });
     if !hit_record {
-        let kqmax1_raw = rec[4 * maxdim + 7] as i64;
-        if kqmax1_raw < 2 || kqmax1_raw > maxdim as i64 + 1 {
+        let record = bank.mda_record(low).ok_or(EvalError::InvalidRecord)?;
+        let mut rec_buf = [0.0_f64; 111];
+        let rec: &[f64] = if let Some(slice) = record.as_slice() {
+            slice.get(..dlsize).ok_or(EvalError::InvalidRecord)?
+        } else {
+            if dlsize > rec_buf.len() {
+                return Err(EvalError::InvalidRecord);
+            }
+            for (slot, value) in rec_buf[..dlsize].iter_mut().enumerate() {
+                *value = record.get(slot).ok_or(EvalError::InvalidRecord)?;
+            }
+            &rec_buf[..dlsize]
+        };
+        if !rec.iter().all(|value| value.is_finite()) {
             return Err(EvalError::InvalidRecord);
         }
-        workspace.mda_record = Some(crate::workspace::MdaRecord {
+        let kqmax1_index = 4 * maxdim + 7;
+        let kqmax1 = mda_order(rec[kqmax1_index], 2, maxdim as i64 + 1)?;
+        let mut parsed = crate::workspace::MdaRecord {
             bank_ptr,
             index: low,
             dlsize,
+            tl: rec[0],
             ..crate::workspace::MdaRecord::default()
-        });
-        let parsed = workspace
-            .mda_record
-            .as_mut()
-            .ok_or(EvalError::InvalidRecord)?;
-        parsed.tl = rec[0];
+        };
         parsed.g[1..=maxdim].copy_from_slice(&rec[1..1 + maxdim]);
-        parsed.refpos = [rec[maxdim + 1], rec[maxdim + 3], rec[maxdim + 5]];
-        parsed.refvel = [rec[maxdim + 2], rec[maxdim + 4], rec[maxdim + 6]];
+        let ref_base = maxdim + 1;
+        parsed.refpos = [rec[ref_base], rec[ref_base + 2], rec[ref_base + 4]];
+        parsed.refvel = [rec[ref_base + 1], rec[ref_base + 3], rec[ref_base + 5]];
         for component in 0..3 {
             let base = maxdim + 7 + component * maxdim;
             parsed.dt[component][1..=maxdim].copy_from_slice(&rec[base..base + maxdim]);
         }
-        parsed.kqmax1 = kqmax1_raw;
+        parsed.kqmax1 = kqmax1;
         parsed.kq = [
-            rec[4 * maxdim + 8] as i64,
-            rec[4 * maxdim + 9] as i64,
-            rec[4 * maxdim + 10] as i64,
+            mda_order(rec[kqmax1_index + 1], 1, maxdim as i64)?,
+            mda_order(rec[kqmax1_index + 2], 1, maxdim as i64)?,
+            mda_order(rec[kqmax1_index + 3], 1, maxdim as i64)?,
         ];
+        workspace.mda_record = Some(parsed);
     }
     let cached = workspace
         .mda_record
@@ -2689,27 +2698,45 @@ fn eval_mda(
     let refpos = cached.refpos;
     let refvel = cached.refvel;
     let dt = &cached.dt;
-    let kqmax1 = cached.kqmax1;
-    let kq = cached.kq;
+    let kqmax1_usize = usize::try_from(cached.kqmax1).map_err(|_| EvalError::InvalidRecord)?;
+    if !(2..=maxdim + 1).contains(&kqmax1_usize) || !tl.is_finite() {
+        return Err(EvalError::InvalidRecord);
+    }
+    let mut orders = [0_usize; 3];
+    for component in 0..3 {
+        let order = usize::try_from(cached.kq[component]).map_err(|_| EvalError::InvalidRecord)?;
+        if order == 0 || order > maxdim {
+            return Err(EvalError::InvalidRecord);
+        }
+        orders[component] = order;
+    }
+    let delta = et - tl;
+    if !delta.is_finite() {
+        return Err(EvalError::InvalidRecord);
+    }
     let mut fc = [0.0_f64; 26];
     let mut wc = [0.0_f64; 26];
-    let mut w = [0.0_f64; 32];
+    let mut w = [0.0_f64; 27];
     fc[1] = 1.0;
-    let delta = et - tl;
     let mut tp = delta;
-    let kqmax1_usize = usize::try_from(kqmax1).map_err(|_| EvalError::InvalidRecord)?;
     let mq2 = kqmax1_usize - 2;
     for j in 1..=mq2 {
         let gj = g[j];
-        if gj == 0.0 {
+        if !gj.is_finite() || gj == 0.0 {
             return Err(EvalError::InvalidRecord);
         }
         let inv = 1.0 / gj;
+        if !inv.is_finite() {
+            return Err(EvalError::InvalidRecord);
+        }
         fc[j + 1] = tp * inv;
         wc[j] = delta * inv;
         tp = delta + gj;
+        if !tp.is_finite() {
+            return Err(EvalError::InvalidRecord);
+        }
     }
-    const INV_INT: [f64; 26] = [
+    const INV_INT: [f64; 27] = [
         0.0,
         1.0,
         1.0 / 2.0,
@@ -2736,6 +2763,7 @@ fn eval_mda(
         1.0 / 23.0,
         1.0 / 24.0,
         1.0 / 25.0,
+        1.0 / 26.0,
     ];
     for j in 1..=kqmax1_usize {
         w[j] = INV_INT[j];
@@ -2751,15 +2779,11 @@ fn eval_mda(
     }
     let mut state = RawState::ZERO;
     for component in 0..3 {
-        let kqq = kq[component];
-        if kqq < 1 || kqq > maxdim as i64 {
-            return Err(EvalError::InvalidRecord);
-        }
+        let kqq = orders[component];
         let mut sum = 0.0;
         let mut j = kqq;
         while j >= 1 {
-            let jj = j as usize;
-            sum += dt[component][jj] * w[jj + ks];
+            sum += dt[component][j] * w[j + ks];
             j -= 1;
         }
         state.position[component] = refpos[component] + delta * (refvel[component] + delta * sum);
@@ -2769,15 +2793,19 @@ fn eval_mda(
     }
     ks -= 1;
     for component in 0..3 {
-        let kqq = kq[component];
+        let kqq = orders[component];
         let mut sum = 0.0;
         let mut j = kqq;
         while j >= 1 {
-            let jj = j as usize;
-            sum += dt[component][jj] * w[jj + ks];
+            sum += dt[component][j] * w[j + ks];
             j -= 1;
         }
         state.velocity[component] = refvel[component] + delta * sum;
+    }
+    for component in 0..3 {
+        if !state.position[component].is_finite() || !state.velocity[component].is_finite() {
+            return Err(EvalError::InvalidRecord);
+        }
     }
     Ok(state)
 }

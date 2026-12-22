@@ -1,4 +1,4 @@
-//! Unified `.octant` container format (v5) and read-only data loaders.
+//! Unified `.octant` container format (v6) and read-only data loaders.
 //!
 //! `octant-data` owns the on-disk wire format described in
 //! [docs/container.md](../../../docs/container.md) and the platform layer used
@@ -12,7 +12,8 @@
 //!
 //! * **Parsing and validation** — [`Container`] borrows a byte slice, parses
 //!   the 128-byte [`Header`], the 128-byte [`Section`] records, analytical
-//!   `OCTBANK4` banks and numerical `OCTNUM4` banks, an optional `OCTIDX1`
+//!   `OCTBANK5` banks, numerical `OCTNUM5` banks, small-body catalog
+//!   `OCTCAT1` banks, an optional `OCTIDX1`
 //!   [`ContainerIndex`] and validates every structural invariant. It is
 //!   `no_std` and allocation-free on the sequential path. With `std` and the
 //!   `parallel` feature, containers of at least 2 MiB with at least two
@@ -34,30 +35,37 @@
 //!   symlinks, non-regular files and oversized files before opening a file
 //!   read-only.
 //!
-//! The data model mirrors the container format. Sections are sorted by the v5
+//! The data model mirrors the container format. Sections are sorted by the v6
 //! key `(body_id, target, center, frame_scheme, frame_id, coordinate,
-//! series_id, alpha)` and either point at an analytical bank (`bank_kind = 1`,
-//! [`Schema6Bank`] with [`LinearView`] or [`MultiArgView`]) or at a numerical
-//! bank (`bank_kind = 2`, [`NumericBank`]) in km and TDB seconds past J2000.
+//! series_id, alpha)` and point at an analytical bank (`bank_kind = 1`,
+//! [`Schema6Bank`] with [`LinearView`] or [`MultiArgView`]), a numerical bank
+//! (`bank_kind = 2`, [`NumericBank`]) in km and TDB seconds past J2000, or a
+//! small-body catalog bank (`bank_kind = 3`, [`CatalogBank`]). Service bank
+//! kind `4` (`OCTAUX1`) is a recognized shell that returns
+//! [`DataError::UnsupportedBankKind`].
 //! All views are zero-copy borrows of the input byte slice.
 //!
 //! # Container invariants
 //!
 //! [`Container::parse`] rejects, with a [`DataError`]:
 //!
-//! * wrong magic, any format version other than `5`, endianness marker or
+//! * wrong magic, any format version other than `6`, endianness marker or
 //!   header length;
 //! * truncated input, offsets/lengths not aligned to their required boundary
 //!   (64 bytes for banks/planes, 8 bytes for metadata/index), overlapping
 //!   section/metadata/index ranges or non-multiple-of-64 total length;
 //! * unknown theory-independent identifiers (frame scheme, frame, coordinate
 //!   system, units, time scale, series kind, term schema, bank kind, numerical
-//!   encoding, time unit, bank mode or bank revision);
-//! * malformed sections, analytical extensions and `OCTBANK4` bank headers,
-//!   flags, planes or padding;
-//! * malformed `OCTNUM4` headers, flags, descriptor tables, time tags, block
+//!   encoding, time unit, bank mode or bank revision), unsupported required
+//!   feature bits and unknown critical extension tags;
+//! * malformed sections, analytical extensions, `OCTEXT1` TLV blocks and
+//!   `OCTBANK5` bank headers, flags, planes or padding;
+//! * malformed `OCTNUM5` headers, flags, descriptor tables, time tags, block
 //!   indexes, auxiliary parameters, SoA planes, record strides/padding,
 //!   finiteness and encoding-specific invariants;
+//! * malformed `OCTCAT1` headers, flags, block layout/alignment/padding, SoA
+//!   columns, element finiteness/ranges, string pool/UTF-8, key normalization
+//!   and index sorting or references;
 //! * unsorted or duplicated sections, analytical sections of one body that
 //!   disagree on frame, units, time scale or validity window;
 //! * invalid validity windows, non-finite analytical terms, non-finite
@@ -66,10 +74,10 @@
 //!   padding), malformed chunk table/offset/padding, or a chunk/root SHA-256
 //!   mismatch when [`Verify::Payload`] is requested.
 //!
-//! Only `format_version = 5` with 128-byte header and sections, the required
-//! chunked SHA-256 header flag and `term_schema = 8` is accepted. Legacy
-//! v1..v4 containers are rejected with [`DataError::UnsupportedVersion`]
-//! (`supported: 5`); old term schemas are rejected with
+//! Only `format_version = 6` with 128-byte header and sections, the required
+//! chunked SHA-256 header flag and `term_schema = 9` is accepted. Legacy
+//! v1..v5 containers are rejected with [`DataError::UnsupportedVersion`]
+//! (`supported: 6`); old term schemas are rejected with
 //! [`DataError::UnsupportedTermSchema`].
 //!
 //! # Errors
@@ -209,9 +217,11 @@
 #[cfg(all(feature = "parallel", not(feature = "std")))]
 compile_error!("the `parallel` feature requires `std`");
 
+mod catalog;
 mod checksum;
 mod container;
 mod error;
+mod extension;
 pub mod ids;
 mod index;
 mod numeric;
@@ -225,34 +235,53 @@ mod path;
 #[cfg(feature = "std")]
 mod store;
 
+pub use catalog::{
+    CATALOG_CONDITION_UNKNOWN, CATALOG_ELEMENTS_FRAME_ID_ECLIPJ2000,
+    CATALOG_ELEMENTS_FRAME_SCHEME_NAIF, CATALOG_ELEMENTS_TIME_SCALE_TT,
+    CATALOG_ENTRY_FLAG_ELEMENTS_VALID, CATALOG_ENTRY_FLAG_HAS_NAME, CATALOG_ENTRY_FLAGS_KNOWN,
+    CATALOG_FLAG_HAS_ELEMENTS, CATALOG_FLAGS_KNOWN, CATALOG_ID_ENTRY_LEN, CATALOG_KEY_ENTRY_LEN,
+    CATALOG_MAX_CONDITION_CODE, CATALOG_MAX_ORBIT_CLASS, CATALOG_SCHEMA, CATALOG_SERVICE_ID,
+    CatalogBank, CatalogElements, CatalogEntry, CatalogId, CatalogIdEntry, CatalogKey,
+    CatalogKeyEntry, MAX_CATALOG_ENTRIES, MAX_CATALOG_INDEX_ENTRIES, MAX_CATALOG_STRING_LEN,
+};
 pub use checksum::{CHUNK_DIGEST_LEN, CHUNK_SIZE, ROOT_DOMAIN, sha256, verify_sha256};
 pub use container::{
-    ANALYTICAL_BANK_MAGIC, ANALYTICAL_BANK_VERSION, BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS,
-    BANK_FLAG_HAS_PERIOD, BANK_FLAG_INTERLEAVED_SC, BANK_FLAG_LINEAR, BANK_FLAG_MULTI_ARG,
-    BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE, BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B,
-    BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S, BANK_FLAGS_KNOWN, COORDINATE_OFFSET,
+    ANALYTICAL_BANK_MAGIC, ANALYTICAL_BANK_VERSION, AUX_BANK_HEADER_LEN, AUX_BANK_MAGIC,
+    AUX_BANK_VERSION, BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS, BANK_FLAG_HAS_PERIOD,
+    BANK_FLAG_INTERLEAVED_SC, BANK_FLAG_LINEAR, BANK_FLAG_MULTI_ARG, BANK_FLAG_PER_TERM_PHI,
+    BANK_FLAG_SHARED_TABLE, BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B, BANK_FLAG_ZERO_C,
+    BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S, BANK_FLAGS_KNOWN, BANK_KIND_ANALYTICAL,
+    BANK_KIND_AUX_TABLE, BANK_KIND_CATALOG, BANK_KIND_NUMERICAL, BankEnvelope,
+    CATALOG_BANK_HEADER_LEN, CATALOG_BANK_MAGIC, CATALOG_BANK_VERSION, COORDINATE_OFFSET,
     Calibration, Container, ENDIANNESS_MARKER, F64Array, F64Iter, FORMAT_VERSION_V3,
-    FORMAT_VERSION_V4, FORMAT_VERSION_V5, HEADER_FLAG_CHUNKED_SHA256, HEADER_FLAG_INDEX,
-    HEADER_FLAG_METADATA, HEADER_FLAGS_KNOWN, HEADER_LEN, Header, I16Array, I16Iter,
-    LATEST_FORMAT_VERSION, LinearIter, LinearTerm, LinearView, MAGIC, MAX_ARGUMENTS,
-    MAX_CALIBRATION_PARAMS, MAX_COEFFICIENTS, MAX_SHARED_ARGUMENTS, MultiArgIter, MultiArgTerm,
-    MultiArgView, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_FLAG_BODY_ID_ALIAS,
-    SECTION_FLAG_PREFERRED, SECTION_FLAGS_KNOWN, SECTION_LEN, SECTION_LEN_V2, SHARED_ARGUMENT_LEN,
-    SHARED_BANK_MAGIC, Schema6Bank, Schema6View, Section, Sections, SharedTable, TermView,
-    U16Array, U16Iter, Verify,
+    FORMAT_VERSION_V4, FORMAT_VERSION_V5, FORMAT_VERSION_V6, HEADER_FLAG_CHUNKED_SHA256,
+    HEADER_FLAG_INDEX, HEADER_FLAG_METADATA, HEADER_FLAGS_KNOWN, HEADER_LEN, Header, I16Array,
+    I16Iter, LATEST_FORMAT_VERSION, LinearIter, LinearTerm, LinearView, MAGIC, MAX_ARGUMENTS,
+    MAX_CALIBRATION_PARAMS, MAX_COEFFICIENTS, MAX_RECORDS_PER_BANK, MAX_SECTIONS,
+    MAX_SHARED_ARGUMENTS, MultiArgIter, MultiArgTerm, MultiArgView, SCHEMA6_BANK_HEADER_LEN,
+    SCHEMA6_BANK_VERSION, SECTION_FLAG_BODY_ID_ALIAS, SECTION_FLAG_PREFERRED, SECTION_FLAGS_KNOWN,
+    SECTION_LEN, SECTION_LEN_V2, SHARED_ARGUMENT_LEN, SHARED_BANK_MAGIC, SUPPORTED_VERSION,
+    Schema6Bank, Schema6View, Section, Sections, SharedTable, TERM_SCHEMA_V6, TermView, U16Array,
+    U16Iter, Verify,
 };
 pub use error::DataError;
+pub use extension::{
+    EXTENSION_ENTRY_HEADER_LEN, EXTENSION_FLAG_CRITICAL, EXTENSION_FLAGS_KNOWN,
+    EXTENSION_HEADER_LEN, EXTENSION_MAGIC, EXTENSION_VERSION, SUPPORTED_BANK_FEATURES_V6,
+    SUPPORTED_FEATURES_V6, TlvEntryHeader, TlvHeader,
+};
 pub use index::{
     ContainerIndex, INDEX_EDGE_LEN, INDEX_HEADER_LEN, INDEX_MAGIC, INDEX_PAIR_LEN, INDEX_VERSION,
     IndexEdge, IndexPair, IndexSections,
 };
 pub use numeric::{
-    ChebTableRecord, MAX_NUMERIC_COEFFICIENTS, NUMERIC_BANK_HEADER_LEN, NUMERIC_BANK_MAGIC,
-    NUMERIC_BANK_VERSION, NUMERIC_DESCRIPTOR_LEN, NUMERIC_FLAG_DERIVED_VELOCITY,
-    NUMERIC_FLAG_HAS_BLOCK_INDEX, NUMERIC_FLAG_LAGRANGE, NUMERIC_FLAG_LAGRANGE18,
-    NUMERIC_FLAG_NORMALIZED_KM, NUMERIC_FLAG_SPLIT_HERMITE, NUMERIC_FLAG_STORED_VELOCITY,
-    NUMERIC_FLAG_UNIFORM_GRID, NUMERIC_FLAG_VELOCITY_ONLY, NUMERIC_FLAG_WINDOW18,
-    NUMERIC_FLAGS_KNOWN, NumericBank, StatePlanes, UniformRecord,
+    ChebTableRecord, MAX_NUMERIC_COEFFICIENTS, MDA_MAX_DLSIZE, MDA_MAX_MAXDIM, MDA_MIN_DLSIZE,
+    MDA_MIN_MAXDIM, MdaLayout, NUMERIC_BANK_HEADER_LEN, NUMERIC_BANK_MAGIC, NUMERIC_BANK_VERSION,
+    NUMERIC_DESCRIPTOR_LEN, NUMERIC_FLAG_DERIVED_VELOCITY, NUMERIC_FLAG_HAS_BLOCK_INDEX,
+    NUMERIC_FLAG_LAGRANGE, NUMERIC_FLAG_LAGRANGE18, NUMERIC_FLAG_NORMALIZED_KM,
+    NUMERIC_FLAG_SPLIT_HERMITE, NUMERIC_FLAG_STORED_VELOCITY, NUMERIC_FLAG_UNIFORM_GRID,
+    NUMERIC_FLAG_VELOCITY_ONLY, NUMERIC_FLAG_WINDOW18, NUMERIC_FLAGS_KNOWN, NumericBank,
+    StatePlanes, UniformRecord,
 };
 
 #[cfg(feature = "std")]

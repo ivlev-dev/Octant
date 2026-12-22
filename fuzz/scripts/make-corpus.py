@@ -1,31 +1,40 @@
 #!/usr/bin/env python3
-"""Generate deterministic seed corpora for the Octant v5 container fuzzers.
+"""Generate deterministic seed corpora for the Octant v6 container fuzzers.
 
 Usage:
     fuzz/scripts/make-corpus.py [--out DIR]
 
-Default output: fuzz/corpus/{vsop87,elp82b,synthetic}.
+Default output: fuzz/corpus/{vsop87,elp82b,synthetic,negative}.
 
-The real seeds are copied byte-for-byte from the committed v5 containers (five
+The real seeds are copied byte-for-byte from the committed v6 containers (five
 VSOP87 variants and ELP2000-82B), with prefixes at every structural boundary.
-The `synthetic` group contains compact hand-built v5 containers that contain no
+The `synthetic` group contains compact hand-built v6 containers that contain no
 real ephemeris values:
 
 * `planetary-shared.octant` — the fetch-only planetary layout: linear-shared
-  `OCTBANK4` banks with body-level argument tables, interleaved S/C pairs,
+  `OCTBANK5` banks with body-level argument tables, interleaved S/C pairs,
   `ZERO_S`/`ZERO_C` zero planes, `u16` argument indices and an optional
   `OCTIDX1` container index;
-* `numeric-*.octant` — one tiny `OCTNUM4` numerical container per encoding
+* `elpmpp02-synthetic.octant` — a multi-argument ELP/MPP02-shaped seed;
+* `catalog-chiron.octant` — a one-entry Chiron `OCTCAT1` small-body catalog
+  (`bank_kind = 3`, service section, elements, key/id indexes, string pool);
+* `numeric-*.octant` — one tiny `OCTNUM5` numerical container per encoding
   (ChebUniformFixed stored/derived, ChebTable with and without block index,
   ChebVelocity normalized/unnormalized, Tabular Lagrange/Lagrange18/Hermite/
-  split-Hermite including uniform grids and block indexes, MDA, Kepler
-  uniform/nonuniform and Elements 12/17 parameters), covering every numeric
-  flag and record accessor.
+  split-Hermite including uniform grids and block indexes, MDA/type 1 and
+  SPK type 21 shapes, Kepler uniform/nonuniform and Elements 12/17
+  parameters), covering every numeric flag and record accessor.
+
+The `negative` group contains valid v5 containers (downgraded from the
+synthetic v6 seeds: format version 5, `term_schema = 8`, `OCTBANK4`/`OCTNUM4`
+and the v5 chunked root domain). The v6 parser must reject every one of them
+with `UnsupportedVersion { found: 5, supported: 6 }`; their prefixes and
+mutations must still never panic.
 
 The IMCCE planetary containers are licence-restricted and must never be
-committed, even as fuzz seeds. The parser accepts only `format_version = 5`,
-`term_schema = 8`, bank version 4 and the v5 chunked SHA-256 table/root, so
-no legacy fixtures are generated.
+committed, even as fuzz seeds. The parser accepts only `format_version = 6`,
+`term_schema = 9`, bank version 5 and the v6 chunked SHA-256 table/root, so
+no legacy fixtures are accepted as valid inputs.
 """
 
 from __future__ import annotations
@@ -41,14 +50,21 @@ HEADER_LEN = 128
 SECTION_LEN = 128
 BANK_HEADER_LEN = 192
 NUMERIC_HEADER_LEN = 256
-FORMAT_VERSION = 5
+FORMAT_VERSION = 6
 CHUNK_SIZE = 4 * 1024 * 1024
 CHUNK_DIGEST_LEN = 32
-ROOT_DOMAIN = b"OCTANT-V5-CHUNKED-SHA256"
+ROOT_DOMAIN = b"OCTANT-V6-CHUNKED-SHA256"
+V5_ROOT_DOMAIN = b"OCTANT-V5-CHUNKED-SHA256"
+V5_FORMAT_VERSION = 5
+V5_TERM_SCHEMA = 8
+V5_BANK_VERSION = 4
+V5_NUMERIC_BANK_VERSION = 4
+V5_ANALYTICAL_BANK_MAGIC = b"OCTBANK4"
+V5_NUMERIC_BANK_MAGIC = b"OCTNUM4\0"
 HEADER_FLAG_CHUNKED = 4
-TERM_SCHEMA = 8
-BANK_VERSION = 4
-NUMERIC_BANK_VERSION = 4
+TERM_SCHEMA = 9
+BANK_VERSION = 5
+NUMERIC_BANK_VERSION = 5
 
 # Analytical bank flags.
 FLAG_LINEAR = 1 << 0
@@ -88,16 +104,16 @@ def pad64(buf: bytearray) -> None:
     buf.extend(bytes((-len(buf)) % 64))
 
 
-def chunk_root(hashed_len: int, digests: list[bytes]) -> bytes:
-    root = bytearray(ROOT_DOMAIN)
+def chunk_root(hashed_len: int, digests: list[bytes], domain: bytes = ROOT_DOMAIN) -> bytes:
+    root = bytearray(domain)
     root.extend(struct.pack("<QQQ", CHUNK_SIZE, hashed_len, len(digests)))
     for digest in digests:
         root.extend(digest)
     return hashlib.sha256(root).digest()
 
 
-def seal_v5(buf: bytearray) -> bytes:
-    """Appends the v5 chunk table and padding, patching header fields."""
+def seal_container(buf: bytearray, domain: bytes = ROOT_DOMAIN) -> bytes:
+    """Appends the chunk table and padding, patching header fields."""
     content_len = len(buf)
     if content_len <= HEADER_LEN or content_len % 64 != 0:
         raise ValueError("content length must be 64-aligned and non-empty")
@@ -115,7 +131,7 @@ def seal_v5(buf: bytearray) -> bytes:
     struct.pack_into("<Q", buf, 24, total_len)
     flags = struct.unpack_from("<I", buf, 16)[0] | HEADER_FLAG_CHUNKED
     struct.pack_into("<I", buf, 16, flags)
-    root = chunk_root(hashed_len, digests)
+    root = chunk_root(hashed_len, digests, domain)
     buf[56:88] = root
     for digest in digests:
         buf.extend(digest)
@@ -190,7 +206,7 @@ def linear_shared_bank(
     zero_c: bool = False,
     interleaved: bool = False,
 ) -> bytes:
-    """Build one v4 linear-shared `OCTBANK4` bank with a body-level table."""
+    """Build one v6 linear-shared `OCTBANK5` bank with a body-level table."""
     count = len(terms)
     arg_count = len(arguments)
     buf = bytearray(BANK_HEADER_LEN)
@@ -240,7 +256,7 @@ def linear_shared_bank(
         struct.pack_into("<H", buf, index_offset + slot * 2, slot_index)
     buf.extend(bytes((-len(buf)) % 64))
 
-    buf[0:8] = b"OCTBANK4"
+    buf[0:8] = b"OCTBANK5"
     struct.pack_into("<Q", buf, 8, flags)
     struct.pack_into("<Q", buf, 16, count)
     struct.pack_into("<Q", buf, 24, 0)  # patched with the absolute table offset
@@ -258,7 +274,7 @@ def attach_index(
     pairs: list[tuple[int, int, int, int, int, int]],
     edges: list[tuple[int, int, int]],
 ) -> bytes:
-    """Append a valid `OCTIDX1` index blob to a complete v5 container."""
+    """Append a valid `OCTIDX1` index blob to a complete v6 container."""
     pairs_offset = 0 if not pairs else align(64, 8)
     pairs_len = len(pairs) * 32
     edges_offset = 0 if not edges else align(64 + pairs_len, 8)
@@ -288,7 +304,7 @@ def attach_index(
     struct.pack_into("<QQ", bytes_out, 104, index_offset, len(index))
     flags = struct.unpack_from("<I", bytes_out, 16)[0]
     struct.pack_into("<I", bytes_out, 16, flags | 2)
-    return seal_v5(bytes_out)
+    return seal_container(bytes_out)
 
 
 def write_section_header(
@@ -342,7 +358,7 @@ def multi_arg_bank(
     multipliers: list[int],
     arg_count: int,
 ) -> bytes:
-    """Build one synthetic `OCTBANK4` multi-argument bank (no coefs/cal)."""
+    """Build one synthetic `OCTBANK5` multi-argument bank (no coefs/cal)."""
     count = len(amplitudes)
     if len(phases) != count or len(multipliers) != count * arg_count:
         raise ValueError("multi-arg column lengths disagree")
@@ -371,7 +387,7 @@ def multi_arg_bank(
         b_offset = plane(phases, 8, "<d")
     m_offset = plane(multipliers, 2, "<h")
     buf.extend(bytes((-len(buf)) % 64))
-    buf[0:8] = b"OCTBANK4"
+    buf[0:8] = b"OCTBANK5"
     struct.pack_into("<Q", buf, 8, flags)
     struct.pack_into("<Q", buf, 16, count)
     struct.pack_into("<Q", buf, 80, a_offset)
@@ -383,7 +399,7 @@ def multi_arg_bank(
 
 
 def synthetic_mpp02_container() -> bytes:
-    """Synthetic ELP/MPP02-shaped v5 container (no real ephemeris data).
+    """Synthetic ELP/MPP02-shaped v6 container (no real ephemeris data).
 
     Three main multi-argument sections (`series_id = 1`, `alpha = 0`) plus
     three `alpha = 0` perturbation sections (`series_id = 2`), exercising
@@ -462,10 +478,10 @@ def synthetic_mpp02_container() -> bytes:
         container[base + 103] = 0  # cal_count
         container[base + 104] = 0  # has_period
         container[offsets[index]:offsets[index] + len(bank)] = bank
-    return seal_v5(container)
+    return seal_container(container)
 
 def synthetic_shared_container(with_index: bool = False) -> bytes:
-    """A minimal analytical v4 container with linear-shared `OCTBANK4` banks.
+    """A minimal analytical v6 container with linear-shared `OCTBANK5` banks.
 
     Exercises `u16` argument indices, a body-level shared `(phi0, phi1)` table,
     an interleaved `[S_i, C_i]` pair plane and the `ZERO_S`/`ZERO_C` logical
@@ -502,7 +518,7 @@ def synthetic_shared_container(with_index: bool = False) -> bytes:
             "zero_c": True,
         },
     ]
-    # The parser requires sections sorted by the v4 key and banks laid out in
+    # The parser requires sections sorted by the v6 key and banks laid out in
     # the same order.
     section_specs.sort(key=lambda s: (s["body_id"], 0, 0, 0, 1, s["coordinate"], 0, 0))
 
@@ -572,14 +588,14 @@ def synthetic_shared_container(with_index: bool = False) -> bytes:
         )
         container[offsets[index]:offsets[index] + len(bank)] = bank
 
-    result = seal_v5(container)
+    result = seal_container(container)
     if with_index:
         result = attach_index(result, [(0, 0, 0, len(section_specs), 0, 1)], [(0, 0, 0)])
     return result
 
 
 # --------------------------------------------------------------------------
-# Synthetic OCTNUM4 numerical containers (one tiny bank per file).
+# Synthetic OCTNUM5 numerical containers (one tiny bank per file).
 # --------------------------------------------------------------------------
 
 def numeric_bank(
@@ -611,7 +627,7 @@ def numeric_bank(
     tscale: float = 0.0,
 ) -> bytearray:
     header = bytearray(NUMERIC_HEADER_LEN)
-    header[0:8] = b"OCTNUM4\0"
+    header[0:8] = b"OCTNUM5\0"
     struct.pack_into("<HHHH", header, 8, NUMERIC_BANK_VERSION, NUMERIC_HEADER_LEN, 2, encoding)
     struct.pack_into("<IiiI", header, 16, flags, target, center, priority)
     struct.pack_into("<Q", header, 32, 0)  # bank_len patched by caller
@@ -630,7 +646,8 @@ def numeric_bank(
 
 
 def container_from_numeric_bank(bank: bytearray, *, encoding: int, record_count: int,
-                                target: int, center: int) -> bytes:
+                                target: int, center: int,
+                                validity: tuple[float, float] | None = None) -> bytes:
     bank = bytearray(bank)
     struct.pack_into("<Q", bank, 32, len(bank))
     total_len = align(HEADER_LEN + SECTION_LEN + len(bank), 64)
@@ -659,12 +676,14 @@ def container_from_numeric_bank(bank: bytearray, *, encoding: int, record_count:
         kind=ENCODING_SERIES_KIND[encoding],
         bank_mode=encoding,
         time_unit=3,
-        validity=(2_451_545.0, 2_451_545.0 + 2_000_000.0 / 86_400.0),
+        validity=validity
+        if validity is not None
+        else (2_451_545.0, 2_451_545.0 + 2_000_000.0 / 86_400.0),
         coordinate_system=1,
         units=3,  # KmRad
     )
     container[HEADER_LEN + SECTION_LEN:HEADER_LEN + SECTION_LEN + len(bank)] = bank
-    return seal_v5(container)
+    return seal_container(container)
 
 
 def build_enc1(stored: bool) -> bytes:
@@ -820,27 +839,49 @@ def build_tabular(flags: int, components: int, degree: int, record_count: int,
                                        target=301, center=399)
 
 
-def build_enc5() -> bytes:
-    dlsize = 3
+def build_enc5(maxdim: int) -> bytes:
+    """Build an SPK type 1/21 MDA seed (`DLSIZE = 4 * MAXDIM + 11`)."""
+    dlsize = 4 * maxdim + 11
     record_count = 2
     stride = dlsize * 8
+    data_off = 256
     data_len = record_count * stride
-    tags_off = align(256 + data_len, 64)
+    tags_off = align(data_off + data_len, 64)
+    bank_len = align(tags_off + record_count * 8, 64)
+    epochs = [1000.0, 1100.0]
+    target = 1 if maxdim == 15 else 20_002_060
     bank = numeric_bank(
-        encoding=5, flags=0, target=1, center=0, priority=0,
-        record_count=record_count, data_off=256, data_len=data_len,
-        degree_or_window=dlsize, record_stride=stride, time_tags_off=tags_off,
+        encoding=5, flags=0, target=target, center=0, priority=0,
+        record_count=record_count, data_off=data_off, data_len=data_len,
+        component_count=6, degree_or_window=dlsize, record_stride=stride,
+        time_tags_off=tags_off,
     )
-    bank.extend(bytes(data_len))
+    bank.extend(bytes(bank_len - len(bank)))
+    kqmax1 = maxdim + 1
+    kq = [min(5, maxdim)] * 3
     for record in range(record_count):
-        base = 256 + record * stride
-        for j in range(dlsize):
-            struct.pack_into("<d", bank, base + j * 8, float(record * 10 + j))
-    bank.extend(bytes(tags_off - len(bank)))
-    bank.extend(struct.pack("<dd", 10.0, 20.0))
-    pad64(bank)
+        line = [0.0] * dlsize
+        line[0] = epochs[record] - 250.0
+        for j in range(1, kqmax1 - 1):
+            line[j] = 1.0 + 0.01 * (record + j)
+        ref_base = maxdim + 1
+        for slot in range(6):
+            line[ref_base + slot] = 0.5 + 0.1 * (record + slot)
+        dt_base = maxdim + 7
+        for slot in range(3 * maxdim):
+            line[dt_base + slot] = 0.001 * (slot + 1 + record)
+        line[4 * maxdim + 7] = float(kqmax1)
+        line[4 * maxdim + 8] = float(kq[0])
+        line[4 * maxdim + 9] = float(kq[1])
+        line[4 * maxdim + 10] = float(kq[2])
+        base = data_off + record * stride
+        for slot, value in enumerate(line):
+            struct.pack_into("<d", bank, base + slot * 8, value)
+    for record, epoch in enumerate(epochs):
+        struct.pack_into("<d", bank, tags_off + record * 8, epoch)
+    validity = (2_451_545.0, 2_451_545.0 + epochs[-1] / 86_400.0)
     return container_from_numeric_bank(bank, encoding=5, record_count=record_count,
-                                       target=1, center=0)
+                                       target=target, center=0, validity=validity)
 
 
 def build_enc6(uniform: bool) -> bytes:
@@ -883,6 +924,120 @@ def build_enc7(count: int) -> bytes:
                                        target=15, center=10)
 
 
+def synthetic_catalog_container() -> bytes:
+    """One-entry synthetic Chiron catalog in a v6 container (`OCTCAT1`)."""
+    entry_count = 1
+    has_elements = True
+    name = "2060 Chiron"
+    key = "chiron"
+    name_bytes = name.encode("utf-8")
+    key_bytes = key.encode("utf-8")
+    pool = name_bytes + key_bytes
+    name_off = 0
+    key_off = len(name_bytes)
+
+    entry_off = 256
+    aligned_base = align(entry_count * 20, 8)
+    entry_len = aligned_base + (entry_count * 64 if has_elements else 0)
+    key_index_off = align(entry_off + entry_len, 8)
+    key_index_len = entry_count * 16
+    id_index_off = align(key_index_off + key_index_len, 8)
+    id_index_len = entry_count * 16
+    string_off = align(id_index_off + id_index_len, 8)
+    string_len = len(pool)
+    bank_len = align(string_off + string_len, 64)
+    bank = bytearray(bank_len)
+
+    bank[0:8] = b"OCTCAT1\0"
+    struct.pack_into("<HHHH", bank, 8, 1, 256, 3, 1)
+    struct.pack_into("<I", bank, 16, 1)  # CATALOG_FLAG_HAS_ELEMENTS
+    struct.pack_into("<III", bank, 20, entry_count, entry_count, entry_count)
+    struct.pack_into("<Q", bank, 32, bank_len)
+    struct.pack_into("<QQ", bank, 40, entry_off, entry_len)
+    struct.pack_into("<QQ", bank, 56, key_index_off, key_index_len)
+    struct.pack_into("<QQ", bank, 72, id_index_off, id_index_len)
+    struct.pack_into("<QQ", bank, 88, string_off, string_len)
+    bank[104] = 1  # NAIF
+    bank[105] = 2  # TT
+    struct.pack_into("<H", bank, 106, 0)
+    struct.pack_into("<i", bank, 108, 17)  # ECLIPJ2000
+    struct.pack_into("<II", bank, 112, 0, 0)
+    struct.pack_into("<QQQ", bank, 120, 0, 0, 0)
+
+    spk_off = entry_off
+    legacy_off = spk_off + 4
+    class_off = legacy_off + 4
+    cond_off = class_off + 1
+    flags_off = cond_off + 1
+    reserved8_off = flags_off + 1
+    name_off_col = reserved8_off + 1
+    name_len_col = name_off_col + 4
+    reserved16_col = name_len_col + 2
+    struct.pack_into("<i", bank, spk_off, 20_002_060)
+    struct.pack_into("<i", bank, legacy_off, 2_002_060)
+    bank[class_off] = 2
+    bank[cond_off] = 0
+    bank[flags_off] = 3  # elements valid + has name
+    bank[reserved8_off] = 0
+    struct.pack_into("<I", bank, name_off_col, name_off)
+    struct.pack_into("<H", bank, name_len_col, len(name_bytes))
+    struct.pack_into("<H", bank, reserved16_col, 0)
+
+    elements_base = entry_off + aligned_base
+    elements = [2_461_041.5, 13.7, 0.38, 0.12, 0.5, 1.0, 2.0, 0.001]
+    for column, value in enumerate(elements):
+        struct.pack_into("<d", bank, elements_base + column * entry_count * 8, value)
+
+    struct.pack_into(
+        "<IHBBII", bank, key_index_off,
+        key_off, len(key_bytes), 0, 100, 0, 0,
+    )
+    struct.pack_into(
+        "<iIBBH", bank, id_index_off,
+        20_002_060, 0, 0, 100, 0,
+    )
+    struct.pack_into("<I", bank, id_index_off + 12, 0)
+    bank[string_off:string_off + string_len] = pool
+
+    bank_offset = align(HEADER_LEN + SECTION_LEN, 64)
+    metadata = (
+        b'{"format_version":6,"term_schema":9,'
+        b'"generator":"fuzz/scripts/make-corpus.py",'
+        b'"source":"synthetic Chiron catalog"}'
+    )
+    metadata_offset = align(bank_offset + bank_len, 8)
+    content_len = align(metadata_offset + len(metadata), 64)
+    container = bytearray(content_len)
+    container[0:8] = b"OCTANT\0\0"
+    struct.pack_into("<H", container, 8, FORMAT_VERSION)
+    struct.pack_into("<H", container, 10, HEADER_LEN)
+    struct.pack_into("<I", container, 12, 0x0102_0304)
+    struct.pack_into("<I", container, 16, 1)  # metadata flag; seal sets chunked
+    struct.pack_into("<H", container, 20, 0)  # theory_id
+    struct.pack_into("<Q", container, 24, content_len)
+    struct.pack_into("<Q", container, 32, HEADER_LEN)
+    struct.pack_into("<Q", container, 40, SECTION_LEN)
+    struct.pack_into("<I", container, 48, 1)
+    struct.pack_into("<I", container, 52, 0)
+    struct.pack_into("<Q", container, 88, metadata_offset)
+    struct.pack_into("<Q", container, 96, len(metadata))
+
+    base = HEADER_LEN
+    struct.pack_into("<H", container, base + 8, TERM_SCHEMA)
+    container[base + 10] = 3  # catalog service section
+    struct.pack_into("<d", container, base + 16, 2_451_545.0)
+    struct.pack_into("<d", container, base + 24, 2_451_600.0)
+    struct.pack_into("<Q", container, base + 32, bank_offset)
+    struct.pack_into("<Q", container, base + 40, bank_len)
+    struct.pack_into("<Q", container, base + 48, entry_count)
+    struct.pack_into("<I", container, base + 64, 1)  # catalog service id 1
+    struct.pack_into("<H", container, base + 68, 1)  # catalog schema/mode 1
+
+    container[bank_offset:bank_offset + bank_len] = bank
+    container[metadata_offset:metadata_offset + len(metadata)] = metadata
+    return seal_container(container)
+
+
 def synthetic_numeric_seeds() -> dict[str, bytes]:
     seeds: dict[str, bytes] = {}
     seeds["numeric-enc1-derived.octant"] = build_enc1(False)
@@ -909,12 +1064,46 @@ def synthetic_numeric_seeds() -> dict[str, bytes]:
     seeds["numeric-enc4-split-hermite.octant"] = build_tabular(
         NUM_FLAG_SPLIT_HERMITE, 12, 2, 3, True, False
     )
-    seeds["numeric-enc5-mda.octant"] = build_enc5()
+    seeds["numeric-enc5-mda-type1.octant"] = build_enc5(15)
+    seeds["numeric-enc5-mda-type21.octant"] = build_enc5(25)
     seeds["numeric-enc6-kepler-uniform.octant"] = build_enc6(True)
     seeds["numeric-enc6-kepler-nonuniform.octant"] = build_enc6(False)
     seeds["numeric-enc7-elements12.octant"] = build_enc7(12)
     seeds["numeric-enc7-elements17.octant"] = build_enc7(17)
     return seeds
+
+
+def downgrade_to_v5(container: bytes) -> bytes:
+    """Rewrite a valid v6 synthetic container into a valid v5 negative seed."""
+    if struct.unpack_from("<H", container, 8)[0] != FORMAT_VERSION:
+        raise ValueError("not a v6 container")
+    chunk_offset = struct.unpack_from("<Q", container, 120)[0]
+    content = bytearray(container[:chunk_offset])
+    struct.pack_into("<H", content, 8, V5_FORMAT_VERSION)
+    struct.pack_into("<I", content, 52, 0)  # v5 reserved field
+    section_count = struct.unpack_from("<I", content, 48)[0]
+    for index in range(section_count):
+        base = HEADER_LEN + index * SECTION_LEN
+        if base + SECTION_LEN > len(content):
+            raise ValueError("section table exceeds content")
+        struct.pack_into("<H", content, base + 8, V5_TERM_SCHEMA)
+        bank_kind = content[base + 10]
+        term_offset = struct.unpack_from("<Q", content, base + 32)[0]
+        if bank_kind == 1:
+            if term_offset + BANK_HEADER_LEN > len(content):
+                raise ValueError("analytical bank exceeds content")
+            content[term_offset:term_offset + 8] = V5_ANALYTICAL_BANK_MAGIC
+            struct.pack_into("<H", content, term_offset + 144, V5_BANK_VERSION)
+            content[term_offset + 152:term_offset + 192] = bytes(40)
+        elif bank_kind == 2:
+            if term_offset + NUMERIC_HEADER_LEN > len(content):
+                raise ValueError("numeric bank exceeds content")
+            content[term_offset:term_offset + 8] = V5_NUMERIC_BANK_MAGIC
+            struct.pack_into("<H", content, term_offset + 8, V5_NUMERIC_BANK_VERSION)
+            content[term_offset + 168:term_offset + NUMERIC_HEADER_LEN] = bytes(
+                NUMERIC_HEADER_LEN - 168
+            )
+    return seal_container(content, V5_ROOT_DOMAIN)
 
 
 def main() -> int:
@@ -966,6 +1155,7 @@ def main() -> int:
         "planetary-shared.octant": synthetic_shared_container(False),
         "planetary-shared-index.octant": synthetic_shared_container(True),
         "elpmpp02-synthetic.octant": synthetic_mpp02_container(),
+        "catalog-chiron.octant": synthetic_catalog_container(),
     }
     synthetic_seeds.update(synthetic_numeric_seeds())
     for name, seed in synthetic_seeds.items():
@@ -976,8 +1166,30 @@ def main() -> int:
                 seed[:offset],
             )
 
+    negative_seeds: dict[str, bytes] = {
+        "v5-planetary-shared.octant": downgrade_to_v5(
+            synthetic_seeds["planetary-shared.octant"]
+        ),
+        "v5-analytical.octant": downgrade_to_v5(
+            synthetic_seeds["elpmpp02-synthetic.octant"]
+        ),
+        "v5-numeric-mda-type1.octant": downgrade_to_v5(
+            synthetic_seeds["numeric-enc5-mda-type1.octant"]
+        ),
+        "v5-numeric-mda-type21.octant": downgrade_to_v5(
+            synthetic_seeds["numeric-enc5-mda-type21.octant"]
+        ),
+    }
+    for name, seed in negative_seeds.items():
+        written += write_seed(output / "negative", name, seed)
+        for offset in boundaries(seed):
+            written += write_seed(
+                output / "negative", f"{Path(name).stem}-prefix-{offset:08d}.octant",
+                seed[:offset],
+            )
+
     print(f"wrote {written} seeds under {output}")
-    for group in ("vsop87", "elp82b", "synthetic"):
+    for group in ("vsop87", "elp82b", "synthetic", "negative"):
         directory = output / group
         count = sum(1 for path in directory.iterdir() if path.is_file())
         print(

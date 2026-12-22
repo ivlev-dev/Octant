@@ -2,8 +2,8 @@
 //!
 //! The crate evaluates the official ELP/MPP02 semi-analytical lunar theory of
 //! Chapront & Francou (2003, A&A 404, 735; IMCCE/SYRTE files, December 2002)
-//! from a universal v5 `.octant` container (`format_version = 5`,
-//! `term_schema = 8`, `OCTBANK4` `bank_version = 4`, `arg_set = 2`). Two
+//! from a universal v6 `.octant` container (`format_version = 6`,
+//! `term_schema = 9`, `OCTBANK5` `bank_version = 5`, `arg_set = 2`). Two
 //! calibration variants are supported, selected by `param_set` and reported by
 //! [`Elpmpp02::variant`]:
 //!

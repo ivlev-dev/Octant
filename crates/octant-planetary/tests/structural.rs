@@ -2,7 +2,7 @@
 
 mod support;
 
-use octant_data::DataError;
+use octant_data::{DataError, FORMAT_VERSION_V6};
 use octant_planetary::{Body, Planetary, Theory};
 
 #[test]
@@ -19,6 +19,24 @@ fn accepts_a_minimal_schema_six_revision_three_container() {
     assert_eq!(dataset.term_count(), 1);
     assert_eq!(dataset.argument_count(), 1);
     assert!(dataset.validity(Body::Mercury).is_some());
+}
+
+#[test]
+fn rejects_a_v5_container() {
+    let mut bytes = support::single_body(vec![support::Term {
+        phase0: 0.0,
+        phase1: 1.0,
+        s: 0.0,
+        c: 0.387_098_309_884,
+    }]);
+    bytes[8..10].copy_from_slice(&5_u16.to_le_bytes());
+    match Planetary::from_bytes(&bytes) {
+        Err(DataError::UnsupportedVersion { found, supported }) => {
+            assert_eq!(found, 5);
+            assert_eq!(supported, FORMAT_VERSION_V6);
+        }
+        other => panic!("expected UnsupportedVersion, got {other:?}"),
+    }
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Term kernels over the universal v5 analytical (`OCTBANK4`) banks.
+//! Term kernels over the universal v6 analytical (`OCTBANK5`) banks.
 //!
 //! All ELP/MPP02 sections are pre-expanded into degree-4 phase polynomials at
 //! dataset construction, so evaluation goes through the shared

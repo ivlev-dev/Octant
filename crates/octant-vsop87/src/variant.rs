@@ -90,7 +90,7 @@ macro_rules! define_vsop87_variant {
             /// documentation): coordinates are AU and radians, velocities
             /// AU/day and radians/day, time is [`JulianDate<Tdb>`]. Construction
             /// validates the container against this variant (theory id, frame,
-            /// coordinate system, units, universal v4 linear per-term banks
+            /// coordinate system, units, universal v6 linear per-term banks
             /// (including `ZERO_S`/`ZERO_C` logical zero planes), body
             /// set) and selects the `sin`/`cos` kernel once. A
             /// dataset is immutable and `Copy`, can be shared across threads,

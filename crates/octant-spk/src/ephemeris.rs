@@ -1,4 +1,4 @@
-//! Generic numerical v5 ephemeris reader, graph resolver and batch evaluator.
+//! Generic numerical v6 ephemeris reader, graph resolver and batch evaluator.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -219,9 +219,9 @@ struct PathEntry {
     len: u16,
 }
 
-/// A validated, borrowed numerical v5 container.
+/// A validated, borrowed numerical v6 container.
 ///
-/// The reader accepts `format_version = 5` containers whose sections are all
+/// The reader accepts `format_version = 6` containers whose sections are all
 /// numerical (`bank_kind = 2`), use XYZ coordinates in km and TDB seconds past
 /// J2000, and are expressed in the canonical ICRF/J2000 equatorial frame
 /// (`frame_scheme = 0`, `frame_id = 5`). Analytical sections and any other
@@ -362,7 +362,7 @@ impl<'a> Ephemeris<'a> {
         #[cfg(feature = "std")]
         let mut banks = Vec::with_capacity(container.section_count());
         for (index, section) in container.sections().enumerate() {
-            if section.term_schema != TermSchema::Universal.id() {
+            if section.term_schema != TermSchema::UniversalV6.id() {
                 return Err(DataError::UnsupportedTermSchema {
                     found: section.term_schema,
                 }

@@ -1,4 +1,4 @@
-//! Term kernels over the universal v4 analytical (`OCTBANK4`) banks.
+//! Term kernels over the universal v6 analytical (`OCTBANK5`) banks.
 //!
 //! The arithmetic that is specific to ELP2000 lives here. The main problem is a
 //! multi-argument bank (`B + Σ m_j·arg_j`) whose `ZERO_B` phase plane is passed

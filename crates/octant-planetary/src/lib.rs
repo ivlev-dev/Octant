@@ -87,7 +87,7 @@
 //!
 //! # Strategies and kernels
 //!
-//! A universal v4 analytical (`OCTBANK4`, `bank_version = 4`) bank stores each
+//! A universal v6 analytical (`OCTBANK5`, `bank_version = 5`) bank stores each
 //! term as
 //! `S·sin(φ0 + φ1·t) + C·cos(φ0 + φ1·t)`. The same `(φ0, φ1)` appears in up to
 //! six coordinates and several time powers: measured reuse is 7.96x for

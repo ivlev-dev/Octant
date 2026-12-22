@@ -1,7 +1,7 @@
 //! Loader robustness: truncated, empty, huge, misaligned and otherwise
 //! corrupted containers must produce typed errors, never panics.
 //!
-//! The in-memory checks mutate a real VSOP87A format-version-4 container.
+//! The in-memory checks mutate a real VSOP87A format-version-6 container.
 //! Mutations that touch the payload (section table or banks) recompute the
 //! payload SHA-256 so that the intended structural error is the one that fires.
 //! Mutations in the 128-byte header do not need a recomputation: the header is
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use octant_data::{
-    CHUNK_SIZE, Container, DataError, DataRoot, FORMAT_VERSION_V5, HEADER_LEN, LoadError,
+    CHUNK_SIZE, Container, DataError, DataRoot, FORMAT_VERSION_V6, HEADER_LEN, LoadError,
     ROOT_DOMAIN, SECTION_LEN, Verify, sha256,
 };
 use octant_tests::{Variant, a, data_root as bundled_root, load_bytes};
@@ -132,15 +132,15 @@ fn bad_header_fields_are_rejected() {
     bytes[..8].copy_from_slice(b"BADMAGIC");
     assert!(matches!(expect_error(&bytes), DataError::InvalidMagic));
 
-    // Older revisions (v1..v3) are rejected up front.
-    for found in [1_u16, 2, 3, 4] {
+    // Legacy format versions (v1..v5) are rejected up front with supported: 6.
+    for found in [1_u16, 2, 3, 4, 5] {
         let mut bytes = valid.clone();
         set_u16(&mut bytes, 8, found);
         assert!(matches!(
             expect_error(&bytes),
             DataError::UnsupportedVersion {
                 found: f,
-                supported: FORMAT_VERSION_V5
+                supported: FORMAT_VERSION_V6
             } if f == found
         ));
     }
@@ -575,12 +575,14 @@ fn data_root_rejects_symlinks_and_fifos() {
 #[test]
 fn schema6_bank_header_matches_the_format() {
     assert_eq!(octant_data::SCHEMA6_BANK_HEADER_LEN, 192);
-    assert_eq!(octant_data::SCHEMA6_BANK_VERSION, 4);
-    assert_eq!(octant_data::ANALYTICAL_BANK_MAGIC, *b"OCTBANK4");
+    assert_eq!(octant_data::SCHEMA6_BANK_VERSION, 5);
+    assert_eq!(octant_data::ANALYTICAL_BANK_MAGIC, *b"OCTBANK5");
+    assert_eq!(octant_data::NUMERIC_BANK_VERSION, 5);
+    assert_eq!(octant_data::NUMERIC_BANK_MAGIC, *b"OCTNUM5\0");
     let valid = load_bytes(Variant::A);
     let container = Container::parse(&valid, Verify::HeaderOnly).expect("valid");
     let section = container.section(0).expect("section");
     let bank = section.schema6_bank().expect("schema-6 bank");
-    assert_eq!(bank.revision(), 4);
+    assert_eq!(bank.revision(), 5);
     assert!(bank.len() > 1000);
 }

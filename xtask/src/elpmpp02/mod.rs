@@ -28,7 +28,7 @@ const USAGE: &str = "\
 usage: cargo xtask elpmpp02 <command> --raw <dir> --out <dir|file.octant> [options]
 
 commands:
-  convert                 build elpmpp02-<variant>.octant + manifest.toml + SHA256SUMS (v5)
+  convert                 build elpmpp02-<variant>.octant + manifest.toml + SHA256SUMS (v6)
   check                   verify raw hashes, byte-for-byte rebuild, layout and Table 8 controls
 
 options:
@@ -39,7 +39,7 @@ options:
 
 The series are official IMCCE/SYRTE data (fetch-only). Populate the raw
 directory with `scripts/fetch-elpmpp02.sh --dest <dir>`; do not commit the
-data or the converted containers. Layout: octant v5, term_schema 8, OCTBANK4
+data or the converted containers. Layout: octant v6, term_schema 9, OCTBANK5
 multi-argument banks (arg_set 2 ELP/MPP02, param_set 2 LLR / 3 DE405), units
 arcsec+km, frame geocentric ecliptic J2000, time TDB in Julian centuries.
 ";

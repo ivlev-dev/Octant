@@ -33,7 +33,7 @@ pub enum Frame {
     /// ICRF / J2000 mean equator and equinox (equatorial J2000).
     ///
     /// Used by the numerical JPL DE Chebyshev ephemerides
-    /// (`term_schema = 7`); their states are geometric, relative to the
+    /// (`term_schema = 9`); their states are geometric, relative to the
     /// section's centre (SSB, EMB or the Sun), in km and km/s.
     IcrfEquatorialJ2000,
 }

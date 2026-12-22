@@ -143,6 +143,144 @@ fn build_daf(order: Order, segments: &[SyntheticSegment]) -> Vec<u8> {
     file
 }
 
+fn mda_line(maxdim: usize, tl: f64, offset: f64) -> Vec<f64> {
+    let dlsize = 4 * maxdim + 11;
+    let mut record = vec![0.0; dlsize];
+    record[0] = tl;
+    for (j, slot) in record.iter_mut().enumerate().take(maxdim + 1).skip(1) {
+        *slot = 10.0 + j as f64;
+    }
+    let ref_base = maxdim + 1;
+    record[ref_base] = offset;
+    record[ref_base + 1] = 1.0;
+    record[ref_base + 2] = 2.0 * offset + 10.0;
+    record[ref_base + 3] = -2.0;
+    record[ref_base + 4] = 3.0 * offset - 5.0;
+    record[ref_base + 5] = 0.5;
+    let dt_base = maxdim + 7;
+    record[dt_base] = 0.01;
+    record[dt_base + maxdim] = -0.02;
+    record[dt_base + 2 * maxdim] = 0.03;
+    let kqmax1_base = 4 * maxdim + 7;
+    record[kqmax1_base] = 2.0;
+    record[kqmax1_base + 1] = 1.0;
+    record[kqmax1_base + 2] = 1.0;
+    record[kqmax1_base + 3] = 1.0;
+    record
+}
+
+fn type21_words(maxdim: usize, n: usize, start_sec: f64, step_sec: f64) -> (Vec<f64>, Vec<f64>) {
+    let mut words = Vec::new();
+    let mut epochs = Vec::with_capacity(n);
+    for index in 0..n {
+        let tl = start_sec + index as f64 * step_sec;
+        words.extend(mda_line(maxdim, tl, index as f64));
+        epochs.push(start_sec + (index + 1) as f64 * step_sec);
+    }
+    words.extend_from_slice(&epochs);
+    for k in 0..n / 100 {
+        words.push(epochs[(k + 1) * 100 - 1]);
+    }
+    words.push(maxdim as f64);
+    words.push(n as f64);
+    (words, epochs)
+}
+
+fn type21_segment(
+    target: i32,
+    center: i32,
+    frame: i32,
+    maxdim: usize,
+    n: usize,
+    start_sec: f64,
+    step_sec: f64,
+) -> (SyntheticSegment, Vec<f64>) {
+    let (words, epochs) = type21_words(maxdim, n, start_sec, step_sec);
+    let end_sec = epochs.last().copied().unwrap_or(start_sec);
+    (
+        SyntheticSegment::new(target, center, frame, 21, start_sec, end_sec, words),
+        epochs,
+    )
+}
+
+fn parse_type21_words(
+    words: &[f64],
+    start_sec: f64,
+    end_sec: f64,
+) -> Result<daf::MdaLayout, daf::MdaError> {
+    let segment = SyntheticSegment::new(20002060, 10, 1, 21, start_sec, end_sec, words.to_vec());
+    let bytes = build_daf(Order::Little, &[segment]);
+    let info = daf::parse(&bytes).unwrap();
+    daf::parse_type21(&bytes, info.endian, &info.summaries[0])
+}
+
+/// Independent reference implementation of the SPK MDA evaluation from a
+/// difference line and a requested TDB epoch.
+fn reference_mda_state(maxdim: usize, record: &[f64], et: f64) -> ([f64; 3], [f64; 3]) {
+    assert_eq!(record.len(), 4 * maxdim + 11);
+    let tl = record[0];
+    let delta = et - tl;
+    let kqmax1 = record[4 * maxdim + 7] as usize;
+    let mut fc = [0.0_f64; 26];
+    let mut wc = [0.0_f64; 26];
+    let mut w = [0.0_f64; 32];
+    fc[1] = 1.0;
+    let mut tp = delta;
+    for j in 1..=kqmax1 - 2 {
+        let inv = 1.0 / record[j];
+        fc[j + 1] = tp * inv;
+        wc[j] = delta * inv;
+        tp = delta + record[j];
+    }
+    for (j, slot) in w.iter_mut().enumerate().take(kqmax1 + 1).skip(1) {
+        *slot = 1.0 / j as f64;
+    }
+    let mut jx = 0_usize;
+    let mut ks = kqmax1 - 1;
+    while ks >= 2 {
+        jx += 1;
+        for j in 1..=jx {
+            w[j + ks] = fc[j + 1] * w[j + ks - 1] - wc[j] * w[j + ks];
+        }
+        ks -= 1;
+    }
+    let ref_base = maxdim + 1;
+    let refpos = [record[ref_base], record[ref_base + 2], record[ref_base + 4]];
+    let refvel = [
+        record[ref_base + 1],
+        record[ref_base + 3],
+        record[ref_base + 5],
+    ];
+    let kq = [
+        record[4 * maxdim + 8] as usize,
+        record[4 * maxdim + 9] as usize,
+        record[4 * maxdim + 10] as usize,
+    ];
+    let mut position = [0.0_f64; 3];
+    for component in 0..3 {
+        let dt_base = maxdim + 7 + component * maxdim;
+        let mut sum = 0.0;
+        for j in (1..=kq[component]).rev() {
+            sum += record[dt_base + j - 1] * w[j + ks];
+        }
+        position[component] = refpos[component] + delta * (refvel[component] + delta * sum);
+    }
+    for j in 1..=jx {
+        w[j + ks] = fc[j + 1] * w[j + ks - 1] - wc[j] * w[j + ks];
+    }
+    ks -= 1;
+    let mut velocity = [0.0_f64; 3];
+    for component in 0..3 {
+        let dt_base = maxdim + 7 + component * maxdim;
+        let mut sum = 0.0;
+        for j in (1..=kq[component]).rev() {
+            sum += record[dt_base + j - 1] * w[j + ks];
+        }
+        velocity[component] = refvel[component] + delta * sum;
+    }
+    (position, velocity)
+}
+
 type ChebRecord = (f64, f64, [f64; 3], Option<[f64; 3]>);
 
 fn cheb_words(
@@ -203,7 +341,7 @@ fn type2_segment(
 }
 
 fn convert_to(inputs: &[PathBuf], output: &Path) -> Result<String, String> {
-    convert::convert(inputs, output, &[], false)
+    convert::convert(inputs, output, &[], false, None)
 }
 
 #[test]
@@ -227,10 +365,10 @@ fn converts_type2_type3_le_be_and_deterministic() {
         assert!(report.contains("sections=2"));
         let data = std::fs::read(&out).unwrap();
         assert_eq!(&data[..8], b"OCTANT\0\0");
-        assert_eq!(container4::read_u16(&data, 8), Some(5));
+        assert_eq!(container4::read_u16(&data, 8), Some(6));
         assert_eq!(container4::read_u16(&data, 10), Some(128));
         let view = container4::parse(&data).unwrap();
-        assert_eq!(view.header.format_version, 5);
+        assert_eq!(view.header.format_version, 6);
         assert_eq!(view.sections.len(), 2);
         assert!(data.len() % 64 == 0);
         assert_eq!(container4::read_u64(&data, 32), Some(128));
@@ -524,14 +662,14 @@ fn converts_all_supported_spk_types() {
     ]);
     segments.push(SyntheticSegment::new(16, 0, 1, 20, 0.0, 200.0, t20));
 
-    // Type 1 MDA (DLSIZE 71, 1 record) and type 21 MDA (DLSIZE 71).
+    // Type 1 MDA (DLSIZE 71, 1 record) and type 21 MDA (MAXDIM 15,
+    // DLSIZE 71, 1 record).
     let mut t1 = vec![0.0; 71];
     t1[0] = 1.25;
     t1.extend_from_slice(&[100.0, 1.0]);
     segments.push(SyntheticSegment::new(17, 0, 1, 1, 0.0, 100.0, t1));
-    let mut t21 = vec![2.5; 71];
-    t21.extend_from_slice(&[200.0, 71.0, 1.0]);
-    segments.push(SyntheticSegment::new(18, 0, 1, 21, 100.0, 200.0, t21));
+    let (t21, _) = type21_segment(18, 0, 1, 15, 1, 100.0, 100.0);
+    segments.push(t21);
 
     let file = dir.join("all.bsp");
     std::fs::write(&file, build_daf(Order::Little, &segments)).unwrap();
@@ -641,7 +779,7 @@ fn converts_all_supported_spk_types() {
     // dump works for every section (all encodings).
     for index in 0..view.sections.len() {
         let dump = crate::dump::run(&out, Some(index)).unwrap();
-        assert!(dump.contains("format_version: 5"));
+        assert!(dump.contains("format_version: 6"));
     }
     // Negative spacecraft target is preserved.
     let neg = type2_segment(
@@ -740,7 +878,7 @@ fn rotates_fixed_frames_and_rejects_dynamic_frames() {
         ),
     )
     .unwrap();
-    let report = convert::convert(&[mixed], &dir.join("skipped.octant"), &[], true).unwrap();
+    let report = convert::convert(&[mixed], &dir.join("skipped.octant"), &[], true, None).unwrap();
     assert!(report.contains("skipped segments"));
     assert_eq!(
         container4::parse(&std::fs::read(dir.join("skipped.octant")).unwrap())
@@ -764,7 +902,7 @@ fn rotates_fixed_frames_and_rejects_dynamic_frames() {
     let custom_file = dir.join("custom.bsp");
     std::fs::write(&custom_file, build_daf(Order::Little, &[custom])).unwrap();
     let custom_out = dir.join("custom.octant");
-    convert::convert(&[custom_file], &custom_out, &[frame], false).unwrap();
+    convert::convert(&[custom_file], &custom_out, &[frame], false, None).unwrap();
     let data = std::fs::read(&custom_out).unwrap();
     let view = container4::parse(&data).unwrap();
     let numeric = view.sections[0].numeric.unwrap();
@@ -874,7 +1012,7 @@ fn cli_convert_handles_directories_and_inspect() {
     assert!(inspect.contains("target"));
     assert!(inspect.contains("seg-1-2"));
     let dump = super::run_cli(&["dump".to_string(), out.to_string_lossy().into_owned()]).unwrap();
-    assert!(dump.contains("format_version: 5"));
+    assert!(dump.contains("format_version: 6"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -912,6 +1050,403 @@ fn streaming_large_uniform_bank_is_consistent() {
 }
 
 #[test]
+fn converts_type21_difference_lines_all_sizes_and_roundtrips() {
+    let dir = temp_dir("type21-roundtrip");
+    let mut segments = Vec::new();
+    let mut expected = Vec::new();
+    let mut index = 0_usize;
+    for maxdim in [15_usize, 25] {
+        for n in [1_usize, 100, 101, 250] {
+            let target = 2000 + i32::try_from(index).unwrap();
+            let (segment, epochs) = type21_segment(
+                target,
+                10,
+                1,
+                maxdim,
+                n,
+                1_000.0 + index as f64 * 10_000.0,
+                10.0,
+            );
+            expected.push((target, maxdim, n, segment.words.clone(), epochs));
+            segments.push(segment);
+            index += 1;
+        }
+    }
+    assert_eq!(segments.len(), 8);
+    let file = dir.join("type21.bsp");
+    std::fs::write(&file, build_daf(Order::Little, &segments)).unwrap();
+    let out = dir.join("type21.octant");
+    let report = convert_to(std::slice::from_ref(&file), &out).unwrap();
+    assert!(report.contains("sections=8"), "{report}");
+    let data = std::fs::read(&out).unwrap();
+    let view = container4::parse(&data).unwrap();
+    assert_eq!(view.sections.len(), 8);
+    for (target, maxdim, n, source_words, epochs) in expected {
+        let dlsize = 4 * maxdim + 11;
+        let section = view
+            .sections
+            .iter()
+            .find(|section| section.target == target)
+            .unwrap_or_else(|| panic!("missing target {target}"));
+        assert_eq!(section.center, 10);
+        let numeric = section.numeric.unwrap();
+        assert_eq!(numeric.encoding, 5);
+        assert_eq!(numeric.record_count, n as u64);
+        assert_eq!(usize::from(numeric.degree_or_window), dlsize);
+        assert_eq!(numeric.record_stride as usize, dlsize * 8);
+        assert_eq!(numeric.data_len as usize, n * dlsize * 8);
+        let bank = &data[section.term_offset as usize..][..section.term_len as usize];
+        let data_off = numeric.data_off as usize;
+        for record in 0..n {
+            for word in 0..dlsize {
+                let got =
+                    container4::read_f64(bank, data_off + (record * dlsize + word) * 8).unwrap();
+                let want = source_words[record * dlsize + word];
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "target {target} record {record} word {word}"
+                );
+            }
+        }
+        let tags_off = numeric.time_tags_off as usize;
+        for (i, epoch) in epochs.iter().enumerate() {
+            let got = container4::read_f64(bank, tags_off + i * 8).unwrap();
+            assert_eq!(got.to_bits(), epoch.to_bits(), "target {target} tag {i}");
+        }
+    }
+    let metadata_offset = usize::try_from(view.header.metadata_offset).unwrap();
+    let metadata_len = usize::try_from(view.header.metadata_len).unwrap();
+    let metadata =
+        std::str::from_utf8(&data[metadata_offset..metadata_offset + metadata_len]).unwrap();
+    assert!(metadata.contains("\"spk_type\":21"), "{metadata}");
+    assert!(metadata.contains("\"dlsize\":71"), "{metadata}");
+    assert!(metadata.contains("\"dlsize\":111"), "{metadata}");
+    assert!(metadata.contains("\"maxdim\":15"), "{metadata}");
+    assert!(metadata.contains("\"maxdim\":25"), "{metadata}");
+    assert!(
+        metadata.contains("\"coverage\":{\"start_jd\":"),
+        "{metadata}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn type21_mda_states_match_reference_and_roundtrip_metadata() {
+    let dir = temp_dir("type21-state");
+    let (segment, epochs) = type21_segment(20002060, 10, 1, 15, 2, 100.0, 100.0);
+    let dlsize = 71_usize;
+    let line0 = segment.words[..dlsize].to_vec();
+    let line1 = segment.words[dlsize..2 * dlsize].to_vec();
+    let (pos, vel) = reference_mda_state(15, &line0, 125.0);
+    assert!((pos[0] - 28.125).abs() < 1e-12, "{pos:?}");
+    assert!((pos[1] + 46.25).abs() < 1e-12, "{pos:?}");
+    assert!((pos[2] - 16.875).abs() < 1e-12, "{pos:?}");
+    assert!((vel[0] - 1.25).abs() < 1e-12, "{vel:?}");
+    assert!((vel[1] + 2.5).abs() < 1e-12, "{vel:?}");
+    assert!((vel[2] - 1.25).abs() < 1e-12, "{vel:?}");
+    let source_file = dir.join("state.bsp");
+    std::fs::write(
+        &source_file,
+        build_daf(Order::Little, std::slice::from_ref(&segment)),
+    )
+    .unwrap();
+    let out = dir.join("state.octant");
+    convert_to(std::slice::from_ref(&source_file), &out).unwrap();
+    let data = std::fs::read(&out).unwrap();
+    let view = container4::parse(&data).unwrap();
+    assert_eq!(view.sections.len(), 1);
+    let section = &view.sections[0];
+    let numeric = section.numeric.unwrap();
+    assert_eq!(numeric.degree_or_window, 71);
+    let bank = &data[section.term_offset as usize..][..section.term_len as usize];
+    let data_off = numeric.data_off as usize;
+    for (record_index, line) in [&line0, &line1].into_iter().enumerate() {
+        for (word, want) in line.iter().enumerate() {
+            let got =
+                container4::read_f64(bank, data_off + (record_index * dlsize + word) * 8).unwrap();
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+    }
+    let tags_off = numeric.time_tags_off as usize;
+    for (i, epoch) in epochs.iter().enumerate() {
+        let got = container4::read_f64(bank, tags_off + i * 8).unwrap();
+        assert_eq!(got.to_bits(), epoch.to_bits());
+    }
+    let converted_line1 = (0..dlsize)
+        .map(|word| container4::read_f64(bank, data_off + (dlsize + word) * 8).unwrap())
+        .collect::<Vec<_>>();
+    let expected_line1 = reference_mda_state(15, &line1, 225.0);
+    let actual_line1 = reference_mda_state(15, &converted_line1, 225.0);
+    assert_eq!(
+        actual_line1.0.map(f64::to_bits),
+        expected_line1.0.map(f64::to_bits)
+    );
+    assert_eq!(
+        actual_line1.1.map(f64::to_bits),
+        expected_line1.1.map(f64::to_bits)
+    );
+    assert!((expected_line1.0[0] - 29.125).abs() < 1e-12);
+    assert!((expected_line1.0[1] + 44.25).abs() < 1e-12);
+    assert!((expected_line1.0[2] - 19.875).abs() < 1e-12);
+
+    let metadata_offset = usize::try_from(view.header.metadata_offset).unwrap();
+    let metadata_len = usize::try_from(view.header.metadata_len).unwrap();
+    let metadata =
+        std::str::from_utf8(&data[metadata_offset..metadata_offset + metadata_len]).unwrap();
+    assert!(
+        metadata
+            .contains("\"spk_type\":21,\"dlsize\":71,\"maxdim\":15,\"coverage\":{\"start_jd\":"),
+        "{metadata}"
+    );
+    assert!(metadata.contains("\"validity_start_jd\":"), "{metadata}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn type21_mutations_are_typed_errors_without_panics() {
+    let maxdim = 15_usize;
+    let dlsize = 4 * maxdim + 11;
+    let (base, base_epochs) = type21_words(maxdim, 1, 100.0, 100.0);
+    let base_end = base_epochs[0];
+    let trailer_maxdim = base.len() - 2;
+    let trailer_n = base.len() - 1;
+    assert!(parse_type21_words(&base, 100.0, base_end).is_ok());
+
+    let mut words = base.clone();
+    words[trailer_maxdim] = 14.0;
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::MaxdimOutOfRange { maxdim: 14 })
+    ));
+    words[trailer_maxdim] = 26.0;
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::MaxdimOutOfRange { maxdim: 26 })
+    ));
+    words[trailer_maxdim] = 15.5;
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::NotInteger { .. })
+    ));
+    // Valid MAXDIM but DLSIZE derived from it no longer matches the words.
+    words[trailer_maxdim] = 16.0;
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::WordCountMismatch { .. })
+    ));
+    words[trailer_maxdim] = 15.0;
+    words[trailer_maxdim] = f64::NAN;
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::NotInteger { .. })
+    ));
+    words = base.clone();
+    words[trailer_n] = 0.0;
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::ZeroRecords)
+    ));
+    words[trailer_n] = 2.0;
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::WordCountMismatch { .. })
+    ));
+    words = base.clone();
+    words[trailer_n] = f64::INFINITY;
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::NotInteger { .. })
+    ));
+    // Extra and missing words.
+    words = base.clone();
+    words.insert(0, 0.0);
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::WordCountMismatch { .. })
+    ));
+    words = base.clone();
+    words.remove(0);
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::WordCountMismatch { .. })
+    ));
+    // NaN/Inf inside difference lines.
+    words = base.clone();
+    words[0] = f64::NAN;
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::NonFiniteLine {
+            record: 0,
+            word: 0,
+            ..
+        })
+    ));
+    words = base.clone();
+    words[2] = f64::INFINITY;
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::NonFiniteLine {
+            record: 0,
+            word: 2,
+            ..
+        })
+    ));
+    // KQMAX1 / KQ / G validation.
+    let kqmax1_index = 4 * maxdim + 7;
+    words = base.clone();
+    words[kqmax1_index] = 3.0;
+    assert!(parse_type21_words(&words, 100.0, base_end).is_ok());
+    words[1] = 0.0;
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::GZero {
+            record: 0,
+            index: 1
+        })
+    ));
+    words = base.clone();
+    words[kqmax1_index] = 1.0;
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::KqMax1OutOfRange { record: 0, .. })
+    ));
+    words[kqmax1_index] = 17.0;
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::KqMax1OutOfRange { record: 0, .. })
+    ));
+    words[kqmax1_index] = 2.5;
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::KqMax1OutOfRange { record: 0, .. })
+    ));
+    words = base.clone();
+    words[kqmax1_index + 1] = 0.0;
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::KqOutOfRange {
+            record: 0,
+            component: 0,
+            ..
+        })
+    ));
+    words[kqmax1_index + 1] = 1.0;
+    words[kqmax1_index + 3] = 16.0;
+    assert!(matches!(
+        parse_type21_words(&words, 100.0, base_end),
+        Err(daf::MdaError::KqOutOfRange {
+            record: 0,
+            component: 2,
+            ..
+        })
+    ));
+
+    // Epoch ordering, non-finite epochs and summary bounds.
+    let (mut two, two_epochs) = type21_words(maxdim, 2, 100.0, 100.0);
+    let two_end = two_epochs[1];
+    let epochs_index = 2 * dlsize;
+    assert!(parse_type21_words(&two, 100.0, two_end).is_ok());
+    two[epochs_index + 1] = two[epochs_index];
+    assert!(matches!(
+        parse_type21_words(&two, 100.0, two_end),
+        Err(daf::MdaError::EpochsNotIncreasing { index: 1, .. })
+    ));
+    two[epochs_index + 1] = two[epochs_index] - 50.0;
+    assert!(matches!(
+        parse_type21_words(&two, 100.0, two_end),
+        Err(daf::MdaError::EpochsNotIncreasing { index: 1, .. })
+    ));
+    two[epochs_index + 1] = two_epochs[1];
+    two[epochs_index] = f64::NAN;
+    assert!(matches!(
+        parse_type21_words(&two, 100.0, two_end),
+        Err(daf::MdaError::NonFiniteEpoch { index: 0, .. })
+    ));
+    assert!(matches!(
+        parse_type21_words(&base, 100.0, base_end + 0.5),
+        Err(daf::MdaError::EpochOutOfSummary { which: "last", .. })
+    ));
+    let (fresh_two, fresh_two_epochs) = type21_words(maxdim, 2, 100.0, 100.0);
+    assert!(matches!(
+        parse_type21_words(&fresh_two, fresh_two_epochs[0] + 50.0, fresh_two_epochs[1]),
+        Err(daf::MdaError::EpochOutOfSummary { which: "first", .. })
+    ));
+
+    // Directory boundary N = 100 and broken directory entries.
+    let (mut hundred, hundred_epochs) = type21_words(maxdim, 100, 100.0, 10.0);
+    let hundred_end = hundred_epochs[99];
+    let directory_index = 100 * (dlsize + 1);
+    assert!(parse_type21_words(&hundred, 100.0, hundred_end).is_ok());
+    hundred[directory_index] += 1.0;
+    assert!(matches!(
+        parse_type21_words(&hundred, 100.0, hundred_end),
+        Err(daf::MdaError::DirectoryMismatch { index: 0, .. })
+    ));
+    hundred[directory_index] = f64::NAN;
+    assert!(matches!(
+        parse_type21_words(&hundred, 100.0, hundred_end),
+        Err(daf::MdaError::NonFiniteDirectory { index: 0, .. })
+    ));
+    let (mut missing_directory, _) = type21_words(maxdim, 100, 100.0, 10.0);
+    missing_directory.remove(directory_index);
+    assert!(matches!(
+        parse_type21_words(&missing_directory, 100.0, hundred_end),
+        Err(daf::MdaError::WordCountMismatch { .. })
+    ));
+
+    // target == center is rejected by the DAF summary layer.
+    let same = SyntheticSegment::new(10, 10, 1, 21, 100.0, base_end, base.clone());
+    let bytes = build_daf(Order::Little, &[same]);
+    let error = daf::parse(&bytes).unwrap_err();
+    assert!(error.contains("target == center"), "{error}");
+
+    // Random byte mutations never panic in conversion/validation.
+    let valid = build_daf(
+        Order::Little,
+        &[SyntheticSegment::new(
+            20002060,
+            10,
+            1,
+            21,
+            100.0,
+            base_end,
+            base.clone(),
+        )],
+    );
+    let mut state = 0x0bad_5eed_1234_5678_u64;
+    for _ in 0..100 {
+        let mut mutated = valid.clone();
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let at = (state as usize) % mutated.len();
+        mutated[at] = (state >> 32) as u8;
+        if let Ok(info) = daf::parse(&mutated) {
+            if let Some(summary) = info.summaries.first() {
+                let _ = daf::parse_type21(&mutated, info.endian, summary);
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_inspect_prints_type21_maxdim_n_and_coverage() {
+    let dir = temp_dir("type21-inspect");
+    let (segment, _) = type21_segment(20002060, 10, 1, 15, 100, 100.0, 10.0);
+    let file = dir.join("type21.bsp");
+    std::fs::write(&file, build_daf(Order::Little, &[segment])).unwrap();
+    let output =
+        super::run_cli(&["inspect".to_string(), file.to_string_lossy().into_owned()]).unwrap();
+    assert!(output.contains("spk_type=21"), "{output}");
+    assert!(output.contains("maxdim=15"), "{output}");
+    assert!(output.contains("dlsize=71"), "{output}");
+    assert!(output.contains("n=100"), "{output}");
+    assert!(output.contains("coverage_jd="), "{output}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn real_de440s_optional_smoke() {
     let path = Path::new("/tmp/jpl-test/de440s.bsp");
     if !path.exists() {
@@ -928,112 +1463,207 @@ fn real_de440s_optional_smoke() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-fn minimal_v5_container(metadata: &str) -> Vec<u8> {
-    use crate::container4::{
-        BANK_MODE_LINEAR_PER_TERM, BankData, LinearTerm, SectionInput, SectionSpec,
-        TIME_UNIT_MILLENNIUM, build,
-    };
-    let terms = [LinearTerm {
-        s: 1.0,
-        c: -2.0,
-        phi0: 0.5,
-        phi1: 1.5,
-    }];
-    let spec = SectionSpec {
-        body_id: 1,
-        frame: 1,
-        coordinate_system: 1,
-        units: 1,
-        time_scale: 1,
-        kind: 2,
-        alpha: 0,
-        coordinate: 1,
-        validity_start: 2_400_000.0,
-        validity_end: 2_500_000.0,
-        series_id: 0,
-        time_unit: TIME_UNIT_MILLENNIUM,
-        bank_mode: BANK_MODE_LINEAR_PER_TERM,
-        arg_count: 0,
-        coef_count: 0,
-        arg_set: 0,
-        param_set: 0,
-        arg_ids: [0; 17],
-        arg_max_power: 0,
-        cal_kind: 0,
-        cal_count: 0,
-        cal_param_ids: [0; 8],
-        has_period: false,
-    };
-    let input = SectionInput {
-        spec: &spec,
-        bank: BankData::LinearPerTerm { terms: &terms },
-    };
-    build(1, metadata, &[input]).expect("build v5").bytes
-}
+#[test]
+fn source_manifest_provenance_is_copied_and_validated() {
+    let dir = temp_dir("manifest");
+    let (segment, _) = type21_segment(20002060, 10, 1, 15, 1, 100.0, 100.0);
+    let source = dir.join("chunk-0001.bsp");
+    std::fs::write(&source, build_daf(Order::Little, &[segment])).unwrap();
+    let manifest = dir.join("manifest.json");
+    let manifest_text = r#"{
+  "schema": 1,
+  "source": "JPL Horizons",
+  "generator": "scripts/fetch-horizons-spk.sh",
+  "target": 20002060,
+  "center": 10,
+  "frame_id": 1,
+  "spk_type": 21,
+  "name": "Chiron",
+  "solution": "JPL#171",
+  "model_pars": {"center_source": "DE-0441LE-0441", "small_body_perturbers": "SB441-N16"},
+  "license": "NASA/JPL Horizons; fetch-only",
+  "coverage": {"start_jd": 2451545.0, "end_jd": 2451550.0},
+  "fetched_at": "2026-12-22T11:21:20Z",
+  "upstream_sha256": ["aa", "bb"],
+  "chunks": [{"file": "chunk-0001.bsp", "bytes": 1, "sha256": "00", "response_sha256": "11"}]
+}"#;
+    std::fs::write(&manifest, manifest_text).unwrap();
+    let out = dir.join("chiron.octant");
+    let report = super::run_cli(&[
+        "convert".to_string(),
+        "--raw".to_string(),
+        source.to_string_lossy().into_owned(),
+        "--source-manifest".to_string(),
+        manifest.to_string_lossy().into_owned(),
+        "--out".to_string(),
+        out.to_string_lossy().into_owned(),
+    ])
+    .unwrap();
+    assert!(report.contains("sections=1"), "{report}");
+    let data = std::fs::read(&out).unwrap();
+    let view = container4::parse(&data).unwrap();
+    let metadata_offset = usize::try_from(view.header.metadata_offset).unwrap();
+    let metadata_len = usize::try_from(view.header.metadata_len).unwrap();
+    let metadata =
+        std::str::from_utf8(&data[metadata_offset..metadata_offset + metadata_len]).unwrap();
+    assert!(metadata.contains("\"provenance\":{"), "{metadata}");
+    assert!(
+        metadata.contains("\"source\":\"JPL Horizons\""),
+        "{metadata}"
+    );
+    assert!(metadata.contains("\"solution\":\"JPL#171\""), "{metadata}");
+    assert!(
+        metadata.contains("\"small_body_perturbers\":\"SB441-N16\""),
+        "{metadata}"
+    );
+    assert!(
+        metadata.contains("\"license\":\"NASA/JPL Horizons; fetch-only\""),
+        "{metadata}"
+    );
+    assert!(
+        metadata.contains("\"fetched_at\":\"2026-12-22T11:21:20Z\""),
+        "{metadata}"
+    );
+    assert!(metadata.contains("\"chunk_count\":1"), "{metadata}");
+    assert!(metadata.contains("\"manifest_sha256\":\""), "{metadata}");
+    // Canonical provenance fields are also present at the top level of the
+    // metadata object (not only nested inside `"provenance"`).
+    assert!(
+        metadata.contains("\"upstream_sha256\":[\"aa\",\"bb\"]"),
+        "{metadata}"
+    );
+    assert!(metadata.contains("\"solution\":\"JPL#171\""), "{metadata}");
+    assert!(
+        metadata.contains("\"license\":\"NASA/JPL Horizons; fetch-only\""),
+        "{metadata}"
+    );
+    assert!(
+        metadata.contains("\"fetched_at\":\"2026-12-22T11:21:20Z\""),
+        "{metadata}"
+    );
+    assert!(metadata.contains("\"target\":20002060"), "{metadata}");
+    assert!(metadata.contains("\"center\":10"), "{metadata}");
+    // The source list still carries the auto-collected input digest.
+    assert!(
+        metadata.contains("\"sources\":[{\"file\":\"chunk-0001.bsp\""),
+        "{metadata}"
+    );
 
-/// Converts a v5 container fixture into the equivalent v4 container (content
-/// bytes unchanged) so rewrap-v5 can be tested byte-for-byte.
-fn downgrade_v5_to_v4(v5: &[u8]) -> Vec<u8> {
-    let chunk_table_offset = container4::read_u64(v5, 120).unwrap() as usize;
-    let mut v4 = v5[..chunk_table_offset].to_vec();
-    v4[8..10].copy_from_slice(&4_u16.to_le_bytes());
-    let flags = container4::read_u32(&v4, 16).unwrap() & !container4::HEADER_FLAG_CHUNKED_SHA256;
-    v4[16..20].copy_from_slice(&flags.to_le_bytes());
-    v4[24..32].copy_from_slice(&(chunk_table_offset as u64).to_le_bytes());
-    v4[120..128].copy_from_slice(&0_u64.to_le_bytes());
-    let digest = crate::sha256::hash(&v4[128..]);
-    v4[56..88].copy_from_slice(&digest);
-    v4
+    // A manifest that disagrees with the segment target is rejected.
+    let wrong = dir.join("wrong.json");
+    std::fs::write(&wrong, manifest_text.replace("20002060", "2000433")).unwrap();
+    let error = convert::convert(
+        std::slice::from_ref(&source),
+        &dir.join("wrong.octant"),
+        &[],
+        false,
+        Some(&wrong),
+    )
+    .unwrap_err();
+    assert!(error.contains("target"), "{error}");
+
+    // Malformed JSON is rejected without panicking.
+    let bad = dir.join("bad.json");
+    std::fs::write(&bad, b"{\"schema\":1,\"source\":").unwrap();
+    let error = convert::convert(
+        std::slice::from_ref(&source),
+        &dir.join("bad.octant"),
+        &[],
+        false,
+        Some(&bad),
+    )
+    .unwrap_err();
+    assert!(error.contains("source manifest"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
-fn rewrap_v4_to_v5_is_lossless_and_deterministic() {
-    let dir = temp_dir("rewrap");
-    for metadata in ["", r#"{"citation":"rewrap"}"#] {
-        let v5 = minimal_v5_container(metadata);
-        let v4 = downgrade_v5_to_v4(&v5);
-        let input = dir.join("in-v4.octant");
-        let output = dir.join("out-v5.octant");
-        std::fs::write(&input, &v4).unwrap();
-        let report = convert::rewrap_v4_to_v5(&input, &output).unwrap();
-        assert!(report.contains("v4 -> v5"));
-        let rewrapped = std::fs::read(&output).unwrap();
-        assert_eq!(rewrapped, v5, "rewrap must be byte-identical to v5 build");
-        assert_eq!(
-            container4::parse(&rewrapped).unwrap().header.format_version,
-            5
-        );
-        // Re-run to the same output: deterministic bytes.
-        convert::rewrap_v4_to_v5(&input, &output).unwrap();
-        assert_eq!(std::fs::read(&output).unwrap(), v5);
-        // CLI path.
-        let cli = super::run_cli(&[
-            "rewrap-v5".to_string(),
-            "--in".to_string(),
-            input.to_string_lossy().into_owned(),
-            "--out".to_string(),
-            output.to_string_lossy().into_owned(),
-        ])
-        .unwrap();
-        assert!(cli.contains("rewrapped v4 -> v5"));
-    }
-    // Multi-chunk content (> 4 MiB) crosses chunk boundaries losslessly.
-    let metadata = "x".repeat(4 * 1024 * 1024 + 123);
-    let v5 = minimal_v5_container(&metadata);
-    let view = container4::parse(&v5).unwrap();
-    assert_eq!(view.header.chunk_count, 2);
-    let v4 = downgrade_v5_to_v4(&v5);
-    let input = dir.join("big-v4.octant");
-    let output = dir.join("big-v5.octant");
-    std::fs::write(&input, &v4).unwrap();
-    convert::rewrap_v4_to_v5(&input, &output).unwrap();
-    assert_eq!(std::fs::read(&output).unwrap(), v5);
-    // Corrupt v4 payload is rejected before writing output.
-    let mut bad = v4.clone();
-    let last = bad.len() - 1;
-    bad[last] ^= 0x55;
-    std::fs::write(&input, &bad).unwrap();
-    let error = convert::rewrap_v4_to_v5(&input, &output).unwrap_err();
-    assert!(error.contains("v4 payload SHA-256 mismatch"), "{error}");
+fn source_manifest_derives_upstream_hashes_in_metadata() {
+    let dir = temp_dir("manifest-derived");
+    let (segment, _) = type21_segment(20002060, 10, 1, 15, 1, 100.0, 100.0);
+    let source = dir.join("chunk-0001.bsp");
+    std::fs::write(&source, build_daf(Order::Little, &[segment])).unwrap();
+    let manifest = dir.join("manifest.json");
+    // Horizons manifests without a top-level upstream_sha256 derive it from
+    // chunks[].sha256 (both string and array forms are accepted).
+    let manifest_text = r#"{
+  "schema": 1,
+  "source": "JPL Horizons",
+  "target": 20002060,
+  "center": 10,
+  "frame_id": 1,
+  "spk_type": 21,
+  "solution": "JPL#171",
+  "chunks": [
+    {"file": "chunk-0001.bsp", "sha256": "1111"},
+    {"file": "chunk-0002.bsp", "sha256": "2222"}
+  ]
+}"#;
+    std::fs::write(&manifest, manifest_text).unwrap();
+    let out = dir.join("chiron.octant");
+    let report = super::run_cli(&[
+        "convert".to_string(),
+        "--raw".to_string(),
+        source.to_string_lossy().into_owned(),
+        "--source-manifest".to_string(),
+        manifest.to_string_lossy().into_owned(),
+        "--out".to_string(),
+        out.to_string_lossy().into_owned(),
+    ])
+    .unwrap();
+    assert!(report.contains("sections=1"), "{report}");
+    let data = std::fs::read(&out).unwrap();
+    let view = container4::parse(&data).unwrap();
+    let metadata_offset = usize::try_from(view.header.metadata_offset).unwrap();
+    let metadata_len = usize::try_from(view.header.metadata_len).unwrap();
+    let metadata =
+        std::str::from_utf8(&data[metadata_offset..metadata_offset + metadata_len]).unwrap();
+    assert!(
+        metadata.contains("\"upstream_sha256\":[\"1111\",\"2222\"]"),
+        "{metadata}"
+    );
+    assert!(metadata.contains("\"chunk_count\":2"), "{metadata}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn failed_convert_removes_temporary_file() {
+    let dir = temp_dir("temp-cleanup");
+    let (segment, _) = type21_segment(20002060, 10, 1, 15, 1, 100.0, 100.0);
+    let source = dir.join("chunk-0001.bsp");
+    std::fs::write(&source, build_daf(Order::Little, &[segment])).unwrap();
+
+    // A directory as output makes the final rename fail after the temporary
+    // file has been written and verified. The guard must clean it up.
+    let out_dir = dir.join("out-dir");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let error =
+        convert::convert(std::slice::from_ref(&source), &out_dir, &[], false, None).unwrap_err();
+    assert!(error.contains("cannot rename"), "{error}");
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temporary files left after failure: {leftovers:?}"
+    );
+
+    // A successful conversion also leaves no temporary file behind.
+    let output = dir.join("ok.octant");
+    convert_to(std::slice::from_ref(&source), &output).unwrap();
+    assert!(output.is_file());
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temporary files left after success: {leftovers:?}"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }

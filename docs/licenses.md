@@ -29,16 +29,22 @@ Octant различает три вещи, которые часто смеши�
 | SPK-ядра JPL/NAIF и преобразованные контейнеры DE | загружаются/преобразуются во временный каталог/кэш | условия NASA/JPL-Caltech/NAIF; проект не заявляет лицензию на них | **Нет**, только загрузка |
 | Fortran и бинарники ELP2000-82B | только архив вышестоящего источника | неясно | **Нет** |
 | Исходники Fortran VSOP87 | только архив вышестоящего источника | неясно | **Нет** |
+| Каталог малых тел MPCORB/SBDB (`small-bodies.octant`) | загружается/собирается в кэш вне git (`scripts/fetch-small-body-catalog.sh`, `xtask catalog`) | MPC: условия и атрибуция Minor Planet Center; SBDB: NASA/JPL SSD Fair Use; контейнер — производная данных | **Нет**, только загрузка |
+| Horizons SPK малых тел | загружается в кэш вне git (`scripts/fetch-horizons-spk.sh`) | NASA/JPL Horizons Terms of Use/Fair Use (последовательные запросы ≤ 200 лет) | **Нет**, только загрузка |
+| Код `octant-catalog` | `crates/octant-catalog/**` | `MIT OR Apache-2.0` (только код, не данные) | Да, как код |
 | Сторонние крейты | `Cargo.lock` | собственные лицензии (сегодня все разрешительные) | через crates.io, не вендорятся |
 
-Архив, создаваемый `scripts/package-data.sh` (`octant-data-v5.tar.zst`),
-содержит шесть аналитических контейнеров v5 (VSOP87 и ELP2000-82B; те же
-коэффициенты, что в v4, с таблицами chunked SHA-256), три манифеста
+Архив, создаваемый `scripts/package-data.sh` (`octant-data-v6.tar.zst`),
+содержит шесть аналитических контейнеров v6 (VSOP87 и ELP2000-82B; те же
+коэффициенты и раскладка банков `OCTBANK5`, `format_version = 6`,
+`term_schema = 9`, домен `OCTANT-V6-CHUNKED-SHA256`), три манифеста
 (`manifest-vsop87.toml`, `manifest-elp82b.toml` и объединённый индекс
-`manifest.toml`, все v5), оба файла происхождения, `NOTICE` и `SHA256SUMS`. Он
+`manifest.toml`, все v6), оба файла происхождения, `NOTICE` и `SHA256SUMS`.
+Текущий архив — **2 978 176 Б**, SHA-256
+`e021663cec476564595869cb4d4e8aa11ccb7c278e47279770796db69d944498`. Он
 никогда не содержит планетарные данные
-VSOP2013/VSOP2010/TOP2013/TOP2010, ELP/MPP02, INPOP21a, EPM2021/EPM2021H или
-данные JPL/NAIF SPK/DE.
+VSOP2013/VSOP2010/TOP2013/TOP2010, ELP/MPP02, INPOP21a, EPM2021/EPM2021H,
+данные JPL/NAIF SPK/DE, Horizons SPK малых тел или каталог MPCORB/SBDB.
 
 ## 1. Программное обеспечение
 
@@ -194,7 +200,7 @@ Observatoire de Paris) и <https://ftp.iaaras.ru/pub/epm/EPM2021/SPICE/>,
   `Content-Length`/SHA-256 и записывают `SHA256SUMS.<source>`; преобразование
   использует потоковую команду `cargo xtask spk convert`, а полученные
   контейнеры остаются только локальными кэшами. SPK-части EPM2021 и EPM2021H
-  локально преобразованы в 22-секционные контейнеры v5; `.bpc` лунной
+  локально преобразованы в 22-секционные контейнеры v6; `.bpc` лунной
   либрации не конвертируется. Условия вышестоящих источников не меняются; см.
   [`numerical-sources.md`](numerical-sources.md).
 
@@ -229,8 +235,9 @@ MIT/Apache.
 
 
 `data/vsop87/octant/*.octant` и `data/elp82b/octant/elp82b.octant` — это
-воспроизводимые побайтово преобразования v5 сырых серий (chunked SHA-256; те
-же коэффициенты, что в v4; см. `docs/container.md`). Они содержат те же
+воспроизводимые побайтово преобразования v6 сырых серий (chunked SHA-256;
+раскладка банков `OCTBANK5` та же, что в v4/v5; см. `docs/container.md`). Они
+содержат те же
 числовые коэффициенты, что и исходные данные, и поэтому несут **ту же
 атрибуцию и то же принятие риска**, что и сырые файлы. Они не
 перелицензируются под MIT/Apache-2.0.
@@ -293,7 +300,30 @@ Standards Of Fundamental Astronomy Board, IAU и участников для п�
 авторитетного списка. Их тексты лицензий в этом репозитории не
 воспроизводятся.
 
-## 11. Чек-лист распространения
+## 11. Малые тела: MPCORB, SBDB и Horizons (только загрузка)
+
+- **MPCORB** (<https://minorplanetcenter.net/>) — выгрузка Minor Planet
+  Center. Условия использования/авторские права MPC требуют указания
+  источника (Minor Planet Center); данные не входят в Octant. Скрипт
+  `scripts/fetch-small-body-catalog.sh` требует `--accept-license` перед
+  сетевыми запросами; `xtask catalog build` только читает локальные файлы.
+- **Small-Body Database (SBDB)** (<https://ssd.jpl.nasa.gov/>) и **Horizons**
+  (<https://ssd.jpl.nasa.gov/horizons/>) — NASA/JPL Solar System Dynamics;
+  использование подчинено NASA/JPL/Caltech и JPL SSD Fair Use; требуется
+  атрибуция NASA/JPL. `scripts/fetch-small-body-catalog.sh` и
+  `scripts/fetch-horizons-spk.sh` пишут только в кэш вне репозитория,
+  используют последовательные HTTPS-запросы с лимитами и не перераспространяют
+  данные; Horizons-запросы ограничены ≤ 200 лет на запрос.
+- **Каталог `small-bodies.octant` (`OCTCAT1`)** и **SPK малых тел** — локальные
+  производные артефакты пользователя; их нельзя коммитить, вендорить в крейты,
+  включать в релизный архив или публиковать без разрешения. Алиасы в каталоге
+  берутся только из полей источника; истинность/полнота данных — на стороне
+  MPC/JPL.
+- `octant-catalog` и скрипты распространяются под `MIT OR Apache-2.0`; это не
+  перелицензирует MPC/SBDB/Horizons-данные и производные контейнеры. См.
+  [`small-bodies.md`](small-bodies.md) и `NOTICE`.
+
+## 12. Чек-лист распространения
 
 Перед публикацией форка, архива или контейнера:
 
@@ -316,5 +346,7 @@ Standards Of Fundamental Astronomy Board, IAU и участников для п�
    `./scripts/check-crate-contents.sh`.
 7. Если вы изменяете данные или преобразование, явно укажите это; вышестоящие
    теории не отвечают за ваши изменения.
-8. Проведите собственную юридическую оценку; этот документ не является
+8. Не коммитьте и не включайте в архив/крейты Horizons SPK, `small-bodies.octant`
+   или выгрузки MPCORB/SBDB; сохраняйте атрибуцию MPC и NASA/JPL SSD.
+9. Проведите собственную юридическую оценку; этот документ не является
    юридической консультацией.

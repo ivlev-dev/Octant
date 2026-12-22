@@ -1,4 +1,4 @@
-//! `elpmpp02 convert`: build fetch-only ELP/MPP02 v5 containers.
+//! `elpmpp02 convert`: build fetch-only ELP/MPP02 v6 containers.
 
 use std::fs;
 use std::io::Write as _;
@@ -189,7 +189,7 @@ pub fn run(config: &Config) -> Result<String, String> {
 
     let mut report = String::new();
     report.push_str("ELP/MPP02 data: IMCCE/SYRTE; fetch-only, do not commit or redistribute\n");
-    report.push_str("  layout: v5 multi-argument OCTBANK4 (term_schema 8, bank_version 4)\n");
+    report.push_str("  layout: v6 multi-argument OCTBANK5 (term_schema 9, bank_version 5)\n");
     report.push_str(&format!(
         "  raw: {} files, {} bytes, every SHA-256 verified\n",
         inputs::SOURCES.len(),
@@ -255,7 +255,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn synthetic_section_builds_a_valid_v5_container() {
+    fn synthetic_section_builds_a_valid_v6_container() {
         let section = SectionTerms {
             coordinate: 1,
             series_id: 1,
@@ -269,7 +269,7 @@ mod tests {
         let built = build_container(&[section], Variant::Llr).expect("built");
         let view = container4::parse(&built.bytes).expect("parses");
         assert_eq!(view.header.theory_id, THEORY_ID);
-        assert_eq!(view.header.format_version, 5);
+        assert_eq!(view.header.format_version, 6);
         assert_eq!(view.sections.len(), 1);
         assert_eq!(view.sections[0].arg_set, 2);
         assert_eq!(view.sections[0].param_set, 2);

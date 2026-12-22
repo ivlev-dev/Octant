@@ -350,7 +350,7 @@ pub fn run(config: &crate::elp82b::Config) -> Result<String, String> {
 
     let main_terms = output.dataset.group_terms(Group::Main);
     let mut report = String::new();
-    report.push_str("converted ELP2000-82B to octant v5:\n");
+    report.push_str("converted ELP2000-82B to octant v6:\n");
     report.push_str(&format!(
         "  layout: main multi-arg (bank_mode {BANK_MODE_MULTI_ARG}), \
          perturbations linear per-term (bank_mode {BANK_MODE_LINEAR_PER_TERM}), \
@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn builds_all_sections_and_terms_deterministically() {
         let output = build_outputs(&raw_dir()).expect("build");
-        assert_eq!(output.view.header.format_version, 5);
+        assert_eq!(output.view.header.format_version, 6);
         assert_eq!(output.view.sections.len(), spec::TOTAL_SECTIONS);
         let terms: u64 = output
             .view

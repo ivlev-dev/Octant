@@ -5,13 +5,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use octant_data::ids::{BankKind, NumericEncoding, SeriesKind, TermSchema, TimeUnit};
 use octant_data::{
-    CHUNK_SIZE, Container, DataError, ENDIANNESS_MARKER, FORMAT_VERSION_V5,
-    HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, MAGIC, NUMERIC_BANK_HEADER_LEN, NUMERIC_BANK_MAGIC,
-    NUMERIC_BANK_VERSION, NUMERIC_DESCRIPTOR_LEN, NUMERIC_FLAG_DERIVED_VELOCITY,
-    NUMERIC_FLAG_HAS_BLOCK_INDEX, NUMERIC_FLAG_LAGRANGE, NUMERIC_FLAG_LAGRANGE18,
-    NUMERIC_FLAG_NORMALIZED_KM, NUMERIC_FLAG_SPLIT_HERMITE, NUMERIC_FLAG_STORED_VELOCITY,
-    NUMERIC_FLAG_UNIFORM_GRID, NUMERIC_FLAG_VELOCITY_ONLY, ROOT_DOMAIN, SECTION_LEN, TermView,
-    Verify,
+    CHUNK_SIZE, Container, DataError, ENDIANNESS_MARKER, EXTENSION_FLAG_CRITICAL, EXTENSION_MAGIC,
+    EXTENSION_VERSION, FORMAT_VERSION_V6, HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, MAGIC,
+    NUMERIC_BANK_HEADER_LEN, NUMERIC_BANK_MAGIC, NUMERIC_BANK_VERSION, NUMERIC_DESCRIPTOR_LEN,
+    NUMERIC_FLAG_DERIVED_VELOCITY, NUMERIC_FLAG_HAS_BLOCK_INDEX, NUMERIC_FLAG_LAGRANGE,
+    NUMERIC_FLAG_LAGRANGE18, NUMERIC_FLAG_NORMALIZED_KM, NUMERIC_FLAG_SPLIT_HERMITE,
+    NUMERIC_FLAG_STORED_VELOCITY, NUMERIC_FLAG_UNIFORM_GRID, NUMERIC_FLAG_VELOCITY_ONLY,
+    ROOT_DOMAIN, SECTION_LEN, TermView, Verify,
 };
 
 const SECTION_BASE: usize = HEADER_LEN;
@@ -178,7 +178,7 @@ fn container_from_bank(bank: &[u8], fields: &BankFields) -> Vec<u8> {
     let content_len = align(BANK_BASE + bank.len(), 64);
     let mut bytes = vec![0_u8; content_len];
     bytes[..8].copy_from_slice(&MAGIC);
-    w16(&mut bytes, 8, FORMAT_VERSION_V5);
+    w16(&mut bytes, 8, FORMAT_VERSION_V6);
     w32(&mut bytes, 16, HEADER_FLAG_CHUNKED_SHA256);
     w16(&mut bytes, 10, HEADER_LEN as u16);
     w32(&mut bytes, 12, ENDIANNESS_MARKER);
@@ -195,7 +195,7 @@ fn container_from_bank(bank: &[u8], fields: &BankFields) -> Vec<u8> {
     w16(&mut bytes, base + 4, 3); // KmRad
     bytes[base + 6] = 1; // TDB
     bytes[base + 7] = fields.encoding.series_kind().id();
-    w16(&mut bytes, base + 8, TermSchema::Universal.id());
+    w16(&mut bytes, base + 8, TermSchema::UniversalV6.id());
     bytes[base + 10] = BankKind::Numerical.id();
     bytes[base + 11] = 1;
     wi32(&mut bytes, base + 12, 5); // ICRF/J2000
@@ -554,11 +554,12 @@ fn build_tabular_variant(
 }
 
 fn build_enc5() -> Vec<u8> {
-    build_enc5_with_stride(align(3 * 8, 64))
+    build_enc5_with_stride(71 * 8)
 }
 
 fn build_enc5_with_stride(stride: usize) -> Vec<u8> {
-    let dlsize = 3_usize;
+    let dlsize = 71_usize;
+    let maxdim = 15_usize;
     let record_count = 2_usize;
     let payload = dlsize * 8;
     assert!(stride >= payload && stride % 8 == 0);
@@ -569,10 +570,14 @@ fn build_enc5_with_stride(stride: usize) -> Vec<u8> {
         for j in 0..dlsize {
             wf64(&mut bank, base + j * 8, (record * 10 + j) as f64);
         }
+        wf64(&mut bank, base + (4 * maxdim + 7) * 8, 2.0);
+        wf64(&mut bank, base + (4 * maxdim + 8) * 8, 1.0);
+        wf64(&mut bank, base + (4 * maxdim + 9) * 8, 1.0);
+        wf64(&mut bank, base + (4 * maxdim + 10) * 8, 1.0);
     }
     bank.resize(tags_off, 0);
-    bank.extend_from_slice(&10.0_f64.to_le_bytes());
-    bank.extend_from_slice(&20.0_f64.to_le_bytes());
+    bank.extend_from_slice(&1_000_000.0_f64.to_le_bytes());
+    bank.extend_from_slice(&2_000_000.0_f64.to_le_bytes());
     pad64(&mut bank);
     let full = BankFields {
         encoding: NumericEncoding::Mda,
@@ -588,7 +593,7 @@ fn build_enc5_with_stride(stride: usize) -> Vec<u8> {
         grid_inv: 0.0,
         pos_coeffs: 0,
         vel_coeffs: 0,
-        component_count: 0,
+        component_count: 6,
         degree_or_window: dlsize as u16,
         record_stride: stride as u32,
         descriptor_stride: 0,
@@ -757,10 +762,10 @@ fn encoding1_uniform_fixed_valid_views_and_rejections() {
     base[BANK_BASE] = b'X';
     assert_eq!(expect_err(&base), DataError::CorruptSection);
     let mut bytes = build_enc1(true, 1, 0);
-    w16(&mut bytes, BANK_BASE + 8, 3);
+    w16(&mut bytes, BANK_BASE + 8, 4);
     assert_eq!(
         expect_err(&bytes),
-        DataError::UnsupportedBankVersion { found: 3 }
+        DataError::UnsupportedBankVersion { found: 4 }
     );
     let mut bytes = build_enc1(true, 1, 0);
     w16(&mut bytes, BANK_BASE + 14, 99);
@@ -792,7 +797,7 @@ fn encoding1_uniform_fixed_valid_views_and_rejections() {
 fn compact_fixed_strides_and_legacy_padding() {
     // Compact fixed strides are exactly the record payload (a multiple of 8):
     // encoding 1 (derived 72 B, stored 144 B), encoding 3 (96 B) and
-    // encoding 5 MDA (24 B records with 64-aligned time tags after a zero gap).
+    // encoding 5 MDA (71 * 8 B records with 64-aligned time tags after a gap).
     for stored in [false, true] {
         let payload = 3 * 3 * 8 * if stored { 2 } else { 1 };
         let bytes = build_enc1_with_stride(stored, -82, 0, payload);
@@ -867,7 +872,7 @@ fn compact_fixed_strides_and_legacy_padding() {
     w32(&mut short3, BANK_BASE + 96, (payload3 - 8) as u32);
     assert_eq!(expect_err(&short3), DataError::CorruptSection);
 
-    let payload5 = 3 * 8;
+    let payload5 = 71 * 8;
     let bytes5 = build_enc5_with_stride(payload5);
     let container = Container::parse(&bytes5, Verify::Payload).expect("compact MDA");
     let bank = container
@@ -877,7 +882,7 @@ fn compact_fixed_strides_and_legacy_padding() {
         .expect("bank");
     assert_eq!(bank.record_stride() as usize, payload5);
     assert_eq!(bank.mda_record(1).expect("record").get(2), Some(12.0));
-    assert_eq!(bank.time_tags().expect("tags").get(1), Some(20.0));
+    assert_eq!(bank.time_tags().expect("tags").get(1), Some(2_000_000.0));
     let legacy5 = build_enc5_with_stride(align(payload5, 64));
     let container = Container::parse(&legacy5, Verify::Payload).expect("padded MDA");
     assert_eq!(
@@ -1215,11 +1220,11 @@ fn encoding5_mda_valid_and_rejections() {
         .numeric_bank()
         .expect("bank");
     assert_eq!(bank.encoding(), NumericEncoding::Mda);
-    assert_eq!(bank.degree_or_window(), 3);
+    assert_eq!(bank.degree_or_window(), 71);
     let record = bank.mda_record(1).expect("record");
-    assert_eq!(record.len(), 3);
+    assert_eq!(record.len(), 71);
     assert_eq!(record.get(0), Some(10.0));
-    assert_eq!(bank.time_tags().expect("tags").get(1), Some(20.0));
+    assert_eq!(bank.time_tags().expect("tags").get(1), Some(2_000_000.0));
 
     let mut bytes = build_enc5();
     w32(&mut bytes, BANK_BASE + 16, 1);
@@ -1235,8 +1240,8 @@ fn encoding5_mda_valid_and_rejections() {
     ) as usize;
     wf64(&mut bytes, BANK_BASE + tags_off + 8, 5.0); // descending tags
     assert_eq!(expect_err(&bytes), DataError::CorruptSection);
-    let mut bytes = build_enc5();
-    bytes[BANK_BASE + 256 + 24] = 1; // non-zero record tail
+    let mut bytes = build_enc5_with_stride(align(71 * 8, 64));
+    bytes[BANK_BASE + 256 + 71 * 8] = 1; // non-zero record tail
     assert_eq!(expect_err(&bytes), DataError::CorruptSection);
     let mut bytes = build_enc5();
     wf64(&mut bytes, BANK_BASE + 256, f64::NAN);
@@ -1404,7 +1409,7 @@ fn numeric_sections_allow_negative_ids_overlap_and_frames() {
     let content_len = align(second_off + bank.len(), 64);
     let mut bytes = vec![0_u8; content_len];
     bytes[..8].copy_from_slice(&MAGIC);
-    w16(&mut bytes, 8, FORMAT_VERSION_V5);
+    w16(&mut bytes, 8, FORMAT_VERSION_V6);
     w16(&mut bytes, 10, HEADER_LEN as u16);
     w32(&mut bytes, 12, ENDIANNESS_MARKER);
     w32(&mut bytes, 16, HEADER_FLAG_CHUNKED_SHA256);
@@ -1498,7 +1503,7 @@ fn parallel_numeric_chunks_validate_and_report_corruption() {
     assert!(content_len >= 2 * 1024 * 1024);
     let mut bytes = vec![0_u8; content_len];
     bytes[..8].copy_from_slice(&MAGIC);
-    w16(&mut bytes, 8, FORMAT_VERSION_V5);
+    w16(&mut bytes, 8, FORMAT_VERSION_V6);
     w16(&mut bytes, 10, HEADER_LEN as u16);
     w32(&mut bytes, 12, ENDIANNESS_MARKER);
     w32(&mut bytes, 16, HEADER_FLAG_CHUNKED_SHA256);
@@ -1633,4 +1638,155 @@ fn numeric_prefixes_and_mutations_never_panic() {
             );
         }
     }
+}
+
+fn tlv_block(entries: &[(u16, u16, &[u8])]) -> Vec<u8> {
+    let mut out = vec![0_u8; 16];
+    out[..EXTENSION_MAGIC.len()].copy_from_slice(&EXTENSION_MAGIC);
+    w16(&mut out, 8, EXTENSION_VERSION);
+    w16(&mut out, 10, entries.len() as u16);
+    for &(tag, flags, value) in entries {
+        let header_start = out.len();
+        out.extend_from_slice(&[0_u8; 8]);
+        w16(&mut out, header_start, tag);
+        w16(&mut out, header_start + 2, flags);
+        w32(&mut out, header_start + 4, value.len() as u32);
+        out.extend_from_slice(value);
+        let padded = align(out.len(), 8);
+        out.resize(padded, 0);
+    }
+    out
+}
+
+fn with_numeric_extension(container: &[u8], extension: &[u8]) -> Vec<u8> {
+    let mut bytes = container.to_vec();
+    let old_bank_len = u64::from_le_bytes(
+        bytes[BANK_BASE + 32..BANK_BASE + 40]
+            .try_into()
+            .expect("bank len"),
+    ) as usize;
+    let new_bank_len = align(old_bank_len + extension.len(), 64);
+    bytes.truncate(BANK_BASE + old_bank_len);
+    bytes.resize(BANK_BASE + new_bank_len, 0);
+    bytes[BANK_BASE + old_bank_len..BANK_BASE + old_bank_len + extension.len()]
+        .copy_from_slice(extension);
+    w64(&mut bytes, BANK_BASE + 32, new_bank_len as u64);
+    w64(&mut bytes, SECTION_BASE + 40, new_bank_len as u64);
+    w64(&mut bytes, BANK_BASE + 168, old_bank_len as u64);
+    w64(&mut bytes, BANK_BASE + 176, extension.len() as u64);
+    let content_len = BANK_BASE + new_bank_len;
+    seal_v5(&mut bytes, content_len);
+    bytes
+}
+
+fn reseal_numeric(bytes: &mut Vec<u8>) {
+    let chunk_table_offset =
+        u64::from_le_bytes(bytes[120..128].try_into().expect("chunk table offset"));
+    seal_v5(bytes, chunk_table_offset as usize);
+}
+
+#[test]
+fn octnum5_extension_and_feature_fields() {
+    let valid_extension = tlv_block(&[(1, 0, b"source"), (2, 0, b"")]);
+    let bytes = with_numeric_extension(&build_enc5(), &valid_extension);
+    let container = parse_ok(&bytes);
+    let bank = container
+        .section(0)
+        .expect("section")
+        .numeric_bank()
+        .expect("bank");
+    assert_eq!(bank.encoding(), NumericEncoding::Mda);
+    assert_eq!(bank.mda_record(0).expect("record").get(0), Some(0.0));
+    assert_eq!(bank.mda_record(1).expect("record").get(0), Some(10.0));
+
+    let critical = tlv_block(&[(9, EXTENSION_FLAG_CRITICAL, b"x")]);
+    let bytes = with_numeric_extension(&build_enc5(), &critical);
+    assert_eq!(
+        expect_err(&bytes),
+        DataError::UnsupportedExtensionTag { tag: 9 }
+    );
+
+    let mut bad_padding = valid_extension.clone();
+    let value_end = 16 + 8 + 6;
+    bad_padding[value_end] = 1;
+    let bytes = with_numeric_extension(&build_enc5(), &bad_padding);
+    assert_eq!(expect_err(&bytes), DataError::CorruptExtension);
+
+    let mut wrong_version = valid_extension.clone();
+    w16(&mut wrong_version, 8, 3);
+    let bytes = with_numeric_extension(&build_enc5(), &wrong_version);
+    assert_eq!(
+        expect_err(&bytes),
+        DataError::UnsupportedBankVersion { found: 3 }
+    );
+
+    // Required features and reserved tail bytes.
+    let base = build_enc5();
+    for feature in [1_u64, 1 << 33, u64::MAX] {
+        let mut bytes = base.clone();
+        w64(&mut bytes, BANK_BASE + 184, feature);
+        reseal_numeric(&mut bytes);
+        assert_eq!(
+            expect_err(&bytes),
+            DataError::UnsupportedFeature { feature }
+        );
+    }
+    for offset in [192_usize, 200, 255] {
+        let mut bytes = base.clone();
+        bytes[BANK_BASE + offset] = 1;
+        reseal_numeric(&mut bytes);
+        assert_eq!(expect_err(&bytes), DataError::CorruptSection);
+    }
+
+    // Extension fields must be paired, aligned, inside the bank and valid TLV.
+    for (ext_off, ext_len) in [
+        (0_u64, 8_u64),
+        (
+            u64::from_le_bytes(
+                base[BANK_BASE + 32..BANK_BASE + 40]
+                    .try_into()
+                    .expect("len"),
+            ),
+            0,
+        ),
+        (256, extension_len(&valid_extension)),
+        (257, extension_len(&valid_extension)),
+        (
+            u64::from_le_bytes(
+                base[BANK_BASE + 32..BANK_BASE + 40]
+                    .try_into()
+                    .expect("len"),
+            ),
+            16,
+        ),
+        (1 << 40, 16),
+    ] {
+        let mut bytes = base.clone();
+        w64(&mut bytes, BANK_BASE + 168, ext_off);
+        w64(&mut bytes, BANK_BASE + 176, ext_len);
+        reseal_numeric(&mut bytes);
+        assert_eq!(
+            expect_err(&bytes),
+            DataError::CorruptExtension,
+            "ext_off={ext_off}, ext_len={ext_len}"
+        );
+    }
+
+    // Old OCTNUM4 magic/version inside a v6 container is rejected typed.
+    let mut old_magic = base.clone();
+    old_magic[BANK_BASE..BANK_BASE + 8].copy_from_slice(b"OCTNUM4\0");
+    reseal_numeric(&mut old_magic);
+    assert_eq!(expect_err(&old_magic), DataError::CorruptSection);
+
+    let mut old_version = base;
+    w16(&mut old_version, BANK_BASE + 8, 4);
+    reseal_numeric(&mut old_version);
+    assert_eq!(
+        expect_err(&old_version),
+        DataError::UnsupportedBankVersion { found: 4 }
+    );
+}
+
+fn extension_len(extension: &[u8]) -> u64 {
+    extension.len() as u64
 }

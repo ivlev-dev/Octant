@@ -1,4 +1,4 @@
-//! Release-mode measurement driver for numerical v4 evaluation.
+//! Release-mode measurement driver for numerical v6 evaluation.
 //!
 //! Build and run with the default features (AVX2/SSE dispatch) and with
 //! `--features force-scalar` to compare scalar and SIMD kernels:
@@ -41,7 +41,7 @@ fn main() {
     let wanted = |name: &str| filter.as_deref().is_none_or(|needle| name.contains(needle));
     let bytes = std::fs::read(&path).expect("read container");
     let load_start = Instant::now();
-    let ep = Ephemeris::from_bytes(&bytes).expect("valid v4 container");
+    let ep = Ephemeris::from_bytes(&bytes).expect("valid v6 container");
     println!(
         "loaded {} bytes, {} banks in {:?}, file={}",
         bytes.len(),

@@ -1,6 +1,6 @@
 //! Decoded ELP/MPP02 sections.
 //!
-//! Every section is a multi-argument `OCTBANK4` bank:
+//! Every section is a multi-argument `OCTBANK5` bank:
 //!
 //! * the main-problem longitude/latitude banks use the four Delaunay
 //!   arguments (`arg_ids = [D, lp, l, F]`, `t_power = 0`);

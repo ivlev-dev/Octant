@@ -10,13 +10,17 @@
 [`design/time-frames.md`](design/time-frames.md); требования безопасности —
 [`design/security-astronomy.md`](design/security-astronomy.md).
 
-Важно: IAU 2000A (`PnModel::Iau2006_2000A`), топоцентрическая поправка
+Контейнер `.octant` v6 (`OCTBANK5`/`OCTNUM5`/`OCTCAT1`/`OCTEXT1`), SPK type 21
+(MDA), каталог малых тел (`octant-catalog`, фича фасада `small-bodies`) и
+Horizons SPK уже реализованы в этой ветке — см.
+[`container.md`](container.md), [`jpl.md`](jpl.md) и
+[`small-bodies.md`](small-bodies.md); проектным остаётся только
+[`design/v6-small-bodies.md`](design/v6-small-bodies.md) для нереализованных
+частей (`OCTAUX1`, будущие EOP/PCK/звёздные таблицы, `rewrap-v6`). Не
+реализованы: IAU 2000A (`PnModel::Iau2006_2000A`), топоцентрическая поправка
 TDB−TT, видимые места (аберрация, отклонение света, световое время,
-рефракция), переносы начала координат, контейнер v6 и малые тела в этом MVP
-**не реализованы** — это следующие этапы (см. раздел
-[«Что дальше»](#9-что-дальше)). Дизайн v6 и малых тел —
-[`design/v6-small-bodies.md`](design/v6-small-bodies.md) — является
-архитектурным проектом, а не описанием текущего кода.
+рефракция) и переносы начала координат — это следующие этапы (см. раздел
+[«Что дальше»](#9-что-дальше)).
 
 ## 1. Что входит в слой
 
@@ -43,6 +47,7 @@ default-фич не менялся):
 | `time` | нет | реэкспорт `octant_time` как `octant::time`; не включает `std`/`libm` |
 | `frames` | нет | реэкспорт `octant_frames` как `octant::frames`; подразумевает `time` |
 | `frames-iau2000a` | нет | включает `octant-frames/iau2000a` (таблицы 2000A этапа 2); подразумевает `frames` |
+| `small-bodies` | нет | реэкспорт `octant_catalog` как `octant::catalog` (`OCTCAT1`-резолвер; см. [`small-bodies.md`](small-bodies.md)) |
 
 ```toml
 [dependencies]
@@ -631,9 +636,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   вращения осей; переносы барицентр↔геоцентр↔топоцентр, световое время,
   аберрация, отклонение света и рефракция не реализованы. `Gcrs` — алиас
   `Icrs`; за геоцентрическое начало отвечает вызывающий.
-- **Контейнер v6 и малые тела не реализованы.** Текущая ветка остаётся на
-  контейнере `.octant` v5 и существующих теориях; `design/v6-small-bodies.md`
-  описывает будущий этап.
+- **Контейнер v6 и малые тела реализованы.** Формат `.octant` v6
+  (`format_version = 6`, `term_schema = 9`, `OCTBANK5`/`OCTNUM5`/`OCTCAT1`,
+  `OCTEXT1`), SPK type 21/MDA, Horizons SPK и каталог малых тел
+  (`octant-catalog`, фича `small-bodies`) доступны в этой ветке. PCK/`.bpc`
+  (лунная либрация), `OCTAUX1` (EOP/leap/PCK/звёздные таблицы) и `OCTCAT1`
+  в основном архиве не реализованы/не поставляются; каталог
+  `small-bodies.octant` открывается `File::open_from_env`/`open_path` (имя
+  входит в `ALLOWED_FILE_NAMES`).
 
 ## 6. `no_std`, детерминизм и безопасность
 
@@ -795,19 +805,22 @@ ERFA проверяются `erfa check`, а `octant-time`, `octant-frames` и �
   время, рефракция и преобразования с переносом начала координат. Сейчас
   реализованы только `observer_gcrs` (позиция/скорость в GCRS) и чистые
   повороты осей.
-- **v6 и малые тела.** Универсальный контейнер `.octant` v6, SPK type 21
-  (Difference Lines/MDA), каталог малых тел (MPCORB/SBDB), Horizons SPK и
-  резолвер — только проект в [`design/v6-small-bodies.md`](design/v6-small-bodies.md);
-  в текущей ветке кода, данных и контейнеров v6 нет. Требования
-  безопасности к будущим парсерам/таблицам EOP и leap — в
+- **v6 и малые тела (реализовано).** Универсальный контейнер `.octant` v6,
+  SPK type 21 (MDA), каталог малых тел `OCTCAT1` (MPCORB/SBDB), Horizons SPK
+  и резолвер `octant-catalog` реализованы; см.
+  [`small-bodies.md`](small-bodies.md), [`container.md`](container.md) и
+  [`jpl.md`](jpl.md). Остаются на будущее: `OCTAUX1` (EOP/leap/PCK/звёздные
+  каталоги), `rewrap-v6`, PCK-либрация; требования безопасности —
   [`design/security-astronomy.md`](design/security-astronomy.md).
 
 ## 10. См. также
 
 - [`design/time-frames.md`](design/time-frames.md) — полная спецификация
   `octant-time` и `octant-frames` (MVP и этап 2).
-- [`design/v6-small-bodies.md`](design/v6-small-bodies.md) — проект v6,
-  SPK type 21 и каталога малых тел.
+- [`design/v6-small-bodies.md`](design/v6-small-bodies.md) — архитектурная
+  спецификация v6, SPK type 21 и каталога малых тел (реализованные части —
+  [`container.md`](container.md) и [`small-bodies.md`](small-bodies.md);
+  `OCTAUX1`/PCK и `rewrap-v6` остаются проектными).
 - [`design/security-astronomy.md`](design/security-astronomy.md) — модель
   угроз и требования безопасности астрономического расширения.
 - [`architecture.md`](architecture.md) — карта крейтов, фичи, unsafe,

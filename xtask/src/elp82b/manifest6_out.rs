@@ -1,4 +1,4 @@
-//! Deterministic `manifest.toml` for the schema-6 ELP82B container.
+//! Deterministic `manifest.toml` for the v6 ELP82B container.
 
 use std::fmt::Write as _;
 
@@ -23,10 +23,16 @@ pub fn render(
         container4::FORMAT_VERSION
     ));
     out.push_str("generator = \"xtask\"\n");
-    out.push_str("container = \"v5\"\n");
-    out.push_str("term_schema = 8\n");
-    out.push_str("bank_version = 4\n");
-    out.push_str("term_layout = \"octant-v5-analytical\"\n");
+    out.push_str(&format!(
+        "container = \"v{}\"\n",
+        container4::FORMAT_VERSION
+    ));
+    out.push_str(&format!("term_schema = {}\n", container4::TERM_SCHEMA));
+    out.push_str(&format!(
+        "bank_version = {}\n",
+        container4::SCHEMA6_BANK_VERSION
+    ));
+    out.push_str("term_layout = \"octant-v6-analytical\"\n");
     out.push_str("theory = \"ELP2000-82B\"\n");
     out.push_str("theory_id = 10\n");
     out.push_str("file = \"elp82b.octant\"\n");
@@ -54,7 +60,7 @@ pub fn render(
          phi1 = sum(m_j*c_j1), Julian centuries\"\n",
     );
     out.push_str(
-        "period_note = \"a linear v5 bank cannot store the audit-only period column; \
+        "period_note = \"a linear v6 bank cannot store the audit-only period column; \
          phi1 is derived from the official argument polynomials and cross-checked against the \
          published period by `check`\"\n",
     );

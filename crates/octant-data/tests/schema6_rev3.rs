@@ -15,7 +15,7 @@ use octant_data::{
     BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS, BANK_FLAG_HAS_PERIOD, BANK_FLAG_INTERLEAVED_SC,
     BANK_FLAG_LINEAR, BANK_FLAG_MULTI_ARG, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE,
     BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B, BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S,
-    CHUNK_SIZE, Container, DataError, F64Array, FORMAT_VERSION_V5, HEADER_FLAG_CHUNKED_SHA256,
+    CHUNK_SIZE, Container, DataError, F64Array, FORMAT_VERSION_V6, HEADER_FLAG_CHUNKED_SHA256,
     HEADER_LEN, MAX_ARGUMENTS, MAX_SHARED_ARGUMENTS, ROOT_DOMAIN, SCHEMA6_BANK_HEADER_LEN,
     SCHEMA6_BANK_VERSION, SECTION_LEN_V2, Section, TermView, Verify,
 };
@@ -166,7 +166,7 @@ fn finish_bank(mut out: Vec<u8>, count: usize, flags: u64) -> Vec<u8> {
         out.push(0);
     }
     let bank_len = out.len() as u64;
-    out[..8].copy_from_slice(b"OCTBANK4");
+    out[..8].copy_from_slice(b"OCTBANK5");
     write_u64(&mut out, 8, flags);
     write_u64(&mut out, 16, count as u64);
     write_u64(&mut out, 136, bank_len);
@@ -538,7 +538,7 @@ fn build(sections: &[SectionSpec]) -> Vec<u8> {
     let mut bytes = vec![0_u8; total_len];
 
     bytes[..8].copy_from_slice(&octant_data::MAGIC);
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V6);
     write_u16(&mut bytes, 10, HEADER_LEN as u16);
     write_u32(&mut bytes, 12, octant_data::ENDIANNESS_MARKER);
     write_u32(&mut bytes, 16, HEADER_FLAG_CHUNKED_SHA256);
@@ -556,7 +556,7 @@ fn build(sections: &[SectionSpec]) -> Vec<u8> {
         write_u16(&mut bytes, base + 4, section.units);
         bytes[base + 6] = 1;
         bytes[base + 7] = section.kind;
-        write_u16(&mut bytes, base + 8, TermSchema::Universal.id());
+        write_u16(&mut bytes, base + 8, TermSchema::UniversalV6.id());
         bytes[base + 10] = octant_data::ids::BankKind::Analytical.id();
         bytes[base + 11] = section.coordinate;
         bytes[base + 12..base + 16].copy_from_slice(&(section.frame as i32).to_le_bytes());
@@ -660,7 +660,7 @@ fn parses_vsop87_like_per_term_bank() {
     let container = parse(&bytes);
     let parsed = container.section(0).expect("section");
 
-    assert_eq!(parsed.term_schema, TermSchema::Universal.id());
+    assert_eq!(parsed.term_schema, TermSchema::UniversalV6.id());
     assert_eq!(
         parsed.bank_kind,
         octant_data::ids::BankKind::Analytical.id()
@@ -968,7 +968,7 @@ fn patch_bank(bytes: &mut [u8], offset: usize, value: u64) {
 
 #[test]
 fn rejects_old_and_unknown_bank_versions() {
-    for version in [1_u16, 2, 3, 5, 99] {
+    for version in [1_u16, 2, 3, 4, 99] {
         let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
             .with_payload(linear_per_term_bank(&VSOP_TERMS));
         let mut bytes = build(&[section]);
@@ -1972,7 +1972,7 @@ fn bank_header_reserved_bytes_stay_zero() {
         .with_payload(linear_per_term_bank(&VSOP_TERMS));
     let base = build(&[section]);
     let term_offset = parse(&base).section(0).expect("section").term_offset as usize;
-    for offset in [146_usize, 147, 160, 175, 191] {
+    for offset in [146_usize, 147, 151, 176, 183, 191] {
         let mut bytes = base.clone();
         bytes[term_offset + offset] = 1;
         repatch_digest(&mut bytes);

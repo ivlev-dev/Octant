@@ -1,7 +1,7 @@
 //! Series evaluation: the `T^alpha` bookkeeping around the shared kernels.
 //!
-//! A section stores a universal v4 linear per-term bank (`term_schema = 8`,
-//! `OCTBANK4`, `bank_version = 4`). Term `i`
+//! A section stores a universal v6 linear per-term bank (`term_schema = 9`,
+//! `OCTBANK5`, `bank_version = 5`). Term `i`
 //! contributes `S_i*sin(F_i) + C_i*cos(F_i)` with `F_i = phi0_i + phi1_i*T`;
 //! VSOP87 stores `S = 0` (normally as a `ZERO_S` plane without bytes),
 //! `C = A`, `phi0 = B` and `phi1 = C`, so the whole section is
@@ -38,7 +38,7 @@ use octant_series::KernelSet;
 /// per call.
 const TERM_CHUNK: usize = 16;
 
-/// Returns the linear view of a universal v4 analytical section.
+/// Returns the linear view of a universal v6 analytical section.
 ///
 /// The dataset validator rejects every other layout, so a failure here means
 /// the container was mutated after validation; an empty view keeps evaluation

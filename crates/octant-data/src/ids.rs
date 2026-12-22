@@ -47,9 +47,9 @@ pub mod theory_id {
     pub const TOP2010: u16 = 8;
     /// TOP2013 (future).
     pub const TOP2013: u16 = 9;
-    /// ELP2000-82B lunar theory (future, v4 containers).
+    /// ELP2000-82B lunar theory.
     pub const ELP2000_82B: u16 = 10;
-    /// ELP/MPP02 lunar theory (future, v4 containers).
+    /// ELP/MPP02 lunar theory.
     pub const ELP_MPP02: u16 = 11;
     /// JPL DE kernels (future).
     pub const JPL_DE: u16 = 12;
@@ -267,16 +267,16 @@ impl SeriesKind {
 
 /// Term record schema.
 ///
-/// Format v4 uses the universal schema `8`: analytical banks use `OCTBANK4`
-/// (`bank_version = 4`) and numerical banks use `OCTNUM4`
-/// (`bank_version = 4`). The enum is `#[non_exhaustive]` to allow future
-/// schemas.
+/// Format v6 uses the universal schema `9`: analytical banks use `OCTBANK5`
+/// (`bank_version = 5`) and numerical banks use `OCTNUM5`
+/// (`bank_version = 5`). Legacy schema `8` is rejected. The enum is
+/// `#[non_exhaustive]` to allow future schemas.
 #[repr(u16)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TermSchema {
-    /// Universal v4 bank schema (`OCTBANK4` or `OCTNUM4`).
-    Universal = 8,
+    /// Universal v6 bank schema (`OCTBANK5` or `OCTNUM5`).
+    UniversalV6 = 9,
 }
 
 impl TermSchema {
@@ -290,7 +290,7 @@ impl TermSchema {
     #[must_use]
     pub const fn from_id(id: u16) -> Option<Self> {
         match id {
-            8 => Some(Self::Universal),
+            9 => Some(Self::UniversalV6),
             _ => None,
         }
     }
@@ -301,10 +301,14 @@ impl TermSchema {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BankKind {
-    /// Analytical trigonometric bank (`OCTBANK4`).
+    /// Analytical trigonometric bank (`OCTBANK5`).
     Analytical = 1,
-    /// Numerical ephemeris bank (`OCTNUM4`).
+    /// Numerical ephemeris bank (`OCTNUM5`).
     Numerical = 2,
+    /// Small-body catalog bank (`OCTCAT1`).
+    Catalog = 3,
+    /// Auxiliary table bank (`OCTAUX1`, reserved shell).
+    AuxTable = 4,
 }
 
 impl BankKind {
@@ -320,12 +324,144 @@ impl BankKind {
         match id {
             1 => Some(Self::Analytical),
             2 => Some(Self::Numerical),
+            3 => Some(Self::Catalog),
+            4 => Some(Self::AuxTable),
             _ => None,
         }
     }
 }
 
-/// Encoding of a numerical bank (`OCTNUM4` header offset 14).
+/// Orbit class stored in the catalog SoA `orbit_class` column.
+///
+/// The enum is `#[non_exhaustive]`; values `0..=5` are defined in v6.
+#[repr(u8)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OrbitClass {
+    /// Unknown class.
+    Unknown = 0,
+    /// Asteroid.
+    Asteroid = 1,
+    /// Comet.
+    Comet = 2,
+    /// Trans-Neptunian object.
+    Tno = 3,
+    /// Centaur.
+    Centaur = 4,
+    /// Other small body.
+    Other = 5,
+}
+
+impl OrbitClass {
+    /// Returns the numeric container identifier.
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        self as u8
+    }
+
+    /// Converts a numeric identifier, returning `None` when unknown.
+    #[must_use]
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Self::Unknown),
+            1 => Some(Self::Asteroid),
+            2 => Some(Self::Comet),
+            3 => Some(Self::Tno),
+            4 => Some(Self::Centaur),
+            5 => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+/// Kind of a catalog key-index entry.
+#[repr(u8)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CatalogKeyKind {
+    /// Display/primary name.
+    Name = 0,
+    /// Designation (for example `1977 UB`).
+    Designation = 1,
+    /// Packed MPC designation.
+    PackedMpc = 2,
+    /// Alias (for example `95P/Chiron`).
+    Alias = 3,
+}
+
+impl CatalogKeyKind {
+    /// Returns the numeric container identifier.
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        self as u8
+    }
+
+    /// Converts a numeric identifier, returning `None` when unknown.
+    #[must_use]
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Self::Name),
+            1 => Some(Self::Designation),
+            2 => Some(Self::PackedMpc),
+            3 => Some(Self::Alias),
+            _ => None,
+        }
+    }
+}
+
+/// Kind of a catalog id-index entry.
+#[repr(u8)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CatalogIdKind {
+    /// Primary SPK/NAIF identifier (eight digits in the current catalog).
+    PrimarySpk = 0,
+    /// Legacy seven-digit SPK identifier.
+    LegacySpk = 1,
+    /// MPC number.
+    Mpc = 2,
+    /// Other identifier.
+    Other = 3,
+}
+
+impl CatalogIdKind {
+    /// Returns the numeric container identifier.
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        self as u8
+    }
+
+    /// Converts a numeric identifier, returning `None` when unknown.
+    #[must_use]
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Self::PrimarySpk),
+            1 => Some(Self::LegacySpk),
+            2 => Some(Self::Mpc),
+            3 => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+/// Service identifiers stored in `section.series_id` for service sections.
+///
+/// `0` is reserved (forbidden for service sections); `1..=5` are assigned to
+/// the known services, other values are reserved for future services.
+pub mod service_id {
+    /// Small-body catalog (`OCTCAT1`).
+    pub const CATALOG: u32 = 1;
+    /// Earth orientation parameters table.
+    pub const EOP: u32 = 2;
+    /// Leap-second table.
+    pub const LEAP_SECONDS: u32 = 3;
+    /// PCK orientation table.
+    pub const PCK_ORIENTATION: u32 = 4;
+    /// Star catalog.
+    pub const STAR_CATALOG: u32 = 5;
+}
+
+/// Encoding of a numerical bank (`OCTNUM5` header offset 14).
 #[repr(u16)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -633,9 +769,9 @@ mod tests {
             let units = Units::from_id(id).expect("known units");
             assert_eq!(units.id(), id);
         }
-        let schema = TermSchema::from_id(8).expect("known term schema");
-        assert_eq!(schema, TermSchema::Universal);
-        assert_eq!(schema.id(), 8);
+        let schema = TermSchema::from_id(9).expect("known term schema");
+        assert_eq!(schema, TermSchema::UniversalV6);
+        assert_eq!(schema.id(), 9);
         for id in 1_u8..=3 {
             let unit = TimeUnit::from_id(id).expect("known time unit");
             assert_eq!(unit.id(), id);
@@ -652,10 +788,24 @@ mod tests {
             let mode = BankMode::from_id(id).expect("known bank mode");
             assert_eq!(mode.id(), id);
         }
-        for id in 1_u8..=2 {
+        for id in 1_u8..=4 {
             let kind = BankKind::from_id(id).expect("known bank kind");
             assert_eq!(kind.id(), id);
         }
+        for id in 0_u8..=5 {
+            let class = OrbitClass::from_id(id).expect("known orbit class");
+            assert_eq!(class.id(), id);
+        }
+        assert_eq!(OrbitClass::from_id(6), None);
+        for id in 0_u8..=3 {
+            let kind = CatalogKeyKind::from_id(id).expect("known catalog key kind");
+            assert_eq!(kind.id(), id);
+            let id_kind = CatalogIdKind::from_id(id).expect("known catalog id kind");
+            assert_eq!(id_kind.id(), id);
+        }
+        assert_eq!(CatalogKeyKind::from_id(4), None);
+        assert_eq!(CatalogIdKind::from_id(4), None);
+        assert_eq!(service_id::CATALOG, 1);
         for id in 1_u16..=7 {
             let encoding = NumericEncoding::from_id(id).expect("known encoding");
             assert_eq!(encoding.id(), id);
@@ -666,7 +816,7 @@ mod tests {
         assert_eq!(BankMode::from_id(4), None);
         assert_eq!(BankMode::from_id(5), None);
         assert_eq!(BankKind::from_id(0), None);
-        assert_eq!(BankKind::from_id(3), None);
+        assert_eq!(BankKind::from_id(5), None);
         assert_eq!(NumericEncoding::from_id(0), None);
         assert_eq!(NumericEncoding::from_id(8), None);
         assert_eq!(Units::from_id(4), Some(Units::ArcsecKm));
@@ -681,6 +831,7 @@ mod tests {
         assert_eq!(SeriesKind::from_id(9), None);
         assert_eq!(TermSchema::from_id(0), None);
         assert_eq!(TermSchema::from_id(2), None);
+        assert_eq!(TermSchema::from_id(8), None);
         assert_eq!(TermSchema::from_id(4), None);
         assert_eq!(TermSchema::from_id(6), None);
         assert_eq!(TermSchema::from_id(7), None);

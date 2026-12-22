@@ -1,5 +1,5 @@
 //! Real-kernel sanity check (optional): set `OCTANT_JPL_DE440S` to a converted
-//! v4 `de440s.octant` to run.
+//! v6 `de440s.octant` to run.
 #![allow(clippy::excessive_precision, clippy::inconsistent_digit_grouping)]
 
 use octant_core::{AU_KM, Cartesian, JulianDate, State, Tdb};
@@ -25,11 +25,11 @@ const Y2025_MARS: [f64; 6] = [
 #[test]
 fn real_de440s_matches_horizons_and_batch() {
     let Some(path) = std::env::var_os("OCTANT_JPL_DE440S") else {
-        eprintln!("skipping: set OCTANT_JPL_DE440S to a converted v4 de440s container");
+        eprintln!("skipping: set OCTANT_JPL_DE440S to a converted v6 de440s container");
         return;
     };
     let bytes = std::fs::read(&path).expect("read de440s container");
-    let ephemeris = Ephemeris::from_bytes(&bytes).expect("valid v4 de440s");
+    let ephemeris = Ephemeris::from_bytes(&bytes).expect("valid v6 de440s");
     assert!(ephemeris.segments().count() >= 14);
 
     let earth = ephemeris.state_au_et(Target(399), Center(0), 0.0).unwrap();

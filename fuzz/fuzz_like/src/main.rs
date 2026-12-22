@@ -15,18 +15,19 @@
 //!     fuzz/corpus [iterations-per-seed]
 //! ```
 //!
-//! Exit code 0 means every seed parsed with `Verify::Payload`, every truncation
-//! produced `Ok` or a typed error, and every mutation survived. A panic aborts
-//! the process with a non-zero status. The run is reproducible: the RNG seed is
-//! derived from the file content, not from the clock.
+//! Exit code 0 means every v6 seed parsed with `Verify::Payload`, every v5
+//! negative seed was rejected, every truncation produced `Ok` or a typed error,
+//! and every mutation survived. A panic aborts the process with a non-zero
+//! status. The run is reproducible: the RNG seed is derived from the file
+//! content, not from the clock.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use octant_data::{
-    Container, F64Array, I16Array, NumericBank, Schema6View, TermView, U16Array, Verify,
-    FORMAT_VERSION_V5, NUMERIC_BANK_VERSION, SCHEMA6_BANK_VERSION,
+    CatalogBank, Container, F64Array, FORMAT_VERSION_V6, I16Array, NUMERIC_BANK_VERSION,
+    NumericBank, SCHEMA6_BANK_VERSION, Schema6View, TermView, U16Array, Verify,
 };
 
 /// A seed file and its bytes.
@@ -57,6 +58,7 @@ fn main() {
     seeds.sort_by(|left, right| left.path.cmp(&right.path));
 
     let mut payload_parses = 0usize;
+    let mut negative_rejected = 0usize;
     let mut prefix_ok = 0usize;
     let mut prefix_err = 0usize;
     let mut mutations = 0usize;
@@ -70,15 +72,27 @@ fn main() {
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.contains("-prefix-"));
+        let is_negative_seed = seed
+            .path
+            .components()
+            .any(|component| component.as_os_str() == "negative");
         if is_prefix_seed {
             // Prefix seeds are intentionally truncated: they must be accepted
             // only when the truncation happens to land on a valid structure,
             // and must never panic.
             let _ = Container::parse(&seed.bytes, Verify::HeaderOnly);
+        } else if is_negative_seed {
+            match Container::parse(&seed.bytes, Verify::Payload) {
+                Ok(_) => panic!(
+                    "negative seed {} was accepted by the v6 parser",
+                    seed.path.display()
+                ),
+                Err(_) => negative_rejected += 1,
+            }
         } else {
             match Container::parse(&seed.bytes, Verify::Payload) {
                 Ok(container) => {
-                    assert_eq!(container.header().format_version, FORMAT_VERSION_V5);
+                    assert_eq!(container.header().format_version, FORMAT_VERSION_V6);
                     payload_parses += 1;
                     walk_container(&container);
                 }
@@ -139,9 +153,10 @@ fn main() {
     }
 
     println!(
-        "ok: {} seeds, {} payload parses, {} prefixes ({} accepted, {} rejected)",
+        "ok: {} seeds, {} payload parses, {} v5 negatives rejected, {} prefixes ({} accepted, {} rejected)",
         seeds.len(),
         payload_parses,
+        negative_rejected,
         prefix_ok + prefix_err,
         prefix_ok,
         prefix_err
@@ -239,7 +254,11 @@ fn mutate(bytes: &mut Vec<u8>, random: &mut XorShift) {
 }
 
 fn walk_container(container: &Container<'_>) {
-    let _ = container.header();
+    let header = container.header();
+    let _ = header.has_metadata();
+    let _ = header.has_index();
+    let _ = header.hashed_len();
+    let _ = header.chunk_count();
     let _ = container.metadata();
     let _ = container.has_body(1);
     let _ = container.has_body(u16::MAX);
@@ -247,8 +266,11 @@ fn walk_container(container: &Container<'_>) {
     for index in 0..=container.section_count() {
         if let Some(section) = container.section(index) {
             let _ = section.key();
+            let _ = container.find_key(section.key());
             let _ = section.time_unit();
+            let _ = section.time_unit_id();
             let _ = section.bank_mode();
+            let _ = section.bank_mode_id();
             let _ = section.bank_kind();
             let _ = section.numeric_encoding();
             let _ = container.body_validity(section.body_id);
@@ -423,7 +445,86 @@ fn walk_terms(view: &TermView<'_>) {
             }
         }
         TermView::Numeric(bank) => walk_numeric_bank(bank),
+        TermView::Catalog(bank) => walk_catalog_bank(bank),
         _ => {}
+    }
+}
+
+fn walk_catalog_bank(bank: &CatalogBank<'_>) {
+    let _ = bank.len();
+    let _ = bank.is_empty();
+    let _ = bank.entry_count();
+    let _ = bank.key_count();
+    let _ = bank.id_count();
+    let _ = bank.has_elements();
+    let _ = bank.flags();
+    let _ = bank.elements_frame_scheme();
+    let _ = bank.elements_time_scale();
+    let _ = bank.elements_frame_id();
+    let _ = bank.raw_bytes().len();
+    let _ = bank.string_pool();
+    let entry_probes = [
+        0,
+        bank.entry_count() / 2,
+        bank.entry_count().saturating_sub(1),
+        bank.entry_count(),
+        bank.entry_count().saturating_add(1),
+    ];
+    for index in entry_probes {
+        if let Some(entry) = bank.entry(index) {
+            let _ = entry.index;
+            let _ = entry.spk_id;
+            let _ = entry.legacy_id;
+            let _ = entry.orbit_class;
+            let _ = entry.condition_code;
+            let _ = entry.flags;
+            let _ = entry.name;
+            let _ = entry.elements;
+        }
+        let _ = bank.entry_by_index(index);
+        let _ = bank.elements(index);
+    }
+    let key_probes = [
+        0,
+        bank.key_count() / 2,
+        bank.key_count().saturating_sub(1),
+        bank.key_count(),
+        bank.key_count().saturating_add(1),
+    ];
+    for index in key_probes {
+        if let Some(entry) = bank.raw_key_entry(index) {
+            let _ = entry.key_off;
+            let _ = entry.key_len;
+            let _ = entry.key_kind;
+            let _ = entry.priority;
+            let _ = entry.body_index;
+            let _ = entry.reserved;
+            let _ = bank.key_str(&entry);
+        }
+        if let Some(raw) = bank.raw_key_bytes(index) {
+            let _ = raw.len();
+        }
+        if let Some(key) = bank.key(index) {
+            let _ = key.entry;
+            let _ = key.key;
+        }
+    }
+    let id_probes = [
+        0,
+        bank.id_count() / 2,
+        bank.id_count().saturating_sub(1),
+        bank.id_count(),
+        bank.id_count().saturating_add(1),
+    ];
+    for index in id_probes {
+        if let Some(id) = bank.raw_id_entry(index) {
+            let _ = id.id;
+            let _ = id.body_index;
+            let _ = id.id_kind;
+            let _ = id.priority;
+            let _ = id.reserved;
+        }
+        let _ = bank.id(index);
     }
 }
 

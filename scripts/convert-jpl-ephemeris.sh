@@ -3,7 +3,7 @@
 # Full download + conversion helper for the JPL DE planetary ephemerides.
 #
 # Converts DE440s / DE440 / DE441 (and optionally DE442s/DE442) from NAIF SPK
-# `.bsp` files into Octant v5 `.octant` containers outside the repository,
+# `.bsp` files into Octant v6 `.octant` containers outside the repository,
 # defaulting to `~/.cache/jpl-kernels` (raw SPK) and `~/.cache/jpl-converted`
 # (containers). Multi-part DE441 inputs are merged into a single container.
 #
@@ -18,6 +18,13 @@
 # reused; a missing or incomplete file is fetched with
 # scripts/fetch-jpl-ephemeris.sh (which resumes `.part` downloads and records
 # SHA-256 digests in SHA256SUMS.jpl).
+#
+# Horizons small-body chunks (fetched by scripts/fetch-horizons-spk.sh) are
+# converted directly with the optional provenance sidecar:
+#   cargo run --release --manifest-path xtask/Cargo.toml -- spk convert \
+#       --raw DEST/<target>-<name>/chunk-*.bsp \
+#       --source-manifest DEST/<target>-<name>/manifest.json \
+#       --out DEST/<target>-<name>/<name>.octant
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -1,7 +1,7 @@
 //! Structural and API checks on the converted fetch-only containers.
 
 use octant_core::{Frame, JulianDate, Tdb};
-use octant_data::{DataError, DataStore, Verify};
+use octant_data::{DataError, DataStore, SCHEMA6_BANK_VERSION, TERM_SCHEMA_V6, Verify};
 use octant_elpmpp02::{BODY_ID, Elpmpp02, FRAME, THEORY_ID, Variant};
 
 mod support;
@@ -41,7 +41,7 @@ fn llr_container_shape() {
     let container = dataset.container();
     assert_eq!(container.section_count(), 14);
     for section in container.sections() {
-        assert_eq!(section.term_schema, 8);
+        assert_eq!(section.term_schema, TERM_SCHEMA_V6);
         assert_eq!(section.arg_set, 2);
         assert_eq!(section.param_set, 2);
         assert_eq!(section.units, 4);
@@ -51,8 +51,8 @@ fn llr_container_shape() {
             Some(octant_data::ids::TimeUnit::Century)
         );
         assert_eq!(section.arg_max_power, 4);
-        let bank = section.schema6_bank().expect("schema 8 bank");
-        assert_eq!(bank.revision(), 4);
+        let bank = section.schema6_bank().expect("v6 analytical bank");
+        assert_eq!(bank.revision(), SCHEMA6_BANK_VERSION);
         let octant_data::Schema6View::MultiArg(view) = bank.view() else {
             panic!("multi-argument bank expected");
         };

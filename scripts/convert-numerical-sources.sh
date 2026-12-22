@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Fetch (optional) and convert external numerical ephemerides to Octant v5
+# Fetch (optional) and convert external numerical ephemerides to Octant v6
 # `.octant` containers. Inputs and outputs live in per-user cache directories
 # outside the repository; no kernel data or generated containers belong in git.
 #
@@ -68,7 +68,7 @@ usage: scripts/convert-numerical-sources.sh [--inpop21a] [--span 100|1000|both]
   --no-convert   fetch only, then exit
   -h, --help     show this help
 
-The resulting containers are v5 with chunked SHA-256 and are readable by
+The resulting containers are v6 with chunked SHA-256 and are readable by
 octant-spk / octant-jpl. PCK (lunar libration .bpc) is not converted.
 See the header of scripts/fetch-numerical-sources.sh for source terms.
 EOF

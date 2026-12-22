@@ -1,7 +1,7 @@
 //! Unit tests for the VSOP87 term loop and the `T^alpha` bookkeeping.
 //!
 //! The kernels themselves are tested in `octant-series`; here we check that the
-//! v4 bank decode, the section loops, the derivative and the
+//! v6 bank decode, the section loops, the derivative and the
 //! argument-range guard are right for every strategy the machine can run.
 
 use super::*;

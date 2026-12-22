@@ -65,11 +65,27 @@ pub enum DataError {
         /// Frame scheme byte found in a section (must be `0` or `1`).
         found: u8,
     },
-    /// The section bank kind is unknown.
+    /// The section bank kind is unknown or not supported by this crate.
     UnsupportedBankKind {
         /// Bank kind byte found in a section.
         found: u8,
     },
+    /// A required feature bit is not understood by this crate.
+    UnsupportedFeature {
+        /// Unsupported feature bit mask found in the container or bank header.
+        feature: u64,
+    },
+    /// A critical extension tag is not understood by this crate.
+    UnsupportedExtensionTag {
+        /// Tag identifier found in an `OCTEXT1` extension entry.
+        tag: u16,
+    },
+    /// An `OCTEXT1` extension block is malformed.
+    ///
+    /// Raised for inconsistent `ext_off`/`ext_len` fields, wrong magic or
+    /// version, reserved bytes, bad flags or ordering, out-of-bounds entries
+    /// or non-zero padding.
+    CorruptExtension,
     /// The numeric bank encoding identifier is unknown.
     UnsupportedNumericEncoding {
         /// Encoding identifier found in the numeric bank header or section.
@@ -108,9 +124,9 @@ pub enum DataError {
         /// Term size found in a section.
         found: u16,
     },
-    /// The revision of a term bank or index header is not supported.
+    /// The revision of a term bank, index or extension header is not supported.
     UnsupportedBankVersion {
-        /// Revision found at offset 144 of the bank header.
+        /// Revision found in the bank, index or extension header.
         found: u16,
     },
     /// A bank uses unknown flag bits or conflicting mode flags.
@@ -153,7 +169,8 @@ pub enum DataError {
     ///
     /// Covers inconsistent analytical/numerical flags/planes, wrong bank magic or length,
     /// bad padding, a shared table with the wrong offset, missing or reserved
-    /// bytes that are non-zero, and invalid bank layout combinations.
+    /// bytes that are non-zero, invalid catalog headers/columns/strings/indexes,
+    /// and invalid bank layout combinations.
     CorruptSection,
     /// `arg_count` is outside `0..=17`.
     BadArgumentCount {
@@ -221,7 +238,8 @@ pub enum DataError {
     ///
     /// Sections must be strictly increasing by the v4 section key
     /// `(body_id, target, center, frame_scheme, frame_id, coordinate,
-    /// series_id, alpha)`.
+    /// series_id, alpha)`; catalog key and id indexes must also be strictly
+    /// sorted and free of duplicate tuples.
     InvalidIndex,
     /// The optional container index blob (`OCTIDX1`) is structurally corrupt.
     CorruptIndex,
@@ -320,6 +338,13 @@ impl fmt::Display for DataError {
             Self::UnsupportedBankKind { found } => {
                 write!(f, "unsupported section bank kind {found}")
             }
+            Self::UnsupportedFeature { feature } => {
+                write!(f, "unsupported required feature bits {feature:#x}")
+            }
+            Self::UnsupportedExtensionTag { tag } => {
+                write!(f, "unsupported critical extension tag {tag}")
+            }
+            Self::CorruptExtension => f.write_str("corrupt bank extension block"),
             Self::UnsupportedNumericEncoding { found } => {
                 write!(f, "unsupported numeric bank encoding {found}")
             }

@@ -1,4 +1,4 @@
-//! Writer and reader for `.octant` v5 containers with planetary term banks.
+//! Writer and reader for `.octant` v6 containers with planetary term banks.
 //!
 //! The container machinery (header, section table, schema-6 banks, checksums)
 //! lives in [`crate::container4`]; this module maps the planetary theory data
@@ -448,9 +448,9 @@ mod tests {
         let section = &view.sections[0];
         assert_eq!(section.time_unit, TIME_UNIT_MILLENNIUM);
         assert_eq!(section.bank_mode, BANK_MODE_LINEAR_SHARED);
-        assert_eq!(read_u16(&built.bytes, 8), Some(5));
+        assert_eq!(read_u16(&built.bytes, 8), Some(6));
         let bank = &built.bytes[section.term_offset as usize..][..section.term_len as usize];
-        assert_eq!(&bank[0..8], b"OCTBANK4");
+        assert_eq!(&bank[0..8], b"OCTBANK5");
         assert_eq!(
             read_u64(bank, 8),
             Some(BANK_FLAG_LINEAR | BANK_FLAG_SHARED_TABLE | BANK_FLAG_INTERLEAVED_SC)
@@ -458,7 +458,7 @@ mod tests {
         assert_eq!(read_u64(bank, 16), Some(section.term_count));
         assert_eq!(read_u64(bank, 136), Some(section.term_len));
         assert_eq!(read_u16(bank, 144), Some(SCHEMA6_BANK_VERSION));
-        assert_eq!(read_u16(bank, 144), Some(4));
+        assert_eq!(read_u16(bank, 144), Some(5));
         for offset in [64_usize, 72, 80, 88, 96, 104, 112, 120, 128] {
             assert_eq!(read_u64(bank, offset), Some(0), "offset {offset}");
         }

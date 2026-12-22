@@ -1,7 +1,7 @@
 //! Validated ELP/MPP02 dataset and its public evaluation API.
 //!
-//! A container is a `format_version = 5` file with `term_schema = 8` and
-//! `OCTBANK4` (`bank_version = 4`) multi-argument sections: `theory_id = 11`,
+//! A container is a `format_version = 6` file with `term_schema = 9` and
+//! `OCTBANK5` (`bank_version = 5`) multi-argument sections: `theory_id = 11`,
 //! `frame = 4` (geocentric ecliptic J2000), `coordinate_system = 2` (LBR),
 //! `units = 4` (arcsec + km), `time_scale = 1` (TDB), `time_unit = 2` (Julian
 //! century), `arg_set = 2` (ELP/MPP02), and `param_set = 2` (LLR) or `3`
@@ -25,7 +25,7 @@ use octant_data::ids::{
     body_id, theory_id,
 };
 use octant_data::{
-    Container, DataError, DataStore, FORMAT_VERSION_V5, SCHEMA6_BANK_VERSION, Schema6View, Verify,
+    Container, DataError, DataStore, FORMAT_VERSION_V6, SCHEMA6_BANK_VERSION, Schema6View, Verify,
 };
 use octant_series::{KernelSet, LIMIT};
 
@@ -487,10 +487,10 @@ struct Layout<'a> {
 impl<'a> Layout<'a> {
     fn parse(container: Container<'a>) -> Result<Self, DataError> {
         let header = container.header();
-        if header.format_version != FORMAT_VERSION_V5 {
+        if header.format_version != FORMAT_VERSION_V6 {
             return Err(DataError::UnsupportedVersion {
                 found: header.format_version,
-                supported: FORMAT_VERSION_V5,
+                supported: FORMAT_VERSION_V6,
             });
         }
         if header.theory_id != THEORY_ID {
@@ -816,7 +816,7 @@ fn validate_section(section: &octant_data::Section<'_>) -> Result<(), DataError>
             found: section.param_set,
         });
     }
-    if section.term_schema != TermSchema::Universal.id() {
+    if section.term_schema != TermSchema::UniversalV6.id() {
         return Err(DataError::UnsupportedTermSchema {
             found: section.term_schema,
         });

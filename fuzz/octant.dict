@@ -1,18 +1,26 @@
 # libFuzzer dictionary for `.octant` containers.
 #
-# The parser accepts exactly one layout: `format_version = 5`,
-# `term_schema = 8`, 128-byte section records, analytical `OCTBANK4` banks
-# (`bank_version = 4`) and numerical `OCTNUM4` banks (`bank_version = 4`).
+# The parser accepts exactly one layout: `format_version = 6`,
+# `term_schema = 9`, 128-byte section records, analytical `OCTBANK5` banks
+# (`bank_version = 5`) and numerical `OCTNUM5` banks (`bank_version = 5`).
+# Legacy v5 magic/version tokens are negative probes.
 # Tokens are kept short on purpose: libFuzzer inserts them into mutated inputs
 # and the parser dispatches on exact magic and small integer enums.
 
 "OCTANT\x00\x00"
+"OCTBANK5"
+"OCTNUM5\x00"
+"OCTCAT1\x00"
+"OCTAUX1\x00"
+"OCTEXT1\x00"
+"OCTIDX1\x00"
 "OCTBANK4"
 "OCTNUM4\x00"
-"OCTIDX1\x00"
-"\x04\x00"      # bank_version 4
-"\x05\x00"      # format_version 5
-"\x08\x00"      # term_schema 8
+"\x05\x00"      # bank_version 5 / format_version 5 (negative)
+"\x06\x00"      # format_version 6
+"\x09\x00"      # term_schema 9
+"\x08\x00"      # term_schema 8 (negative)
+"\x04\x00"      # bank_version 4 (negative)
 "\x01\x00"      # time_unit 1 (millennium) / bank_mode 1 (linear shared)
 "\x02\x00"      # time_unit 2 (century) / bank_mode 2 (linear per-term)
 "\x03\x00"      # time_unit 3 (TDB seconds) / bank_mode 3 (multi-arg)
@@ -37,7 +45,7 @@
 "\x09\x01\x00\x00\x00\x00\x00\x00"  # LINEAR | PER_TERM_PHI | ZERO_C
 "\x05\x10\x00\x00\x00\x00\x00\x00"  # LINEAR | SHARED_TABLE | INTERLEAVED_SC
 "\x32\x0c\x00\x00\x00\x00\x00\x00"  # MULTI_ARG | HAS_COEFS | HAS_CAL | ZERO_B | ZERO_CAL_B
-# Numeric flags (u32 at OCTNUM4 offset 16).
+# Numeric flags (u32 at OCTNUM5 offset 16).
 "\x01\x00\x00\x00"  # UNIFORM_GRID
 "\x02\x00\x00\x00"  # STORED_VELOCITY
 "\x04\x00\x00\x00"  # DERIVED_VELOCITY
@@ -50,3 +58,9 @@
 # Fixed sizes.
 "\x70\x00\x00\x00\x00\x00\x00\x00"  # legacy 112 as u64 (rejection probe)
 "\xc0\x00\x00\x00\x00\x00\x00\x00"  # analytical bank header 192 as u64
+"\x01\x00\x00\x00\x00\x00\x00\x00"  # bank required_features bit 0 (unsupported in v6 core)
+"\x01\x00\x00\x00"  # container required_features bit 0 (unsupported in v6 core)
+"\x01\x00"      # OCTEXT1 entry flag CRITICAL / extension version 1
+"\x70\x00\x00\x00\x00\x00\x00\x00"  # MDA DLSIZE 112 probe (above max 111)
+"\x47\x00\x00\x00\x00\x00\x00\x00"  # MDA DLSIZE 71 (MAXDIM 15)
+"\x6f\x00\x00\x00\x00\x00\x00\x00"  # MDA DLSIZE 111 (MAXDIM 25)
