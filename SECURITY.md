@@ -5,9 +5,17 @@ Octant — офлайн-библиотека астрономии. Поверх�
 MDA/SPK type 21, каталог `OCTCAT1`, TLV `OCTEXT1`; `OCTAUX1` распознаётся и
 отклоняется `UnsupportedBankKind`, PCK/aux не реализованы), опциональные
 метаданные и индекс `OCTIDX1`, загрузчик данных только для чтения, релизный
-архив, локальный конвертер SPK (`--source-manifest`) и `xtask catalog`/
-скрипты fetch-only малых тел (Horizons, MPCORB/SBDB). Сетевого сервиса,
-системы аккаунтов или привилегированного демона нет.
+архив, локальный конвертер SPK (`--source-manifest`), `xtask catalog`,
+скрипты fetch-only малых тел (Horizons, MPCORB/SBDB), а также
+астрономический слой: `octant-stars` (только валидированные типы),
+`octant-apparent` (состояния тел, `ObserverState`, видимые места),
+`octant-observer` (zero-alloc парсеры EOP/leap `finals2000A`/C04/
+`leap-seconds.list`/`tai-utc.dat`, `std`-обёртки `EopFile`/`LeapFile` с
+чтением регулярных файлов, рефракция, `observe`, `find_rise_set`/
+`find_meridional_transits`) и fetch-only скрипт `scripts/fetch-iers-eop.sh`
+для EOP/leap-данных IERS. Сетевого сервиса, системы аккаунтов или
+привилегированного демона нет; библиотека не содержит HTTP-клиента и не
+читает URL из окружения (сеть — только в ручном скрипте загрузки).
 
 Полный перечень активов, границ доверия и остаточных рисков находится в
 [`THREAT_MODEL.md`](THREAT_MODEL.md).
@@ -21,7 +29,7 @@ Octant имеет версию до 1.0. Исправления безопасн
 
 | Версия | Поддерживается | Примечания |
 |---|---|---|
-| Не выпущено | Да | универсальные контейнеры v6 (`format_version = 6`, `term_schema = 9`, чанковый SHA-256 `OCTANT-V6-CHUNKED-SHA256`, банки `OCTBANK5`/`OCTNUM5` v5 и `OCTCAT1` v1, `OCTEXT1`, `required_features`; v1..v5 отклоняются), SPK type 21/MDA, Horizons SPK, каталог малых тел `small-bodies.octant` (`octant-catalog`, фича `small-bodies`), предвалидированные индексы (`ValidatedTermIndices`, Y3), ELP2000-82B, ELP/MPP02 (`octant-elpmpp02`, данные только через загрузку, фича `elpmpp02`), планетарные теории только через загрузку, численные SPK/JPL (`octant-spk`, `octant-jpl`) плюс INPOP21a/EPM2021/EPM2021H только через загрузку через тот же конвейер, архив данных v6 (`2 977 851 Б`) |
+| Не выпущено | Да | универсальные контейнеры v6 (`format_version = 6`, `term_schema = 9`, чанковый SHA-256 `OCTANT-V6-CHUNKED-SHA256`, банки `OCTBANK5`/`OCTNUM5` v5 и `OCTCAT1` v1, `OCTEXT1`, `required_features`; v1..v5 отклоняются), SPK type 21/MDA, Horizons SPK, каталог малых тел `small-bodies.octant` (`octant-catalog`, фича `small-bodies`), предвалидированные индексы (`ValidatedTermIndices`, Y3), ELP2000-82B, ELP/MPP02 (`octant-elpmpp02`, данные только через загрузку, фича `elpmpp02`), планетарные теории только через загрузку, численные SPK/JPL (`octant-spk`, `octant-jpl`) плюс INPOP21a/EPM2021/EPM2021H только через загрузку через тот же конвейер, IAU 2006/2000A (`tables_2000a.rs`, фича `iau2000a`), `octant-stars`/`octant-apparent`/`octant-observer` (фичи фасада `apparent`/`observer`; EOP/leap-парсеры и `EopFile`/`LeapFile` под `std`; данные IERS только через fetch-only `scripts/fetch-iers-eop.sh`), архив данных v6 (`2 977 851 Б`) |
 | `0.2.x` | Только критические исправления | ранние контейнеры, ELP2000-82B, ранний архив данных |
 | `0.1.x` | Только критические исправления | ранние контейнеры, VSOP87, ранний архив данных |
 | `< 0.1` | Нет | снимки разработки |
@@ -58,17 +66,24 @@ Octant имеет версию до 1.0. Исправления безопасн
   аналитический `OCTBANK5` v5/численный `OCTNUM5` v5/каталог `OCTCAT1` v1,
   `OCTEXT1`; архив v6);
 - целевую платформу (Linux/macOS/Windows, 32/64-бит) и включённые фичи
-  (`mmap`, `copy-fallback`, `parallel`, `simd`, `force-scalar`, `libm`);
+  (`mmap`, `copy-fallback`, `parallel`, `simd`, `force-scalar`, `libm`,
+  `time`, `frames`, `frames-iau2000a`, `apparent`, `observer`, `std`);
 - является ли вход контейнером (аналитическим, численным или каталогом
-  `small-bodies.octant`), каталогом данных, переменной окружения, релизным
-  архивом, конвертером SPK (`xtask spk`), `xtask catalog` или скриптом
-  загрузки Horizons/MPCORB/SBDB;
+  `small-bodies.octant`), EOP/leap-файлом (`finals2000A`, EOP 20 C04,
+  `leap-seconds.list`, `tai-utc.dat`), каталогом данных, переменной
+  окружения, релизным архивом, конвертером SPK (`xtask spk`), `xtask
+  catalog`, скриптом загрузки Horizons/MPCORB/SBDB или
+  `scripts/fetch-iers-eop.sh`;
 - минимальный воспроизводитель, когда это возможно: наименьший файл `.octant`
   или архив, синтетический fixture `OCTNUM5`/`OCTBANK5`/`OCTCAT1`, заголовок
-  SPK либо последовательность байтов и точный вызов (`Container::parse`,
-  `Container::parse(bytes, Verify::HeaderOnly)`, `DataRoot::open`, `open_path`,
-  `Ephemeris::from_bytes`, `Catalog::from_bytes`, `cargo xtask spk convert`,
-  `cargo xtask catalog build`, …);
+  SPK, минимальный EOP/leap-фрагмент либо последовательность байтов и точный
+  вызов (`Container::parse`, `Container::parse(bytes, Verify::HeaderOnly)`,
+  `DataRoot::open`, `open_path`, `Ephemeris::from_bytes`,
+  `Catalog::from_bytes`, `parse_finals2000a_into`/`parse_c04_into`/
+  `parse_leap_seconds_into`/`parse_leap_dat_into`, `EopFile::from_path_*`,
+  `LeapFile::from_path_*`, `find_rise_set`/`find_meridional_transits`,
+  `cargo xtask spk convert`, `cargo xtask catalog build`,
+  `scripts/fetch-iers-eop.sh`, …);
 - наблюдаемый результат (паника, неверное значение, чтение за границами,
   зависание, запись за пределами `--out`) и ожидаемый результат;
 - любое предлагаемое исправление или тест.
@@ -99,7 +114,8 @@ Octant имеет версию до 1.0. Исправления безопасн
   `octant-data/src/mmap.rs`, `octant-data/src/container.rs`
   (`F64Array`/`I16Array`/`U16Array::as_slice`) и
   `octant-series/src/sincos/x86.rs`, включая отсутствие проверок target-feature;
-  `octant-catalog` — `forbid(unsafe_code)`.
+  `octant-catalog`, `octant-stars`, `octant-apparent`, `octant-observer` и
+  остальные крейты — `forbid(unsafe_code)`.
   Инвентарь крейтов — три файла / пять атрибутов `#[allow(unsafe_code)]`
   (1 в `mmap.rs`, 3 в `container.rs`, 1 в `x86.rs`); в `xtask` есть одно
   отдельное проверенное разрешение в `xtask/src/spk/mmap.rs`.
@@ -172,12 +188,62 @@ Octant имеет версию до 1.0. Исправления безопасн
   успешный разбор v5-контейнера/архива v5 без типизированного отказа
   `UnsupportedVersion`.
 - Утечка в архив/крейт данных ELP/MPP02, INPOP21a/EPM2021/EPM2021H, Horizons
-  SPK или каталога MPCORB/SBDB только через загрузку либо их контейнеров;
-  текущий архив — `octant-data-v6.tar.zst` (2 977 851 Б).
+  SPK, каталога MPCORB/SBDB или EOP/leap-данных IERS только через загрузку
+  либо их контейнеров; текущий архив — `octant-data-v6.tar.zst`
+  (2 977 851 Б).
 - Дефекты упаковки, помещающие файлы данных в `.crate`, или данные IMCCE, ИПА
-  РАН, NAIF/JPL, MPC/SBDB или Horizons только через загрузку (VSOP/TOP,
-  ELP/MPP02, INPOP21a, EPM2021/EPM2021H, SPK/DE, `small-bodies.octant`) в
-  релизный архив.
+  РАН, NAIF/JPL, MPC/SBDB, Horizons или IERS/USNO/Paris Observatory/NIST
+  только через загрузку (VSOP/TOP, ELP/MPP02, INPOP21a, EPM2021/EPM2021H,
+  SPK/DE, `small-bodies.octant`, `finals2000A`/`eopc04`/`leap-seconds.list`/
+  `tai-utc.dat`) в релизный архив.
+- Проблемы парсеров `octant-observer::eop`: паника, чтение за границами,
+  зависание/неограниченное потребление на произвольных/мутированных байтах,
+  обход лимитов (`max_bytes`, `max_rows`, длина строки 512,
+  `max_header_lines`, `max_gap_mjd`, `id`), пропуск `PredictionPolicy::Reject`
+  для P-строк/неполных финальных строк, смешение CIP-поправок
+  (`PartialCipOffsets`), пропуск `UnsupportedSampling` для C04 12h,
+  неверная календарная сверка/монотонность, неверные единицы
+  (`finals2000A` dX/dY в mas, C04 x/y/dX/dY в угловых секундах), выход за
+  пределы `EopTable`/`LeapTable`, `CapacityTooSmall`/`EmptyTable` вместо
+  паники, `InvalidFormat` на не-ASCII/`NaN`/`Inf`/экспонентах.
+- Проблемы `EopFile`/`LeapFile` (`std`): принятие каталога/симлинка/
+  спецфайла (`NotRegularFile`), обход лимита размера до/после открытия и по
+  фактически прочитанному объёму (`InputTooLarge`), ошибки ввода-вывода без
+  приведения к `EopError::Io(kind)`. Гонка `symlink_metadata`/`open`
+  (TOCTOU/подмена симлинка; `O_NOFOLLOW` не используется) —
+  задокументированный остаточный риск доверенного локального кэша, а не
+  отдельный обход в модели.
+- Проблемы `find_rise_set`/`find_meridional_transits`: паника/зависание,
+  обход `max_samples`/`max_iter`/`tol_seconds`/проверки окна, пропуск ошибок
+  источника/нефинитных значений, неверная классификация полярных случаев,
+  `MultipleCrossings`/`NoConvergence` вместо тихой потери событий, ошибка
+  ветви транзита (`cos H`), выход за пределы `Epoch<Tt>`.
+- Проблемы `octant-stars`/`octant-apparent`/`octant-observer`:
+  паника/нефинитные значения/чтение за границами на публичных портах
+  (`Star`, `ObserverState:from_tai/from_utc`, `ab`/`ld`/`ldsun`, `pmpx`/
+  `pmsafe`/`starpm`/`starpv`/`pvstar`, `apparent_star`, `apparent_body`,
+  `observe`, `refco`), обход домена `Site`/`Weather`/`Star`, `|v| >= c`,
+  `MissingEop` вместо подстановки UT1/нулевой ориентации, отсутствие
+  ошибки при несходимости светового времени (`NoConvergence`), повторное
+  применение аберрации (`ApparentPlace` уже включает суточную), выход за
+  домен рефракции (`true_zenith >= π/2 − 3°` при ненулевом давлении должен
+  давать `ObserverError::OutOfRange`), `exact_space_motion` без
+  `UnsupportedOption`, `Star::new` с невалидными полями/неконечными
+  значениями.
+- Проблемы скрипта `scripts/fetch-iers-eop.sh`: подмена/добавление URL через
+  аргументы или окружение, отключение TLS (`-k`), редирект на не-HTTPS,
+  превышение лимитов времени/редиректов/размера (64 MiB), запись в
+  git-репозиторий (включая `data/` и корень проекта), отсутствие
+  `--accept-license`, неатомарная замена без `<file>.part` + rename,
+  отсутствие `SHA256SUMS`/`manifest.json`/per-file JSON или попадание
+  скачанных данных в git/`data/`/`.crate`/архив; добавление EOP/leap-данных
+  в `data/` или релизный архив.
+- Утечка/некорректная атрибуция ERFA: отсутствие `LICENSE-ERFA` в
+  `octant-time`/`octant-frames`/`octant-apparent`/`octant-observer` или
+  ERFA-заголовка в `tables_2000a.rs`/портах, включение `data/erfa/*.c` в
+  `.crate`, либо перелицензирование ERFA-производных частей под
+  `MIT OR Apache-2.0`; `tables_2000a.rs` не должен компилироваться без
+  фичи `iau2000a`.
 - Проблемы `octant-catalog`/`xtask catalog`/`source-manifest`: паника или
   чтение за границами на битом `small-bodies.octant`, обход ограничений
   размера/глубины JSON, принятие несортированных индексов/нефинитных
@@ -251,7 +317,18 @@ Octant имеет версию до 1.0. Исправления безопасн
   отображения, но эквивалента `O_NOFOLLOW` нет; гонка на последней компоненте
   — документированный остаточный риск вне релизной матрицы
   (`THREAT_MODEL.md` T-02). В Unix она закрыта с помощью `O_NOFOLLOW` плюс
-  проверок канонизации.
+  проверок канонизации для загрузчиков контейнеров.
+- Гонка между `symlink_metadata` и `open` в `octant-observer::EopFile`/
+  `LeapFile` (фича `std`; `O_NOFOLLOW` не используется): обёртки
+  предназначены для доверенного локального кэша вне репозитория; подмена
+  симлинка/файла между проверкой и чтением — документированный остаточный
+  риск (`THREAT_MODEL.md` T-15), а не отдельная уязвимость при доверенном
+  кэше.
+- Точность астрономических моделей и данных (IAU 2000B против 2000A,
+  рефракция у горизонта, отсутствие планетных дефлекторов/топоцентрической
+  TDB−TT, точность переданной эфемериды) и лицензионные условия самих данных
+  IERS/NIST — не сообщения о безопасности; см. `docs/observer.md` §7 и
+  `docs/licenses.md`.
 
 ## Наш процесс
 
@@ -293,9 +370,11 @@ Octant имеет версию до 1.0. Исправления безопасн
 `OCTBANK5`, `bank_version = 5`, известные флаги, нулевые/чередующиеся
 плоскости, индексы `u16`), таблицу чанков, каждый дайджест 4-MiB чанка,
 корень `OCTANT-V6-CHUNKED-SHA256` и нулевое хвостовое дополнение, точные
-размеры и манифесты v6. Сравните сообщённый SHA-256 архива со значением,
-полученным независимо (второе зеркало, пересборка или lockfile ниже по
-потоку); архив поставляет контрольную сумму, а не подпись. Текущий архив
+размеры и манифесты v6; EOP/leap-данные IERS в архив не входят (они
+загружаются только `scripts/fetch-iers-eop.sh` вне репозитория). Сравните
+сообщённый SHA-256 архива со значением, полученным независимо (второе
+зеркало, пересборка или lockfile ниже по потоку); архив поставляет
+контрольную сумму, а не подпись. Текущий архив
 занимает **2 977 851 байт** с SHA-256
 `f41897f294e17ac9f64f99f7ac83fb9f0964a72cbde0e1a1498fa9d8a82c2a4e`.
 
@@ -305,7 +384,9 @@ Octant имеет версию до 1.0. Исправления безопасн
 `OCTCAT1`/`OCTEXT1`, загрузчика (включая `octant-elpmpp02` и
 `octant-catalog`, белый список путей/env), инвентаря `unsafe`, конвертера SPK
 (включая type 21 и `--source-manifest`), скриптов загрузки/конвертации для
-новых источников данных только через загрузку (включая Horizons/MPCORB/SBDB),
-`xtask catalog`, скрипта упаковки или таблицы поддерживаемых версий требуют
-обновления `THREAT_MODEL.md` в том же pull request. Триггеры проверки см. в
-§6 этого документа.
+новых источников данных только через загрузку (включая Horizons/MPCORB/SBDB и
+IERS EOP/leap), EOP/leap-парсеров и `EopFile`/`LeapFile`,
+`octant-stars`/`octant-apparent`/`octant-observer` и их фич, `xtask catalog`,
+скрипта упаковки или таблицы поддерживаемых версий требуют обновления
+`THREAT_MODEL.md` в том же pull request. Триггеры проверки см. в §6 этого
+документа.

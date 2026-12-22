@@ -20,6 +20,9 @@ octant-jpl = { path = "../octant-jpl", version = "0.1.0", default-features = fal
 octant-time = { workspace = true, optional = true }
 octant-frames = { workspace = true, optional = true }
 octant-catalog = { workspace = true, optional = true }
+octant-stars = { workspace = true, optional = true }
+octant-apparent = { workspace = true, optional = true }
+octant-observer = { workspace = true, optional = true }
 rayon = { version = "=1.12.0", optional = true }
 
 [features]
@@ -37,7 +40,7 @@ default = [
     "system",
     "parallel",
 ]
-std = ["octant-data/std", "octant-vsop87/std", "octant-elp2000?/std", "octant-elpmpp02?/std", "octant-planetary?/std", "octant-spk?/std", "octant-jpl?/std", "octant-catalog?/std"]
+std = ["octant-data/std", "octant-vsop87/std", "octant-elp2000?/std", "octant-elpmpp02?/std", "octant-planetary?/std", "octant-spk?/std", "octant-jpl?/std", "octant-catalog?/std", "octant-observer?/std"]
 mmap = ["std", "octant-vsop87/mmap", "octant-elp2000?/mmap", "octant-elpmpp02?/mmap", "octant-planetary?/mmap", "octant-spk?/mmap", "octant-jpl?/mmap", "octant-catalog?/mmap"]
 copy-fallback = ["std", "octant-vsop87/copy-fallback", "octant-elp2000?/copy-fallback", "octant-elpmpp02?/copy-fallback", "octant-planetary?/copy-fallback", "octant-spk?/copy-fallback", "octant-jpl?/copy-fallback", "octant-catalog?/copy-fallback"]
 libm = ["octant-vsop87/libm", "octant-elp2000?/libm", "octant-elpmpp02?/libm", "octant-planetary?/libm", "octant-spk?/libm", "octant-jpl?/libm"]
@@ -64,7 +67,13 @@ frames = ["time", "dep:octant-frames"]
 # Small-body catalog reader/resolver (`octant-catalog`); optional, off by default.
 small-bodies = ["dep:octant-catalog"]
 # Stage 2: IAU 2006/2000A tables (off by default; implies `frames`).
-frames-iau2000a = ["frames", "octant-frames/iau2000a"]
+frames-iau2000a = ["frames", "octant-frames/iau2000a", "octant-apparent?/iau2000a", "octant-observer?/iau2000a"]
+# Astrometry and apparent places for stars and Solar System bodies (implies `frames`).
+# Optional and off by default; does not enable std/libm.
+apparent = ["frames", "dep:octant-apparent", "dep:octant-stars"]
+# EOP/leap parsers, refraction, horizontal coordinates and rise/set (implies `apparent`).
+# Optional and off by default; does not enable std/libm.
+observer = ["apparent", "dep:octant-observer"]
 vsop87a = ["octant-vsop87/vsop87a"]
 vsop87b = ["octant-vsop87/vsop87b"]
 vsop87c = ["octant-vsop87/vsop87c"]

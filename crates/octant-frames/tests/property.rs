@@ -8,6 +8,8 @@ use octant_frames::{
     icrs_to_equator_of_date, itrs_to_geodetic, nut00b, obl06, obl06_rate_per_day, pnm, pom00,
     precession_bias, s06,
 };
+#[cfg(feature = "iau2000a")]
+use octant_frames::{icrs_to_true_equator_of_date, nut00a, nut06a};
 use octant_time::{Epoch, Tt, Ut1};
 
 fn tt(d1: f64, d2: f64) -> Epoch<Tt> {
@@ -726,4 +728,161 @@ fn wgs84_extreme_inputs_are_rejected_or_finite() {
     assert!((base.x_m - wrapped.x_m).abs() < 1e-4);
     assert!((base.y_m - wrapped.y_m).abs() < 1e-4);
     assert!((base.z_m - wrapped.z_m).abs() < 1e-9);
+}
+
+#[cfg(feature = "iau2000a")]
+fn numeric_matrix_derivative(plus: Mat3, minus: Mat3, h: f64) -> Mat3 {
+    let p = plus.rows();
+    let m = minus.rows();
+    let mut rows = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            rows[i][j] = (p[i][j] - m[i][j]) / (2.0 * h);
+        }
+    }
+    Mat3::new(rows)
+}
+
+#[cfg(feature = "iau2000a")]
+#[test]
+fn pnm_2000a_rates_and_nutation_derivatives_match_finite_difference() {
+    let h = 1e-3;
+    let dates = [
+        2_451_545.0 - 36_525.0, // ~1900
+        2_451_545.0,            // J2000
+        2_451_545.0 + 18_262.0, // ~2050
+        2_451_545.0 + 36_525.0, // ~2100
+    ];
+    for jd in dates {
+        let epoch = tt(jd, 0.0);
+        let plus = tt(jd, h);
+        let minus = tt(jd, -h);
+
+        let base = pnm(epoch, PnModel::Iau2006_2000A).expect("2000A model");
+        let forward = pnm(plus, PnModel::Iau2006_2000A).expect("2000A model");
+        let backward = pnm(minus, PnModel::Iau2006_2000A).expect("2000A model");
+        assert!(base.matrix.is_orthonormal(1e-13));
+        assert!((base.matrix.det() - 1.0).abs() < 1e-13);
+        let numeric = numeric_matrix_derivative(forward.matrix, backward.matrix, h);
+        let diff = max_abs_matrix_diff(numeric, base.rate);
+        assert!(
+            diff < 1e-10,
+            "pnm06a rate at {jd}: diff={diff:.3e} numeric={:?} analytic={:?}",
+            numeric.rows(),
+            base.rate.rows()
+        );
+
+        let nut_a = nut00a(epoch);
+        let nut_a_plus = nut00a(plus);
+        let nut_a_minus = nut00a(minus);
+        let numeric_dpsi = (nut_a_plus.dpsi - nut_a_minus.dpsi) / (2.0 * h);
+        let numeric_deps = (nut_a_plus.deps - nut_a_minus.deps) / (2.0 * h);
+        assert!(
+            (numeric_dpsi - nut_a.dpsi_d).abs() < 1e-10,
+            "nut00a dpsi rate at {jd}: numeric={numeric_dpsi:.3e} analytic={:.3e}",
+            nut_a.dpsi_d
+        );
+        assert!(
+            (numeric_deps - nut_a.deps_d).abs() < 1e-10,
+            "nut00a deps rate at {jd}: numeric={numeric_deps:.3e} analytic={:.3e}",
+            nut_a.deps_d
+        );
+
+        let nut_06a = nut06a(epoch);
+        let nut_06a_plus = nut06a(plus);
+        let nut_06a_minus = nut06a(minus);
+        let numeric_dpsi = (nut_06a_plus.dpsi - nut_06a_minus.dpsi) / (2.0 * h);
+        let numeric_deps = (nut_06a_plus.deps - nut_06a_minus.deps) / (2.0 * h);
+        assert!(
+            (numeric_dpsi - nut_06a.dpsi_d).abs() < 1e-10,
+            "nut06a dpsi rate at {jd}: numeric={numeric_dpsi:.3e} analytic={:.3e}",
+            nut_06a.dpsi_d
+        );
+        assert!(
+            (numeric_deps - nut_06a.deps_d).abs() < 1e-10,
+            "nut06a deps rate at {jd}: numeric={numeric_deps:.3e} analytic={:.3e}",
+            nut_06a.deps_d
+        );
+
+        let true_equator =
+            icrs_to_true_equator_of_date(epoch, PnModel::Iau2006_2000A).expect("2000A model");
+        assert!(max_abs_matrix_diff(true_equator.matrix(), base.matrix) < 1e-15);
+    }
+}
+
+#[cfg(feature = "iau2000a")]
+#[test]
+fn q_and_itrs_rates_2000a_match_finite_difference() {
+    let h = 1e-3;
+    let orient = EarthOrientation {
+        xp: 2.550_602_38e-7,
+        yp: 1.860_359_247e-6,
+        dx: 0.0,
+        dy: 0.0,
+    };
+    let dates = [
+        2_451_545.0 - 36_525.0, // ~1900
+        2_451_545.0,            // J2000
+        2_451_545.0 + 18_262.0, // ~2050
+        2_451_545.0 + 36_525.0, // ~2100
+    ];
+    for jd in dates {
+        let epoch = tt(jd, 0.0);
+        let plus_tt = tt(jd, h);
+        let minus_tt = tt(jd, -h);
+
+        let q = gcrs_to_cirs(epoch, PnModel::Iau2006_2000A, orient).expect("2000A model");
+        assert!(q.matrix().is_orthonormal(1e-12));
+        assert!((q.matrix().det() - 1.0).abs() < 1e-12);
+        let epoch_rows = pnm(epoch, PnModel::Iau2006_2000A)
+            .expect("2000A model")
+            .matrix
+            .rows();
+        let s_epoch = s06(epoch, epoch_rows[2][0], epoch_rows[2][1]);
+        let plus_rows = pnm(plus_tt, PnModel::Iau2006_2000A)
+            .expect("2000A model")
+            .matrix
+            .rows();
+        let minus_rows = pnm(minus_tt, PnModel::Iau2006_2000A)
+            .expect("2000A model")
+            .matrix
+            .rows();
+        let q_plus = c2ixys(plus_rows[2][0], plus_rows[2][1], s_epoch)
+            .expect("valid CIP")
+            .matrix;
+        let q_minus = c2ixys(minus_rows[2][0], minus_rows[2][1], s_epoch)
+            .expect("valid CIP")
+            .matrix;
+        let numeric_q_rate = numeric_matrix_derivative(q_plus, q_minus, h);
+        let diff = max_abs_matrix_diff(numeric_q_rate, q.rate());
+        assert!(diff < 1e-10, "q rate 2000A at {jd}: diff={diff:.3e}");
+
+        let h_itrs = 1e-5;
+        let epoch_itrs = tt(jd, 0.0);
+        let epoch_ut1 = ut1(jd, 0.0);
+        let t = gcrs_to_itrs(epoch_itrs, epoch_ut1, orient, PnModel::Iau2006_2000A)
+            .expect("2000A model");
+        assert!(t.matrix().is_orthonormal(1e-12));
+        assert!((t.matrix().det() - 1.0).abs() < 1e-12);
+        let t_plus = gcrs_to_itrs(
+            tt(jd, h_itrs),
+            ut1(jd, h_itrs),
+            orient,
+            PnModel::Iau2006_2000A,
+        )
+        .expect("2000A model");
+        let t_minus = gcrs_to_itrs(
+            tt(jd, -h_itrs),
+            ut1(jd, -h_itrs),
+            orient,
+            PnModel::Iau2006_2000A,
+        )
+        .expect("2000A model");
+        let numeric_t_rate = numeric_matrix_derivative(t_plus.matrix(), t_minus.matrix(), h_itrs);
+        let diff = max_abs_matrix_diff(numeric_t_rate, t.rate());
+        assert!(diff < 1e-7, "itrs rate 2000A at {jd}: diff={diff:.3e}");
+
+        let gst = gast06(epoch, epoch_ut1, PnModel::Iau2006_2000A).expect("2000A model");
+        assert!((0.0..TAU).contains(&gst));
+    }
 }

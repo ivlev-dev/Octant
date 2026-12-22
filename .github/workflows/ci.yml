@@ -204,6 +204,32 @@ jobs:
             cmd: cargo test -p octant-tests --features force-scalar --test oracle --test batch --test kernels --locked
           - name: parallel batch
             cmd: cargo test -p octant-tests --features parallel --test batch --test consistency --test kernels --locked
+          - name: stars no_std
+            cmd: cargo test -p octant-stars --no-default-features --locked
+          - name: apparent no_std
+            cmd: cargo test -p octant-apparent --no-default-features --locked
+          - name: apparent iau2000a
+            cmd: cargo test -p octant-apparent --no-default-features --features iau2000a --locked
+          - name: observer no_std
+            cmd: cargo test -p octant-observer --no-default-features --locked
+          - name: observer std
+            cmd: cargo test -p octant-observer --no-default-features --features std --locked
+          - name: observer iau2000a
+            cmd: cargo test -p octant-observer --no-default-features --features iau2000a --locked
+          - name: observer std + iau2000a
+            cmd: cargo test -p octant-observer --no-default-features --features std,iau2000a --locked
+          - name: facade apparent
+            cmd: cargo test -p octant --no-default-features --features apparent --locked
+          - name: facade apparent + iau2000a
+            cmd: cargo test -p octant --no-default-features --features apparent,frames-iau2000a --locked
+          - name: facade observer
+            cmd: cargo test -p octant --no-default-features --features observer --locked
+          - name: facade observer + std
+            cmd: cargo test -p octant --no-default-features --features observer,std --locked
+          - name: facade observer + iau2000a
+            cmd: cargo test -p octant --no-default-features --features observer,frames-iau2000a --locked
+          - name: facade frames iau2000a
+            cmd: cargo test -p octant --no-default-features --features frames-iau2000a --locked
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -234,8 +260,17 @@ jobs:
       - run: cargo build -p octant --no-default-features --features small-bodies --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant-time --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant-frames --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant-frames --no-default-features --features iau2000a --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant-stars --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant-apparent --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant-apparent --no-default-features --features iau2000a --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant-observer --no-default-features --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant-observer --no-default-features --features iau2000a --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features frames --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features frames-iau2000a --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant --no-default-features --features apparent --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant --no-default-features --features observer --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant --no-default-features --features observer,frames-iau2000a --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features libm,elp2000,vsop87a --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features libm,planetary --target thumbv7em-none-eabihf --locked
 
@@ -349,6 +384,9 @@ jobs:
           grep -q 'forbid(unsafe_code)' crates/octant-catalog/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-time/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-frames/src/lib.rs
+          grep -q 'forbid(unsafe_code)' crates/octant-stars/src/lib.rs
+          grep -q 'forbid(unsafe_code)' crates/octant-apparent/src/lib.rs
+          grep -q 'forbid(unsafe_code)' crates/octant-observer/src/lib.rs
           grep -q 'deny(unsafe_code)' crates/octant-data/src/lib.rs
           grep -q 'deny(unsafe_code)' crates/octant-series/src/lib.rs
           ! grep -q 'forbid(unsafe_code)' crates/octant-data/src/lib.rs

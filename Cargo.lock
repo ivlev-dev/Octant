@@ -275,6 +275,7 @@ dependencies = [
 name = "octant"
 version = "0.1.0"
 dependencies = [
+ "octant-apparent",
  "octant-catalog",
  "octant-core",
  "octant-data",
@@ -282,11 +283,23 @@ dependencies = [
  "octant-elpmpp02",
  "octant-frames",
  "octant-jpl",
+ "octant-observer",
  "octant-planetary",
  "octant-spk",
+ "octant-stars",
  "octant-time",
  "octant-vsop87",
  "rayon",
+]
+
+[[package]]
+name = "octant-apparent"
+version = "0.1.0"
+dependencies = [
+ "octant-core",
+ "octant-frames",
+ "octant-stars",
+ "octant-time",
 ]
 
 [[package]]
@@ -351,6 +364,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "octant-observer"
+version = "0.1.0"
+dependencies = [
+ "octant-apparent",
+ "octant-core",
+ "octant-frames",
+ "octant-time",
+]
+
+[[package]]
 name = "octant-planetary"
 version = "0.1.0"
 dependencies = [
@@ -377,6 +400,13 @@ dependencies = [
  "octant-data",
  "octant-series",
  "sha2",
+]
+
+[[package]]
+name = "octant-stars"
+version = "0.1.0"
+dependencies = [
+ "octant-time",
 ]
 
 [[package]]

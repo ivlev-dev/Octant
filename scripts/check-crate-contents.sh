@@ -8,7 +8,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-crates=(octant-core octant-data octant-series octant-vsop87 octant-elp2000 octant-elpmpp02 octant-planetary octant-spk octant-jpl octant-catalog octant-time octant-frames octant)
+crates=(octant-core octant-data octant-series octant-vsop87 octant-elp2000 octant-elpmpp02 octant-planetary octant-spk octant-jpl octant-catalog octant-time octant-frames octant-stars octant-apparent octant-observer octant)
 temporary="$(mktemp -d)"
 trap 'rm -rf "$temporary"' EXIT
 
@@ -26,14 +26,24 @@ for crate in "${crates[@]}"; do
         echo "error: $crate would package build output" >&2
         status=1
     fi
-    if [ "$crate" = "octant-time" ] || [ "$crate" = "octant-frames" ]; then
-        for required in LICENSE-ERFA src/tables.rs; do
-            if ! grep -qx "$required" "$list"; then
-                echo "error: $crate .crate is missing $required" >&2
-                status=1
-            fi
-        done
-    fi
+    required=""
+    case "$crate" in
+        octant-time)
+            required="LICENSE-ERFA src/tables.rs"
+            ;;
+        octant-frames)
+            required="LICENSE-ERFA src/tables.rs src/tables_2000a.rs"
+            ;;
+        octant-apparent | octant-observer)
+            required="LICENSE-ERFA"
+            ;;
+    esac
+    for required_file in $required; do
+        if ! grep -qx "$required_file" "$list"; then
+            echo "error: $crate .crate is missing $required_file" >&2
+            status=1
+        fi
+    done
     echo "$crate: $(wc -l <"$list") files, no data payload"
 done
 

@@ -14,6 +14,8 @@ octant-elp2000 = { path = "../crates/octant-elp2000", default-features = false, 
 octant-elpmpp02 = { path = "../crates/octant-elpmpp02", default-features = false, features = ["std"] }
 octant-planetary = { path = "../crates/octant-planetary", default-features = false, features = ["std"] }
 octant-vsop87 = { path = "../crates/octant-vsop87", default-features = false, features = ["std", "vsop87a"] }
+octant-observer = { path = "../crates/octant-observer", default-features = false }
+octant-time = { path = "../crates/octant-time", default-features = false }
 
 [[bin]]
 name = "container"
@@ -32,6 +34,13 @@ bench = false
 [[bin]]
 name = "theories"
 path = "fuzz_targets/theories.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "eop"
+path = "fuzz_targets/eop.rs"
 test = false
 doc = false
 bench = false

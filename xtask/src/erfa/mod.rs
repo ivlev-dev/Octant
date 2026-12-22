@@ -8,9 +8,10 @@
 //! ```
 //!
 //! `gen` verifies `data/erfa/SHA256SUMS`, parses the vendored C tables and
-//! atomically writes `crates/octant-time/src/tables.rs` and
-//! `crates/octant-frames/src/tables.rs`. `check` performs the same build in
-//! memory and compares the result byte-for-byte with the committed files.
+//! atomically writes `crates/octant-time/src/tables.rs`,
+//! `crates/octant-frames/src/tables.rs` and
+//! `crates/octant-frames/src/tables_2000a.rs`. `check` performs the same build
+//! in memory and compares the result byte-for-byte with the committed files.
 
 pub mod parse;
 pub mod tables;
@@ -24,7 +25,9 @@ use crate::erfa::tables::SourceHashes;
 use crate::{sha256, sums};
 
 /// Files listed in `data/erfa/SHA256SUMS`.
-const SOURCE_FILES: [&str; 5] = ["LICENSE", "dat.c", "dtdb.c", "nut00b.c", "s06.c"];
+const SOURCE_FILES: [&str; 6] = [
+    "LICENSE", "dat.c", "dtdb.c", "nut00a.c", "nut00b.c", "s06.c",
+];
 
 const USAGE: &str = "\
 usage: cargo xtask erfa <command> [options]
@@ -145,6 +148,10 @@ fn load_sources(root: &Path) -> Result<Sources, String> {
             .get("dtdb.c")
             .ok_or_else(|| format!("{}: missing dtdb.c", sums_path.display()))?
             .clone(),
+        nut00a: entries
+            .get("nut00a.c")
+            .ok_or_else(|| format!("{}: missing nut00a.c", sums_path.display()))?
+            .clone(),
         nut00b: entries
             .get("nut00b.c")
             .ok_or_else(|| format!("{}: missing nut00b.c", sums_path.display()))?
@@ -183,6 +190,8 @@ fn build_outputs(root: &Path) -> Result<Output, String> {
         .map_err(|error| format!("data/erfa/dat.c: {error}"))?;
     let dtdb = parse::parse_dtdb(source_text(&sources, "dtdb.c")?)
         .map_err(|error| format!("data/erfa/dtdb.c: {error}"))?;
+    let nut00a = parse::parse_nut00a(source_text(&sources, "nut00a.c")?)
+        .map_err(|error| format!("data/erfa/nut00a.c: {error}"))?;
     let nut00b = parse::parse_nut00b(source_text(&sources, "nut00b.c")?)
         .map_err(|error| format!("data/erfa/nut00b.c: {error}"))?;
     let s06 = parse::parse_s06(source_text(&sources, "s06.c")?)
@@ -190,6 +199,7 @@ fn build_outputs(root: &Path) -> Result<Output, String> {
 
     let time_tables = tables::render_time_tables(&dat, &dtdb, &sources.hashes);
     let frames_tables = tables::render_frames_tables(&nut00b, &s06, &sources.hashes);
+    let frames_2000a_tables = tables::render_2000a_tables(&nut00a, &sources.hashes);
     let s06_count = s06.s0.len() + s06.s1.len() + s06.s2.len() + s06.s3.len() + s06.s4.len();
 
     Ok(Output {
@@ -216,6 +226,19 @@ fn build_outputs(root: &Path) -> Result<Output, String> {
                     nut00b.terms.len(),
                     s06_count,
                     s06.sp.len()
+                ),
+            },
+            OutputFile {
+                path: root
+                    .join("crates")
+                    .join("octant-frames")
+                    .join("src")
+                    .join("tables_2000a.rs"),
+                bytes: frames_2000a_tables,
+                summary: format!(
+                    "{} nut00a luni-solar terms, {} planetary terms",
+                    nut00a.lunisolar.len(),
+                    nut00a.planetary.len()
                 ),
             },
         ],
@@ -367,7 +390,7 @@ mod tests {
     fn generated_tables_are_committed_current() {
         let output = build_outputs(&repo_root()).unwrap();
         assert_eq!(output.source_count, SOURCE_FILES.len());
-        assert_eq!(output.files.len(), 2);
+        assert_eq!(output.files.len(), 3);
         for file in &output.files {
             let committed = fs::read(&file.path)
                 .unwrap_or_else(|error| panic!("{}: {error}", file.path.display()));

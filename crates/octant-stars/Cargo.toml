@@ -1,0 +1,18 @@
+[package]
+name = "octant-stars"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Star catalog astrometry types for Octant: ICRS position, proper motion, parallax and radial velocity"
+keywords = ["astronomy", "stars", "astrometry", "catalog", "no-std"]
+categories = ["science", "no-std"]
+
+[dependencies]
+octant-time = { path = "../octant-time", version = "0.1.0", default-features = false }
+
+[features]
+default = []
+
+[lints]
+workspace = true

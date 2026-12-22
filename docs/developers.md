@@ -7,8 +7,8 @@
 [`container.md`](container.md), [`data.md`](data.md), [`benchmarks.md`](benchmarks.md),
 [`system.md`](system.md), [`elp2000.md`](elp2000.md), [`elpmpp02.md`](elpmpp02.md),
 [`planetary.md`](planetary.md), [`numerical-sources.md`](numerical-sources.md),
-[`astronomy.md`](astronomy.md), [`small-bodies.md`](small-bodies.md),
-[`licenses.md`](licenses.md),
+[`astronomy.md`](astronomy.md), [`observer.md`](observer.md),
+[`small-bodies.md`](small-bodies.md), [`licenses.md`](licenses.md),
 [`design/time-frames.md`](design/time-frames.md),
 [`design/v6-small-bodies.md`](design/v6-small-bodies.md),
 [`design/security-astronomy.md`](design/security-astronomy.md),
@@ -47,9 +47,16 @@ scripts/convert-numerical-sources.sh --inpop21a --span 100
 scripts/convert-numerical-sources.sh --epm2021
 # EPM2021H (~10.9 GiB): scripts/convert-numerical-sources.sh --epm2021h --no-fetch
 
-# Время и системы отсчёта (опциональные фичи фасада time/frames):
-cargo test -p octant-time -p octant-frames --all-features --locked
+# Время, системы отсчёта, звёзды, видимые места и наблюдатель
+# (опциональные фичи фасада time/frames/frames-iau2000a/apparent/observer):
+cargo test -p octant-time -p octant-frames -p octant-stars \
+    -p octant-apparent -p octant-observer --all-features --locked
 cargo xtask erfa check
+
+# EOP/leap-данные IERS — только fetch-only вне репозитория (не в git/архиве):
+scripts/fetch-iers-eop.sh --dest "$HOME/.cache/octant-iers" \
+    --kind all --accept-license
+# План без сети: scripts/fetch-iers-eop.sh --dry-run --kind c04
 ```
 
 В релизном архиве `octant-data-v6.tar.zst` все шесть базовых контейнеров лежат
@@ -371,8 +378,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Опциональные крейты без данных и без `std` (фичи фасада `time`, `frames`,
 `frames-iau2000a`, все выключены по умолчанию). `frames` подразумевает
-`time`; `frames-iau2000a` зарезервирована под этап 2 (в MVP
-`PnModel::Iau2006_2000A` возвращает `FrameError::ModelUnavailable`).
+`time`; `frames-iau2000a` включает таблицы IAU 2006/2000A и
+`PnModel::Iau2006_2000A` (без неё — `FrameError::ModelUnavailable`), а также
+пробрасывает `iau2000a` в подключённые `octant-apparent`/`octant-observer`.
 Подробные примеры — [`astronomy.md`](astronomy.md).
 
 ```rust
@@ -415,6 +423,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `6.7e9` и Payne–Hanek для больших аргументов `sin_cos`; нефинитные входы
 `sin`/`cos`/`sin_cos` дают `NaN`.
 
+### Звёзды, видимые места и наблюдатель (`octant-stars`, `octant-apparent`, `octant-observer`)
+
+Новые опциональные фичи фасада `apparent` (подразумевает `frames`;
+реэкспортирует `octant::apparent` и `octant::stars`) и `observer`
+(подразумевает `apparent`; реэкспортирует `octant::observer`) по умолчанию
+выключены. `frames-iau2000a` пробрасывает `iau2000a` в `octant-apparent?` и
+`octant-observer?`, `std` фасада — в `octant-observer?/std`. Подробные
+примеры (EOP/leap-парсеры, `ObserverState`, `apparent_star`/`StarExt`,
+`apparent_body`, `observe`, `find_rise_set`/`find_meridional_transits`) —
+в [`observer.md`](observer.md); ниже краткий запуск:
+
+```rust
+use octant::apparent::{BarycentricState, EarthSunState, ObserverState, Site};
+use octant::frames::PnModel;
+use octant::time::{EopSample, EopTable, Epoch, LeapTable, Tai};
+
+// Cargo: features = ["observer"] (или "apparent"; + "frames-iau2000a" для 2000A).
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let leap = LeapTable::iers();
+    let samples = [
+        EopSample { mjd_utc: 51_544, ut1_minus_utc: 0.0, xp: 0.0, yp: 0.0, dx: 0.0, dy: 0.0 },
+        EopSample { mjd_utc: 51_545, ut1_minus_utc: 0.0, xp: 0.0, yp: 0.0, dx: 0.0, dy: 0.0 },
+    ];
+    let eop = EopTable::new(&samples, "synthetic")?;
+    let deg = core::f64::consts::PI / 180.0;
+    let site = Site::new(37.6173 * deg, 55.7558 * deg, 150.0)?;
+    let earth = BarycentricState::from_au_per_day([1.0, 0.0, 0.0], [0.0; 3])?;
+    let sun = BarycentricState::from_au_per_day([0.0; 3], [0.0; 3])?;
+    let earth_sun = EarthSunState::new(earth, sun)?;
+    let tai = Epoch::<Tai>::from_jd_parts(2_451_545.0, 0.0)?;
+    let observer = ObserverState::from_tai(
+        site, tai, &leap, &eop, PnModel::Iau2006_2000B, |_tdb| Ok(earth_sun),
+    )?;
+    assert!(observer.sun_distance_au() > 0.0);
+    Ok(())
+}
+```
+
+Ограничения: в `octant-apparent` нет планетных дефлекторов и топоцентрической
+`TDB−TT`; `StarApparentOptions::exact_space_motion = true` →
+`ApparentError::UnsupportedOption`; в `octant-observer` C04 12h отклоняется
+`UnsupportedSampling`, рефракция при ненулевом давлении ограничена истинной
+высотой >3° (`ObserverError::OutOfRange`), а EOP/leap-данные не входят в
+репозиторий и загружаются только скриптом `scripts/fetch-iers-eop.sh`
+(`--dest`, `--kind`, `--accept-license`, `--force`, `--dry-run`; `.part` +
+rename, `SHA256SUMS`/`manifest.json`). Полный текст ограничений —
+[`observer.md`](observer.md) §7.
+
 ## 2. Карта крейтов и зависимостей
 
 | Крейт | Роль | Зависимости |
@@ -430,21 +486,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `octant-jpl` | Фасад JPL DE над `octant-spk`: `Body`, состояния в а. е./а. е.-сутки и км/км-с, покрытие/сегменты, `File`, `no_std`/`libm`; `forbid(unsafe_code)`. | `octant-core`, `octant-data`, `octant-spk` |
 | `octant-catalog` | Резолвер малых тел над `OCTCAT1`: `Catalog`, `SmallBody`, `Elements`, `Lookup`, `TargetId`, `BodyName`, `ResolveError`, `File`; `no_std`/`core`, zero-alloc, `forbid(unsafe_code)`. | `octant-data` |
 | `octant-time` | Двухчастные эпохи `Epoch<S>`, шкалы Tai/Tt/Tdb/Tcg/Tcb/Utc/Ut1, `TimeDelta`, календарь Julian/Gregorian и ISO 8601, `LeapTable`/`EopTable` с валидацией дат, монотонности и физических пределов (интерполяция `UT1−TAI`; `Eop::new`/геттеры), TDB−TT ERFA `eraDtdb` (787 членов), мост к `JulianDate<Tdb>`; точный `fmod` и Payne–Hanek для больших `sin_cos`; безусловно `no_std`, без `alloc`/`libm`, `forbid(unsafe_code)`. | `octant-core` (без default features) |
-| `octant-frames` | `Mat3`/`Rot3`/`Transform`, маркеры кадров, IAU 2006 P03 + IAU 2000B, ERA/GMST06/GAST06/`eors`, CIO `s06`, GCRS↔CIRS↔ITRS (`W·Rz(ERA)·Q`), полярное движение, WGS84, `observer_gcrs`; `c2ixys`/`eors`/геодезия возвращают `Result` с проверкой домена; безусловно `no_std`, без `alloc`/`libm`, `forbid(unsafe_code)`. | `octant-core`, `octant-time` |
-| `octant` | Фасад: реэкспорт стабильного API, `Vsop87`, `system`, опц. `spk`/`jpl`/`elpmpp02`/`time`/`frames`/`small-bodies`. | `octant-core`, `octant-data`, `octant-vsop87`; опц. `octant-elp2000`/`octant-elpmpp02`/`octant-planetary`/`octant-spk`/`octant-jpl`/`octant-catalog`/`octant-time`/`octant-frames` |
+| `octant-frames` | `Mat3`/`Rot3`/`Transform`, маркеры кадров, IAU 2006 P03 + IAU 2000B и IAU 2006/2000A (`nut00a`/`nut06a` под `iau2000a`), ERA/GMST06/GAST06/`eors`, CIO `s06`, GCRS↔CIRS↔ITRS (`W·Rz(ERA)·Q`), полярное движение, WGS84, `observer_gcrs`; `c2ixys`/`eors`/геодезия возвращают `Result` с проверкой домена; безусловно `no_std`, без `alloc`/`libm`, `forbid(unsafe_code)`. | `octant-core`, `octant-time` |
+| `octant-stars` | `Star`, `CatalogEpoch`, `StarError`, `epoch_from_julian_year`; только тип, без парсера/контейнера/данных; безусловно `no_std`, без `alloc`/`libm`; `LICENSE-ERFA` не требуется (собственный код). | `octant-time` |
+| `octant-apparent` | `BarycentricState`/`GeometricState`/`EarthSunState`, `Site`/`ObserverState`, порты ERFA `ab`/`ld`/`ldsun`/`pmpx`/`pmsafe`/`starpm`/`starpv`/`pvstar`, `StarExt`, `apparent_star`/`apparent_body`/`geometric_body`/`astrometric_body`, `GeometricPlace`/`AstrometricPlace`/`ApparentPlace`; безусловно `no_std`, без `alloc`/`libm`, `forbid(unsafe_code)`, `LICENSE-ERFA` (ERFA-порты). | `octant-core`, `octant-time`, `octant-frames`, `octant-stars` |
+| `octant-observer` | EOP/leap-парсеры (`parse_*_into`, `EopError`, `EopMeta`, `PredictionPolicy`), `EopFile`/`LeapFile` под `std`, `Weather`/`Refraction`/`refco`, `observe`/`ObservedPlace`, `find_rise_set`/`find_meridional_transits`, `RiseSet*`/`TransitSet`; `no_std`-ядро + `std`, `forbid(unsafe_code)`, `LICENSE-ERFA`. | `octant-core`, `octant-time`, `octant-frames`, `octant-apparent` |
+| `octant` | Фасад: реэкспорт стабильного API, `Vsop87`, `system`, опц. `spk`/`jpl`/`elpmpp02`/`time`/`frames`/`frames-iau2000a`/`apparent`/`observer`/`small-bodies`. | `octant-core`, `octant-data`, `octant-vsop87`; опц. `octant-elp2000`/`octant-elpmpp02`/`octant-planetary`/`octant-spk`/`octant-jpl`/`octant-catalog`/`octant-time`/`octant-frames`/`octant-stars`/`octant-apparent`/`octant-observer` |
 | `octant-tests` | Кросс-крейтовые интеграционные тесты и бенчмарки (не публикуется). | `octant-core`, `octant-data`, `octant-vsop87`, dev `octant` |
 | `xtask` | Отдельный workspace для конвертации/проверки данных (`memmap2` для SPK-входов, `sha2 = "=0.10.9"` с SHA-NI для входных/выходных хешей, `elpmpp02` конвертер/чекер, `erfa gen/check` — генератор таблиц ERFA v2.0.1, `publish = false`). | `memmap2`, `sha2` |
 
 Направление зависимостей: `octant` → `octant-vsop87` (+ опционально
 `octant-elp2000`, `octant-elpmpp02`, `octant-planetary`, `octant-spk`,
-`octant-jpl`, `octant-catalog`, `octant-time`, `octant-frames`) →
+`octant-jpl`, `octant-catalog`, `octant-time`, `octant-frames`,
+`octant-stars`, `octant-apparent`, `octant-observer`) →
 `octant-series`, `octant-data` → `octant-core`; `octant-jpl` → `octant-spk`;
 `octant-catalog` → `octant-data`; `octant-frames` → `octant-time` →
-`octant-core`.
+`octant-core`; `octant-stars` → `octant-time`; `octant-apparent` →
+`octant-core`, `octant-time`, `octant-frames`, `octant-stars`;
+`octant-observer` → `octant-core`, `octant-time`, `octant-frames`,
+`octant-apparent`.
 Теории не зависят друг от друга; общий numerics — `octant-core`,
-`octant-data` и `octant-series`; `octant-time`/`octant-frames` не зависят от
-контейнеров и данных. `octant-tests` и `xtask` не являются частью
-публичного runtime API.
+`octant-data` и `octant-series`; `octant-time`/`octant-frames`/`octant-stars`/
+`octant-apparent`/`octant-observer` не зависят от контейнеров и данных (и
+`octant-apparent`/`octant-observer` не зависят от `octant-spk`/`octant-jpl`/
+`octant-planetary`/`octant-elp2000`). `octant-tests` и `xtask` не являются
+частью публичного runtime API.
 
 ## 3. Фичи и матрица `no_std` / `std` / `libm`
 
@@ -462,9 +527,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `octant-spk` | `std`, `mmap`, `simd` | `copy-fallback`, `libm`, `force-scalar`, `parallel` |
 | `octant-jpl` | `std`, `mmap`, `simd` | `copy-fallback`, `libm`, `force-scalar`, `parallel` |
 | `octant-time` | — | — (фич нет; безусловно `no_std`, без `libm`/`alloc`) |
-| `octant-frames` | — | `iau2000a` (зарезервирована под таблицы 2000A; в MVP `Iau2006_2000A` → `ModelUnavailable`) |
+| `octant-frames` | — | `iau2000a` (таблицы `tables_2000a.rs`, `nut00a`/`nut06a`, `PnModel::Iau2006_2000A`; без неё → `ModelUnavailable`) |
+| `octant-stars` | — | — (фич нет; безусловно `no_std`, без `libm`/`alloc`) |
+| `octant-apparent` | — | `iau2000a` (`octant-frames/iau2000a`) |
+| `octant-observer` | — | `std` (`EopFile`/`LeapFile`, чтение файлов), `iau2000a` (`octant-apparent/iau2000a`) |
 | `octant-catalog` | `std`, `mmap` | `copy-fallback` |
-| `octant` | `std`, `mmap`, `simd`, `vsop87a`…`e`, `elp2000`, `planetary`, `system`, `parallel` | `copy-fallback`, `libm`, `force-scalar`, `bench-kernels`, `spk`, `jpl`, `elpmpp02`, `time`, `frames`, `frames-iau2000a`, `small-bodies` (опциональны, не по умолчанию) |
+| `octant` | `std`, `mmap`, `simd`, `vsop87a`…`e`, `elp2000`, `planetary`, `system`, `parallel` | `copy-fallback`, `libm`, `force-scalar`, `bench-kernels`, `spk`, `jpl`, `elpmpp02`, `time`, `frames`, `frames-iau2000a`, `apparent`, `observer`, `small-bodies` (опциональны, не по умолчанию) |
 
 Пояснения:
 
@@ -489,11 +557,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `time` в фасаде реэкспортирует `octant-time` как `octant::time`,
   `frames` — `octant-frames` как `octant::frames` (и подразумевает `time`);
   `frames-iau2000a` включает `octant-frames/iau2000a` (и подразумевает
-  `frames`). Эти фичи не включают `std`/`libm`/`parallel` и не меняют
-  `default`; `octant-time`/`octant-frames` сами всегда `no_std` без фич
-  `std`/`libm`. `small-bodies` реэкспортирует `octant-catalog` как
-  `octant::catalog`, также не включает `std`/`libm` и выключена по
-  умолчанию.
+  `frames`), а также `octant-apparent?/iau2000a` и
+  `octant-observer?/iau2000a`, если эти крейты уже подключены.
+  `apparent` подразумевает `frames`, реэкспортирует `octant-apparent` как
+  `octant::apparent` и `octant-stars` как `octant::stars`; `observer`
+  подразумевает `apparent` и реэкспортирует `octant-observer` как
+  `octant::observer`. Эти фичи не включают `std`/`libm`/`parallel` и не
+  меняют `default`; `octant-time`/`octant-frames`/`octant-stars`/
+  `octant-apparent` сами всегда `no_std` без фич `std`/`libm`, а
+  `octant-observer` получает `std` только через свою фичу `std` (её
+  пробрасывает `std` фасада). `small-bodies` реэкспортирует
+  `octant-catalog` как `octant::catalog`, также не включает `std`/`libm` и
+  выключена по умолчанию.
 - Фича `libm` в теориях включает `octant-series/libm` и math-shims крейта.
 
 ### Матрица `no_std`
@@ -512,9 +587,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `octant-spk` | да (encoding 1..6; encoding 7 → `UnsupportedEncoding`) | да | `Ephemeris::from_bytes`/`from_store`, батчи и `Workspace`, без аллокаций; `File` только `std` |
 | `octant-jpl` | да (то же ограничение encoding 7) | да | `Ephemeris::from_bytes`/`from_store` без аллокаций; `File` только `std` |
 | `octant-time` | да | да (фичи нет) | всегда `no_std`, без `alloc`/`libm`, детерминированная математика; `forbid(unsafe_code)` |
-| `octant-frames` | да | да (фичи нет) | всегда `no_std`, без `alloc`/`libm`; зависит от `octant-time`; `forbid(unsafe_code)` |
+| `octant-frames` | да | да (фичи нет) | всегда `no_std`, без `alloc`/`libm`; зависит от `octant-time`; `iau2000a` опциональна; `forbid(unsafe_code)` |
+| `octant-stars` | да | да (фичи нет) | всегда `no_std`, без `alloc`/`libm`; только типы `Star`/`CatalogEpoch`/`StarError`; `forbid(unsafe_code)` |
+| `octant-apparent` | да | да (фичи нет) | всегда `no_std`, без `alloc`/`libm`; `iau2000a` опциональна; без зависимостей от эфемеридных крейтов; `forbid(unsafe_code)` |
+| `octant-observer` | да | да (фичи нет) | `no_std`-ядро без `alloc`/`libm`; `std` добавляет `EopFile`/`LeapFile` и чтение файлов; `iau2000a` опциональна; `forbid(unsafe_code)` |
 | `octant-catalog` | да | да (фичи нет) | `Catalog::from_bytes`/`from_store` без `alloc`/`std`; `File`/`DataRoot` только со `std`+`mmap`/`copy-fallback`; `forbid(unsafe_code)` |
-| `octant` | да, включая `time`/`frames`/`frames-iau2000a`/`small-bodies` (и VSOP87-фичи без `elp2000`/`planetary`/`system`) | да (кроме `system`) | `system` всегда требует `std`; `spk`/`jpl` включают соответствующие крейты; `time`/`frames`/`small-bodies` не включают `std`/`libm`; без `std` нет `File`/`DataRoot`/`LoadError` |
+| `octant` | да, включая `time`/`frames`/`frames-iau2000a`/`apparent`/`observer`/`small-bodies` (и VSOP87-фичи без `elp2000`/`planetary`/`system`) | да (кроме `system`) | `system` всегда требует `std`; `spk`/`jpl` включают соответствующие крейты; `time`/`frames`/`apparent`/`observer`/`small-bodies` не включают `std`/`libm` (только `std` фасада включает `octant-observer?/std`); без `std` нет `File`/`DataRoot`/`LoadError` |
 
 На `no_std` контейнеры передаются как байты или через `DataStore`:
 `Dataset::from_bytes` / `Elp82b::from_bytes` / `Elpmpp02::from_bytes` /
@@ -528,8 +606,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 cargo check -p octant --no-default-features --features time --locked
 cargo check -p octant --no-default-features --features frames --locked
 cargo check -p octant --no-default-features --features frames-iau2000a --locked
+cargo check -p octant --no-default-features --features apparent --locked
+cargo check -p octant --no-default-features --features observer --locked
+cargo check -p octant --no-default-features --features "observer,frames-iau2000a" --locked
+cargo check -p octant --no-default-features --features "observer,std" --locked
 cargo build -p octant-time --target thumbv7em-none-eabihf --locked
 cargo build -p octant-frames --target thumbv7em-none-eabihf --locked
+cargo build -p octant-stars --target thumbv7em-none-eabihf --locked
+cargo build -p octant-apparent --target thumbv7em-none-eabihf --locked
+cargo build -p octant-observer --no-default-features --target thumbv7em-none-eabihf --locked
+cargo build -p octant --no-default-features --features observer --target thumbv7em-none-eabihf --locked
 ```
 
 ## 4. Данные, контракт окружения и проверка
@@ -777,16 +863,22 @@ fn open_fast(root: &DataRoot, path: &std::path::Path)
 (`TimeError::NonFinite`). Световое время, аберрация и нутация в теориях не
 учитываются: теории заканчиваются на своих реперах J2000.
 
-Отдельный опциональный слой `octant-time`/`octant-frames` (`octant::time`,
-`octant::frames`, фичи `time`/`frames`/`frames-iau2000a`) даёт двухчастные
+Отдельный опциональный слой `octant-time`/`octant-frames`/`octant-stars`/
+`octant-apparent`/`octant-observer` (`octant::time`, `octant::frames`,
+`octant::stars`, `octant::apparent`, `octant::observer`; фичи
+`time`/`frames`/`frames-iau2000a`/`apparent`/`observer`) даёт двухчастные
 эпохи `Epoch<S>`, шкалы TAI/TT/TDB/TCG/TCB/UTC/UT1, календарь/ISO 8601,
-leap seconds и EOP, полную геоцентрическую модель TDB−TT, а также чистые
-повороты систем отсчёта (ICRS/J2000/эклиптика/экватор даты/CIRS/ITRS),
-WGS84 и `observer_gcrs`. Маркер эпохи `octant::time::Tdb` отличается от
-маркера `octant::Tdb` (`octant-core`); между ними только явный мост
+leap seconds и EOP, полную геоцентрическую модель TDB−TT, чистые повороты
+систем отсчёта (ICRS/J2000/эклиптика/экватор даты/CIRS/ITRS), IAU
+2006/2000A под фичей `iau2000a`, WGS84 и `observer_gcrs`, а также
+состояния тел, `ObserverState`, световое время, аберрацию, солнечное
+отклонение, видимые места звёзд и тел, EOP/leap-парсеры, рефракцию,
+горизонтные координаты и восходы/заходы/транзиты. Маркер эпохи
+`octant::time::Tdb` отличается от маркера `octant::Tdb` (`octant-core`);
+между ними только явный мост
 `Epoch<Tdb>::to_julian_date`/`from_julian_date` (один `f64` JD теряет около
 40,2 мкс около J2000). Подробности, ограничения и примеры —
-[`astronomy.md`](astronomy.md).
+[`astronomy.md`](astronomy.md) и [`observer.md`](observer.md).
 
 | Теория / модуль | Система координат и эпоха | Позиция | Скорость | Внутреннее время |
 |---|---|---|---|---|
@@ -1470,12 +1562,28 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
   `coefficients.len() == 5 * count` (checked multiply) и
   `amplitudes.len() == count`; SIMD-загрузки в `x86.rs` читают только внутри
   этих границ (unaligned load), нового `unsafe`/allow нет.
-- **Время и кадры (`octant-time`, `octant-frames`):** оба крейта
-  `#![forbid(unsafe_code)]`, безусловно `#![no_std]`, без `alloc`, `std`,
-  `libm` и внешних зависимостей (только `octant-core`/`octant-time`); в
-  библиотеке нет сети/файлового ввода-вывода и парсинга `finals2000A`/C04.
+- **Астрономический слой (`octant-time`, `octant-frames`, `octant-stars`,
+  `octant-apparent`, `octant-observer`):** все пять крейтов
+  `#![forbid(unsafe_code)]`; `octant-time`/`octant-frames`/`octant-stars`/
+  `octant-apparent` безусловно `#![no_std]` без `alloc`/`std`/`libm`;
+  `octant-observer` — `#![no_std]` ядро плюс опциональная `std` (только
+  владеющие `EopFile`/`LeapFile` и чтение регулярных файлов с лимитом
+  размера). В библиотеке нет сети и автоматической загрузки; парсеры
+  `eop` принимают недоверенные байты (`&[u8]`) и пишут в срез вызывающего:
+  проверяются лимиты `max_bytes`/`max_rows`/длина строки 512/`id`, UTF-8,
+  ASCII-числа без `NaN`/`Inf`/экспонент, календарная сверка MJD, строгая
+  монотонность и `max_gap_mjd`, физические пределы, частичные CIP-поправки
+  и политика прогнозов; ошибки — `EopError`, без паник. `EopFile`/
+  `LeapFile` отклоняют не-регулярные файлы и симлинки по метаданным, но
+  проверка метаданных и `open` не атомарны (TOCTOU/симлинк-гонка —
+  остаточный риск). `ApparentPlace` включает суточную аберрацию
+  (`observe` её не повторяет); рефракция при ненулевом давлении ограничена
+  истинной высотой >3° (`ObserverError::OutOfRange`); `exact_space_motion`
+  возвращает `ApparentError::UnsupportedOption`; C04 12h —
+  `UnsupportedSampling`.
   Входы проверяются на конечность/диапазон (`TimeError`/`FrameError`,
-  `InvalidOrientation`, `GeodeticDomain`); таблицы leap/EOP валидируются на
+  `InvalidOrientation`, `GeodeticDomain`, `StarError`, `ObserverError`,
+  `ApparentError`, `RiseSetError`); таблицы leap/EOP валидируются на
   непустоту/id, диапазон дат, монотонность и физические пределы
   (`EopTable`: `|UT1−UTC| <= 2 с`, `|xp|,|yp| <= 1″`, `|dx|,|dy| <= 100 mas`;
   `Eop::new`: `|UT1−TAI| <= 1000 с`; `LeapTable`: `|offset| <= 100 с`,
@@ -1486,10 +1594,13 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
   `mul_add`/платформенный `libm`; `fmod` точен по IEEE, большие аргументы
   `sin_cos` обрабатываются Payne–Hanek (нефинитные → `NaN`), бесцикловая
   нормализация насыщает `day` и не зацикливается на экстремальных входах.
-  Вендоренный ERFA v2.0.1 (`data/erfa/`, BSD-3-Clause, 5 файлов / 108 431 Б)
-  проверяется по `SHA256SUMS` при `cargo xtask erfa gen/check`; в `.crate`
-  входят только сгенерированные `tables.rs` и `LICENSE-ERFA`, а `data/erfa/`
-  — нет. Подробности — [`astronomy.md`](astronomy.md) и
+  Вендоренный ERFA v2.0.1 (`data/erfa/`, BSD-3-Clause, 6 файлов / 226 900 Б,
+  включая `nut00a.c` и `tables_2000a.rs`) проверяется по `SHA256SUMS` при
+  `cargo xtask erfa gen/check`; в `.crate` входят только сгенерированные
+  `tables.rs`/`tables_2000a.rs` и `LICENSE-ERFA` (в `octant-time`,
+  `octant-frames`, `octant-apparent`, `octant-observer`), а `data/erfa/` —
+  нет. Подробности — [`astronomy.md`](astronomy.md),
+  [`observer.md`](observer.md) и
   [`design/security-astronomy.md`](design/security-astronomy.md).
 - Полная модель угроз и остаточные риски — в
   [`../THREAT_MODEL.md`](../THREAT_MODEL.md) и [`../SECURITY.md`](../SECURITY.md).
@@ -1518,8 +1629,22 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
 | `cargo xtask spk dump <file.octant>` | Секции/численные банки контейнера v6 |
 | `cargo xtask dump <file.octant> [--terms N]` | Просмотр заголовка/секций/членов |
 | `cargo xtask elp82b dump <file>` | Просмотр контейнера ELP |
-| `cargo xtask erfa gen` | Проверяет `data/erfa/SHA256SUMS`, разбирает вендоренные C-файлы ERFA v2.0.1 и атомарно перезаписывает `crates/octant-time/src/tables.rs` и `crates/octant-frames/src/tables.rs` |
-| `cargo xtask erfa check` | Пересобирает таблицы ERFA в памяти и побайтово сравнивает с закоммиченными; при расхождении печатает путь/первый байт и возвращает 1 |
+| `cargo xtask erfa gen` | Проверяет `data/erfa/SHA256SUMS`, разбирает вендоренные C-файлы ERFA v2.0.1 и атомарно перезаписывает `crates/octant-time/src/tables.rs`, `crates/octant-frames/src/tables.rs` и `crates/octant-frames/src/tables_2000a.rs` (из `nut00a.c`) |
+| `cargo xtask erfa check` | Пересобирает все три таблицы ERFA в памяти и побайтово сравнивает с закоммиченными (`check` проверяет `tables_2000a.rs` всегда, даже без фичи `iau2000a`); при расхождении печатает путь/первый байт и возвращает 1 |
+
+Скрипт EOP/leap (не `xtask`):
+
+```bash
+scripts/fetch-iers-eop.sh --dest DIR [--kind finals|c04|leap|all]... \
+    --accept-license [--force]
+scripts/fetch-iers-eop.sh --dry-run [--dest DIR] [--kind ...]
+```
+
+`--out` — псевдоним `--dest`; жёсткий HTTPS allowlist (`finals2000A.all`,
+`eopc04.1962-now`, `leap-seconds.list`), TLS без `-k`, лимит 64 MiB, до 3
+попыток, `<file>.part` + атомарное переименование, `SHA256SUMS`,
+`manifest.json` и `<file>.json`; запись в git-репозиторий запрещена; данные
+не входят в git/`data/`/`.crate`/архив.
 
 Данные и воспроизводимость:
 
@@ -1553,11 +1678,11 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
 - Упаковка: `./scripts/package-data.sh` (дважды собирает детерминированный
   ustar с режимом 0644, uid/gid 0, mtime 0, `zstd -19 -T1`, сравнивает байты)
   → `dist/octant-data-v6.tar.zst` + `dist/SHA256SUMS`; архив
-  (**2 978 176 Б**, SHA-256
-  `e021663cec476564595869cb4d4e8aa11ccb7c278e47279770796db69d944498`)
+  (**2 977 991 Б**, SHA-256
+  `22344e2e06588c474364fa8473deb31efcd0e1409c39d1a9dc8668e09e508e9b`)
   содержит 13 файлов (6 контейнеров, 3 манифеста, NOTICE, 2 PROVENANCE,
-  SHA256SUMS) и никогда не содержит данные VSOP/TOP, JPL/DE, Horizons SPK или
-  каталог MPCORB/SBDB. Манифесты v6: `format_version = 6`,
+  SHA256SUMS) и никогда не содержит данные VSOP/TOP, JPL/DE, Horizons SPK,
+  каталог MPCORB/SBDB или EOP/leap-данные IERS. Манифесты v6: `format_version = 6`,
   `container = "v6"`, `term_layout` v6, `bank_version = 5`,
   `term_schema = 9`. `./scripts/verify-data.sh` проверяет архив без
   распаковки, включая таблицу чанков/корень, размеры и манифесты; архив v5
@@ -1607,17 +1732,30 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
   фикстурами.
 - `data/erfa/` — вендоренные исходники ERFA v2.0.1 (тег `v2.0.1`, коммит
   `9915ba38c9365f8b0738269b8c2ac1fdd5f8dee3`): `LICENSE` (BSD-3-Clause),
-  `dat.c`, `dtdb.c`, `nut00b.c`, `s06.c`, `SHA256SUMS`, `PROVENANCE.md`
-  (5 файлов, 108 431 Б). C-файлы не компилируются; `cargo xtask erfa gen`
-  генерирует `crates/octant-time/src/tables.rs` (`DTDB_TERMS` 787,
-  `IERS_LEAP_ENTRIES` 42) и `crates/octant-frames/src/tables.rs`
-  (`NUT00B_TERMS` 77, `S06_S0`..`S06_S4` 66, `S06_SP` 6), `check` сверяет
-  побайтово. `data/erfa/` не входит в `.crate` и релизный архив; копия
-  `LICENSE-ERFA` лежит в обоих крейтах. Атрибуция/происхождение —
-  [`astronomy.md`](astronomy.md) §7 и
+  `dat.c`, `dtdb.c`, `nut00a.c` (118 469 Б, SHA-256
+  `a1538ec0277745db974ab76ca4b678a7602249bccecf9474e2b0268f9c2032ef`),
+  `nut00b.c`, `s06.c`, `SHA256SUMS`, `PROVENANCE.md` (6 файлов, 226 900 Б).
+  C-файлы не компилируются; `cargo xtask erfa gen` генерирует
+  `crates/octant-time/src/tables.rs` (`DTDB_TERMS` 787,
+  `IERS_LEAP_ENTRIES` 42), `crates/octant-frames/src/tables.rs`
+  (`NUT00B_TERMS` 77, `S06_S0`..`S06_S4` 66, `S06_SP` 6) и
+  `crates/octant-frames/src/tables_2000a.rs` (236 092 Б; `NUT00A_TERMS` 678,
+  `NUT00A_PLANET_TERMS` 687; подключается только под
+  `#[cfg(feature = "iau2000a")]`), `check` сверяет побайтово все три файла.
+  `data/erfa/` не входит в `.crate` и релизный архив; копии `LICENSE-ERFA`
+  лежат в `octant-time`, `octant-frames`, `octant-apparent`,
+  `octant-observer`. Атрибуция/происхождение — [`astronomy.md`](astronomy.md)
+  §7, [`observer.md`](observer.md) §8 и
   [`../data/erfa/PROVENANCE.md`](../data/erfa/PROVENANCE.md). Менять
   ERFA-данные нужно синхронно с `SHA256SUMS`, `PROVENANCE.md` и
   перегенерацией таблиц.
+- EOP/leap-данные IERS только через загрузку: `scripts/fetch-iers-eop.sh`
+  (URL allowlist `finals2000A.all`, `eopc04.1962-now`, `leap-seconds.list`;
+  `--dest/--out`, `--kind`, `--accept-license`, `--force`, `--dry-run`;
+  `.part` + rename, `SHA256SUMS`, `manifest.json`, лимит 64 MiB, отказ
+  писать в репозиторий/`data/`). Библиотека их не скачивает и не содержит;
+  парсеры — `octant-observer::eop` (`parse_*_into` и `EopFile`/`LeapFile`
+  под `std`), см. [`observer.md`](observer.md) §3.
 - Манифесты (`manifest*.toml`) — происхождение/инспекция, во время выполнения не
   читаются.
 
@@ -1680,13 +1818,21 @@ cargo fmt --all -- --check
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 cargo test --doc --workspace --all-features --locked
 cargo test -p octant-tests --test oracle --locked
-cargo test -p octant-time -p octant-frames --all-features --locked
-cargo test --doc -p octant-time -p octant-frames --all-features --locked
+cargo test -p octant-time -p octant-frames -p octant-stars \
+    -p octant-apparent -p octant-observer --all-features --locked
+cargo test --doc -p octant-time -p octant-frames -p octant-stars \
+    -p octant-apparent -p octant-observer --all-features --locked
+cargo test -p octant-observer --no-default-features --features std,iau2000a --locked
+cargo test -p octant-apparent --no-default-features --features iau2000a --locked
 cargo xtask erfa gen
 cargo xtask erfa check
 cargo check -p octant --no-default-features --features time --locked
 cargo check -p octant --no-default-features --features frames --locked
 cargo check -p octant --no-default-features --features frames-iau2000a --locked
+cargo check -p octant --no-default-features --features apparent --locked
+cargo check -p octant --no-default-features --features observer --locked
+cargo check -p octant --no-default-features --features "observer,std" --locked
+scripts/fetch-iers-eop.sh --dry-run --kind all
 ```
 
 Для `no_std`-проверки новых крейтов и фасада см. команды в §3 (`thumbv7em-none-eabihf`).
@@ -1699,7 +1845,10 @@ cargo check -p octant --no-default-features --features frames-iau2000a --locked
 [`planetary.md`](planetary.md), [`jpl.md`](jpl.md),
 [`numerical-sources.md`](numerical-sources.md) (теории, точность, данные),
 [`astronomy.md`](astronomy.md) (время, шкалы, календарь, leap/EOP, системы
-отсчёта, ERFA), [`design/time-frames.md`](design/time-frames.md),
+отсчёта, IAU 2006/2000A, ERFA), [`observer.md`](observer.md) (звёзды,
+видимые места, наблюдатель, EOP/leap-парсеры, рефракция, восходы/заходы),
+[`design/time-frames.md`](design/time-frames.md),
+[`design/apparent-observer.md`](design/apparent-observer.md),
 [`design/v6-small-bodies.md`](design/v6-small-bodies.md),
 [`design/security-astronomy.md`](design/security-astronomy.md),
 [`licenses.md`](licenses.md) (лицензии данных/кода),

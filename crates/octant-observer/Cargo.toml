@@ -1,0 +1,25 @@
+[package]
+name = "octant-observer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "EOP and leap-second parsers, weather, refraction and rise/set for Octant"
+keywords = ["astronomy", "eop", "refraction", "rise-set", "no-std"]
+categories = ["science", "no-std"]
+
+[dependencies]
+octant-core = { path = "../octant-core", version = "0.1.0", default-features = false }
+octant-time = { path = "../octant-time", version = "0.1.0", default-features = false }
+octant-frames = { path = "../octant-frames", version = "0.1.0", default-features = false }
+octant-apparent = { path = "../octant-apparent", version = "0.1.0", default-features = false }
+
+[features]
+default = []
+# Owned EopFile/LeapFile wrappers and bounded regular-file reading.
+std = []
+# Propagates IAU 2006/2000A tables to octant-apparent/octant-frames.
+iau2000a = ["octant-apparent/iau2000a"]
+
+[lints]
+workspace = true

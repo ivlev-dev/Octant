@@ -814,8 +814,8 @@ ELP/VSOP идентичны).
 занимал **2 975 571 Б**, SHA-256
 `31be48aa7ba380491eefcef1c376101141c5c0110cbf08a509eaa7871d1bea14`
 (13 файлов). Он заменён и удалён; текущий архив v6 —
-`dist/octant-data-v6.tar.zst` — **2 978 176 Б**, SHA-256
-`e021663cec476564595869cb4d4e8aa11ccb7c278e47279770796db69d944498`
+`dist/octant-data-v6.tar.zst` — **2 977 991 Б**, SHA-256
+`22344e2e06588c474364fa8473deb31efcd0e1409c39d1a9dc8668e09e508e9b`
 (исторический v5 был 2 976 228 Б, SHA-256 `ffda0bac…93478`; также удалён)
 (13 файлов; см. Y2 и `docs/data.md`). `scripts/verify-data.sh` проходит, а
 `cargo xtask check` / `cargo xtask elp82b check` остаются побайтово

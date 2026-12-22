@@ -9,7 +9,9 @@
 //!   [`EquatorOfDate`], [`TrueEquatorOfDate`], [`Cirs`], [`Tirs`], [`Itrs`])
 //!   make rotation directions explicit at the type level;
 //! * [`obl06`], [`pfw06`], [`fw2m`], [`nut00b`] and [`pnm`] implement IAU
-//!   2006 (P03) precession with IAU 2000B nutation;
+//!   2006 (P03) precession with IAU 2000B nutation; with the `iau2000a`
+//!   feature [`nut00a`], [`nut06a`] and [`PnModel::Iau2006_2000A`] provide
+//!   the IAU 2006/2000A nutation model;
 //! * [`era00`], [`gmst06`], [`gast06`], [`s06`], [`c2ixys`], [`gcrs_to_cirs`],
 //!   [`pom00`], [`gcrs_to_itrs`] and [`itrs_to_gcrs`] implement Earth rotation
 //!   and the CIO-based celestial-to-terrestrial chain;
@@ -26,11 +28,13 @@
 //!
 //! # Models and MVP limits
 //!
-//! The MVP model is [`PnModel::Iau2006_2000B`]: IAU 2006 P03 precession
+//! The default model is [`PnModel::Iau2006_2000B`]: IAU 2006 P03 precession
 //! (`eraPfw06`) combined with IAU 2000B nutation (`eraNut00b`). This is not
 //! ERFA `eraPnm00b` (which uses IAU 2000 precession). [`PnModel::Iau2006_2000A`]
-//! exists in the API but returns [`FrameError::ModelUnavailable`]; the 2000A
-//! tables are reserved for a stage-2 feature (`iau2000a`).
+//! combines P03 precession with IAU 2006/2000A nutation (`eraNut06a`) and
+//! matches ERFA `eraPnm06a`; it requires the `iau2000a` feature, and without
+//! that feature every function using it returns [`FrameError::ModelUnavailable`]
+//! (the 2000A tables in `tables_2000a.rs` are not compiled).
 //!
 //! Polar motion and the CIO locator derivative are zero in the MVP rates, as
 //! specified in the design; `Qdot` and the exact Earth rotation rate are
@@ -41,9 +45,9 @@
 //!
 //! Formulas and generated tables are derived from ERFA v2.0.1
 //! (BSD-3-Clause), Copyright (C) 2013-2023 NumFOCUS Foundation; see
-//! `LICENSE-ERFA` in the crate root. The tables in `tables.rs` are generated
-//! from the vendored ERFA sources by `cargo xtask erfa gen` and are not edited
-//! by hand.
+//! `LICENSE-ERFA` in the crate root. The tables in `tables.rs` and, with the
+//! `iau2000a` feature, `tables_2000a.rs` are generated from the vendored ERFA
+//! sources by `cargo xtask erfa gen` and are not edited by hand.
 //!
 //! # `no_std`, allocation and `unsafe`
 //!
@@ -81,6 +85,8 @@ mod rot;
 mod s06;
 mod sidereal;
 mod tables;
+#[cfg(feature = "iau2000a")]
+mod tables_2000a;
 mod terrestrial;
 
 pub use ciel::{
@@ -100,6 +106,8 @@ pub use fw::{
 pub use geodetic::{GeodeticWgs84, ItrsMeters, geodetic_to_itrs, itrs_to_geodetic};
 pub use mat::Mat3;
 pub use nutation::{Nutation, nut00b};
+#[cfg(feature = "iau2000a")]
+pub use nutation::{nut00a, nut06a};
 pub use observer::{ObserverGcrs, observer_gcrs};
 pub use octant_time::EarthOrientation;
 pub use rot::Rot3;

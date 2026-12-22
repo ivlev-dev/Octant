@@ -13,6 +13,9 @@ members = [
     "crates/octant-catalog",
     "crates/octant-time",
     "crates/octant-frames",
+    "crates/octant-stars",
+    "crates/octant-apparent",
+    "crates/octant-observer",
     "crates/octant",
     "crates/octant-tests",
 ]
@@ -28,6 +31,9 @@ octant-vsop87 = { path = "crates/octant-vsop87", version = "0.1.0" }
 octant-spk = { path = "crates/octant-spk", version = "0.1.0", default-features = false }
 octant-time = { path = "crates/octant-time", version = "0.1.0", default-features = false }
 octant-frames = { path = "crates/octant-frames", version = "0.1.0", default-features = false }
+octant-stars = { path = "crates/octant-stars", version = "0.1.0", default-features = false }
+octant-apparent = { path = "crates/octant-apparent", version = "0.1.0", default-features = false }
+octant-observer = { path = "crates/octant-observer", version = "0.1.0", default-features = false }
 octant-catalog = { path = "crates/octant-catalog", version = "0.1.0", default-features = false }
 
 [workspace.lints.rust]

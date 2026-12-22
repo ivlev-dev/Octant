@@ -7,6 +7,110 @@
 
 ## [Не выпущено]
 
+### 2026-12-22 — IAU 2006/2000A, звёзды, видимые места и наблюдатель (`octant-stars`, `octant-apparent`, `octant-observer`)
+
+#### Добавлено
+
+- **IAU 2006/2000A в `octant-frames`:** вендорен `data/erfa/nut00a.c`
+  (118 469 Б, SHA-256
+  `a1538ec0277745db974ab76ca4b678a7602249bccecf9474e2b0268f9c2032ef`;
+  всего 6 файлов ERFA, 226 900 Б, `data/erfa/PROVENANCE.md`/`SHA256SUMS`);
+  `cargo xtask erfa gen/check` генерирует и проверяет
+  `crates/octant-frames/src/tables_2000a.rs` (236 092 Б;
+  `NUT00A_TERMS` — 678 luni-solar, `NUT00A_PLANET_TERMS` — 687 planetary;
+  в `.crate` только как сгенерированный Rust-файл, в `lib.rs` подключается
+  под `#[cfg(feature = "iau2000a")]` и не компилируется без фичи). Добавлены
+  `nut00a`/`nut06a` и работа `PnModel::Iau2006_2000A` под фичами
+  `octant-frames/iau2000a` и фасада `frames-iau2000a`; без feature функции
+  возвращают `FrameError::ModelUnavailable`. Golden-векторы ERFA
+  `t_nut00a`/`t_nut06a`/`t_pnm06a`/`t_c2i06a`/`t_xys06a`/`t_gst06a` и
+  многодатный harness.
+- **`octant-stars`:** новый безусловно `no_std` крейт (без `alloc`/`std`/
+  `libm`, `forbid(unsafe_code)`, зависит только от `octant-time`) с типами
+  `Star`, `CatalogEpoch`, `StarError`; поля/единицы — RA/Dec (рад),
+  `μ_α*`/`μ_δ` (рад/год), параллакс (угл. сек), лучевая скорость (км/с),
+  эпоха TDB; валидация (конечность, `|dec| <= π/2`, пределы PM/px/rv,
+  нормализация RA). Парсера, контейнера, загрузчика и данных нет.
+- **`octant-apparent`:** новый безусловно `no_std` крейт (без `alloc`/`std`/
+  `libm`, `forbid(unsafe_code)`, `LICENSE-ERFA`), зависящий от `octant-core`/
+  `octant-time`/`octant-frames`/`octant-stars` (без зависимостей на
+  `octant-spk`/`octant-jpl`/`octant-planetary`/`octant-elp2000`), фича
+  `iau2000a`. Состояния `BarycentricState`/`GeometricState`/`EarthSunState`
+  (BCRS/ICRS, AU/AU/сутки TDB; `from_km`/`from_km_per_s`), `Site`/
+  `ObserverState` (`from_tai`/`from_utc`, обязательные `LeapTable`/`EopTable`,
+  адаптер Земли/Солнца), порты ERFA v2.0.1 `Ab`/`Ld`/`Ldsun`/`Pmpx`/`Pmsafe`/
+  `Starpm`/`Starpv`/`Pvstar`, `StarExt` (`star.propagate_to`/`astrometric`/
+  `apparent`/`apparent_with_options`), `apparent_star`/`astrometric_star`,
+  `apparent_body`/`apparent_body_geometric`/`geometric_body`/
+  `astrometric_body`, стадии `GeometricPlace`/`AstrometricPlace`/
+  `ApparentPlace`, итерация светового времени (`max_iter=16`,
+  `tol_days=1e-13`, `NoConvergence`) и `ApparentBodyOptions`/`Deflection`.
+  Golden-векторы ERFA `Ab`/`Ld`/`Ldsun`/`Pmpx`/`Pmsafe`/`Starpm`/`Starpv`/
+  `Pvstar` и композитная `apparent_star` (`Pco13`/`Apco`/`Atciq`).
+  `ApparentPlace` включает суточную аберрацию (в `observer` она не
+  повторяется).
+- **`octant-observer`:** новый крейт (`#![cfg_attr(not(feature = "std"),
+  no_std)]`, `forbid(unsafe_code)`, `LICENSE-ERFA`), фичи `std` и
+  `iau2000a`, зависит от `octant-core`/`octant-time`/`octant-frames`/
+  `octant-apparent`. Zero-alloc парсеры `parse_finals2000a_into`,
+  `parse_c04_into`, `parse_leap_seconds_into`, `parse_leap_dat_into`
+  (`EopParseOptions`/`EopMeta`/`PredictionPolicy`/`ParsedEop`/`ParsedLeap`/
+  `EopError`): строгие форматы, единицы (`finals2000A` `xp/yp` — arcsec,
+  `dX/dY` — mas; C04 `x/y/dX/dY` — arcsec), приоритет Bulletin B, флаги
+  I/P и отклонение прогнозов по умолчанию, частичные CIP-поправки,
+  календарная сверка/монотонность/`max_gap_mjd`, лимиты 64 MiB/1M строк/
+  512 Б/64 заголовка, 0h C04 и `UnsupportedSampling` для 12h; под `std` —
+  `EopFile`/`LeapFile` (parse/from_path для `finals2000A`/C04/leap-seconds/
+  tai-utc.dat, проверка регулярного файла и лимита размера). `Weather`,
+  `Refraction`, `refco`, `ObservedPlace`, `observe` (CIRS→ITRS→ENU, азимут
+  N=0/E=π/2, CIO-согласованные `hour_angle`/`ra_observed`, `eors`),
+  `find_rise_set`/`find_meridional_transits` (сетка + bracketing + Brent,
+  `RiseSetOptions`/`RiseSetKind`/`RiseSet`/`TransitSet`/`RiseSetError`).
+  Golden-векторы ERFA `Refco`/`Atio13`/`Atco13` (последний под
+  `iau2000a`).
+- **Скрипт `scripts/fetch-iers-eop.sh`:** fetch-only загрузка
+  `finals2000A.all`, `eopc04.1962-now`, `leap-seconds.list` в локальный кэш
+  вне git (`--dest/--out`, `--kind finals|c04|leap|all`, `--accept-license`,
+  `--force`, `--dry-run`): жёсткий HTTPS allowlist без URL из аргументов/env,
+  TLS без `-k`, лимиты 64 MiB/время/редиректы, `<file>.part` + атомарное
+  переименование, `SHA256SUMS`, `manifest.json`, `<file>.json`; запись в
+  репозиторий/`data/` запрещена. Данные IERS не входят в git/`data/`/
+  `.crate`/архив.
+- **Фичи фасада:** новые `apparent` (подразумевает `frames`, реэкспортирует
+  `octant::apparent` и `octant::stars`) и `observer` (подразумевает
+  `apparent`, реэкспортирует `octant::observer`), не входящие в `default`;
+  `frames-iau2000a` пробрасывает `iau2000a` в `octant-apparent?`/
+  `octant-observer?`; `std` фасада пробрасывает `octant-observer?/std`.
+- **Документация:** новый [`docs/observer.md`](docs/observer.md); обновлены
+  `README.md`, `NOTICE`, `SECURITY.md`, `THREAT_MODEL.md`,
+  `docs/{astronomy,architecture,developers,licenses}.md`; ERFA-атрибуция
+  (`LICENSE-ERFA` в `octant-apparent`/`octant-observer`, `nut00a.c`/
+  `tables_2000a.rs`) и условия IERS EOP/leap зафиксированы в `NOTICE` и
+  `docs/licenses.md`.
+
+#### Изменено
+
+- `octant-frames` c фичей `iau2000a` реализует `PnModel::Iau2006_2000A`
+  (ранее всегда `ModelUnavailable`); без фичи поведение прежнее.
+- `EopTable`/`LeapTable` и парсеры теперь можно получать из
+  `octant-observer`; `octant-time` API не менялся.
+- `octant` реэкспортирует `octant::stars` при фиче `apparent`.
+
+#### Ограничения
+
+- Нет планетных гравитационных дефлекторов (`eraLdn`), вторых релятивистских
+  порядков и топоцентрической поправки `TDB−TT` (используется геоцентрическая
+  модель); `StarApparentOptions::exact_space_motion = true` возвращает
+  `ApparentError::UnsupportedOption`.
+- `octant-observer`: C04 12h не поддержан (`UnsupportedSampling`);
+  стандартная рефракция при ненулевом давлении ограничена истинной высотой
+  >3° (нарушение — `ObserverError::OutOfRange`, проектное
+  `RefractionDomain`); `EopFile`/`LeapFile` не используют `O_NOFOLLOW`
+  (TOCTOU/симлинк-гонка — остаточный риск); библиотека не ходит в сеть.
+- Звёздный каталог (`OCTAUX1`), Hipparcos-2/Gaia-загрузчики, PCK и
+  `rewrap-v6` остаются на будущее; `Wdot`/`sdot` и производные CIP поправок
+  по-прежнему нулевые.
+
 ### 2026-12-22 — контейнер v6, SPK type 21/MDA, Horizons и каталог малых тел (ломающее изменение)
 
 #### Изменено (breaking)
@@ -43,8 +147,8 @@
   E `358574c16b60cbd5fd7d20b5228ce5555aa062abb4885690776269e354a68b06`,
   ELP82B `c43c93537b06da61a36508a103d87068dfe3404ddf8315e13959e717200ba4a3`;
   манифесты `0a86be37…9fecb27` (VSOP87) и `fcc9a88a…c760e06c31` (ELP82B).
-  Релизный архив — `dist/octant-data-v6.tar.zst`, **2 978 176 Б**, SHA-256
-  `e021663cec476564595869cb4d4e8aa11ccb7c278e47279770796db69d944498`
+  Релизный архив — `dist/octant-data-v6.tar.zst`, **2 977 991 Б**, SHA-256
+  `22344e2e06588c474364fa8473deb31efcd0e1409c39d1a9dc8668e09e508e9b`
   (13 файлов; v5-архив заменён и удалён). Численные кэши fetch-only
   (INPOP21a/EPM2021/EPM2021H/JPL/ELP-MPP02) требуют повторной конвертации в
   v6; их прежние v5-хеши не относятся к v6-контейнерам.
@@ -183,6 +287,11 @@
   `docs/design/security-astronomy.md`.
 
 #### Ограничения MVP (не реализовано)
+
+> Историческая запись этапа MVP. IAU 2006/2000A, видимые места,
+> `octant-stars`/`octant-apparent`/`octant-observer`, EOP/leap-парсеры и
+> fetch-only скрипт IERS реализованы в разделе от 2026-12-22 выше; пункты
+> ниже описывают состояние именно того этапа.
 
 - IAU 2006/2000A: `PnModel::Iau2006_2000A` существует в API, но всегда
   возвращает `FrameError::ModelUnavailable`; фичи `iau2000a` /

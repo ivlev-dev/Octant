@@ -9,6 +9,10 @@
 pub const DTDB_TERM_COUNT: usize = 787;
 /// Number of terms in `nut00b.c`.
 pub const NUT00B_TERM_COUNT: usize = 77;
+/// Number of luni-solar terms in `nut00a.c` `xls[]`.
+pub const NUT00A_LUNISOLAR_COUNT: usize = 678;
+/// Number of planetary terms in `nut00a.c` `xpl[]`.
+pub const NUT00A_PLANETARY_COUNT: usize = 687;
 /// Number of entries in `dat.c` `_changes[]`.
 pub const IERS_LEAP_ENTRY_COUNT: usize = 42;
 /// Number of pre-1972 drift entries in `dat.c` `drift[][]`.
@@ -82,6 +86,81 @@ pub struct Nut00bTables {
     pub dpplan: f64,
     /// `DEPLAN = 0.388 * ERFA_DMAS2R`, radians.
     pub deplan: f64,
+}
+
+/// A parsed `nut00a.c` luni-solar nutation term.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Nut00aTerm {
+    /// Coefficient of `l`.
+    pub nl: i8,
+    /// Coefficient of `l'`.
+    pub nlp: i8,
+    /// Coefficient of `F`.
+    pub nf: i8,
+    /// Coefficient of `D`.
+    pub nd: i8,
+    /// Coefficient of `Om`.
+    pub nom: i8,
+    /// Longitude `sin` coefficient.
+    pub sp: f64,
+    /// Longitude `t*sin` coefficient.
+    pub spt: f64,
+    /// Longitude `cos` coefficient.
+    pub cp: f64,
+    /// Obliquity `cos` coefficient.
+    pub ce: f64,
+    /// Obliquity `t*cos` coefficient.
+    pub cet: f64,
+    /// Obliquity `sin` coefficient.
+    pub se: f64,
+}
+
+/// A parsed `nut00a.c` planetary nutation term.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Nut00aPlanetTerm {
+    /// Coefficients of `l, F, D, Om` (MHB2000 planetary arguments).
+    pub nl: i8,
+    /// Coefficient of `F`.
+    pub nf: i8,
+    /// Coefficient of `D`.
+    pub nd: i8,
+    /// Coefficient of `Om`.
+    pub nom: i8,
+    /// Coefficient of Mercury mean longitude.
+    pub nme: i8,
+    /// Coefficient of Venus mean longitude.
+    pub nve: i8,
+    /// Coefficient of Earth mean longitude.
+    pub nea: i8,
+    /// Coefficient of Mars mean longitude.
+    pub nma: i8,
+    /// Coefficient of Jupiter mean longitude.
+    pub nju: i8,
+    /// Coefficient of Saturn mean longitude.
+    pub nsa: i8,
+    /// Coefficient of Uranus mean longitude.
+    pub nur: i8,
+    /// Coefficient of Neptune mean longitude.
+    pub nne: i8,
+    /// Coefficient of general precession in longitude.
+    pub npa: i8,
+    /// Longitude `sin` coefficient in 0.1 microarcseconds.
+    pub sp: i16,
+    /// Longitude `cos` coefficient in 0.1 microarcseconds.
+    pub cp: i16,
+    /// Obliquity `sin` coefficient in 0.1 microarcseconds.
+    pub se: i16,
+    /// Obliquity `cos` coefficient in 0.1 microarcseconds.
+    pub ce: i16,
+}
+
+/// Parsed `nut00a.c` data: 678 luni-solar and 687 planetary terms.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Nut00aTables {
+    /// Luni-solar terms (`xls[]`) in source order.
+    pub lunisolar: Vec<Nut00aTerm>,
+    /// Planetary terms (`xpl[]`) in source order.
+    pub planetary: Vec<Nut00aPlanetTerm>,
 }
 
 /// A parsed `s06.c` term.
@@ -437,6 +516,10 @@ fn parse_i8(value: &CValue, context: &str) -> Result<i8, String> {
     i8::try_from(number).map_err(|_| format!("{context}: integer {number} does not fit in i8"))
 }
 
+fn parse_i16(value: &CValue, context: &str) -> Result<i16, String> {
+    let number = parse_i64(value, context)?;
+    i16::try_from(number).map_err(|_| format!("{context}: integer {number} does not fit in i16"))
+}
 fn as_list<'a>(value: &'a CValue, context: &str) -> Result<&'a [CValue], String> {
     match value {
         CValue::List(items) => Ok(items),
@@ -586,6 +669,69 @@ pub fn parse_nut00b(source: &str) -> Result<Nut00bTables, String> {
     })
 }
 
+/// Parses `nut00a.c`: `xls[678]` luni-solar and `xpl[687]` planetary terms.
+pub fn parse_nut00a(source: &str) -> Result<Nut00aTables, String> {
+    let context = "nut00a.c";
+    let tokens = tokenize(source).map_err(|error| format!("{context}: {error}"))?;
+
+    let xls_value = find_initializer(&tokens, "xls", context)?;
+    let xls_rows = as_list(&xls_value, "nut00a.c xls")?;
+    expect_len(xls_rows, NUT00A_LUNISOLAR_COUNT, "nut00a.c xls")?;
+    let mut lunisolar = Vec::with_capacity(NUT00A_LUNISOLAR_COUNT);
+    for (index, row) in xls_rows.iter().enumerate() {
+        let row_context = format!("nut00a.c xls[{index}]");
+        let fields = as_list(row, &row_context)?;
+        expect_len(fields, 11, &row_context)?;
+        lunisolar.push(Nut00aTerm {
+            nl: parse_i8(&fields[0], &format!("{row_context} nl"))?,
+            nlp: parse_i8(&fields[1], &format!("{row_context} nlp"))?,
+            nf: parse_i8(&fields[2], &format!("{row_context} nf"))?,
+            nd: parse_i8(&fields[3], &format!("{row_context} nd"))?,
+            nom: parse_i8(&fields[4], &format!("{row_context} nom"))?,
+            sp: parse_f64(&fields[5], &format!("{row_context} sp"))?,
+            spt: parse_f64(&fields[6], &format!("{row_context} spt"))?,
+            cp: parse_f64(&fields[7], &format!("{row_context} cp"))?,
+            ce: parse_f64(&fields[8], &format!("{row_context} ce"))?,
+            cet: parse_f64(&fields[9], &format!("{row_context} cet"))?,
+            se: parse_f64(&fields[10], &format!("{row_context} se"))?,
+        });
+    }
+
+    let xpl_value = find_initializer(&tokens, "xpl", context)?;
+    let xpl_rows = as_list(&xpl_value, "nut00a.c xpl")?;
+    expect_len(xpl_rows, NUT00A_PLANETARY_COUNT, "nut00a.c xpl")?;
+    let mut planetary = Vec::with_capacity(NUT00A_PLANETARY_COUNT);
+    for (index, row) in xpl_rows.iter().enumerate() {
+        let row_context = format!("nut00a.c xpl[{index}]");
+        let fields = as_list(row, &row_context)?;
+        expect_len(fields, 17, &row_context)?;
+        planetary.push(Nut00aPlanetTerm {
+            nl: parse_i8(&fields[0], &format!("{row_context} nl"))?,
+            nf: parse_i8(&fields[1], &format!("{row_context} nf"))?,
+            nd: parse_i8(&fields[2], &format!("{row_context} nd"))?,
+            nom: parse_i8(&fields[3], &format!("{row_context} nom"))?,
+            nme: parse_i8(&fields[4], &format!("{row_context} nme"))?,
+            nve: parse_i8(&fields[5], &format!("{row_context} nve"))?,
+            nea: parse_i8(&fields[6], &format!("{row_context} nea"))?,
+            nma: parse_i8(&fields[7], &format!("{row_context} nma"))?,
+            nju: parse_i8(&fields[8], &format!("{row_context} nju"))?,
+            nsa: parse_i8(&fields[9], &format!("{row_context} nsa"))?,
+            nur: parse_i8(&fields[10], &format!("{row_context} nur"))?,
+            nne: parse_i8(&fields[11], &format!("{row_context} nne"))?,
+            npa: parse_i8(&fields[12], &format!("{row_context} npa"))?,
+            sp: parse_i16(&fields[13], &format!("{row_context} sp"))?,
+            cp: parse_i16(&fields[14], &format!("{row_context} cp"))?,
+            se: parse_i16(&fields[15], &format!("{row_context} se"))?,
+            ce: parse_i16(&fields[16], &format!("{row_context} ce"))?,
+        });
+    }
+
+    Ok(Nut00aTables {
+        lunisolar,
+        planetary,
+    })
+}
+
 fn parse_s06_group(
     tokens: &[Token],
     name: &str,
@@ -732,6 +878,89 @@ mod tests {
         );
         assert_eq!(nut.dpplan, -0.135 * (ERFA_DAS2R / 1e3));
         assert_eq!(nut.deplan, 0.388 * (ERFA_DAS2R / 1e3));
+
+        let nut00a = fs::read_to_string(erfa_path("nut00a.c")).unwrap();
+        let nut_a = parse_nut00a(&nut00a).unwrap();
+        assert_eq!(nut_a.lunisolar.len(), NUT00A_LUNISOLAR_COUNT);
+        assert_eq!(nut_a.planetary.len(), NUT00A_PLANETARY_COUNT);
+        assert_eq!(
+            nut_a.lunisolar[0],
+            Nut00aTerm {
+                nl: 0,
+                nlp: 0,
+                nf: 0,
+                nd: 0,
+                nom: 1,
+                sp: -172_064_161.0,
+                spt: -174_666.0,
+                cp: 33_386.0,
+                ce: 92_052_331.0,
+                cet: 9_086.0,
+                se: 15_377.0,
+            }
+        );
+        assert_eq!(
+            nut_a.lunisolar[677],
+            Nut00aTerm {
+                nl: 2,
+                nlp: 0,
+                nf: 2,
+                nd: 4,
+                nom: 1,
+                sp: -3.0,
+                spt: 0.0,
+                cp: 0.0,
+                ce: 2.0,
+                cet: 0.0,
+                se: 0.0,
+            }
+        );
+        assert_eq!(
+            nut_a.planetary[0],
+            Nut00aPlanetTerm {
+                nl: 0,
+                nf: 0,
+                nd: 0,
+                nom: 0,
+                nme: 0,
+                nve: 0,
+                nea: 8,
+                nma: -16,
+                nju: 4,
+                nsa: 5,
+                nur: 0,
+                nne: 0,
+                npa: 0,
+                sp: 1440,
+                cp: 0,
+                se: 0,
+                ce: 0,
+            }
+        );
+        assert_eq!(nut_a.planetary[1].se, -42);
+        assert_eq!(nut_a.planetary[1].ce, -40);
+        assert_eq!(
+            nut_a.planetary[686],
+            Nut00aPlanetTerm {
+                nl: 0,
+                nf: 2,
+                nd: 2,
+                nom: 2,
+                nme: 0,
+                nve: 0,
+                nea: 2,
+                nma: 0,
+                nju: -2,
+                nsa: 0,
+                nur: 0,
+                nne: 0,
+                npa: 0,
+                sp: 3,
+                cp: 0,
+                se: 0,
+                ce: -1,
+            }
+        );
 
         let s06 = fs::read_to_string(erfa_path("s06.c")).unwrap();
         let s = parse_s06(&s06).unwrap();

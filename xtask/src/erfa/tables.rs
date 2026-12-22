@@ -1,8 +1,9 @@
 //! Rust source formatting for the generated ERFA tables.
 
 use crate::erfa::parse::{
-    DTDB_TERM_COUNT, DtdbTerm, IERS_LEAP_ENTRY_COUNT, LeapEntry, NUT00B_TERM_COUNT, Nut00bTables,
-    S06_GROUP_COUNTS, S06_SP_COUNT, S06Tables, S06Term,
+    DTDB_TERM_COUNT, DtdbTerm, IERS_LEAP_ENTRY_COUNT, LeapEntry, NUT00A_LUNISOLAR_COUNT,
+    NUT00A_PLANETARY_COUNT, NUT00B_TERM_COUNT, Nut00aTables, Nut00bTables, S06_GROUP_COUNTS,
+    S06_SP_COUNT, S06Tables, S06Term,
 };
 
 /// SHA-256 digests of the vendored ERFA sources used by the generated files.
@@ -12,6 +13,8 @@ pub struct SourceHashes {
     pub dat: String,
     /// SHA-256 of `data/erfa/dtdb.c`.
     pub dtdb: String,
+    /// SHA-256 of `data/erfa/nut00a.c`.
+    pub nut00a: String,
     /// SHA-256 of `data/erfa/nut00b.c`.
     pub nut00b: String,
     /// SHA-256 of `data/erfa/s06.c`.
@@ -316,6 +319,175 @@ pub fn render_frames_tables(nut: &Nut00bTables, s06: &S06Tables, hashes: &Source
     );
     for value in &s06.sp {
         out.push_str(&format!("    {},\n", format_f64(*value)));
+    }
+    out.push_str("];\n");
+    out
+}
+
+/// Renders `crates/octant-frames/src/tables_2000a.rs` from `nut00a.c`.
+pub fn render_2000a_tables(nut: &Nut00aTables, hashes: &SourceHashes) -> String {
+    assert_eq!(nut.lunisolar.len(), NUT00A_LUNISOLAR_COUNT);
+    assert_eq!(nut.planetary.len(), NUT00A_PLANETARY_COUNT);
+
+    let mut out = String::new();
+    push_header(
+        &mut out,
+        "Generated IAU 2000A nutation tables for `octant-frames` (ERFA `eraNut00a`).",
+        &[("nut00a.c", &hashes.nut00a)],
+    );
+    out.push('\n');
+
+    out.push_str(
+        "/// A luni-solar term of IAU 2000A nutation from ERFA `eraNut00a` (`nut00a.c` `xls[]`).\n\
+         ///\n\
+         /// `nl, nlp, nf, nd, nom` multiply the Delaunay arguments `l, l', F, D, Om`.\n\
+         /// `sp, spt, cp` are the longitude sin, t*sin and cos coefficients;\n\
+         /// `ce, cet, se` are the obliquity cos, t*cos and sin coefficients.\n\
+         /// They are in 0.1 microarcsecond units (and per Julian century for\n\
+         /// `spt`/`cet`). ERFA sums the terms from the last index down to zero.\n\
+         #[repr(C)]\n\
+         #[derive(Clone, Copy, Debug)]\n\
+         pub(crate) struct Nut00aTerm {\n\
+         \x20   /// Coefficient of `l`.\n\
+         \x20   pub(crate) nl: i8,\n\
+         \x20   /// Coefficient of `l'`.\n\
+         \x20   pub(crate) nlp: i8,\n\
+         \x20   /// Coefficient of `F`.\n\
+         \x20   pub(crate) nf: i8,\n\
+         \x20   /// Coefficient of `D`.\n\
+         \x20   pub(crate) nd: i8,\n\
+         \x20   /// Coefficient of `Om`.\n\
+         \x20   pub(crate) nom: i8,\n\
+         \x20   /// Longitude sin coefficient.\n\
+         \x20   pub(crate) sp: f64,\n\
+         \x20   /// Longitude t*sin coefficient.\n\
+         \x20   pub(crate) spt: f64,\n\
+         \x20   /// Longitude cos coefficient.\n\
+         \x20   pub(crate) cp: f64,\n\
+         \x20   /// Obliquity cos coefficient.\n\
+         \x20   pub(crate) ce: f64,\n\
+         \x20   /// Obliquity t*cos coefficient.\n\
+         \x20   pub(crate) cet: f64,\n\
+         \x20   /// Obliquity sin coefficient.\n\
+         \x20   pub(crate) se: f64,\n\
+         }\n\n",
+    );
+
+    out.push_str(
+        "/// 678 luni-solar IAU 2000A nutation terms from ERFA `eraNut00a`\n\
+         /// (`nut00a.c` `xls[678]`), in source order.\n",
+    );
+    out.push_str("#[rustfmt::skip]\n");
+    out.push_str(&format!(
+        "pub(crate) static NUT00A_TERMS: [Nut00aTerm; {NUT00A_LUNISOLAR_COUNT}] = [\n"
+    ));
+    for term in &nut.lunisolar {
+        out.push_str(&format!(
+            "    Nut00aTerm {{\n\
+             \x20       nl: {}, nlp: {}, nf: {}, nd: {}, nom: {},\n\
+             \x20       sp: {}, spt: {}, cp: {},\n\
+             \x20       ce: {}, cet: {}, se: {},\n\
+             \x20   }},\n",
+            term.nl,
+            term.nlp,
+            term.nf,
+            term.nd,
+            term.nom,
+            format_f64(term.sp),
+            format_f64(term.spt),
+            format_f64(term.cp),
+            format_f64(term.ce),
+            format_f64(term.cet),
+            format_f64(term.se),
+        ));
+    }
+    out.push_str("];\n\n");
+
+    out.push_str(
+        "/// A planetary term of IAU 2000A nutation from ERFA `eraNut00a`\n\
+         /// (`nut00a.c` `xpl[]`).\n\
+         ///\n\
+         /// `nl, nf, nd, nom` multiply the MHB2000 arguments `al, af, ad, aom`\n\
+         /// (`l, F, D, Om`); `nme, nve, nea, nma, nju, nsa, nur, nne` multiply\n\
+         /// the mean longitudes of Mercury, Venus, Earth, Mars, Jupiter, Saturn,\n\
+         /// Uranus and Neptune; `npa` multiplies general precession `apa`.\n\
+         /// `sp, cp, se, ce` are the longitude sin and cos and obliquity sin and\n\
+         /// cos coefficients in 0.1 microarcsecond units. ERFA sums the terms\n\
+         /// from the last index down to zero.\n\
+         #[repr(C)]\n\
+         #[derive(Clone, Copy, Debug)]\n\
+         pub(crate) struct Nut00aPlanetTerm {\n\
+         \x20   /// Coefficient of `l` (`al`).\n\
+         \x20   pub(crate) nl: i8,\n\
+         \x20   /// Coefficient of `F` (`af`).\n\
+         \x20   pub(crate) nf: i8,\n\
+         \x20   /// Coefficient of `D` (`ad`).\n\
+         \x20   pub(crate) nd: i8,\n\
+         \x20   /// Coefficient of `Om` (`aom`).\n\
+         \x20   pub(crate) nom: i8,\n\
+         \x20   /// Coefficient of Mercury mean longitude.\n\
+         \x20   pub(crate) nme: i8,\n\
+         \x20   /// Coefficient of Venus mean longitude.\n\
+         \x20   pub(crate) nve: i8,\n\
+         \x20   /// Coefficient of Earth mean longitude.\n\
+         \x20   pub(crate) nea: i8,\n\
+         \x20   /// Coefficient of Mars mean longitude.\n\
+         \x20   pub(crate) nma: i8,\n\
+         \x20   /// Coefficient of Jupiter mean longitude.\n\
+         \x20   pub(crate) nju: i8,\n\
+         \x20   /// Coefficient of Saturn mean longitude.\n\
+         \x20   pub(crate) nsa: i8,\n\
+         \x20   /// Coefficient of Uranus mean longitude.\n\
+         \x20   pub(crate) nur: i8,\n\
+         \x20   /// Coefficient of Neptune mean longitude.\n\
+         \x20   pub(crate) nne: i8,\n\
+         \x20   /// Coefficient of general precession in longitude.\n\
+         \x20   pub(crate) npa: i8,\n\
+         \x20   /// Longitude sin coefficient in 0.1 microarcseconds.\n\
+         \x20   pub(crate) sp: i16,\n\
+         \x20   /// Longitude cos coefficient in 0.1 microarcseconds.\n\
+         \x20   pub(crate) cp: i16,\n\
+         \x20   /// Obliquity sin coefficient in 0.1 microarcseconds.\n\
+         \x20   pub(crate) se: i16,\n\
+         \x20   /// Obliquity cos coefficient in 0.1 microarcseconds.\n\
+         \x20   pub(crate) ce: i16,\n\
+         }\n\n",
+    );
+
+    out.push_str(
+        "/// 687 planetary IAU 2000A nutation terms from ERFA `eraNut00a`\n\
+         /// (`nut00a.c` `xpl[687]`), in source order.\n",
+    );
+    out.push_str("#[rustfmt::skip]\n");
+    out.push_str(&format!(
+        "pub(crate) static NUT00A_PLANET_TERMS: [Nut00aPlanetTerm; {NUT00A_PLANETARY_COUNT}] = [\n"
+    ));
+    for term in &nut.planetary {
+        out.push_str(&format!(
+            "    Nut00aPlanetTerm {{\n\
+             \x20       nl: {}, nf: {}, nd: {}, nom: {},\n\
+             \x20       nme: {}, nve: {}, nea: {}, nma: {}, nju: {}, nsa: {}, nur: {}, nne: {},\n\
+             \x20       npa: {},\n\
+             \x20       sp: {}, cp: {}, se: {}, ce: {},\n\
+             \x20   }},\n",
+            term.nl,
+            term.nf,
+            term.nd,
+            term.nom,
+            term.nme,
+            term.nve,
+            term.nea,
+            term.nma,
+            term.nju,
+            term.nsa,
+            term.nur,
+            term.nne,
+            term.npa,
+            term.sp,
+            term.cp,
+            term.se,
+            term.ce,
+        ));
     }
     out.push_str("];\n");
     out

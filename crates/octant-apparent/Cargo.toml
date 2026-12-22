@@ -1,0 +1,23 @@
+[package]
+name = "octant-apparent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Astrometry, light time, aberration, light deflection and apparent places for Octant"
+keywords = ["astronomy", "astrometry", "apparent-place", "aberration", "no-std"]
+categories = ["science", "no-std"]
+
+[dependencies]
+octant-core = { path = "../octant-core", version = "0.1.0", default-features = false }
+octant-time = { path = "../octant-time", version = "0.1.0", default-features = false }
+octant-frames = { path = "../octant-frames", version = "0.1.0", default-features = false }
+octant-stars = { path = "../octant-stars", version = "0.1.0", default-features = false }
+
+[features]
+default = []
+# Propagates IAU 2006/2000A tables to octant-frames for golden Atco13 checks.
+iau2000a = ["octant-frames/iau2000a"]
+
+[lints]
+workspace = true

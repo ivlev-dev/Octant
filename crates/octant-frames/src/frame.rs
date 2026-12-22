@@ -105,8 +105,9 @@ pub enum PnModel {
     Iau2006_2000B,
     /// IAU 2006/2000A: P03 precession plus IAU 2006/2000A nutation.
     ///
-    /// The 2000A tables are a stage-2 feature. In the MVP this variant always
-    /// returns [`FrameError::ModelUnavailable`](crate::FrameError::ModelUnavailable).
+    /// Available when the `iau2000a` feature is enabled; otherwise functions
+    /// using this variant return
+    /// [`FrameError::ModelUnavailable`](crate::FrameError::ModelUnavailable).
     Iau2006_2000A,
 }
 

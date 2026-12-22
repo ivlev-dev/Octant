@@ -19,12 +19,24 @@
 - **время и системы отсчёта** (`octant-time`, `octant-frames`, v0.1):
   двухчастные эпохи `Epoch<S>`, шкалы Tai/Tt/Tdb/Tcg/Tcb/Utc/Ut1, календарь
   Julian/Gregorian и ISO 8601, leap seconds и EOP-таблица/интерполяция
-  UT1−TAI, полная ERFA-модель TDB−TT (787 членов), IAU 2006 P03 + IAU 2000B,
-  ERA/GMST06/GAST06, CIO `s06`, GCRS↔CIRS↔ITRS, полярное движение, WGS84 и
-  `observer_gcrs`; фичи фасада `time`, `frames`, `frames-iau2000a`
-  (опциональные, по умолчанию выключены); см. [`docs/astronomy.md`](docs/astronomy.md).
-  Оба крейта безусловно `no_std`, без `alloc`/`libm`/внешних зависимостей и
+  UT1−TAI, полная ERFA-модель TDB−TT (787 членов), IAU 2006 P03 + IAU 2000B
+  и IAU 2006/2000A (под фичей `iau2000a`), ERA/GMST06/GAST06, CIO `s06`,
+  GCRS↔CIRS↔ITRS, полярное движение, WGS84 и `observer_gcrs`; фичи фасада
+  `time`, `frames`, `frames-iau2000a` (опциональные, по умолчанию
+  выключены); см. [`docs/astronomy.md`](docs/astronomy.md). Оба крейта
+  безусловно `no_std`, без `alloc`/`libm`/внешних зависимостей и
   `forbid(unsafe_code)`;
+- **звёзды, видимые места и наблюдатель** (`octant-stars`,
+  `octant-apparent`, `octant-observer`, v0.1): тип `Star`/`CatalogEpoch`
+  (без парсера и данных), состояния тел, `ObserverState`, световое время,
+  аберрация, солнечное отклонение, видимые места звёзд и тел (ERFA
+  `Ab`/`Ld`/`Ldsun`/`Pmpx`/`Pmsafe`/`Starpm`/`Starpv`/`Pvstar`,
+  golden `Atco13`), no_std-парсеры `finals2000A`/C04 (0h)/leap seconds,
+  `Weather`/`Refraction`/`refco`, горизонтные координаты `observe` и
+  восходы/заходы/транзиты; фичи фасада `apparent` и `observer`
+  (опциональные, по умолчанию выключены; `std` фасада добавляет
+  `EopFile`/`LeapFile`); EOP/leap-данные — только fetch-only скриптом
+  `scripts/fetch-iers-eop.sh`; см. [`docs/observer.md`](docs/observer.md);
 - **численные эфемериды SPK/JPL DE**: универсальный `octant-spk` (семь
   численных кодировок, включая MDA/SPK type 21, произвольный граф
   target/center, SIMD-ядра Чебышёва) и фасад DE `octant-jpl`
@@ -267,9 +279,12 @@
 | `octant-spk` | Универсальный читатель/вычислитель численного v6 `OCTNUM5`: 7 кодировок (MDA/type 1/21, `MdaLayout`, рантайм-валидация трейлера и записей), предвычисленные/кэшированные пути графа, батчи и кэши `Workspace` (путь, табличные/MDA-брекеты, план Эрмита, записи MDA, `ChebTableCache`), `ChebFast`/`ChebVelocityFast`/`FastCheb`, трёхкомпонентные Tabular-ядра, const-generic SIMD, `no_std`/`libm`; `forbid(unsafe_code)`. Также читает преобразованные ядра INPOP21a, EPM2021/EPM2021H и Horizons. |
 | `octant-jpl` | Фасад JPL DE над `octant-spk`: `Body`, состояния в а. е./а. е.-сутки и км/км-с, покрытие/сегменты, `File`; фича `jpl` в фасаде (опциональная). |
 | `octant-time` | Двухчастные эпохи `Epoch<S>`, шкалы Tai/Tt/Tdb/Tcg/Tcb/Utc/Ut1, `TimeDelta`, календарь Julian/Gregorian и ISO 8601, `LeapTable`/`EopTable` (валидация дат, монотонности и физических пределов; `UT1−TAI`-интерполяция; `Eop::new`/геттеры), полная геоцентрическая модель TDB−TT (ERFA `eraDtdb`, 787 членов), мост `Epoch<Tdb>↔JulianDate<Tdb>`; точный `fmod` и Payne–Hanek для больших `sin_cos`. `no_std`, без `alloc`/`libm`/зависимостей кроме `octant-core`, `forbid(unsafe_code)`. |
-| `octant-frames` | `Mat3`/`Rot3`/`Transform` с производными по TT-суткам, IAU 2006 P03 + IAU 2000B, ERA/GMST06/GAST06/`eors`, CIO `s06`, GCRS↔CIRS↔ITRS через `W·Rz(ERA)·Q`, полярное движение, WGS84 geodetic↔ITRS (`c2ixys`/`eors` и геодезия возвращают `Result` с проверкой домена), `observer_gcrs`; фича `iau2000a` зарезервирована (2000A — этап 2). `no_std`, без `alloc`/`libm`, `forbid(unsafe_code)`. |
+| `octant-frames` | `Mat3`/`Rot3`/`Transform` с производными по TT-суткам, IAU 2006 P03 + IAU 2000B, IAU 2006/2000A (`nut00a`/`nut06a`, `PnModel::Iau2006_2000A` под фичей `iau2000a`), ERA/GMST06/GAST06/`eors`, CIO `s06`, GCRS↔CIRS↔ITRS через `W·Rz(ERA)·Q`, полярное движение, WGS84 geodetic↔ITRS (`c2ixys`/`eors` и геодезия возвращают `Result` с проверкой домена), `observer_gcrs`; `no_std`, без `alloc`/`libm`, `forbid(unsafe_code)`. |
+| `octant-stars` | Звёздные типы `Star`, `CatalogEpoch`, `StarError` (ICRS/BCRS, `μ_α*`/`μ_δ`, параллакс, лучевая скорость, эпоха TDB; валидация); без парсера/контейнера/загрузчика и данных; безусловно `no_std`, без `alloc`/`libm`, `forbid(unsafe_code)`. |
+| `octant-apparent` | Состояния `BarycentricState`/`GeometricState`/`EarthSunState`, `Site`/`ObserverState`, порты ERFA `Ab`/`Ld`/`Ldsun`/`Pmpx`/`Pmsafe`/`Starpm`/`Starpv`/`Pvstar`, `StarExt`, `apparent_star`/`apparent_body`, стадии `GeometricPlace`/`AstrometricPlace`/`ApparentPlace`; безусловно `no_std`, `forbid(unsafe_code)`, `LICENSE-ERFA`. |
+| `octant-observer` | EOP/leap-парсеры (`finals2000A`, EOP 20 C04 0h, `leap-seconds.list`, `tai-utc.dat`; zero-alloc `parse_*_into` + `EopFile`/`LeapFile` под `std`), `Weather`/`Refraction`/`refco`, `observe`/`ObservedPlace`, `find_rise_set`/`find_meridional_transits`; `no_std`-ядро + `std`, `forbid(unsafe_code)`, `LICENSE-ERFA`. |
 | `octant-catalog` | Allocation-free резолвер малых тел над `OCTCAT1` (`Catalog`/`File`, `TargetId`, `BodyName`, `Lookup`, `ResolveError`, `SmallBody`, `Elements`); `no_std`, `forbid(unsafe_code)`, фича фасада `small-bodies` (по умолчанию выключена). |
-| `octant` | Фасад, реэкспортирующий стабильный API (фичи `spk`, `jpl`, `elpmpp02`, `time`, `frames`, `frames-iau2000a`, `small-bodies` по умолчанию выключены; `elpmpp02` требует явного включения). |
+| `octant` | Фасад, реэкспортирующий стабильный API (фичи `spk`, `jpl`, `elpmpp02`, `time`, `frames`, `frames-iau2000a`, `apparent`, `observer`, `small-bodies` по умолчанию выключены; `elpmpp02` требует явного включения; `std` пробрасывает `octant-observer?/std`). |
 | `octant-tests` | Межкрейтовые интеграционные тесты и бенчмарки. |
 | `xtask` | Автономный конвертер/проверяльщик данных (`convert`, `elp82b`, `planetary`, `elpmpp02` с `convert`/`check`, `spk` с `convert --source-manifest`/`inspect`/`dump`, `jpl` — псевдоним для `spk`, `catalog` с `build`/`verify`/`inspect`, `erfa` с `gen`/`check`), закреплённый `sha2`/SHA-NI, не публикуется. |
 
@@ -406,8 +421,8 @@ tar --zstd -xf octant-data-v6.tar.zst -C "$HOME/.local/share/octant"
 export OCTANT_DATA_DIR="$HOME/.local/share/octant"
 ```
 
-Текущий архив занимает **2 978 176 байт** с SHA-256
-`e021663cec476564595869cb4d4e8aa11ccb7c278e47279770796db69d944498`; суффикс
+Текущий архив занимает **2 977 991 байт** с SHA-256
+`22344e2e06588c474364fa8473deb31efcd0e1409c39d1a9dc8668e09e508e9b`; суффикс
 `v6` соответствует `format_version` контейнера. Его 13 файлов содержат шесть
 контейнеров (`vsop87a.octant` … `vsop87e.octant`, размеры 1 083 776 / 897 600 /
 1 202 752 / 815 680 / 1 308 224 Б, и `elp82b.octant` 1 135 616 Б; все
@@ -552,6 +567,68 @@ println!("{}: SPK id {}", chiron.name, chiron.spk_id);
 
 См. [`docs/small-bodies.md`](docs/small-bodies.md) для формата `OCTCAT1`,
 MPCORB/SBDB-адаптеров, API и ограничений.
+
+## Наблюдатель, видимые места и звёзды
+
+Опциональные фичи фасада `apparent` (видимые места звёзд и тел,
+`octant::apparent`/`octant::stars`) и `observer` (EOP/leap-парсеры,
+рефракция, горизонт, восходы/заходы и транзиты, `octant::observer`) по
+умолчанию выключены. `frames-iau2000a` включает IAU 2006/2000A в
+`frames`/`apparent`/`observer`; `std` добавляет владеющие
+`EopFile`/`LeapFile` и чтение файлов. EOP/leap-данные IERS в репозиторий,
+`data/`, `.crate` и архив не входят — их загружает только локальный скрипт:
+
+```bash
+scripts/fetch-iers-eop.sh --dest "$HOME/.cache/octant-iers" \
+    --kind all --accept-license     # --dry-run — план без сети
+```
+
+Минимальный пример (синтетические EOP и состояния Земли/Солнца):
+
+```rust
+use octant::apparent::{
+    BarycentricState, EarthSunState, ObserverState, Site, Star, StarExt,
+};
+use octant::frames::PnModel;
+use octant::observer::{Refraction, Weather, observe};
+use octant::time::{EopSample, EopTable, Epoch, LeapTable, Tai};
+
+// Cargo: octant = { default-features = false, features = ["observer"] }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let leap = LeapTable::iers();
+    let samples = [
+        EopSample { mjd_utc: 51_544, ut1_minus_utc: 0.0, xp: 0.0, yp: 0.0, dx: 0.0, dy: 0.0 },
+        EopSample { mjd_utc: 51_545, ut1_minus_utc: 0.0, xp: 0.0, yp: 0.0, dx: 0.0, dy: 0.0 },
+    ];
+    let eop = EopTable::new(&samples, "synthetic")?;
+    let deg = core::f64::consts::PI / 180.0;
+    let site = Site::new(37.6173 * deg, 55.7558 * deg, 150.0)?;
+    let earth = BarycentricState::from_au_per_day([1.0, 0.0, 0.0], [0.0; 3])?;
+    let sun = BarycentricState::from_au_per_day([0.0; 3], [0.0; 3])?;
+    let earth_sun = EarthSunState::new(earth, sun)?;
+    let tai = Epoch::<Tai>::from_jd_parts(2_451_545.0, 0.0)?;
+    let observer = ObserverState::from_tai(
+        site, tai, &leap, &eop, PnModel::Iau2006_2000B, |_tdb| Ok(earth_sun),
+    )?;
+    let star = Star::from_julian_year_tdb(
+        1.234, 0.4, 0.0, 0.0, 0.0, 0.0, 2000.0,
+    )?;
+    let apparent = star.apparent(&observer, PnModel::Iau2006_2000B)?;
+    let observed = observe(
+        &apparent, &observer, Refraction::Standard(Weather::standard_optical()),
+    )?;
+    println!(
+        "az = {:.6} rad, alt = {:.6} rad",
+        observed.azimuth_rad, observed.altitude_rad
+    );
+    Ok(())
+}
+```
+
+Подробности (парсеры EOP/leap и `EopFile`/`LeapFile`, `apparent_body` с
+адаптером состояния, `find_rise_set`/`find_meridional_transits`, ограничения
+и лицензии) — [`docs/observer.md`](docs/observer.md); IAU 2006/2000A и
+системы отсчёта — [`docs/astronomy.md`](docs/astronomy.md).
 
 ## Производительность
 
@@ -713,8 +790,9 @@ zero-copy-хелперы `F64Array`/`I16Array`/`U16Array::as_slice`, три ра
 и `octant-series/src/sincos/x86.rs` (основное AVX2-ядро и запасное SSE4.1,
 одно разрешение). `octant-data` и `octant-series` используют
 `#![deny(unsafe_code)]` только с этими исключениями; все остальные крейты,
-включая `octant-spk`, `octant-jpl`, `octant-catalog`, `octant-time` и
-`octant-frames`, используют `#![forbid(unsafe_code)]`.
+включая `octant-spk`, `octant-jpl`, `octant-catalog`, `octant-time`,
+`octant-frames`, `octant-stars`, `octant-apparent` и `octant-observer`,
+используют `#![forbid(unsafe_code)]`.
 В `xtask` есть одно отдельно проверенное разрешение в
 `xtask/src/spk/mmap.rs` для отображения входов SPK; CI-задача `unsafe-audit`
 обеспечивает соблюдение обоих списков разрешений. Парсер никогда не паникует
@@ -733,13 +811,18 @@ MPCORB (Minor Planet Center), SBDB (JPL SSD) и Horizons SPK — внешние
 NASA/JPL SSD); их данные не входят в git, архив или крейты.
 VSOP2013/VSOP2010/TOP2013/TOP2010 доступны только через загрузку и не
 перераспространяются. ELP/MPP02 (IMCCE/SYRTE, явной открытой лицензии нет),
-INPOP21a (IMCCE Legal Notice), EPM2021/EPM2021H (IAA RAS Terms of Use) и
-ядра JPL/NAIF SPK доступны только через загрузку и преобразуются локально;
-проект их не поставляет и не перелицензирует. Формулы и сгенерированные
-таблицы времени/систем отсчёта происходят из ERFA v2.0.1 (BSD-3-Clause;
-`data/erfa/`, `LICENSE-ERFA` в крейтах `octant-time`/`octant-frames`,
-см. [`data/erfa/PROVENANCE.md`](data/erfa/PROVENANCE.md) и
-[`docs/astronomy.md`](docs/astronomy.md)). Прочитайте [`NOTICE`](NOTICE),
+INPOP21a (IMCCE Legal Notice), EPM2021/EPM2021H (IAA RAS Terms of Use),
+ядра JPL/NAIF SPK и EOP/leap-данные IERS (`finals2000A`, EOP 20 C04,
+`leap-seconds.list`; скрипт `scripts/fetch-iers-eop.sh`) доступны только
+через загрузку и преобразуются/хранятся локально; проект их не поставляет и
+не перелицензирует. Формулы, портированные в `octant-time`,
+`octant-frames`, `octant-apparent` и `octant-observer`, и сгенерированные
+таблицы (включая IAU 2006/2000A `tables_2000a.rs` из `nut00a.c`) происходят
+из ERFA v2.0.1 (BSD-3-Clause; `data/erfa/`, `LICENSE-ERFA` в крейтах
+`octant-time`/`octant-frames`/`octant-apparent`/`octant-observer`, см.
+[`data/erfa/PROVENANCE.md`](data/erfa/PROVENANCE.md),
+[`docs/astronomy.md`](docs/astronomy.md) и [`docs/observer.md`](docs/observer.md)).
+`octant-stars` содержит только собственный код. Прочитайте [`NOTICE`](NOTICE),
 [`docs/licenses.md`](docs/licenses.md) и оба файла
 [`data/vsop87/PROVENANCE.md`](data/vsop87/PROVENANCE.md) и
 [`data/elp82b/PROVENANCE.md`](data/elp82b/PROVENANCE.md) перед

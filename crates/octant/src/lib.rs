@@ -31,11 +31,28 @@
 //!   (feature `time`, off by default).
 //! * `octant_frames` — reference frames, IAU 2006/2000B precession-nutation,
 //!   sidereal time, GCRS↔ITRS and WGS84, re-exported as [`frames`] (feature
-//!   `frames`, off by default; `frames-iau2000a` reserves the IAU
-//!   2006/2000A tables).
+//!   `frames`, off by default). The optional `frames-iau2000a` feature enables
+//!   the implemented IAU 2006/2000A tables (and propagates `iau2000a` to
+//!   `octant-apparent`/`octant-observer`).
+//! * `octant_stars` — minimal `Star`/`CatalogEpoch` types, re-exported as
+//!   [`stars`] with the `apparent` feature.
+//! * `octant_apparent` — astrometry, light-time, aberration, solar light
+//!   deflection and apparent places for stars and bodies, re-exported as
+//!   [`apparent`] (feature `apparent`, off by default; implies `frames`/`time`,
+//!   does not enable `std` or `libm`).
+//! * `octant_observer` — allocation-free EOP/leap-second parsers, weather,
+//!   refraction, horizontal coordinates and rise/set/transit searches,
+//!   re-exported as [`observer`] (feature `observer`, off by default; implies
+//!   `apparent`; optional `std` adds owned `EopFile`/`LeapFile` and bounded file
+//!   reading; no network access or bundled IERS data).
 //! * `octant_catalog` — the allocation-free small-body catalog reader and
 //!   resolver over `OCTCAT1` banks, re-exported as [`catalog`] (feature
 //!   `small-bodies`, off by default).
+//!
+//! See `docs/astronomy.md` for time scales, frames, the IAU 2006/2000A
+//! tables and the EOP/leap-second model, and `docs/observer.md` for the
+//! EOP/leap parsers, `EopFile`/`LeapFile`, apparent places and rise/set
+//! searches.
 //!
 //! The data are not bundled into the crate. Download/unpack the data archive
 //! (or use the vendored checkout tree), set `OCTANT_DATA_DIR` to the directory
@@ -210,7 +227,7 @@
 //!
 //! | feature | default | effect |
 //! |---|---|---|
-//! | `std` | yes | `std` support; required by `mmap`, `simd`, `parallel`, `system` |
+//! | `std` | yes | `std` support; required by `mmap`, `simd`, `parallel`, `system`; forwards `octant-observer?/std` (owned `EopFile`/`LeapFile` and file reading) |
 //! | `mmap` | yes | memory-mapped file loading (propagates to theory crates) |
 //! | `copy-fallback` | no | read files into memory instead of mapping |
 //! | `libm` | no | `no_std` math for ELP/planetary/SPK/Elements and platform-quality `sin`/`cos` beyond `LIMIT` |
@@ -227,11 +244,16 @@
 //! | `jpl` | no | re-export `octant-jpl` as [`jpl`] (JPL DE facade over `octant-spk`) |
 //! | `time` | no | re-export `octant-time` as [`time`] (epochs, scales, calendar, EOP) |
 //! | `frames` | no | re-export `octant-frames` as [`frames`] (implies `time`) |
-//! | `frames-iau2000a` | no | enable `octant-frames/iau2000a` (reserved 2000A tables; implies `frames`) |
+//! | `frames-iau2000a` | no | enable the implemented IAU 2006/2000A tables (`octant-frames/iau2000a`, plus `octant-apparent?/iau2000a` and `octant-observer?/iau2000a`; implies `frames`) |
 //! | `small-bodies` | no | re-export `octant-catalog` as [`catalog`] (small-body resolver) |
+//! | `apparent` | no | re-export `octant-apparent` as [`apparent`] and `octant-stars` as [`stars`] (implies `frames`/`time`; no `std`/`libm`) |
+//! | `observer` | no | re-export `octant-observer` as [`observer`] (EOP/leap parsers, refraction, rise/set; implies `apparent`; `std` adds `EopFile`/`LeapFile`) |
 //!
 //! Default features are `std`, `mmap`, `simd`, all five VSOP87 variants,
-//! `elp2000`, `planetary`, `system` and `parallel`.
+//! `elp2000`, `planetary`, `system` and `parallel`. The `std` feature
+//! forwards `octant-observer?/std`; it does not add `std` to the core of
+//! `octant-stars`/`octant-apparent`/`octant-observer`. See `docs/astronomy.md`
+//! and `docs/observer.md` for the time, frame, EOP/leap and observer layers.
 //!
 //! # Threading and performance
 //!
@@ -275,9 +297,12 @@
 //!
 //! `File`, `DataRoot` and `LoadError` are available only with `std`; without
 //! `std` use the container bytes directly with `from_bytes`/`from_store`.
-//! The optional `time` and `frames` crates are themselves unconditionally
-//! `no_std` and allocation-free, have no `std`/`libm` features, and are not
-//! tied to the facade's `std` or `libm` features.
+//! The optional `time`, `frames`, `apparent` and `observer` crates are
+//! themselves unconditionally `no_std` and allocation-free (the `observer`
+//! crate's optional `std` feature only adds owned file wrappers and bounded
+//! file reading), have no `libm` dependency, and are not tied to the facade's
+//! `std` or `libm` features. See `docs/observer.md` for the `observer` crate's
+//! feature matrix.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -321,6 +346,15 @@ pub use octant_time as time;
 
 #[cfg(feature = "frames")]
 pub use octant_frames as frames;
+
+#[cfg(feature = "apparent")]
+pub use octant_apparent as apparent;
+
+#[cfg(feature = "observer")]
+pub use octant_observer as observer;
+
+#[cfg(feature = "apparent")]
+pub use octant_stars as stars;
 
 #[cfg(feature = "small-bodies")]
 pub use octant_catalog as catalog;
@@ -473,6 +507,38 @@ mod tests {
                 .is_orthonormal(1e-15)
         );
         let _ = frames::PnModel::default();
+    }
+
+    #[cfg(feature = "apparent")]
+    #[test]
+    fn apparent_is_reexported() {
+        let star = apparent::Star::from_julian_year_tdb(1.0, 0.5, 0.0, 0.0, 1.0, 0.0, 2000.0)
+            .expect("valid star");
+        assert!((star.ra_rad() - 1.0).abs() == 0.0);
+        assert_eq!(stars::J2000_JULIAN_YEAR, 2000.0);
+        assert_eq!(apparent::C_AU_PER_DAY, 173.144_632_674_240_35);
+    }
+
+    #[cfg(feature = "observer")]
+    #[test]
+    fn observer_is_reexported() {
+        let weather = observer::Weather::standard_optical();
+        assert!(observer::refco(weather).is_ok());
+        assert_eq!(observer::RiseSetOptions::default().max_samples, 20_000);
+        assert!(
+            observer::eop::parse_leap_seconds_into(
+                b"2272060800 10\n",
+                &mut [time::LeapEntry {
+                    mjd: 0,
+                    ref_mjd: 0,
+                    offset_at_ref: 0.0,
+                    rate_per_day: 0.0,
+                }],
+                observer::EopParseOptions::default(),
+                "facade",
+            )
+            .is_ok()
+        );
     }
 
     #[cfg(feature = "small-bodies")]

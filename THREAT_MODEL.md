@@ -14,9 +14,18 @@ A–E, ELP2000-82B, путь ELP/MPP02 только через загрузку 
 малые тела: Horizons SPK и каталог `small-bodies.octant` (`OCTCAT1`,
 `octant-catalog`, фича `small-bodies`), fetch-only. SPK type 21/MDA
 проверяется и вычисляется в encoding 5 (`MAXDIM` 15..=25, `DLSIZE =
-4*MAXDIM+11`). Форматы контейнера, каталога и архива описаны в
+4*MAXDIM+11`). Астрономический слой включает `octant-time`/`octant-frames`
+(включая IAU 2006/2000A под фичей `iau2000a`), `octant-stars` (только типы
+`Star`/`CatalogEpoch`/`StarError`, `no_std`, без ERFA-кода),
+`octant-apparent` (видимые места звёзд/тел, `ObserverState`, порты ERFA) и
+`octant-observer` (zero-alloc парсеры `finals2000A`/C04/leap,
+`EopFile`/`LeapFile` под `std`, рефракция, горизонт, восходы/заходы и
+транзиты), а также fetch-only скрипт `scripts/fetch-iers-eop.sh` для
+EOP/leap-данных IERS (сами данные не входят в репозиторий/`.crate`/архив).
+Форматы контейнера, каталога и архива описаны в
 [`docs/container.md`](docs/container.md), [`docs/small-bodies.md`](docs/small-bodies.md)
-и [`docs/data.md`](docs/data.md).
+и [`docs/data.md`](docs/data.md); астрономический слой и парсеры —
+[`docs/astronomy.md`](docs/astronomy.md) и [`docs/observer.md`](docs/observer.md).
 
 Документ охватывает библиотеку, загрузчик данных, сгенерированные данные,
 релизный архив и локальный конвертер SPK. Он намеренно узкий: Octant —
@@ -36,6 +45,9 @@ A–E, ELP2000-82B, путь ELP/MPP02 только через загрузку 
 | Horizons/каталог-скрипты | читают сетевые API и недоверенные JSON/CSV/JSON-манифесты, пишут только в кэш вне репозитория | `scripts/fetch-horizons-spk.sh`, `scripts/fetch-small-body-catalog.sh`, `xtask/src/catalog/**`, `xtask/src/spk/source_manifest.rs` |
 | Лицензионная граница | данные VSOP/TOP, ELP/MPP02, INPOP21a/EPM и NAIF/JPL нельзя перераспространять | `NOTICE`, `docs/licenses.md`, скрипты упаковки |
 | Конвертер SPK | читает недоверенные многогигабайтные бинарные файлы SPK; атомарный вывод | `xtask/src/spk/{daf,convert,mmap}.rs` |
+| Парсеры EOP/leap | обрабатывают недоверенные текстовые файлы IERS/USNO/NIST без `alloc`; не должны паниковать/читать за границами/обойти лимиты | `crates/octant-observer/src/eop/**` |
+| Наблюдатель и видимые места | валидация входов/доменов, поиск восходов/заказов/транзитов, `ObserverState`/`Star` | `crates/octant-stars/**`, `crates/octant-apparent/**`, `crates/octant-observer/**` |
+| EOP/leap скрипт загрузки | сетевой доступ только здесь, жёсткий allowlist, запись вне репозитория | `scripts/fetch-iers-eop.sh` |
 | Воспроизводимость сборки | пересобранный архив должен быть побайтово идентичен | `scripts/package-data.sh`, `xtask` |
 
 ## 2. Модель доверия
@@ -56,9 +68,13 @@ A–E, ELP2000-82B, путь ELP/MPP02 только через загрузку 
   `scripts/fetch-numerical-sources.sh`, `scripts/fetch-jpl-ephemeris.sh`,
   `scripts/convert-numerical-sources.sh`,
   `scripts/convert-jpl-ephemeris.sh`, `scripts/fetch-horizons-spk.sh`,
-  `scripts/fetch-small-body-catalog.sh`) — ручные отдельные действия. Они не
-  исполняются библиотекой; данные малых тел (MPCORB/SBDB/Horizons) —
-  fetch-only и не входят в репозиторий/архив/крейты.
+  `scripts/fetch-small-body-catalog.sh`, `scripts/fetch-iers-eop.sh`) —
+  ручные отдельные действия. Они не исполняются библиотекой; данные малых тел
+  (MPCORB/SBDB/Horizons) и EOP/leap-данные IERS (`finals2000A`, EOP 20 C04,
+  `leap-seconds.list`, `tai-utc.dat`) — fetch-only и не входят в
+  репозиторий/архив/крейты. Библиотека не содержит HTTP-клиента и не читает
+  URL из окружения; `EopFile`/`LeapFile` под `std` читают только локальные
+  регулярные файлы с лимитом размера.
 - Зависимости Rust берутся с crates.io и закреплены в `Cargo.lock`; цепочка
   поставок тулчейна Rust и самого crates.io находится вне этой модели.
 - Входы SPK для `xtask spk convert` тоже недоверенные данные: конвертер должен
@@ -85,13 +101,26 @@ A–E, ELP2000-82B, путь ELP/MPP02 только через загрузку 
 - Конкурентная перезапись во время загрузки: файл заменён или усечён между
   `stat`, `open`, `mmap` и использованием.
 - Подменённый релизный архив, включая добавляющий данные VSOP2013/TOP,
-  ELP/MPP02, INPOP21a/EPM, JPL DE, Horizons SPK или каталог MPCORB/SBDB.
+  ELP/MPP02, INPOP21a/EPM, JPL DE, Horizons SPK, каталог MPCORB/SBDB или
+  EOP/leap-данные IERS.
 - Случайное лицензионное загрязнение: поставка данных IMCCE, ИПА РАН,
-  NAIF/JPL, MPC/SBDB или Horizons только через загрузку.
+  NAIF/JPL, MPC/SBDB, Horizons или IERS/USNO/Paris Observatory/NIST только
+  через загрузку.
 - Некорректный контейнер ELP/MPP02, переданный в `octant-elpmpp02` (неверные
   `theory_id`/`arg_set`/`param_set`, формы банков с 4/13 аргументами, ключи
   секций), или явный путь `OCTANT_ELPMPP02_FILE`, выходящий за
   `OCTANT_DATA_DIR`.
+- Вредоносные или повреждённые EOP/leap-файлы (`finals2000A`, EOP 20 C04,
+  `leap-seconds.list`, `tai-utc.dat`): произвольные байты, огромные строки,
+  переполнения длин/счётчиков, `NaN`/`Inf`, неверные календарные даты,
+  немонотонные/дублирующиеся/с большими разрывами даты, частичные CIP-поля,
+  запрещённые прогнозы, 12h C04; парсер должен вернуть типизированную
+  `EopError` без паники и без выхода за пределы среза/буфера. Вредоносные
+  вызовы `find_rise_set`/`find_meridional_transits` (огромное окно, нулевой
+  шаг/допуск, источник с `NaN` или ошибкой, многократные пересечения) не
+  должны зацикливаться или паниковать. Для `EopFile`/`LeapFile` (std) —
+  попытка подсунуть каталог/симлинк/спецфайл или превысить `max_bytes`, а
+  также подмена файла между проверкой метаданных и чтением.
 
 Противники **явно вне области действия** (задокументированный остаточный
 риск):
@@ -104,6 +133,12 @@ A–E, ELP2000-82B, путь ELP/MPP02 только через загрузку 
   изменять память, окружение и выводы независимо от этой библиотеки.
 - Сбои ядра, гипервизора, прошивки, RAM или контроллера хранилища, включая
   `SIGBUS` после усечения отображённого файла.
+- Гонка между проверкой метаданных (`symlink_metadata`) и `open` в
+  `EopFile`/`LeapFile` (`octant-observer`, фича `std`): `O_NOFOLLOW` в этих
+  обёртках не используется, поэтому подмена симлинка/файла между проверкой и
+  чтением — задокументированный остаточный риск. Обёртки предназначены для
+  доверенного локального кэша вне репозитория; для враждебных каталогов
+  используйте собственный безопасный загрузчик.
 - Побочные каналы по времени и кэшу в вычислителе.
 - Экстремальные численные входы, вызывающие медленную сходимость или
   бессмысленные (но конечные) результаты. Окна валидности проверяются,
@@ -493,16 +528,20 @@ MPCORB/SBDB. Битовый шаблон архива воспроизводим
 **Сценарий.** Разработчик запускает `cargo xtask planetary convert`,
 `cargo xtask elpmpp02 convert`, `cargo xtask spk convert` или
 `cargo xtask catalog build` в репозиторий, или редактирует скрипт упаковки, и
-контейнеры IMCCE planetary/ELP-MPP02, INPOP21a/EPM, NAIF/JPL DE, Horizons SPK
-или каталог MPCORB/SBDB попадают в архив или крейт.
+контейнеры IMCCE planetary/ELP-MPP02, INPOP21a/EPM, NAIF/JPL DE, Horizons SPK,
+каталог MPCORB/SBDB или EOP/leap-файлы IERS
+(`finals2000A`/`eopc04`/`leap-seconds.list`/`tai-utc.dat`) попадают в архив,
+`data/` или крейт.
 
 **Влияние.** Нарушение лицензии: IMCCE требует разрешения на воспроизведение
 данных VSOP/TOP и INPOP21a и ограничивает коммерческое/профессиональное
 использование; у ELP/MPP02 нет явной открытой лицензии; EPM2021/EPM2021H
 требуют атрибуции по IAA RAS Terms of Use и не должны перераспространяться;
-ядра NAIF/JPL, Horizons SPK и MPCORB/SBDB в этом проекте доступны только через
-загрузку; MPC требует атрибуции, SBDB/Horizons — NASA/JPL SSD Fair Use. Это
-юридический и репутационный риск, а не повреждение памяти.
+ядра NAIF/JPL, Horizons SPK, MPCORB/SBDB и EOP/leap-данные IERS в этом
+проекте доступны только через загрузку; MPC требует атрибуции,
+SBDB/Horizons — NASA/JPL SSD Fair Use, EOP/leap — атрибуции
+IERS/USNO/Paris Observatory и IERS/NIST. Это юридический и репутационный
+риск, а не повреждение памяти.
 
 **Мера защиты.** Планетарный конвертер и конвертер `elpmpp02` отказываются
 писать внутрь репозитория; скрипты загрузки пишут в кэши/временные каталоги вне
@@ -514,9 +553,11 @@ MPCORB/SBDB. Битовый шаблон архива воспроизводим
 какой-либо крейт упакует файлы данных; `Elpmpp02::from_bytes` валидирует
 `theory_id`/`arg_set`/`param_set`/метаданные секций;
 `scripts/fetch-numerical-sources.sh` отклоняет небезопасные пути элементов tar
-INPOP до извлечения. `NOTICE` и `docs/licenses.md` излагают ограничения,
-включая правила только через загрузку для ELP/MPP02, INPOP21a,
-EPM2021/EPM2021H и JPL/SPK.
+INPOP до извлечения; `scripts/fetch-iers-eop.sh` требует `--accept-license`,
+отказывается писать в git-репозиторий (включая `data/` и корень проекта) и
+хранит данные только в локальном кэше. `NOTICE` и `docs/licenses.md` излагают
+ограничения, включая правила только через загрузку для ELP/MPP02, INPOP21a,
+EPM2021/EPM2021H, JPL/SPK и EOP/leap IERS.
 
 **Остаточный риск.** Человек всё ещё может обойти скрипты. Контроль — ревью
 кода списка упаковки и запуск `verify-data.sh` в CI. Локальные кэши
@@ -531,8 +572,9 @@ EPM2021/EPM2021H и JPL/SPK.
 `scripts/fetch-jpl-ephemeris.sh`, `scripts/convert-jpl-ephemeris.sh`,
 `scripts/fetch-elpmpp02.sh`, `scripts/fetch-numerical-sources.sh`,
 `scripts/convert-numerical-sources.sh`, `scripts/fetch-horizons-spk.sh`,
-`scripts/fetch-small-body-catalog.sh`, `scripts/package-data.sh`,
-`scripts/verify-data.sh`, `scripts/check-crate-contents.sh`.
+`scripts/fetch-small-body-catalog.sh`, `scripts/fetch-iers-eop.sh`,
+`scripts/package-data.sh`, `scripts/verify-data.sh`,
+`scripts/check-crate-contents.sh`.
 
 ### T-10 — Лицензионное загрязнение кода
 
@@ -551,7 +593,10 @@ VSOP87 `vsop87.f`/`example.f` исключены. Сгенерированные
 EPM2021/EPM2021H и их контейнеры не поставляются вовсе. Лицензии кода и данных
 указаны отдельно в `NOTICE` и `docs/licenses.md`. Скрипты только через
 загрузку никогда не помещают данные в крейт, а `octant-elpmpp02` содержит
-только код вычислителя и синтетические тесты.
+только код вычислителя и синтетические тесты. ERFA-производные таблицы/порты
+(включая `tables_2000a.rs` и порты в `octant-apparent`/`octant-observer`)
+несут BSD-3-Clause и `LICENSE-ERFA`; `octant-stars` содержит только
+собственный код и ERFA не требует.
 
 **Остаточный риск.** Вышестоящие архивы VSOP87 и ELP2000-82B не несут явной
 лицензии. Проект считает их общественным достоянием по принятию риска, а не по
@@ -711,6 +756,64 @@ CI и документированы в `docs/architecture.md` §"Unsafe" и `do
 **Доказательства.** Снимки идентичности `store.rs`, примечание о риске на
 уровне крейта.
 
+### T-15 — Парсеры EOP/leap, rise/set, файловые обёртки и сеть скрипта
+
+**Сценарий.** Недоверенный текстовый `finals2000A`, EOP 20 C04,
+`leap-seconds.list` или `tai-utc.dat` подаётся в `octant-observer::eop`
+(напрямую в `parse_*_into` или через `EopFile`/`LeapFile`): гигантский
+файл/строка, переполнение счётчиков/длин, `NaN`/`Inf`/экспоненты/локалезависимые
+числа, подменённые даты/флаги/прогнозы, частичные CIP-поля, 12h C04,
+недостаточный буфер вывода или паника на границе среза. Отдельно:
+`find_rise_set`/`find_meridional_transits` с некорректными опциями/окном,
+источником, возвращающим `NaN`/ошибку, или слишком большим числом корней.
+Для `std`-обёрток — путь-каталог/симлинк/спецфайл или файл больше
+`max_bytes`. Для скрипта `scripts/fetch-iers-eop.sh` — подмена URL через
+аргументы/окружение, отключение TLS, запись в репозиторий/`data/`, частично
+записанный файл при обрыве, превышение размера/редиректов или отсутствие
+провенанса.
+
+**Влияние.** Паника/зависание/чтение за границами, обход лимитов или
+некорректная таблица EOP/leap, загрязнение репозитория/архива данными IERS,
+небезопасная сетевая загрузка.
+
+**Мера защиты.** Парсеры zero-alloc и работают только со срезами/буфером
+вызывающего; проверяются `max_bytes` (64 MiB по умолчанию), `max_rows`
+(1 000 000), длина строки ≤ 512, `max_header_lines`, `id` ≤ 128 байт без
+управляющих символов, UTF-8, строгие ASCII-десятичные числа без `NaN`/`Inf`/
+экспонент, календарная сверка MJD, строгая монотонность/`max_gap_mjd`,
+физические пределы (`|UT1−UTC| <= 2 с`, `|xp|,|yp| <= 1″`, `|dx|,|dy| <= 100
+mas`), `PredictionPolicy::Reject` по умолчанию, `PartialCipOffsets` и
+`UnsupportedSampling` (12h C04); все ошибки — `EopError`/`RiseSetError`,
+доступ к срезам — через `get`/`split_at_checked`, переполнения — checked.
+`find_rise_set`/`find_meridional_transits` проверяют окно/опции
+(`max_samples`, `max_iter`, `tol_seconds`), ограничивают сетку и число
+итераций Брента, пробрасывают ошибки источника и сообщают
+`MultipleCrossings`/`NoConvergence`/`NonFinite`. `EopFile`/`LeapFile`
+проверяют `symlink_metadata` (регулярный файл), размер до и после открытия и
+фактически прочитанный объём (`Read::take`), ошибки — `EopError::Io(kind)`.
+Остаточная TOCTOU-гонка между метаданными и `open` задокументирована (см.
+§2). Скрипт использует жёсткий HTTPS allowlist без URL из аргументов/env,
+`--proto '=https'`/`--proto-redir '=https'`/`--tlsv1.2` (без `curl -k`),
+`--fail --location --max-time --max-filesize` и повторную проверку размера,
+`--accept-license`, отказ писать внутри git-репозитория (включая `data/` и
+корень проекта), `<file>.part` + атомарное переименование, `SHA256SUMS`,
+`manifest.json` и `<file>.json`; скачанные данные не входят в git/`data/`/
+`.crate`/архив. Библиотека не содержит HTTP-клиента и не читает URL из
+окружения.
+
+**Остаточный риск.** Гонка метаданных и `open` в `EopFile`/`LeapFile`
+(TOCTOU/симлинк) вне доверенного локального кэша; `scripts/fetch-iers-eop.sh`
+доверяет TLS-цепочке и upstream-хостам из allowlist; корректность и
+лицензионные условия самих данных IERS/NIST остаются на стороне источника и
+пользователя. Парсеры не имеют отдельной цели `cargo-fuzz`; покрытие —
+мутированные/усечённые синтетические входы в `eop_parsers.rs` и CI-матрица
+no_std/std/`iau2000a`.
+
+**Доказательства.** `crates/octant-observer/tests/eop_parsers.rs`
+(синтетические форматы, лимиты, мутации/усечения, `std`-обёртки),
+`crates/octant-observer/tests/{horizontal,rise_set,golden_erfa}.rs`,
+`scripts/fetch-iers-eop.sh`, `docs/observer.md` §3/§7.
+
 ## 4. Инварианты безопасности
 
 Они должны оставаться истинными; изменение, нарушающее один из них, требует
@@ -718,7 +821,8 @@ CI и документированы в `docs/architecture.md` §"Unsafe" и `do
 
 1. Парсер никогда не паникует на произвольных байтах и никогда не читает за
    пределами переданного среза (включая аналитический `OCTBANK5`, численный
-   `OCTNUM5`, каталог `OCTCAT1`, TLV `OCTEXT1`, метаданные и индекс `OCTIDX1`).
+   `OCTNUM5`, каталог `OCTCAT1`, TLV `OCTEXT1`, метаданные, индекс `OCTIDX1`
+   и EOP/leap-парсеры `finals2000A`/C04/`leap-seconds.list`/`tai-utc.dat`).
 2. Никакого `unsafe` в крейтах вне трёх файлов инвентаря и пяти атрибутов
    allow (`mmap.rs` 1, `container.rs` 3 хелпера `as_slice`, `sincos/x86.rs` 1);
    у `xtask` ровно одно отдельное разрешение в `xtask/src/spk/mmap.rs`.
@@ -734,9 +838,11 @@ CI и документированы в `docs/architecture.md` §"Unsafe" и `do
 5. Все хранимые значения `f64` в валидированном контейнере (аналитическом и
    численном) конечны.
 6. Релизные архивы содержат ровно файлы из белого списка; никогда —
-   VSOP2013, VSOP2010, TOP2013, TOP2010, данные JPL DE/SPK, Horizons SPK или
-   каталог MPCORB/SBDB (`small-bodies.octant`).
-7. Крейты никогда не содержат `data/`, `dist/`, `*.octant` или `*.tar.zst`.
+   VSOP2013, VSOP2010, TOP2013, TOP2010, данные JPL DE/SPK, Horizons SPK,
+   каталог MPCORB/SBDB (`small-bodies.octant`) или EOP/leap-данные IERS.
+7. Крейты никогда не содержат `data/`, `dist/`, `*.octant`, `*.tar.zst` или
+   EOP/leap-данные IERS; библиотека не ходит в сеть, а
+   `scripts/fetch-iers-eop.sh` пишет только в кэш вне git-репозитория.
 8. Упаковка детерминирована: две сборки из одного дерева побайтово идентичны.
 9. Системы координат/единицы/шкалы времени численных банков — канонические
    экваториальные ICRF/J2000, XYZ, км/км-с, TDB; другие системы отклоняются и
@@ -760,7 +866,10 @@ CI и документированы в `docs/architecture.md` §"Unsafe" и `do
 | Фаззинг (запасной) | `./fuzz/run-fuzz-like.sh 200` |
 | Фаззинг (с покрытием) | `cargo +nightly fuzz run container_v6` / `container` (см. `fuzz/README.md`; корпус v6 + негативные v5-семена) |
 | Ограничение путей | модульные тесты в `crates/octant-data/src/path.rs` и `store.rs` |
-| Аудит `unsafe` | `unsafe-audit` в `.github/workflows/ci.yml` |
+| Парсеры EOP/leap | `cargo test -p octant-observer --features std --test eop_parsers` (синтетические форматы, лимиты, мутации/усечения, `std`-обёртки) |
+| Видимые места/наблюдатель | `cargo test -p octant-stars -p octant-apparent -p octant-observer --all-features` (ERFA golden, `observer_chain`, `horizontal`, `rise_set`, `golden_erfa`) |
+| Скрипт EOP/leap | `scripts/fetch-iers-eop.sh --dry-run --kind all` (план/allowlist без сети) |
+| Аудит `unsafe` | `unsafe-audit` в `.github/workflows/ci.yml` (включая `octant-stars`/`octant-apparent`/`octant-observer`) |
 
 ## 6. Триггеры пересмотра
 
@@ -775,7 +884,12 @@ CI и документированы в `docs/architecture.md` §"Unsafe" и `do
   SPK mmap);
 - новый источник данных, особенно с ограничениями на перераспространение
   (добавлены ELP/MPP02, INPOP21a, EPM2021/EPM2021H, MPC/SBDB и Horizons как
-  доступные только через загрузку);
+  доступные только через загрузку, а также EOP/leap-данные IERS через
+  `scripts/fetch-iers-eop.sh`);
+- парсеры/обёртки `octant-observer::eop` (`EopFile`/`LeapFile`), серверная
+  часть/allowlist `scripts/fetch-iers-eop.sh`, `FindRiseSet`/транзиты,
+  `octant-apparent`/`octant-stars` и их фичи (`apparent`, `observer`,
+  `frames-iau2000a`);
 - каталог малых тел `small-bodies.octant`/`OCTCAT1`, `OCTEXT1`, Horizons SPK,
   SPK type 21/MDA или изменение правил `ALLOWED_FILE_NAMES`;
 - новый теоретический крейт/загрузчик (`octant-elpmpp02`) или запись в белом
@@ -816,7 +930,17 @@ CI и документированы в `docs/architecture.md` §"Unsafe" и `do
   парсера PCK нет, поэтому она вне поверхности угроз (и вне функциональности).
 - `OCTAUX1`/`bank_kind = 4` (EOP/leap/PCK/звёздные таблицы) не реализован:
   оболочка распознаётся и отклоняется `UnsupportedBankKind`; конкретные
-  `aux_kind` появятся только в будущем формате/этапе.
+  `aux_kind` появятся только в будущем формате/этапе. Текстовые EOP/leap
+  парсеры при этом реализованы в `octant-observer::eop` и не используют
+  `OCTAUX1`.
+- Парсеры `octant-observer::eop` не имеют отдельной цели `cargo-fuzz`;
+  устойчивость проверяется синтетическими/мутированными/усечёнными входами в
+  `eop_parsers.rs`. `EopFile`/`LeapFile` не используют `O_NOFOLLOW`, поэтому
+  гонка `symlink_metadata`/`open` остаётся остаточным риском для недоверенных
+  каталогов (см. T-15).
+- Звёздный каталог (`OCTAUX1`, Hipparcos-2/Gaia) не реализован и в
+  поверхность угроз не входит; `octant-stars` содержит только валидированные
+  типы без парсера и данных.
 - Каталог малых тел: `small-bodies.octant`, как и Horizons SPK, доступен только
   через загрузку; `File::open_from_env` принимает явный
   `OCTANT_CATALOG_FILE`/`OCTANT_SMALL_BODIES_FILE` или

@@ -11,6 +11,8 @@ use octant_time::{Epoch, Tt};
 use crate::consts::{DAS2R, DJC};
 use crate::error::FrameError;
 use crate::frame::PnModel;
+#[cfg(feature = "iau2000a")]
+use crate::nutation::nut06a;
 use crate::nutation::{Nutation, nut00b};
 use crate::rot::Rot3;
 
@@ -177,18 +179,32 @@ pub fn precession_bias(tt: Epoch<Tt>) -> Rot3 {
 
 /// Bias-precession-nutation matrix (GCRS to true equator and equinox of date).
 ///
-/// For [`PnModel::Iau2006_2000B`] (the MVP model) this combines IAU 2006
-/// precession (`eraPfw06`) with IAU 2000B nutation (`eraNut00b`). It is
-/// intentionally **not** ERFA `eraPnm00b`, which uses IAU 2000 precession.
+/// For [`PnModel::Iau2006_2000B`] this combines IAU 2006 precession
+/// (`eraPfw06`) with IAU 2000B nutation (`eraNut00b`). It is intentionally
+/// **not** ERFA `eraPnm00b`, which uses IAU 2000 precession.
+///
+/// For [`PnModel::Iau2006_2000A`] (feature `iau2000a`) this combines IAU 2006
+/// precession (`eraPfw06`) with IAU 2006/2000A nutation (`eraNut06a`) through
+/// `eraFw2m`; it matches ERFA `eraPnm06a`, including analytic TT-day
+/// derivatives of the 2000A nutation series.
 ///
 /// # Errors
 ///
-/// Returns [`FrameError::ModelUnavailable`] for [`PnModel::Iau2006_2000A`]:
-/// the 2000A tables are a stage-2 feature and are not compiled in this MVP.
+/// Returns [`FrameError::ModelUnavailable`] for [`PnModel::Iau2006_2000A`]
+/// when the `iau2000a` feature is disabled (the 2000A tables are not compiled).
 #[must_use = "this function returns a Result"]
 pub fn pnm(tt: Epoch<Tt>, model: PnModel) -> Result<Rot3, FrameError> {
     match model {
         PnModel::Iau2006_2000B => Ok(fw2m(&pfw06(tt), &nut00b(tt))),
-        PnModel::Iau2006_2000A => Err(FrameError::ModelUnavailable),
+        PnModel::Iau2006_2000A => {
+            #[cfg(feature = "iau2000a")]
+            {
+                Ok(fw2m(&pfw06(tt), &nut06a(tt)))
+            }
+            #[cfg(not(feature = "iau2000a"))]
+            {
+                Err(FrameError::ModelUnavailable)
+            }
+        }
     }
 }

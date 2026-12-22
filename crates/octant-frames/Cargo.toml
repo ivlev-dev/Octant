@@ -14,8 +14,7 @@ octant-time = { path = "../octant-time", version = "0.1.0", default-features = f
 
 [features]
 default = []
-# Reserved for the IAU 2006/2000A tables (stage 2). The MVP always reports
-# FrameError::ModelUnavailable for PnModel::Iau2006_2000A.
+# IAU 2006/2000A nutation tables (`tables_2000a.rs`) and PnModel::Iau2006_2000A.
 iau2000a = []
 
 [lints]

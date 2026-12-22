@@ -291,7 +291,9 @@ SLEEF и аналогичные), поэтому для них не требую
 ## ERFA v2.0.1 (BSD-3-Clause)
 
 В `data/erfa/` вендорены без изменений (побайтово) минимально необходимые
-файлы ERFA v2.0.1: `LICENSE`, `dat.c`, `dtdb.c`, `nut00b.c`, `s06.c`.
+файлы ERFA v2.0.1: `LICENSE`, `dat.c`, `dtdb.c`, `nut00a.c`, `nut00b.c`,
+`s06.c` (6 файлов, 226 900 Б; `nut00a.c` — 118 469 Б, SHA-256
+`a1538ec0277745db974ab76ca4b678a7602249bccecf9474e2b0268f9c2032ef`).
 ERFA (Essential Routines for Fundamental Astronomy) — перелицензированная с
 разрешения IAU SOFA Board версия библиотеки SOFA (Standards Of Fundamental
 Astronomy) с префиксом `era`. Источник: <https://github.com/liberfa/erfa>,
@@ -302,23 +304,61 @@ Astronomy) с префиксом `era`. Источник: <https://github.com/li
 ERFA распространяется под **BSD-3-Clause**: Copyright (C) 2013-2021, NumFOCUS
 Foundation (в заголовках исходников указано 2013-2023). Оригинальный текст
 лицензии сохранён без изменений в `data/erfa/LICENSE`; его копии лежат как
-`LICENSE-ERFA` в корне репозитория и в крейтах `crates/octant-time/LICENSE-ERFA`
-и `crates/octant-frames/LICENSE-ERFA`, чтобы попадать в `.crate`. Признание
+`LICENSE-ERFA` в корне репозитория и в крейтах `crates/octant-time/LICENSE-ERFA`,
+`crates/octant-frames/LICENSE-ERFA`, `crates/octant-apparent/LICENSE-ERFA` и
+`crates/octant-observer/LICENSE-ERFA`, чтобы попадать в `.crate`. Признание
 происхождения SOFA сохраняется в тексте лицензии; условие 3 запрещает
 использовать имена Standards Of Fundamental Astronomy Board, IAU и участников
 для продвижения производных продуктов без письменного разрешения.
 
-Сгенерированные таблицы `crates/octant-time/src/tables.rs` и
-`crates/octant-frames/src/tables.rs` (команда `cargo xtask erfa gen`) и
-вручную портированные в `octant-time`/`octant-frames` формулы ERFA являются
+Сгенерированные таблицы `crates/octant-time/src/tables.rs`,
+`crates/octant-frames/src/tables.rs` и `crates/octant-frames/src/tables_2000a.rs`
+(команда `cargo xtask erfa gen`; `tables_2000a.rs` — из `nut00a.c`, 236 092 Б:
+678 luni-solar + 687 planetary членов, компилируется только под фичей
+`iau2000a` и не входит в сборку без неё) и вручную портированные формулы
+ERFA (`octant-time`, `octant-frames`, `octant-apparent`, `octant-observer`:
+`eraAb`, `eraLd`/`eraLdsun`, `eraPmpx`, `eraPmsafe`, `eraStarpm`, `eraStarpv`,
+`eraPvstar`, `eraRefco`, `eraAtioq`/`eraAtco13`-совместимые цепочки) являются
 производными ERFA и несут атрибуцию BSD-3-Clause в заголовках и комментариях
 `// ERFA v2.0.1 (BSD-3-Clause); Copyright (C) 2013-2023 NumFOCUS Foundation;
 see LICENSE-ERFA`. Они не перелицензируются под `MIT OR Apache-2.0`.
 Исходные C-файлы `data/erfa/*.c` не компилируются и **не** входят в `.crate`;
-в пакеты попадают только сгенерированные `src/tables.rs` и `LICENSE-ERFA`
-(проверяется `scripts/check-crate-contents.sh`). Лицензии MIT и Apache-2.0 в
-этом репозитории относятся только к оригинальному коду Octant и не
-перелицензируют ERFA-производные части.
+в пакеты попадают только сгенерированные `src/tables.rs`/`src/tables_2000a.rs`
+и `LICENSE-ERFA` (проверяется `scripts/check-crate-contents.sh`). Лицензии
+MIT и Apache-2.0 в этом репозитории относятся только к оригинальному коду
+Octant и не перелицензируют ERFA-производные части. Крейт `octant-stars`
+содержит только собственный код (`Star`, `CatalogEpoch`, `StarError`) и
+`LICENSE-ERFA` не требует.
+
+## IERS EOP и leap-second данные (только загрузка)
+
+Данные Всемирной службы вращения Земли (IERS) и leap seconds — файлы
+`finals2000A`, EOP 20 C04 (`eopc04`) и `leap-seconds.list` / `tai-utc.dat` —
+**не** входят в этот репозиторий, ни в один опубликованный крейт, ни в
+`data/`, ни в релизный архив. Парсеры `octant-observer::eop` работают только с
+переданными вызывающим байтами/срезами; библиотека не скачивает данные и не
+читает URL из окружения. Реальные файлы наполняются в локальный кэш вне
+git-репозитория скриптом `scripts/fetch-iers-eop.sh` (fetch-only, жёсткий
+HTTPS allowlist, `--accept-license`, `--dest/--out`, `--kind
+finals|c04|leap|all`, `--force`, `--dry-run`, `.part`+атомарное
+переименование, `SHA256SUMS`, `manifest.json`, лимит 64 MiB).
+
+Атрибуция и условия:
+
+- Earth Orientation Parameters (`finals2000A`, EOP 20 C04) производятся IERS
+  (International Earth Rotation and Reference Systems Service) и её
+  продуктовыми центрами (USNO, Paris Observatory/OP, IGN и др.);
+- leap-second данные распространяются IERS/NIST;
+- скрипт и библиотека не перелицензируют эти данные; при использовании и
+  распространении производных сохраняйте атрибуцию и условия upstream
+  (<https://www.iers.org/>), см. `docs/licenses.md` и `docs/observer.md`.
+
+## Ссылки на данные только через загрузку
+
+Планетарные серии IMCCE (VSOP2013/2010, TOP2013/2010), ELP/MPP02, INPOP21a,
+EPM2021/EPM2021H, ядра NAIF/JPL SPK/DE, Horizons SPK, MPCORB/SBDB и EOP/leap
+данные IERS не распространяются Octant и не перелицензируются под
+`MIT OR Apache-2.0`; см. разделы выше и `docs/licenses.md`.
 
 ## Стороннее программное обеспечение
 

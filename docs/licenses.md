@@ -17,7 +17,9 @@ Octant различает три вещи, которые часто смеши�
 | Код на Rust, скрипты, `xtask` | `crates/**`, `scripts/**`, `xtask/**` | `MIT OR Apache-2.0` | Да, на этих лицензиях |
 | Сгенерированные коэффициенты и ядра | `crates/octant-series/src/sincos/{coeffs,chebyshev}.rs` | сгенерированы этим проектом; `MIT OR Apache-2.0` | Да |
 | Исходники ERFA v2.0.1 | `data/erfa/` | `BSD-3-Clause` (Copyright (C) 2013-2021, NumFOCUS Foundation; происхождение SOFA) | Да, побайтово с оригинальным `LICENSE`; **не** в `.crate` |
-| Сгенерированные таблицы и портированный код ERFA | `crates/octant-time/src/tables.rs`, `crates/octant-frames/src/tables.rs`, портированные формулы в `octant-time`/`octant-frames` | производные ERFA под `BSD-3-Clause`; не перелицензируются под `MIT OR Apache-2.0` | Да, в `.crate` вместе с `LICENSE-ERFA` |
+| Сгенерированные таблицы и портированный код ERFA | `crates/octant-time/src/tables.rs`, `crates/octant-frames/src/tables.rs`, `crates/octant-frames/src/tables_2000a.rs` (из `nut00a.c`), портированные формулы в `octant-time`/`octant-frames`/`octant-apparent`/`octant-observer` | производные ERFA под `BSD-3-Clause`; не перелицензируются под `MIT OR Apache-2.0` | Да, в `.crate` вместе с `LICENSE-ERFA` (копии также в `octant-apparent`/`octant-observer`) |
+| Код `octant-stars` | `crates/octant-stars/**` | `MIT OR Apache-2.0` (собственный код; ERFA не используется) | Да, как код |
+| EOP и leap-second данные IERS (`finals2000A`, EOP 20 C04, `leap-seconds.list`, `tai-utc.dat`) | загружаются скриптом `scripts/fetch-iers-eop.sh` в кэш вне git | продукты IERS/USNO/Paris Observatory и IERS/NIST; Octant не перелицензирует, сохраняется атрибуция и условия upstream | **Нет**, только загрузка; парсеры `octant-observer::eop` работают с байтами вызывающего |
 | Серии VSOP87 (A–E) | `data/vsop87/` | рассматриваются как общественное достояние по принятию риска; явной лицензии вышестоящего источника нет | Да, без изменений, с атрибуцией, **не** перелицензированы |
 | Серии ELP2000-82B | `data/elp82b/ELP1`…`ELP36` | рассматриваются как общественное достояние по принятию риска; явной лицензии вышестоящего источника нет | Да, без изменений, с атрибуцией, **не** перелицензированы |
 | Сгенерированные контейнеры VSOP87 | `data/vsop87/octant/*.octant`, архив | тот же статус, что у исходных данных VSOP87 | Да |
@@ -40,11 +42,12 @@ Octant различает три вещи, которые часто смеши�
 `term_schema = 9`, домен `OCTANT-V6-CHUNKED-SHA256`), три манифеста
 (`manifest-vsop87.toml`, `manifest-elp82b.toml` и объединённый индекс
 `manifest.toml`, все v6), оба файла происхождения, `NOTICE` и `SHA256SUMS`.
-Текущий архив — **2 978 176 Б**, SHA-256
-`e021663cec476564595869cb4d4e8aa11ccb7c278e47279770796db69d944498`. Он
+Текущий архив — **2 977 991 Б**, SHA-256
+`22344e2e06588c474364fa8473deb31efcd0e1409c39d1a9dc8668e09e508e9b`. Он
 никогда не содержит планетарные данные
 VSOP2013/VSOP2010/TOP2013/TOP2010, ELP/MPP02, INPOP21a, EPM2021/EPM2021H,
-данные JPL/NAIF SPK/DE, Horizons SPK малых тел или каталог MPCORB/SBDB.
+данные JPL/NAIF SPK/DE, Horizons SPK малых тел, каталог MPCORB/SBDB или
+EOP/leap-данные IERS.
 
 ## 1. Программное обеспечение
 
@@ -253,9 +256,12 @@ MIT/Apache.
 (Essential Routines for Fundamental Astronomy) — перелицензированная с
 разрешения IAU SOFA Board версия библиотеки SOFA с префиксом `era`.
 
-В репозиторий побайтово вендорены пять файлов: `LICENSE`, `dat.c`, `dtdb.c`,
-`nut00b.c` и `s06.c`. Подробности происхождения, размеры, SHA-256, правила
-генерации таблиц и перечень вручную портированных функций собраны в
+В репозиторий побайтово вендорены шесть файлов: `LICENSE`, `dat.c`, `dtdb.c`,
+`nut00a.c` (118 469 Б, SHA-256
+`a1538ec0277745db974ab76ca4b678a7602249bccecf9474e2b0268f9c2032ef`,
+`eraNut00a`: `xls[678]` + `xpl[687]`), `nut00b.c` и `s06.c` — всего 226 900 Б.
+Подробности происхождения, размеры, SHA-256, правила генерации таблиц и
+перечень вручную портированных функций собраны в
 [`data/erfa/PROVENANCE.md`](../data/erfa/PROVENANCE.md) и
 `data/erfa/SHA256SUMS`; исходный C-код не компилируется и используется только
 генератором `cargo xtask erfa gen/check`.
@@ -263,18 +269,27 @@ MIT/Apache.
 ERFA распространяется под **BSD-3-Clause** (Copyright (C) 2013-2021, NumFOCUS
 Foundation; в заголовках C-файлов — 2013-2023). Оригинальный текст лицензии
 лежит в `data/erfa/LICENSE`, а его неизменённые копии — в корневом
-[`LICENSE-ERFA`](../LICENSE-ERFA), `crates/octant-time/LICENSE-ERFA` и
-`crates/octant-frames/LICENSE-ERFA`; копии внутри крейтов попадают в `.crate`.
-Лицензия сохраняет признание происхождения SOFA и запрещает использовать имена
-Standards Of Fundamental Astronomy Board, IAU и участников для продвижения
-производных продуктов без письменного разрешения.
+[`LICENSE-ERFA`](../LICENSE-ERFA), `crates/octant-time/LICENSE-ERFA`,
+`crates/octant-frames/LICENSE-ERFA`, `crates/octant-apparent/LICENSE-ERFA` и
+`crates/octant-observer/LICENSE-ERFA`; копии внутри крейтов попадают в
+`.crate`. Лицензия сохраняет признание происхождения SOFA и запрещает
+использовать имена Standards Of Fundamental Astronomy Board, IAU и участников
+для продвижения производных продуктов без письменного разрешения.
 
 * `data/erfa/` (включая C-файлы) **не** входит в `.crate`: упаковываются
   только сгенерированные `crates/octant-time/src/tables.rs`,
-  `crates/octant-frames/src/tables.rs`, `LICENSE-ERFA` и исходники Rust
+  `crates/octant-frames/src/tables.rs`, `crates/octant-frames/src/tables_2000a.rs`
+  (236 092 Б; из `nut00a.c`, подключается в `lib.rs` только под фичей
+  `iau2000a`, без неё не компилируется), `LICENSE-ERFA` и исходники Rust
   крейтов. Это проверяет `scripts/check-crate-contents.sh`.
-* Сгенерированные таблицы и файлы с прямым портом формул несут атрибуцию ERFA
-  в заголовках/комментариях:
+* Портированные из ERFA v2.0.1 формулы живут также в `octant-apparent`
+  (`eraAb`, `eraLd`/`eraLdsun`, `eraPmpx`, `eraPmsafe`, `eraStarpm`,
+  `eraStarpv`, `eraPvstar`, интеграция `eraAtciq`-цепочки) и
+  `octant-observer` (`eraRefco`, `eraAtioq`/`eraAtco13`-совместимое
+  наблюдаемое место); оба крейта несут `LICENSE-ERFA`. `octant-stars`
+  содержит только собственный код и `LICENSE-ERFA` не требует.
+* Сгенерированные таблицы `tables.rs`/`tables_2000a.rs` и файлы с прямым
+  портом формул несут атрибуцию ERFA в заголовках/комментариях:
   `// ERFA v2.0.1 (BSD-3-Clause); Copyright (C) 2013-2023 NumFOCUS Foundation; see LICENSE-ERFA`.
 * Поле `license = "MIT OR Apache-2.0"` в `Cargo.toml` и общие лицензии проекта
   применяются **только к оригинальному коду Octant** и не перелицензируют
@@ -283,7 +298,42 @@ Standards Of Fundamental Astronomy Board, IAU и участников для п�
 * `cargo-deny` уже разрешает `BSD-3-Clause` в `deny.toml`; новых внешних
   Cargo-зависимостей ERFA не добавляет.
 
-## 10. Стороннее программное обеспечение
+## 10. IERS EOP и leap-second данные (только загрузка)
+
+Источники (жёсткий HTTPS allowlist в `scripts/fetch-iers-eop.sh`):
+
+- `finals2000A.all` — USNO/IERS Bulletin A/B Earth orientation parameters
+  (<https://datacenter.iers.org/data/latestVersion/finals2000A.all>);
+- EOP 20 C04 `eopc04.1962-now` — IERS / Paris Observatory
+  (<https://hpiers.obspm.fr/iers/eop/eopc04/eopc04.1962-now>);
+- `leap-seconds.list` — IERS/NIST NTP leap-second таблица
+  (<https://hpiers.obspm.fr/iers/bul/bulc/ntp/leap-seconds.list>).
+
+Условия и статус распространения:
+
+- EOP-данные производятся IERS (International Earth Rotation and Reference
+  Systems Service) и её продуктовыми центрами (USNO, Paris Observatory/OP, IGN
+  и др.); leap-second данные распространяются IERS/NIST. Octant **не**
+  перелицензирует эти данные и не заявляет для них лицензию MIT/Apache-2.0.
+- Файлы EOP/leap **не** входят в git, `data/`, `.crate` или релизный архив;
+  библиотека не содержит HTTP-клиента, не читает URL из переменных окружения и
+  не скачивает данные автоматически. Парсеры `octant-observer::eop`
+  (`parse_finals2000a_into`, `parse_c04_into`, `parse_leap_seconds_into`,
+  `parse_leap_dat_into`) обрабатывают только переданные байты; `std`-обёртки
+  читают локальные регулярные файлы с лимитом размера.
+- `scripts/fetch-iers-eop.sh` (fetch-only) требует `--accept-license`,
+  отказывается писать внутри git-репозитория (включая `data/` и корень
+  проекта), пишет `<file>.part` с атомарным переименованием, ведёт
+  `SHA256SUMS`, `manifest.json` и per-file JSON с `source_url`, `fetched_at`,
+  `sha256`, `bytes`, проверяет TLS и ограничивает время/редиректы/размер
+  (64 MiB). Скачанные файлы остаются локальным кэшем пользователя; при
+  использовании/распространении производных сохраняйте атрибуцию и условия
+  upstream (<https://www.iers.org/>).
+- Код парсеров и скрипт распространяются под `MIT OR Apache-2.0`; это не
+  перелицензирует данные IERS/NIST. См. [`observer.md`](observer.md) и
+  [`../NOTICE`](../NOTICE).
+
+## 11. Стороннее программное обеспечение
 
 Используются только разрешительные зависимости. Опциональные фичи подключают:
 
@@ -300,7 +350,7 @@ Standards Of Fundamental Astronomy Board, IAU и участников для п�
 авторитетного списка. Их тексты лицензий в этом репозитории не
 воспроизводятся.
 
-## 11. Малые тела: MPCORB, SBDB и Horizons (только загрузка)
+## 12. Малые тела: MPCORB, SBDB и Horizons (только загрузка)
 
 - **MPCORB** (<https://minorplanetcenter.net/>) — выгрузка Minor Planet
   Center. Условия использования/авторские права MPC требуют указания
@@ -323,13 +373,15 @@ Standards Of Fundamental Astronomy Board, IAU и участников для п�
   перелицензирует MPC/SBDB/Horizons-данные и производные контейнеры. См.
   [`small-bodies.md`](small-bodies.md) и `NOTICE`.
 
-## 12. Чек-лист распространения
+## 13. Чек-лист распространения
 
 Перед публикацией форка, архива или контейнера:
 
 1. Сохраняйте `NOTICE`, `PROVENANCE-vsop87.md`, `PROVENANCE-elp82b.md`,
-   `data/erfa/PROVENANCE.md` и `LICENSE-ERFA` вместе с соответствующими
-   кодами/данными, включая атрибуцию и формулировку принятия риска.
+   `data/erfa/PROVENANCE.md` и `LICENSE-ERFA` (в корне и в `octant-time`,
+   `octant-frames`, `octant-apparent`, `octant-observer`) вместе с
+   соответствующими кодами/данными, включая атрибуцию и формулировку принятия
+   риска.
 2. **Не** перелицензируйте данные под MIT/Apache или любую другую лицензию
    кода.
 3. **Не** добавляйте файлы, контейнеры или производные коэффициенты
@@ -348,5 +400,10 @@ Standards Of Fundamental Astronomy Board, IAU и участников для п�
    теории не отвечают за ваши изменения.
 8. Не коммитьте и не включайте в архив/крейты Horizons SPK, `small-bodies.octant`
    или выгрузки MPCORB/SBDB; сохраняйте атрибуцию MPC и NASA/JPL SSD.
-9. Проведите собственную юридическую оценку; этот документ не является
-   юридической консультацией.
+9. Не включайте в git/`data/`/архив/крейты файлы IERS EOP/leap
+   (`finals2000A`, `eopc04`, `leap-seconds.list`, `tai-utc.dat`); они
+   загружаются только локально `scripts/fetch-iers-eop.sh` с
+   `--accept-license` и сохранением атрибуции IERS/USNO/Paris Observatory и
+   IERS/NIST.
+10. Проведите собственную юридическую оценку; этот документ не является
+    юридической консультацией.
