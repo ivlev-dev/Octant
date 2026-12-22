@@ -1,7 +1,8 @@
-//! Schema 6 revision 3: layout, shared-table bookkeeping and evaluation.
+//! Universal v4 analytical banks (`term_schema = 8`, `OCTBANK4`): layout,
+//! shared-table bookkeeping and evaluation.
 //!
-//! The planetary containers use the unified revision-3 `OCTBANK3` bank: a
-//! 192-byte header (`bank_version = 3`), one `(φ0, φ1)` table per body, a
+//! The planetary containers use the unified format-v4 `OCTBANK4` bank: a
+//! 192-byte header (`bank_version = 4`), one `(φ0, φ1)` table per body, a
 //! `u16` argument index per term, interleaved `[S, C]` pair planes or separate
 //! planes with optional logical zero flags. The loader reads the planes
 //! zero-copy when possible and evaluates `sin`/`cos` once per distinct
@@ -19,7 +20,7 @@ use std::path::PathBuf;
 
 use octant_core::{JulianDate, Tdb};
 use octant_data::ids::{BankMode, TermSchema, TimeUnit};
-use octant_data::{FORMAT_VERSION_V3, SCHEMA6_BANK_VERSION, Schema6View};
+use octant_data::{FORMAT_VERSION_V4, SCHEMA6_BANK_VERSION, Schema6View};
 use octant_planetary::{Body, Planetary, Strategy, Theory};
 
 /// Dates covering the documented VSOP2013 window.
@@ -144,16 +145,16 @@ fn every_section_is_revision_three_linear_shared() {
     let dataset = dataset();
     assert_eq!(
         dataset.container().header().format_version,
-        FORMAT_VERSION_V3
+        FORMAT_VERSION_V4
     );
     assert_eq!(dataset.time_unit(), TimeUnit::Millennium);
     let mut sections = 0_usize;
     for section in dataset.container().sections() {
         sections += 1;
-        assert_eq!(section.term_schema, TermSchema::Schema6.id());
+        assert_eq!(section.term_schema, TermSchema::Universal.id());
         assert_eq!(section.time_unit(), Some(TimeUnit::Millennium));
         assert_eq!(section.bank_mode(), Some(BankMode::LinearShared));
-        let bank = section.schema6_bank().expect("revision-3 bank");
+        let bank = section.schema6_bank().expect("v4 analytical bank");
         assert_eq!(bank.revision(), SCHEMA6_BANK_VERSION);
         let Schema6View::Linear(view) = bank.view() else {
             panic!("planetary banks are linear");
@@ -249,13 +250,13 @@ fn real_revision_three_containers_are_structurally_current() {
             continue;
         };
         let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-        let dataset = Planetary::from_bytes(bytes).expect("revision-3 container");
+        let dataset = Planetary::from_bytes(bytes).expect("v4 container");
         assert_eq!(dataset.time_unit(), TimeUnit::Millennium);
         for section in dataset.container().sections() {
             assert_eq!(
                 section.schema6_bank().expect("bank").revision(),
                 SCHEMA6_BANK_VERSION,
-                "{}: section {:?} is not revision 3",
+                "{}: section {:?} is not bank revision 4",
                 theory.name(),
                 section.key()
             );
@@ -291,7 +292,7 @@ fn real_revision_three_containers_are_structurally_current() {
         loaded += 1;
     }
     if loaded == 0 {
-        skip_or_fail("no real revision-3 containers present; nothing compared");
+        skip_or_fail("no real v4 containers present; nothing compared");
     }
 }
 

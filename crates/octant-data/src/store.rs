@@ -28,6 +28,20 @@ use crate::mmap::map_read_only;
 /// callers that want a tighter or looser bound.
 pub const DEFAULT_MAX_FILE_SIZE: u64 = 128 * 1024 * 1024;
 
+/// Default upper bound for a numerical ephemeris file: 16 GiB.
+///
+/// Numerical DE containers can be several gigabytes (DE440s is ~33 MB, DE440
+/// and DE441 are multi-GB). This limit is intended for callers that open
+/// `jpl_de.octant` or other numerical containers through
+/// [`DataRoot::new_numeric`]. Like [`DEFAULT_MAX_FILE_SIZE`] it is a resource
+/// guard, not a security boundary; all path, symlink and TOCTOU checks are
+/// identical for both limits.
+pub const DEFAULT_MAX_FILE_SIZE_NUMERIC: u64 = 16 * 1024 * 1024 * 1024;
+
+/// Environment variable that overrides the maximum file size (in bytes) for
+/// [`DataRoot::from_env`]. Invalid or zero values are ignored.
+pub const MAX_FILE_SIZE_ENV: &str = "OCTANT_MAX_FILE_SIZE";
+
 /// A canonicalised data directory with a path allowlist.
 ///
 /// `DataRoot` resolves both bundled names (`vsop87a.octant` and the other
@@ -103,10 +117,26 @@ impl DataRoot {
         Ok(data_root)
     }
 
+    /// Canonicalises `root` and sets the numerical default limit
+    /// ([`DEFAULT_MAX_FILE_SIZE_NUMERIC`], 16 GiB).
+    ///
+    /// Equivalent to [`DataRoot::new`] followed by setting the numeric limit;
+    /// the path-policy and TOCTOU checks are unchanged.
+    ///
+    /// # Errors
+    ///
+    /// See [`DataRoot::new`].
+    pub fn new_numeric(root: impl AsRef<Path>) -> Result<Self, LoadError> {
+        let mut data_root = Self::new(root)?;
+        data_root.max_file_size = DEFAULT_MAX_FILE_SIZE_NUMERIC;
+        Ok(data_root)
+    }
+
     /// Reads `OCTANT_DATA_DIR` and opens it as a data root.
     ///
     /// The variable must name an existing directory; the usual
-    /// [`DataRoot::new`] validation applies.
+    /// [`DataRoot::new`] validation applies. If `OCTANT_MAX_FILE_SIZE` is set
+    /// to a positive decimal byte count, it overrides the default size limit.
     ///
     /// # Errors
     ///
@@ -114,7 +144,21 @@ impl DataRoot {
     /// propagates [`DataRoot::new`] errors otherwise.
     pub fn from_env() -> Result<Self, LoadError> {
         let value = std::env::var_os("OCTANT_DATA_DIR").ok_or(LoadError::DataDirNotSet)?;
-        Self::new(value)
+        let mut data_root = Self::new(value)?;
+        if let Some(limit) = std::env::var_os(MAX_FILE_SIZE_ENV)
+            .and_then(|value| value.to_str().and_then(|text| text.parse::<u64>().ok()))
+            .filter(|limit| *limit > 0)
+        {
+            data_root.max_file_size = limit;
+        }
+        Ok(data_root)
+    }
+
+    /// Returns a copy of this root with a different maximum file size.
+    #[must_use]
+    pub fn with_limit(mut self, max_file_size: u64) -> Self {
+        self.max_file_size = max_file_size;
+        self
     }
 
     /// Returns the canonical root path.
@@ -640,6 +684,16 @@ mod tests {
             root.open("vsop87a.octant"),
             Err(LoadError::EmptyFile { .. })
         ));
+    }
+
+    #[test]
+    fn numeric_root_uses_larger_default_and_with_limit_overrides() {
+        let dir = TempDir::new("numeric-limit");
+        let root = DataRoot::new_numeric(&dir.path).expect("numeric root");
+        assert_eq!(root.max_file_size(), DEFAULT_MAX_FILE_SIZE_NUMERIC);
+        assert!(root.max_file_size() > DEFAULT_MAX_FILE_SIZE);
+        let limited = root.with_limit(4096);
+        assert_eq!(limited.max_file_size(), 4096);
     }
 
     #[cfg(feature = "mmap")]

@@ -15,9 +15,9 @@ use octant_data::{
     BANK_FLAG_HAS_CAL, BANK_FLAG_HAS_COEFS, BANK_FLAG_HAS_PERIOD, BANK_FLAG_INTERLEAVED_SC,
     BANK_FLAG_LINEAR, BANK_FLAG_MULTI_ARG, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE,
     BANK_FLAG_ZERO_A, BANK_FLAG_ZERO_B, BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_CAL_B, BANK_FLAG_ZERO_S,
-    Container, DataError, F64Array, FORMAT_VERSION_V3, HEADER_LEN, MAX_ARGUMENTS,
-    MAX_SHARED_ARGUMENTS, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2, Section,
-    TermView, Verify,
+    CHUNK_SIZE, Container, DataError, F64Array, FORMAT_VERSION_V5, HEADER_FLAG_CHUNKED_SHA256,
+    HEADER_LEN, MAX_ARGUMENTS, MAX_SHARED_ARGUMENTS, ROOT_DOMAIN, SCHEMA6_BANK_HEADER_LEN,
+    SCHEMA6_BANK_VERSION, SECTION_LEN_V2, Section, TermView, Verify,
 };
 
 const VALIDITY: (f64, f64) = (2_400_000.0, 2_500_000.0);
@@ -53,6 +53,57 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
 
 fn align64(value: usize) -> usize {
     (value + 63) & !63
+}
+
+fn chunk_digests(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
+    let mut digests = Vec::new();
+    let mut start = HEADER_LEN;
+    while start < chunk_table_offset {
+        let end = (start + CHUNK_SIZE).min(chunk_table_offset);
+        digests.push(octant_data::sha256(&bytes[start..end]));
+        start = end;
+    }
+    digests
+}
+
+fn root_digest(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
+    let mut data = Vec::new();
+    data.extend_from_slice(ROOT_DOMAIN);
+    data.extend_from_slice(&(CHUNK_SIZE as u64).to_le_bytes());
+    data.extend_from_slice(&hashed_len.to_le_bytes());
+    data.extend_from_slice(&(digests.len() as u64).to_le_bytes());
+    for digest in digests {
+        data.extend_from_slice(digest);
+    }
+    octant_data::sha256(&data)
+}
+
+fn seal_v5(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
+    let hashed_len = chunk_table_offset as u64 - HEADER_LEN as u64;
+    let digests = chunk_digests(bytes, chunk_table_offset);
+    let total_len = align64(chunk_table_offset + digests.len() * 32);
+    bytes.resize(total_len, 0);
+    for (index, digest) in digests.iter().enumerate() {
+        let base = chunk_table_offset + index * 32;
+        bytes[base..base + 32].copy_from_slice(digest);
+    }
+    let root = root_digest(hashed_len, &digests);
+    bytes[56..88].copy_from_slice(&root);
+    write_u64(bytes, 24, total_len as u64);
+    write_u64(bytes, 120, chunk_table_offset as u64);
+    let flags = u32::from_le_bytes(bytes[16..20].try_into().expect("flags"));
+    write_u32(bytes, 16, flags | HEADER_FLAG_CHUNKED_SHA256);
+}
+
+fn recompute_v5_digests(bytes: &mut [u8]) {
+    let chunk_table_offset = read_u64(bytes, 120) as usize;
+    let digests = chunk_digests(bytes, chunk_table_offset);
+    for (index, digest) in digests.iter().enumerate() {
+        let base = chunk_table_offset + index * 32;
+        bytes[base..base + 32].copy_from_slice(digest);
+    }
+    let root = root_digest(chunk_table_offset as u64 - HEADER_LEN as u64, &digests);
+    bytes[56..88].copy_from_slice(&root);
 }
 
 fn arg_ids<const N: usize>(ids: [u8; N]) -> [u8; MAX_ARGUMENTS] {
@@ -115,7 +166,7 @@ fn finish_bank(mut out: Vec<u8>, count: usize, flags: u64) -> Vec<u8> {
         out.push(0);
     }
     let bank_len = out.len() as u64;
-    out[..8].copy_from_slice(b"OCTBANK3");
+    out[..8].copy_from_slice(b"OCTBANK4");
     write_u64(&mut out, 8, flags);
     write_u64(&mut out, 16, count as u64);
     write_u64(&mut out, 136, bank_len);
@@ -358,7 +409,7 @@ struct SectionSpec {
     coordinate_system: u8,
     units: u16,
     coordinate: u8,
-    series_id: u16,
+    series_id: u32,
     alpha: u8,
     kind: u8,
     arg_set: u8,
@@ -415,7 +466,7 @@ impl SectionSpec {
         }
     }
 
-    fn multi_arg(body_id: u16, coordinate: u8, series_id: u16) -> Self {
+    fn multi_arg(body_id: u16, coordinate: u8, series_id: u32) -> Self {
         Self {
             body_id,
             frame: 4,
@@ -462,7 +513,18 @@ impl SectionSpec {
 
 fn build(sections: &[SectionSpec]) -> Vec<u8> {
     let mut sorted = sections.to_vec();
-    sorted.sort_by_key(|s| (s.body_id, s.coordinate, s.series_id, s.alpha));
+    sorted.sort_by_key(|s| {
+        (
+            s.body_id,
+            0_i32,
+            0_i32,
+            0_u8,
+            s.frame as i32,
+            s.coordinate,
+            s.series_id,
+            s.alpha,
+        )
+    });
 
     let table_len = SECTION_LEN_V2 * sorted.len();
     let mut cursor = HEADER_LEN + table_len;
@@ -476,9 +538,10 @@ fn build(sections: &[SectionSpec]) -> Vec<u8> {
     let mut bytes = vec![0_u8; total_len];
 
     bytes[..8].copy_from_slice(&octant_data::MAGIC);
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
     write_u16(&mut bytes, 10, HEADER_LEN as u16);
     write_u32(&mut bytes, 12, octant_data::ENDIANNESS_MARKER);
+    write_u32(&mut bytes, 16, HEADER_FLAG_CHUNKED_SHA256);
     write_u16(&mut bytes, 20, 3);
     write_u64(&mut bytes, 24, total_len as u64);
     write_u64(&mut bytes, 32, HEADER_LEN as u64);
@@ -488,34 +551,34 @@ fn build(sections: &[SectionSpec]) -> Vec<u8> {
     for (index, section) in sorted.iter().enumerate() {
         let base = HEADER_LEN + index * SECTION_LEN_V2;
         write_u16(&mut bytes, base, section.body_id);
-        bytes[base + 2] = section.frame;
+        bytes[base + 2] = 0;
         bytes[base + 3] = section.coordinate_system;
         write_u16(&mut bytes, base + 4, section.units);
         bytes[base + 6] = 1;
         bytes[base + 7] = section.kind;
-        write_u16(&mut bytes, base + 8, TermSchema::Schema6.id());
-        bytes[base + 10] = section.alpha;
+        write_u16(&mut bytes, base + 8, TermSchema::Universal.id());
+        bytes[base + 10] = octant_data::ids::BankKind::Analytical.id();
         bytes[base + 11] = section.coordinate;
-        write_u16(&mut bytes, base + 12, 0);
+        bytes[base + 12..base + 16].copy_from_slice(&(section.frame as i32).to_le_bytes());
         write_f64(&mut bytes, base + 16, VALIDITY.0);
         write_f64(&mut bytes, base + 24, VALIDITY.1);
         write_u64(&mut bytes, base + 32, offsets[index] as u64);
         write_u64(&mut bytes, base + 40, section.payload.len() as u64);
         write_u64(&mut bytes, base + 48, section.term_count);
-
-        bytes[base + 64] = section.arg_count;
-        bytes[base + 65] = section.coef_count;
-        bytes[base + 66] = section.arg_set;
-        bytes[base + 67] = section.param_set;
-        bytes[base + 68..base + 85].copy_from_slice(&section.arg_ids);
-        bytes[base + 85] = section.arg_max_power;
-        bytes[base + 86] = section.cal_kind;
-        bytes[base + 87] = section.cal_count;
-        bytes[base + 88] = u8::from(section.has_period);
-        bytes[base + 89..base + 97].copy_from_slice(&section.cal_param_ids);
-        write_u16(&mut bytes, base + 97, section.series_id);
-        bytes[base + 99] = section.time_unit;
-        bytes[base + 100] = section.bank_mode;
+        write_u32(&mut bytes, base + 64, section.series_id);
+        write_u16(&mut bytes, base + 68, u16::from(section.bank_mode));
+        bytes[base + 70] = section.alpha;
+        bytes[base + 71] = section.time_unit;
+        bytes[base + 80] = section.arg_count;
+        bytes[base + 81] = section.coef_count;
+        bytes[base + 82] = section.arg_set;
+        bytes[base + 83] = section.param_set;
+        bytes[base + 84..base + 101].copy_from_slice(&section.arg_ids);
+        bytes[base + 101] = section.arg_max_power;
+        bytes[base + 102] = section.cal_kind;
+        bytes[base + 103] = section.cal_count;
+        bytes[base + 104] = u8::from(section.has_period);
+        bytes[base + 105..base + 113].copy_from_slice(&section.cal_param_ids);
 
         bytes[offsets[index]..offsets[index] + section.payload.len()]
             .copy_from_slice(&section.payload);
@@ -539,8 +602,7 @@ fn build(sections: &[SectionSpec]) -> Vec<u8> {
         write_u64(&mut bytes, offsets[index] + 24, owner);
     }
 
-    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&digest);
+    seal_v5(&mut bytes, total_len);
     bytes
 }
 
@@ -549,8 +611,7 @@ fn parse(bytes: &[u8]) -> Container<'_> {
 }
 
 fn repatch_digest(bytes: &mut [u8]) {
-    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&digest);
+    recompute_v5_digests(bytes);
 }
 
 fn linear_view(section: Section<'_>) -> octant_data::LinearView<'_> {
@@ -599,8 +660,11 @@ fn parses_vsop87_like_per_term_bank() {
     let container = parse(&bytes);
     let parsed = container.section(0).expect("section");
 
-    assert_eq!(parsed.term_schema, TermSchema::Schema6.id());
-    assert_eq!(parsed.term_size, 0);
+    assert_eq!(parsed.term_schema, TermSchema::Universal.id());
+    assert_eq!(
+        parsed.bank_kind,
+        octant_data::ids::BankKind::Analytical.id()
+    );
     assert_eq!(parsed.time_unit(), Some(TimeUnit::Millennium));
     assert_eq!(parsed.time_unit_id(), 1);
     assert_eq!(parsed.bank_mode(), Some(BankMode::LinearPerTerm));
@@ -863,7 +927,7 @@ fn revision_three_tail_stays_reserved() {
         SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
             .with_payload(linear_per_term_bank(&VSOP_TERMS)),
     ]);
-    bytes[HEADER_LEN + 101] = 1;
+    bytes[HEADER_LEN + 120] = 1;
     repatch_digest(&mut bytes);
     assert_eq!(
         Container::parse(&bytes, Verify::Payload).unwrap_err(),
@@ -877,7 +941,10 @@ fn revision_three_reserved_fields_stay_zero() {
         SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
             .with_payload(linear_per_term_bank(&VSOP_TERMS)),
     ]);
-    for offset in [14_usize, 15, 56, 57, 58, 59, 60, 61, 62, 63] {
+    for offset in [
+        76_usize, 77, 78, 79, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
+        127,
+    ] {
         let mut bytes = base.clone();
         bytes[HEADER_LEN + offset] = 1;
         repatch_digest(&mut bytes);
@@ -901,7 +968,7 @@ fn patch_bank(bytes: &mut [u8], offset: usize, value: u64) {
 
 #[test]
 fn rejects_old_and_unknown_bank_versions() {
-    for version in [1_u16, 2, 4, 99] {
+    for version in [1_u16, 2, 3, 5, 99] {
         let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
             .with_payload(linear_per_term_bank(&VSOP_TERMS));
         let mut bytes = build(&[section]);
@@ -1922,7 +1989,7 @@ fn header_reserved_words_stay_zero() {
     let section = SectionSpec::linear(BODY_MERCURY, 1, 0, TimeUnit::Millennium, true)
         .with_payload(linear_per_term_bank(&VSOP_TERMS));
     let base = build(&[section]);
-    for offset in [104_usize, 112, 120] {
+    for offset in [104_usize, 112] {
         let mut bytes = base.clone();
         bytes[offset] = 1;
         repatch_digest(&mut bytes);
@@ -1932,6 +1999,15 @@ fn header_reserved_words_stay_zero() {
             "reserved header byte at offset {offset} must be rejected"
         );
     }
+    // Offset 120 is the v5 chunk_table_offset; corrupting its low byte makes
+    // the offset unaligned.
+    let mut bytes = base;
+    bytes[120] = 1;
+    repatch_digest(&mut bytes);
+    assert_eq!(
+        Container::parse(&bytes, Verify::Payload).unwrap_err(),
+        DataError::Unaligned
+    );
 }
 
 #[test]

@@ -20,8 +20,17 @@
 //!   four-date table row consumed by [`KernelSet::sum_terms_4dates`],
 //!   [`KernelSet::sum_terms_4dates_u16`] and
 //!   [`KernelSet::sum_terms_4dates_pairs`], which sweep a linear term bank
-//!   once for four dates. A kernel set is cheap to copy and should be resolved
-//!   once per dataset or theory, not per call.
+//!   once for four dates. Their single-date counterparts
+//!   [`KernelSet::sum_terms_1date_u16`],
+//!   [`KernelSet::sum_terms_1date_pairs`],
+//!   [`KernelSet::sum_terms_1date_sine`] and
+//!   [`KernelSet::sum_terms_1date_cosine`] consume a table of interleaved
+//!   `(sin, cos)` pairs with the same four-lane grouping and fold order. Their
+//!   `*_prevalidated` variants take a [`ValidatedTermIndices`] token created by
+//!   [`KernelSet::validate_term_indices`], which checks the whole `u16` index
+//!   plane once, and skip that scan on every later call while still verifying
+//!   the trig table length. A kernel set is cheap to copy and should be
+//!   resolved once per dataset or theory, not per call.
 //! * The free functions [`sin_cos`], [`sin_cos2`] and [`sin_cos4`] always use
 //!   the portable scalar polynomial; they do not consult the CPU or any feature.
 //! * [`reference_sin_cos`] uses the platform (`std`), `libm` or the portable
@@ -30,6 +39,9 @@
 //!   columns of a multi-argument term bank; [`KernelSet::multi_arg_phase`]
 //!   evaluates it and its derivative with respect to the theory time variable.
 //!   An empty phase plane represents all-zero phase offsets (`ZERO_B`).
+//! * [`PolyPhaseBank`] carries a pre-expanded `t^0..=t^4` phase polynomial
+//!   per term; [`KernelSet::poly_phase`] evaluates it without multi-argument
+//!   dot products per date.
 //!
 //! # Kernels
 //!
@@ -79,11 +91,14 @@
 //! # Panics
 //!
 //! The crate has no error type; kernel availability is represented by `Option`
-//! from [`Strategy::kernels`] and [`KernelSet::of`]. The safe batch/bank methods
-//! (`KernelSet::linear_phase`, `KernelSet::sin_cos_batch`,
-//! `KernelSet::multi_arg_phase`) panic on mismatched slice lengths or an
-//! inconsistent bank; all other public functions are panic-free for finite
-//! inputs and for `NaN` input as documented.
+//! from [`Strategy::kernels`] and [`KernelSet::of`]. The safe batch/bank and
+//! term-sum methods (`KernelSet::linear_phase`, `KernelSet::sin_cos_batch`,
+//! `KernelSet::multi_arg_phase`, `KernelSet::sum_terms_4dates*` and
+//! `KernelSet::sum_terms_1date_*`, including the `*_prevalidated` forms) panic
+//! on mismatched slice lengths, an inconsistent bank, a trig table shorter
+//! than the prevalidated token requires, or an argument index that does not
+//! address the trig table; all other public functions are panic-free for
+//! finite inputs and for `NaN` input as documented.
 //!
 //! # `unsafe`
 //!
@@ -162,7 +177,13 @@ const _: fn(f64) -> f64 = libm::sin;
 
 pub mod sincos;
 
-pub use sincos::bank::MultiArgBank;
+pub use sincos::bank::{MultiArgBank, PolyPhaseBank};
+pub use sincos::chebyshev::{
+    chebyshev_eval_4dates, chebyshev_eval_4dates_state, chebyshev_eval_4dates_state_with,
+    chebyshev_eval_4dates_with, chebyshev_eval_4queries, chebyshev_eval_4queries_state,
+    chebyshev_eval_4queries_state_with, chebyshev_eval_4queries_with, prefetch,
+};
 pub use sincos::{
-    FourDateTrig, KernelSet, LIMIT, Strategy, reference_sin_cos, sin_cos, sin_cos2, sin_cos4,
+    FourDateTrig, KernelSet, LIMIT, Strategy, ValidatedTermIndices, reference_sin_cos, sin_cos,
+    sin_cos2, sin_cos4,
 };

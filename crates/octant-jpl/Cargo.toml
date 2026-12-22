@@ -1,0 +1,27 @@
+[package]
+name = "octant-jpl"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "JPL DE numerical ephemerides read from universal v4 OCTNUM4 containers through octant-spk"
+keywords = ["astronomy", "ephemeris", "jpl", "de440", "no-std"]
+categories = ["science", "no-std"]
+
+[dependencies]
+octant-core = { path = "../octant-core", version = "0.1.0", default-features = false }
+octant-data = { path = "../octant-data", version = "0.1.0", default-features = false }
+octant-spk = { path = "../octant-spk", version = "0.1.0", default-features = false }
+
+[features]
+default = ["std", "mmap", "simd"]
+std = ["octant-data/std", "octant-spk/std"]
+mmap = ["std", "octant-spk/mmap"]
+copy-fallback = ["std", "octant-spk/copy-fallback"]
+libm = ["octant-spk/libm"]
+simd = ["std", "octant-spk/simd"]
+force-scalar = ["octant-spk/force-scalar"]
+parallel = ["std", "octant-spk/parallel"]
+
+[lints]
+workspace = true

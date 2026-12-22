@@ -1,7 +1,8 @@
 //! Validated ELP2000-82B dataset and its public evaluation API.
 //!
-//! The container is a `format_version = 3` file whose 36 sections use
-//! `term_schema = 6` revision 3: `theory_id = 10`, `frame = 4` (geocentric
+//! The container is a `format_version = 5` file whose 36 sections use
+//! `term_schema = 8` and `OCTBANK4` (`bank_version = 4`): `theory_id = 10`,
+//! `frame = 4` (geocentric
 //! ecliptic J2000), `coordinate_system = 2` (LBR), `units = 4` (arcsec,
 //! arcsec, km), `time_scale = 1` (TDB), `time_unit = 2` (Julian century),
 //! `arg_set = 1` (ELP82B), `param_set = 1` (DE200/LE200), and one section per
@@ -22,7 +23,7 @@ use octant_data::ids::{
     body_id, param_set, theory_id,
 };
 use octant_data::{
-    Container, DataError, DataStore, FORMAT_VERSION_V3, SCHEMA6_BANK_VERSION, Schema6View, Verify,
+    Container, DataError, DataStore, FORMAT_VERSION_V5, SCHEMA6_BANK_VERSION, Schema6View, Verify,
 };
 use octant_series::{KernelSet, LIMIT};
 
@@ -76,8 +77,6 @@ const LAST_MAIN_SERIES: u16 = 3;
 /// # }
 /// # Ok(())
 /// # }
-/// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-/// # fn main() {}
 /// ```
 pub struct Elp82b<'a> {
     container: Container<'a>,
@@ -204,8 +203,8 @@ impl<'a> Elp82b<'a> {
     /// Returns [`DataError`] for a malformed container, checksum mismatch, a
     /// wrong theory/body/frame/coordinate system/units/time scale/time
     /// unit/argument set/parameter set, a missing Moon body, a term layout other
-    /// than schema-6 revision 3 (including `UnsupportedTermSchema` and
-    /// `UnsupportedBankVersion`), or a missing/duplicated/invalid ELP series or
+    /// than the universal v4 analytical bank (including `UnsupportedTermSchema`
+    /// and `UnsupportedBankVersion`), or a missing/duplicated/invalid ELP series or
     /// calibration block.
     ///
     /// # Examples
@@ -224,8 +223,6 @@ impl<'a> Elp82b<'a> {
     /// # }
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-    /// # fn main() {}
     /// ```
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
         Self::build(Container::parse(bytes, Verify::Payload)?)
@@ -253,12 +250,22 @@ impl<'a> Elp82b<'a> {
         Self::build(Container::parse(bytes, Verify::HeaderOnly)?)
     }
 
+    /// Builds a dataset from an already parsed container.
+    ///
+    /// Used by the file loader so a `Verify::Payload` open parses the
+    /// container once instead of parsing the bytes a second time after the
+    /// checksum pass.
+    #[cfg(all(feature = "std", any(feature = "mmap", feature = "copy-fallback")))]
+    pub(crate) fn from_container(container: Container<'a>) -> Result<Self, DataError> {
+        Self::build(container)
+    }
+
     fn build(container: Container<'a>) -> Result<Self, DataError> {
         let header = container.header();
-        if header.format_version != FORMAT_VERSION_V3 {
+        if header.format_version != FORMAT_VERSION_V5 {
             return Err(DataError::UnsupportedVersion {
                 found: header.format_version,
-                supported: FORMAT_VERSION_V3,
+                supported: FORMAT_VERSION_V5,
             });
         }
         if header.theory_id != THEORY_ID {
@@ -274,16 +281,17 @@ impl<'a> Elp82b<'a> {
             .body_validity(BODY_ID)
             .ok_or(DataError::MissingBody { body_id: BODY_ID })?;
 
-        let mut main = Vec::new();
-        let mut linear = Vec::new();
+        let mut main = Vec::with_capacity(usize::from(LAST_MAIN_SERIES));
+        let mut linear = Vec::with_capacity(usize::from(SERIES_COUNT - LAST_MAIN_SERIES));
         let mut seen = [false; SERIES_COUNT as usize + 1];
 
         for section in container.sections_for_body(BODY_ID) {
             validate_section(&section)?;
-            let series_id = section.series_id;
-            if !(1..=SERIES_COUNT).contains(&series_id) {
+            let raw_series_id = section.series_id;
+            if !(1..=u32::from(SERIES_COUNT)).contains(&raw_series_id) {
                 return Err(DataError::InvalidSection);
             }
+            let series_id = u16::try_from(raw_series_id).map_err(|_| DataError::InvalidSection)?;
             if seen[usize::from(series_id)] {
                 return Err(DataError::InvalidSection);
             }
@@ -430,8 +438,6 @@ impl<'a> Elp82b<'a> {
     /// # }
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-    /// # fn main() {}
     /// ```
     pub fn state(&self, time: JulianDate<Tdb>) -> Result<crate::LunarState, EvalError> {
         self.check(time)?;
@@ -466,8 +472,6 @@ impl<'a> Elp82b<'a> {
     /// # }
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-    /// # fn main() {}
     /// ```
     pub fn state_cartesian(
         &self,
@@ -512,8 +516,6 @@ impl<'a> Elp82b<'a> {
     /// # }
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-    /// # fn main() {}
     /// ```
     pub fn state_batch(
         &self,
@@ -578,8 +580,6 @@ impl<'a> Elp82b<'a> {
     /// # }
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-    /// # fn main() {}
     /// ```
     #[must_use]
     pub fn extrapolate(&self) -> Extrapolating<'_> {
@@ -802,7 +802,7 @@ fn meta(
     arg_count: usize,
 ) -> SeriesMeta {
     SeriesMeta {
-        series_id: section.series_id,
+        series_id: u16::try_from(section.series_id).unwrap_or(u16::MAX),
         coordinate: section.coordinate,
         t_power: section.alpha,
         cosine: section.kind == SeriesKind::MultiArgCosine.id(),
@@ -844,14 +844,9 @@ fn validate_section(section: &octant_data::Section<'_>) -> Result<(), DataError>
             found: section.param_set,
         });
     }
-    if section.term_schema != TermSchema::Schema6.id() {
+    if section.term_schema != TermSchema::Universal.id() {
         return Err(DataError::UnsupportedTermSchema {
             found: section.term_schema,
-        });
-    }
-    if section.term_size != 0 {
-        return Err(DataError::UnsupportedTermSize {
-            found: section.term_size,
         });
     }
     if section.time_unit() != Some(TimeUnit::Century) {
@@ -903,7 +898,7 @@ fn validate_main(
 ) -> Result<(), DataError> {
     if section.bank_mode() != Some(BankMode::MultiArg) {
         return Err(DataError::BadBankMode {
-            found: section.bank_mode_id(),
+            found: u8::try_from(section.bank_mode_id()).unwrap_or(u8::MAX),
         });
     }
     if section.arg_max_power != 4 {
@@ -912,7 +907,7 @@ fn validate_main(
         });
     }
     let cosine = section.kind == SeriesKind::MultiArgCosine.id();
-    if (section.series_id == 3) != cosine {
+    if (section.series_id == u32::from(LAST_MAIN_SERIES)) != cosine {
         return Err(DataError::InvalidSection);
     }
     if usize::from(view.arg_count()) != usize::from(section.arg_count) {
@@ -953,7 +948,7 @@ fn validate_linear(
 ) -> Result<(), DataError> {
     if section.bank_mode() != Some(BankMode::LinearPerTerm) {
         return Err(DataError::BadBankMode {
-            found: section.bank_mode_id(),
+            found: u8::try_from(section.bank_mode_id()).unwrap_or(u8::MAX),
         });
     }
     if section.arg_max_power != 1 {

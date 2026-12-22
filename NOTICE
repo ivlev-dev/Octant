@@ -1,176 +1,274 @@
 # NOTICE
 
-## Octant (software)
+## Octant (программное обеспечение)
 
 Copyright (c) 2026 Octant contributors.
 
-The source code of the Octant project is distributed under the terms of
-either the MIT License or the Apache License, Version 2.0, at your option
-(`MIT OR Apache-2.0`). The full license texts are in `LICENSE-MIT` and
+Исходный код проекта Octant распространяется на условиях либо лицензии MIT,
+либо лицензии Apache License, Version 2.0, на ваш выбор (`MIT OR
+Apache-2.0`). Полные тексты лицензий находятся в `LICENSE-MIT` и
 `LICENSE-APACHE`.
 
-## VSOP87 data
+## Данные VSOP87
 
-The files under `data/vsop87/` (the official `VSOP87A`..`VSOP87E` series,
-`vsop87.doc`, `vsop87.chk` and the upstream `README`) are the VSOP87
-planetary theory data of Bretagnon & Francou.
+Файлы в `data/vsop87/` (официальные серии `VSOP87A`..`VSOP87E`, `vsop87.doc`,
+`vsop87.chk` и вышестоящий `README`) являются данными планетарной теории
+VSOP87 Бретаньона и Франку.
 
-Attribution:
+Атрибуция:
 
 - Bretagnon P., Francou G., 1988, *Planetary theories in rectangular and
   spherical variables: VSOP87 solution*, Astronomy & Astrophysics **202**,
   309.
 - Bretagnon P., 1982, *Theorie du mouvement de l'ensemble des planetes
-  (VSOP82)*, Astronomy & Astrophysics **114**, 278 (predecessor theory).
-- Computed at Bureau des Longitudes (BDL-9502), distributed by
-  IMCCE -- Observatoire de Paris, 77 avenue Denfert-Rochereau,
-  F-75014 Paris, France. Source archive:
-  <https://ftp.imcce.fr/pub/ephem/planets/vsop87/>. CDS catalogue VI/81.
+  (VSOP82)*, Astronomy & Astrophysics **114**, 278 (предшествующая теория).
+- Вычислено в Bureau des Longitudes (BDL-9502), распространяется IMCCE --
+  Observatoire de Paris, 77 avenue Denfert-Rochereau, F-75014 Paris, France.
+  Исходный архив: <https://ftp.imcce.fr/pub/ephem/planets/vsop87/>. Каталог
+  CDS VI/81.
 
-Data license status:
+Статус лицензии данных:
 
-- The VSOP87 files are treated by this project as **public domain**. The
-  upstream distribution does not include an explicit license statement.
-- The MIT and Apache-2.0 licenses in this repository apply to the **software
-  only**. They do not relicense the VSOP87 data, and no new license is
-  asserted over the data.
-- Redistributors of the data are responsible for their own legal assessment.
-  This NOTICE is not legal advice.
+- Файлы VSOP87 рассматриваются этим проектом как **общественное достояние**
+  (public domain). Вышестоящее распространение не содержит явного заявления о
+  лицензии.
+- Лицензии MIT и Apache-2.0 в этом репозитории применяются **только к
+  программному обеспечению**. Они не перелицензируют данные VSOP87, и никакая
+  новая лицензия на данные не заявляется.
+- Распространители данных отвечают за собственную юридическую оценку. Этот
+  NOTICE не является юридической консультацией.
 
-Risk acceptance:
+Принятие риска:
 
-- The absence of an explicit upstream license creates legal uncertainty.
-  The project accepts this risk for v0.1: the data are redistributed
-  unmodified with full attribution, without any warranty, and are not
-  relicensed under the project's software licenses.
-- The data are provided "as is"; the project makes no representation about
-  fitness for any purpose.
+- Отсутствие явной лицензии у вышестоящего источника создаёт правовую
+  неопределённость. Проект принимает этот риск для v0.1: данные
+  распространяются без изменений с полной атрибуцией, без каких-либо
+  гарантий и не перелицензируются под лицензии программного обеспечения
+  проекта.
+- Данные предоставляются «как есть» (as is); проект не даёт никаких
+  заверений о пригодности для каких-либо целей.
 
-## ELP2000-82B data
+## Данные ELP2000-82B
 
-The files under `data/elp82b/` (`ELP1` … `ELP36`, `README`, `elp82b.ps`)
-are the ELP2000-82B lunar theory data of Chapront-Touzé & Chapront.
+Файлы в `data/elp82b/` (`ELP1` … `ELP36`, `README`, `elp82b.ps`) являются
+данными лунной теории ELP2000-82B Шапрон-Тузе и Шапрон.
 
-Attribution:
+Атрибуция:
 
 - Chapront-Touzé M., Chapront J., 1983, *The lunar ephemeris ELP 2000*,
   Astronomy & Astrophysics **124**, 50.
 - Chapront-Touzé M., Chapront J., 1988, *ELP 2000-85: a semi-analytical lunar
   ephemeris adequate for historical times*, Astronomy & Astrophysics **190**,
   342.
-- Solution ELP2000-82B, distributed by IMCCE -- Observatoire de Paris.
-  Source archive: <https://ftp.imcce.fr/pub/ephem/moon/elp82b/>.
+- Решение ELP2000-82B, распространяется IMCCE -- Observatoire de Paris.
+  Исходный архив: <https://ftp.imcce.fr/pub/ephem/moon/elp82b/>.
 
-Data license status:
+Статус лицензии данных:
 
-- The ELP2000-82B files are treated by this project as **public domain**.
-  The upstream distribution does not include an explicit license statement.
-- The MIT and Apache-2.0 licenses in this repository apply to the **software
-  only**. They do not relicense the ELP2000-82B data, and no new license is
-  asserted over the data.
-- Fortran sources and binary ephemeris files from the upstream archive are
-  **not** vendored or distributed by this project.
-- Redistributors of the data are responsible for their own legal assessment.
-  This NOTICE is not legal advice.
+- Файлы ELP2000-82B рассматриваются этим проектом как **общественное
+  достояние** (public domain). Вышестоящее распространение не содержит явного
+  заявления о лицензии.
+- Лицензии MIT и Apache-2.0 в этом репозитории применяются **только к
+  программному обеспечению**. Они не перелицензируют данные ELP2000-82B, и
+  никакая новая лицензия на данные не заявляется.
+- Исходники Fortran и бинарные файлы эфемерид из вышестоящего архива **не**
+  вендорятся и не распространяются этим проектом.
+- Распространители данных отвечают за собственную юридическую оценку. Этот
+  NOTICE не является юридической консультацией.
 
-Risk acceptance:
+Принятие риска:
 
-- The absence of an explicit upstream license creates legal uncertainty.
-  The project accepts this risk: the data are redistributed unmodified with
-  full attribution, without any warranty, and are not relicensed under the
-  project's software licenses.
-- The data are provided "as is"; the project makes no representation about
-  fitness for any purpose.
+- Отсутствие явной лицензии у вышестоящего источника создаёт правовую
+  неопределённость. Проект принимает этот риск: данные распространяются без
+  изменений с полной атрибуцией, без каких-либо гарантий и не
+  перелицензируются под лицензии программного обеспечения проекта.
+- Данные предоставляются «как есть» (as is); проект не даёт никаких
+  заверений о пригодности для каких-либо целей.
 
-## VSOP2013 / VSOP2010 / TOP2013 / TOP2010 data (fetch-only)
+## Данные VSOP2013 / VSOP2010 / TOP2013 / TOP2010 (только загрузка)
 
-The planetary series of Simon, Francou, Fienga & Manche are **not** part of
-this repository, not part of any published crate and not part of any release
-archive of the library. They are downloaded at the user's request into a
-scratch directory by `scripts/fetch-planetary-data.sh` and converted locally by
+Планетарные серии Саймона, Франку, Фиенги и Манша **не** входят в этот
+репозиторий, ни в один опубликованный крейт и ни в один релизный архив
+библиотеки. Они загружаются по запросу пользователя во временный каталог
+скриптом `scripts/fetch-planetary-data.sh` и преобразуются локально командой
 `cargo xtask planetary convert`.
 
-Attribution:
+Атрибуция:
 
 - Simon J.-L., Francou G., Fienga A., Manche H., 2013, *New analytical
   planetary theories VSOP2013 and TOP2013*, Astronomy & Astrophysics **557**,
   A49.
 - Francou G., Simon J.-L., 2013, Notes scientifiques et techniques de l'IMCCE
-  S103 and S111 (construction of the VSOP and TOP theories).
-- VSOP2010 is fitted to DE405 (Jet Propulsion Laboratory); VSOP2013 and TOP2013
-  are fitted to INPOP10a (IMCCE).
-- Distributed by IMCCE -- Observatoire de Paris.
+  S103 and S111 (построение теорий VSOP и TOP).
+- VSOP2010 подогнана под DE405 (Jet Propulsion Laboratory); VSOP2013 и TOP2013
+  подогнаны под INPOP10a (IMCCE).
+- Распространяется IMCCE -- Observatoire de Paris.
   <https://ftp.imcce.fr/pub/ephem/planets/>
 
-Data license status:
+Статус лицензии данных:
 
-- The IMCCE FTP tree states explicitly: **"THE USE OF THESE DATA IS SUBJECTED
-  TO CONDITIONS"**, pointing at <https://www.imcce.fr/mentions-legales>. That
-  page requires explicit authorisation to reproduce the data and restricts
-  commercial or professional use.
-- This project therefore does **not** redistribute the raw files or any derived
-  `.octant` container. The fetch script only populates a local directory; the
-  converter refuses to write inside a repository.
-- Publishing a data archive of planetary containers requires written permission
-  from IMCCE. Until such permission exists, the data stay fetch-only.
-- The MIT and Apache-2.0 licenses in this repository apply to the **software
-  only**. They do not relicense the IMCCE data, and no new license is asserted
-  over the data.
+- Дерево FTP IMCCE явно указывает: **«THE USE OF THESE DATA IS SUBJECTED TO
+  CONDITIONS»** («ИСПОЛЬЗОВАНИЕ ЭТИХ ДАННЫХ ПОДЧИНЕНО УСЛОВИЯМ»), отсылая к
+  <https://www.imcce.fr/mentions-legales>. Эта страница требует явного
+  разрешения на воспроизведение данных и ограничивает коммерческое или
+  профессиональное использование.
+- Поэтому этот проект **не** распространяет исходные файлы и ни один
+  производный контейнер `.octant`. Скрипт загрузки только наполняет локальный
+  каталог; конвертер отказывается писать внутри репозитория.
+- Публикация архива данных с планетарными контейнерами требует письменного
+  разрешения от IMCCE. Пока такого разрешения нет, данные остаются доступными
+  только через загрузку.
+- Лицензии MIT и Apache-2.0 в этом репозитории применяются **только к
+  программному обеспечению**. Они не перелицензируют данные IMCCE, и никакая
+  новая лицензия на данные не заявляется.
 
-Risk acceptance:
+Принятие риска:
 
-- Users fetch the data themselves and are responsible for their own legal
-  assessment. The project makes no representation about fitness for any
-  purpose and provides the software "as is".
-- This NOTICE is not legal advice.
+- Пользователи загружают данные самостоятельно и отвечают за собственную
+  юридическую оценку. Проект не даёт никаких заверений о пригодности для
+  каких-либо целей и предоставляет программное обеспечение «как есть» (as is).
+- Этот NOTICE не является юридической консультацией.
 
-## Generated data containers and the release archive
+## Серии лунной теории ELP/MPP02 (только загрузка)
 
-`data/vsop87/octant/*.octant` and `data/elp82b/octant/elp82b.octant` are
-byte-for-byte reproducible conversions of the raw VSOP87 and ELP2000-82B series
-produced by `xtask`. They contain the same numerical coefficients as the source
-data (see `docs/container.md`) and are covered by the same attribution and
-public-domain risk statement above. They are not relicensed under
-MIT/Apache-2.0.
+Файлы коэффициентов ELP/MPP02 (`README.TXT`, `ELPMPP02.for`, `elpmpp02.pdf`,
+`ELP_MAIN.S1`…`S3`, `ELP_PERT.S1`…`S3`; 3 674 705 B) и любые преобразованные
+из них контейнеры `.octant` (`elpmpp02-llr.octant`, `elpmpp02-de405.octant`)
+**не** входят в этот репозиторий, ни в один опубликованный крейт и ни в один
+релизный архив. Они загружаются по запросу пользователя с
+<https://polac.obspm.fr/pub/2_lunar_solutions/2_elpmpp02/> скриптом
+`scripts/fetch-elpmpp02.sh` и преобразуются локально командой `cargo xtask
+elpmpp02 convert` (которая отказывается писать внутри git-репозитория).
 
-The release archive `octant-data-v3.tar.zst` contains those six containers, both
-theory manifests, the merged `manifest.toml` index, both `PROVENANCE` files,
-`SHA256SUMS` and this NOTICE. It does **not** contain
-VSOP2013/VSOP2010/TOP2013/TOP2010 data, the fetch-only IMCCE series, any Fortran
-reference code or any executable. See `docs/data.md` for the exact file list and
-`docs/licenses.md` for the redistribution checklist.
+Атрибуция:
 
-## Generated numerical constants
+- Chapront J., Francou G., 2003, *The lunar theory ELP revisited. Introduction
+  of new planetary perturbations*, Astronomy & Astrophysics **404**, 735.
+- Файлы ELP/MPP02 (декабрь 2002), IMCCE/SYRTE -- Observatoire de Paris,
+  61 avenue de l'Observatoire, F-75014 Paris, France.
 
-`crates/octant-series/src/sincos/coeffs.rs` contains the minimax sine/cosine
-polynomial coefficients used by the evaluator. They are **generated** by
-`scripts/gen_sincos.py`, which is part of this repository and reproducible:
+Статус лицензии данных:
+
+- Для серий коэффициентов ELP/MPP02 не опубликовано явной открытой лицензии.
+  Поэтому проект рассматривает их как данные IMCCE/SYRTE, доступные только
+  через загрузку, на условиях использования Observatoire de Paris / IMCCE; не
+  коммитьте, не вендорьте, не включайте в архив или релиз и не
+  распространяйте их без разрешения.
+- Лицензии MIT и Apache-2.0 применяются **только к программному обеспечению**
+  (`octant-elpmpp02`, скрипты, `xtask`). Они не перелицензируют данные
+  ELP/MPP02 или преобразованные контейнеры. `README.TXT`, `ELPMPP02.for` и
+  `elpmpp02.pdf` загружаются вместе с сериями, но также не вендорятся.
+- Этот NOTICE не является юридической консультацией.
+
+## Численные эфемериды INPOP21a, EPM2021 и EPM2021H (только загрузка)
+
+SPICE-ядра INPOP21a (IMCCE / Observatoire de Paris) и SPICE-ядра EPM2021 /
+EPM2021H (Институт прикладной астрономии РАН), а также любые преобразованные из
+них контейнеры `.octant` **не** входят в этот репозиторий, ни в один
+опубликованный крейт и ни в один релизный архив. Они загружаются в кэш вне
+репозитория скриптом `scripts/fetch-numerical-sources.sh` и преобразуются
+локально скриптом `scripts/convert-numerical-sources.sh` (`cargo xtask spk
+convert`).
+
+Атрибуция:
+
+- INPOP21a, IMCCE -- Observatoire de Paris, France:
+  <https://ftp.imcce.fr/pub/ephem/planets/inpop21a/>.
+- EPM2021 / EPM2021H, Институт прикладной астрономии РАН, Россия:
+  <https://ftp.iaaras.ru/pub/epm/EPM2021/SPICE/> и
+  <https://ftp.iaaras.ru/pub/epm/EPM2021H/SPICE/>; атрибуция и признание
+  проекта EPM и его публикаций
+  (<https://iaaras.ru/en/dept/ephemeris/epm/2021/>).
+
+Статус лицензии данных:
+
+- Использование **INPOP21a** подчинено Legal Notice IMCCE
+  (<https://www.imcce.fr/mentions-legales>): воспроизведение и коммерческое
+  или профессиональное использование требуют предварительного разрешения
+  IMCCE. Данные доступны только через загрузку и не должны распространяться
+  или поставляться в архиве.
+- **EPM2021 / EPM2021H** подчинены Terms of Use ИПА РАН: научное использование
+  с атрибуцией и признанием проекта EPM разрешено; ядра не должны
+  представляться как собственные или распространяться в составе Octant.
+- Лицензии MIT и Apache-2.0 применяются **только к программному обеспечению**
+  (`octant-spk`, `octant-jpl`, скрипты, `xtask`). Они не перелицензируют ядра
+  или производные контейнеры. Этот NOTICE не является юридической
+  консультацией.
+
+## Сгенерированные контейнеры данных и релизный архив
+
+`data/vsop87/octant/*.octant` и `data/elp82b/octant/elp82b.octant` — это
+воспроизводимые побайтово преобразования сырых серий VSOP87 и ELP2000-82B,
+созданные `xtask`. Они используют универсальный контейнер v5
+(`format_version = 5`, `term_schema = 8`, чанковый SHA-256) и содержат те же
+числовые коэффициенты, что и исходные данные (см. `docs/container.md`), и
+покрываются той же атрибуцией и тем же заявлением о риске общественного
+достояния выше. Они не перелицензируются под MIT/Apache-2.0.
+
+Релизный архив `octant-data-v5.tar.zst` содержит эти шесть контейнеров, оба
+манифеста теорий, объединённый индекс `manifest.toml`, оба файла
+`PROVENANCE`, `SHA256SUMS` и этот NOTICE (без изменений: 2 976 228 B). Он
+**не** содержит данные VSOP2013/VSOP2010/TOP2013/TOP2010, ELP/MPP02, INPOP21a,
+EPM2021/EPM2021H, доступные только через загрузку серии IMCCE, ни одного
+ядра JPL/NAIF SPK или преобразованного DE/численного контейнера, ни какого-либо
+эталонный код на Fortran, ни какой-либо исполняемый файл. Точный список файлов
+см. в `docs/data.md`, а чек-лист распространения — в `docs/licenses.md`.
+
+## Ядра JPL/NAIF SPK и преобразованные численные контейнеры (только загрузка)
+
+SPK-ядра JPL Development Ephemeris (например, `de440s.bsp`, `de440.bsp`,
+`de441_part-1/2.bsp`, `de442s.bsp`, `de442.bsp`), SPK-ядра спутников,
+астероидов, комет и космических аппаратов, а также любые преобразованные из них
+численные контейнеры `.octant` **не** входят в этот репозиторий, ни в один
+опубликованный крейт и ни в один релизный архив. Они загружаются по запросу
+пользователя из NAIF/JPL
+(<https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/>) скриптом
+`scripts/fetch-jpl-ephemeris.sh` и преобразуются локально командой `cargo
+xtask spk convert`. Ядра являются произведениями NASA/JPL-Caltech/NAIF; их
+использование и распространение регулируются условиями вышестоящего источника.
+Лицензии проекта MIT/Apache-2.0 применяются только к программному
+обеспечению и не перелицензируют ядра или производные от них контейнеры.
+Пользователи отвечают за собственную юридическую оценку; этот NOTICE не
+является юридической консультацией, и никаких прав собственности или лицензии
+на ядра не заявляется. Это также относится к доступным только через загрузку
+ядрам INPOP21a и EPM2021/EPM2021H и любым преобразованным из них контейнерам
+(см. разделы выше).
+
+## Сгенерированные численные константы
+
+`crates/octant-series/src/sincos/coeffs.rs` содержит минимаксные коэффициенты
+полиномов синуса/косинуса, используемые вычислителем. Они **генерируются**
+скриптом `scripts/gen_sincos.py`, который входит в этот репозиторий и
+воспроизводим:
 
 ```bash
 python3 scripts/gen_sincos.py            # rewrites the octant-series coeffs.rs
 python3 scripts/gen_sincos.py --check    # prints the accuracy report only
 ```
 
-Requires Python 3.9+ (`math.fma` is used on 3.13+, an 80-digit `Decimal`
-fallback below that); CI pins 3.13 and also re-runs the generator with the
-fallback to prove both write the same file.
+Требуется Python 3.9+ (`math.fma` используется на 3.13+, ниже — резервная
+реализация на 80-значном `Decimal`); CI закрепляет 3.13 и также повторно
+запускает генератор с резервным вариантом, чтобы доказать, что оба записывают
+один и тот же файл.
 
-Method: Remez exchange on `u = r^2 in [0, (pi/4)^2]`, minimising the absolute
-error of `(sin(r)/r - 1)/u` and `(cos(r) - 1 + u/2)/u^2` for `|r| <= pi/4`, in
-40-digit decimal arithmetic, with an assertion that the error equioscillates
-before anything is written. The resulting kernel is measured at 1 ULP.
+Метод: обмен Ремеза на `u = r^2 in [0, (pi/4)^2]`, минимизирующий абсолютную
+погрешность `(sin(r)/r - 1)/u` и `(cos(r) - 1 + u/2)/u^2` для `|r| <= pi/4`,
+в 40-значной десятичной арифметике, с проверкой, что погрешность
+равноколеблется, прежде чем что-либо записывается. Полученное ядро измеряется
+с точностью 1 ULP.
 
-No third-party coefficient tables (fdlibm, musl, SLEEF or similar) are copied
-into this project, so no third-party notice or attribution is required for
-them. The argument-reduction constants (`pi/2` split into one 53-bit value and
-a 24-bit-truncated triple) are mathematical constants computed from `pi`, not
-code.
+В этот проект не копируются сторонние таблицы коэффициентов (fdlibm, musl,
+SLEEF и аналогичные), поэтому для них не требуются сторонние уведомления или
+атрибуция. Константы редукции аргумента (`pi/2`, разложенный на одно 53-битное
+значение и усечённую до 24 бит тройку) — это математические константы,
+вычисленные из `pi`, а не код.
 
-## Third-party software
+## Стороннее программное обеспечение
 
-The optional `parallel` feature adds [`rayon`](https://crates.io/crates/rayon)
-(`MIT OR Apache-2.0`) for batch parallelism; it is not used by default.
+Опциональная фича `parallel` добавляет [`rayon`](https://crates.io/crates/rayon)
+(`MIT OR Apache-2.0`) для параллельной обработки батчей; по умолчанию она не
+используется.
 
-The Rust code depends on third-party crates as declared in the individual
-`Cargo.toml` files. Their licenses are listed by `cargo metadata` / their
-respective packages and are not reproduced here.
+Код на Rust зависит от сторонних крейтов, объявленных в отдельных файлах
+`Cargo.toml`. Их лицензии перечисляются через `cargo metadata` или в
+соответствующих пакетах и здесь не воспроизводятся.

@@ -1,0 +1,38 @@
+[package]
+name = "octant-elpmpp02"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "ELP/MPP02 lunar theory evaluator for Octant"
+keywords = ["astronomy", "ephemeris", "elpmpp02", "moon", "no-std"]
+categories = ["science", "no-std"]
+
+[dependencies]
+octant-core = { path = "../octant-core", version = "0.1.0", default-features = false }
+octant-data = { path = "../octant-data", version = "0.1.0", default-features = false }
+octant-series = { workspace = true, default-features = false }
+libm = { version = "=0.2.16", optional = true }
+rayon = { version = "=1.12.0", optional = true }
+
+[features]
+default = ["std", "mmap", "simd"]
+std = ["octant-data/std", "octant-series/std"]
+mmap = ["std", "octant-data/mmap"]
+copy-fallback = ["std", "octant-data/copy-fallback"]
+libm = ["dep:libm", "octant-series/libm"]
+# Runtime SIMD dispatch (AVX2+FMA) from `octant-series`.
+simd = ["std", "octant-series/simd"]
+# Never select the intrinsic kernel. Only changes run-time selection.
+force-scalar = ["octant-series/force-scalar"]
+# Evaluate `state_batch` dates on a rayon pool.
+parallel = ["std", "dep:rayon", "octant-data/parallel"]
+# Measurement hooks for benchmarks and cross-kernel tests (not a stable API).
+bench-kernels = []
+
+[[bench]]
+name = "elpmpp02"
+harness = false
+
+[lints]
+workspace = true

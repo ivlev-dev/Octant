@@ -104,7 +104,7 @@ pub mod arg_id {
 /// Container constants for `term_schema = 6`.
 pub mod container {
     /// `term_schema` identifier of the shared-argument layout.
-    pub const TERM_SCHEMA_SHARED: u16 = 6;
+    pub const TERM_SCHEMA_SHARED: u16 = 8;
     /// `coordinate_system` identifier (elliptic elements).
     pub const COORDINATE_SYSTEM: u8 = 3;
     /// `units` identifier (au, rad, dimensionless).

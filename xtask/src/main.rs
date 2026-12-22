@@ -6,22 +6,26 @@
 //! - `check`   — verify raw hashes and byte-for-byte reproducibility;
 //! - `dump`    — inspect a generated container;
 //! - `elp82b`  — ELP2000-82B converter;
-//! - `planetary` — VSOP2013/2010 and TOP2013/2010 converters.
+//! - `elpmpp02` — ELP/MPP02 converter (fetch-only);
+//! - `planetary` — VSOP2013/2010 and TOP2013/2010 converters;
+//! - `spk`       — streaming NAIF DAF/SPK → v5 `.octant` (`jpl` is an alias).
 //!
-//! The tool is dependency-free and deliberately independent from the library
-//! crates so it can run before they exist.
+//! The tool is deliberately independent from the library crates so it can run
+//! before they exist.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod config;
-mod container6;
+mod container4;
 mod dump;
 mod elp82b;
+mod elpmpp02;
 mod inputs;
 mod parse;
 mod planetary;
 mod sha256;
 mod spec;
+mod spk;
 mod sums;
 mod validate;
 mod vsop87;
@@ -34,12 +38,15 @@ const USAGE: &str = "\
 usage: cargo xtask <command> [options]
 
 commands:
-  convert                 convert raw VSOP87 data into schema-6 rev3 containers
+  convert                 convert raw VSOP87 data into v5 containers
   check                   verify raw hashes and byte-for-byte reproducibility
   dump <file.octant>      print the header and section table
   elp82b <command>        ELP2000-82B converter (convert, check, convert6, check6, dump)
+  elpmpp02 <command>      ELP/MPP02 converter (fetch-only; convert, check)
   planetary <command>     VSOP/TOP converter (convert, check, dump)
-  vsop87 <command>        VSOP87 schema-6 rev3 converter (convert6, check6)
+  vsop87 <command>        VSOP87 octant v5 converter (convert6, check6)
+  spk <command>           streaming DAF/SPK → v5 converter (convert, rewrap-v5, inspect, dump)
+  jpl <command>           alias of spk (convert)
 
 options:
   --root <dir>            repository root (default: .)
@@ -69,6 +76,12 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    if arguments.first().map(String::as_str) == Some("elpmpp02") {
+        let report = elpmpp02::run_cli(&arguments[1..])?;
+        print!("{report}");
+        return Ok(());
+    }
+
     if arguments.first().map(String::as_str) == Some("planetary") {
         let report = planetary::run_cli(&arguments[1..])?;
         print!("{report}");
@@ -77,6 +90,15 @@ fn run() -> Result<(), String> {
 
     if arguments.first().map(String::as_str) == Some("vsop87") {
         let report = vsop87::run_cli(&arguments[1..])?;
+        print!("{report}");
+        return Ok(());
+    }
+
+    if matches!(
+        arguments.first().map(String::as_str),
+        Some("spk") | Some("jpl")
+    ) {
+        let report = spk::run_cli(&arguments[1..])?;
         print!("{report}");
         return Ok(());
     }
@@ -169,10 +191,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn usage_mentions_rev3_commands() {
-        assert!(USAGE.contains("schema-6 rev3"));
+    fn usage_mentions_v5_commands() {
+        assert!(USAGE.contains("v5"));
         assert!(USAGE.contains("planetary"));
         assert!(USAGE.contains("vsop87"));
         assert!(USAGE.contains("elp82b"));
+        assert!(USAGE.contains("elpmpp02"));
+        assert!(USAGE.contains("jpl"));
     }
 }

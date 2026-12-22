@@ -97,7 +97,126 @@ impl MultiArgBank<'_> {
     }
 }
 
+/// Column layout of a pre-expanded polynomial-phase bank.
+///
+/// A multi-argument bank whose fundamental arguments are polynomials in the
+/// theory time variable can be expanded once into a degree-`4` phase
+/// polynomial per term:
+///
+/// ```text
+/// phase_i(t) = c0_i + c1_i*t + c2_i*t^2 + c3_i*t^3 + c4_i*t^4
+/// sum(t)     = sum_i A_i * trig(phase_i(t))
+/// rate(t)    = sum_i A_i * phase_i'(t) * trig'(phase_i(t))
+/// ```
+///
+/// `coefficients` stores the five `f64` coefficient planes back to back, each
+/// of `count` terms (`c_k` at `coefficients[k * count .. (k + 1) * count]`).
+/// The expansion is lossless: it is exact floating-point algebra of the
+/// original argument polynomials, and every evaluation still uses full `f64`
+/// phases and the selected `sin`/`cos` kernel.
+///
+/// The caller is responsible for expanding the coefficients in the same
+/// rounding order as its reference model. The struct does not validate or
+/// copy the planes; [`PolyPhaseBank::is_consistent`] and
+/// [`KernelSet::poly_phase`] check the layout.
+///
+/// # Example
+///
+/// ```
+/// use octant_series::{KernelSet, PolyPhaseBank, Strategy};
+///
+/// // One term with phase(t) = pi/2 * t^1.
+/// let coefficients = [0.0, core::f64::consts::FRAC_PI_2, 0.0, 0.0, 0.0];
+/// let bank = PolyPhaseBank {
+///     coefficients: &coefficients,
+///     count: 1,
+///     cosine: false,
+/// };
+/// assert!(bank.is_consistent());
+/// let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+/// let (value, rate) = kernel.poly_phase(&bank, 1.0, &[1.0]);
+/// assert!((value - 1.0).abs() < 1e-15);
+/// assert!(rate.abs() < 1e-14);
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct PolyPhaseBank<'a> {
+    /// Five coefficient planes (`t^0..=t^4`), each of `count` `f64` values.
+    pub coefficients: &'a [f64],
+    /// Number of terms; also the stride between coefficient planes.
+    pub count: usize,
+    /// `true` to evaluate `cos`, `false` for `sin`.
+    pub cosine: bool,
+}
+
+impl PolyPhaseBank<'_> {
+    /// Checks that `coefficients` holds exactly five planes of `count` terms.
+    #[must_use]
+    pub fn is_consistent(&self) -> bool {
+        self.count.checked_mul(5) == Some(self.coefficients.len())
+    }
+
+    /// Returns the coefficient plane for `t^k` (`k <= 4`).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `k > 4` or the bank is inconsistent.
+    #[inline]
+    #[must_use]
+    pub fn plane(&self, k: usize) -> &[f64] {
+        assert!(self.is_consistent(), "inconsistent polynomial-phase bank");
+        assert!(k < 5, "polynomial phase degree is 4");
+        &self.coefficients[k * self.count..(k + 1) * self.count]
+    }
+}
+
 impl KernelSet {
+    /// Evaluates a pre-expanded polynomial-phase bank.
+    ///
+    /// Computes `sum_i A_i * trig(Σ_k c_ki * t^k)` and its derivative with
+    /// respect to `t`, where `trig` is `cos` when [`PolyPhaseBank::cosine`] is
+    /// true and `sin` otherwise. `coefficients` holds the five planes described
+    /// by [`PolyPhaseBank`]; `amplitudes` holds one effective amplitude per
+    /// term. The bank is read in place without allocating.
+    ///
+    /// This is the same algebraic model as [`KernelSet::multi_arg_phase`] with
+    /// the argument polynomials expanded per term once at load time. It uses
+    /// the selected `sin`/`cos` strategy and keeps full `f64` accuracy.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the bank columns are inconsistent or when `amplitudes`
+    /// does not have one entry per term.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use octant_series::{KernelSet, PolyPhaseBank, Strategy};
+    ///
+    /// let coefficients = [0.5, 1.0, 0.0, 0.0, 0.0];
+    /// let bank = PolyPhaseBank {
+    ///     coefficients: &coefficients,
+    ///     count: 1,
+    ///     cosine: false,
+    /// };
+    /// let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    /// let (value, rate) = kernel.poly_phase(&bank, 0.0, &[2.0]);
+    /// assert_eq!(value, 2.0 * 0.5_f64.sin());
+    /// assert_eq!(rate, 2.0 * 1.0 * 0.5_f64.cos());
+    /// ```
+    #[inline]
+    #[must_use]
+    pub fn poly_phase(self, bank: &PolyPhaseBank<'_>, t: f64, amplitudes: &[f64]) -> (f64, f64) {
+        assert!(bank.is_consistent(), "inconsistent polynomial-phase bank");
+        assert_eq!(amplitudes.len(), bank.count, "one amplitude per term");
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        {
+            if let Some(result) = super::x86::poly_phase(self.strategy(), bank, t, amplitudes) {
+                return result;
+            }
+        }
+        portable_poly(self, bank, t, amplitudes)
+    }
+
     /// Evaluates a multi-argument bank.
     ///
     /// Computes `sum_i A_i * trig(phase_i + Σ_j m_ji * value_j)` and its
@@ -215,6 +334,41 @@ pub(crate) fn portable(
             phase_rate += multiplier * value_rates[argument];
         }
         let (sine, cosine) = super::portable::sin_cos(phase);
+        if bank.cosine {
+            sum += gain * cosine;
+            rate -= gain * phase_rate * sine;
+        } else {
+            sum += gain * sine;
+            rate += gain * phase_rate * cosine;
+        }
+    }
+    (sum, rate)
+}
+
+/// Portable polynomial-phase evaluation: one term at a time, using the
+/// kernel set's scalar `sin`/`cos` (portable, SSE4.1 or platform reference).
+pub(crate) fn portable_poly(
+    kernel: KernelSet,
+    bank: &PolyPhaseBank<'_>,
+    t: f64,
+    amplitudes: &[f64],
+) -> (f64, f64) {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let t4 = t3 * t;
+    let c0 = bank.plane(0);
+    let c1 = bank.plane(1);
+    let c2 = bank.plane(2);
+    let c3 = bank.plane(3);
+    let c4 = bank.plane(4);
+    let mut sum = 0.0;
+    let mut rate = 0.0;
+    for index in 0..bank.count {
+        let phase = c0[index] + c1[index] * t + c2[index] * t2 + c3[index] * t3 + c4[index] * t4;
+        let phase_rate =
+            c1[index] + c2[index] * (2.0 * t) + c3[index] * (3.0 * t2) + c4[index] * (4.0 * t3);
+        let gain = amplitudes[index];
+        let (sine, cosine) = kernel.sin_cos(phase);
         if bank.cosine {
             sum += gain * cosine;
             rate -= gain * phase_rate * sine;

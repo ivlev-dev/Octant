@@ -106,8 +106,8 @@ fn rejects_a_wrong_term_schema() {
         }],
         |record| record[8..10].copy_from_slice(&3_u16.to_le_bytes()),
     );
-    // The generic reader validates a schema-3 bank first, so any parse error is
-    // acceptable here; what matters is that a non-schema-6 section is rejected.
+    // The generic reader validates the term schema first, so any parse error is
+    // acceptable here; what matters is that a non-universal schema is rejected.
     assert!(Planetary::from_bytes(&bytes).is_err());
 }
 
@@ -156,7 +156,7 @@ fn rejects_a_non_millennium_time_unit() {
                 c: 1.0,
             }],
         }],
-        |record| record[99] = 2,
+        |record| record[71] = 2,
     );
     match Planetary::from_bytes(&bytes) {
         Err(DataError::BadTimeUnit { found }) => assert_eq!(found, 2),

@@ -1,6 +1,6 @@
-//! Schema-6 revision-3 zero-plane handling on synthetic ELP containers.
+//! Universal v4 zero-plane handling on synthetic ELP containers.
 //!
-//! The shipped rev3 data omit the main-problem phase and calibration-bias
+//! The shipped data omit the main-problem phase and calibration-bias
 //! planes (`ZERO_B`/`ZERO_CAL_B`) and the perturbation cosine planes
 //! (`ZERO_C`). These tests pin that the parser, audit accessors and evaluator
 //! treat them as logical zeros without reading bytes, while calibration

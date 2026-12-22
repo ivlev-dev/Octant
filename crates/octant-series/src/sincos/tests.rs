@@ -531,6 +531,296 @@ fn four_date_u16_rejects_out_of_range_index() {
     let _ = kernel.sum_terms_4dates_u16(&[1.0], &[1.0], &[1], &[FourDateTrig::zero()]);
 }
 
+#[test]
+fn single_date_term_sums_match_scalar_for_every_layout() {
+    // Covers empty banks, every tail residue, short vector chunks and a long
+    // bank; separate planes, interleaved pairs and the zero-plane variants.
+    let cases = [
+        (1_usize, 0_usize),
+        (1, 1),
+        (1, 3),
+        (1, 4),
+        (3, 2),
+        (3, 3),
+        (3, 4),
+        (5, 5),
+        (7, 7),
+        (7, 8),
+        (7, 9),
+        (17, 37),
+        (257, 4_003),
+    ];
+    for (args, terms) in cases {
+        let trig: std::vec::Vec<[f64; 2]> = (0..args)
+            .map(|arg| {
+                let (sin, cos) = portable::sin_cos(0.13 * (arg * 17) as f64 - 0.75);
+                [sin, cos]
+            })
+            .collect();
+        let sine: std::vec::Vec<f64> = samples(terms, 2.0, 0x3000 + terms as u64);
+        let cosine: std::vec::Vec<f64> = samples(terms, 2.0, 0x4000 + terms as u64);
+        let index: std::vec::Vec<u16> = if terms == 0 {
+            std::vec::Vec::new()
+        } else {
+            (0..terms)
+                .map(|term| ((term * 5 + 1) % args) as u16)
+                .collect()
+        };
+        let mut pairs = std::vec::Vec::with_capacity(terms * 2);
+        for term in 0..terms {
+            pairs.push(sine[term]);
+            pairs.push(cosine[term]);
+        }
+
+        let scalar = reference::KERNELS;
+        let expected_u16 = scalar.sum_terms_1date_u16(&sine, &cosine, &index, &trig);
+        let expected_pairs = scalar.sum_terms_1date_pairs(&pairs, &index, &trig);
+        let expected_sine = scalar.sum_terms_1date_sine(&sine, &index, &trig);
+        let expected_cosine = scalar.sum_terms_1date_cosine(&cosine, &index, &trig);
+
+        // The pair layout and separate planes must agree bit for bit.
+        assert_eq!(expected_u16.to_bits(), expected_pairs.to_bits());
+        for kernel in kernels() {
+            let got_u16 = kernel.sum_terms_1date_u16(&sine, &cosine, &index, &trig);
+            let got_pairs = kernel.sum_terms_1date_pairs(&pairs, &index, &trig);
+            let got_sine = kernel.sum_terms_1date_sine(&sine, &index, &trig);
+            let got_cosine = kernel.sum_terms_1date_cosine(&cosine, &index, &trig);
+            assert_eq!(
+                got_u16.to_bits(),
+                expected_u16.to_bits(),
+                "{} u16 args={args} terms={terms}",
+                kernel.name()
+            );
+            assert_eq!(
+                got_pairs.to_bits(),
+                expected_pairs.to_bits(),
+                "{} pairs args={args} terms={terms}",
+                kernel.name()
+            );
+            assert_eq!(
+                got_sine.to_bits(),
+                expected_sine.to_bits(),
+                "{} sine args={args} terms={terms}",
+                kernel.name()
+            );
+            assert_eq!(
+                got_cosine.to_bits(),
+                expected_cosine.to_bits(),
+                "{} cosine args={args} terms={terms}",
+                kernel.name()
+            );
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "index plane must have the same length as the amplitudes")]
+fn single_date_u16_rejects_mismatched_index() {
+    let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    let _ = kernel.sum_terms_1date_u16(&[1.0], &[1.0], &[0, 0], &[[0.0, 1.0]]);
+}
+
+#[test]
+#[should_panic(expected = "pairs must hold one (sin, cos) pair per term")]
+fn single_date_pairs_rejects_odd_pairs() {
+    let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    let _ = kernel.sum_terms_1date_pairs(&[1.0], &[0], &[[0.0, 1.0]]);
+}
+
+#[test]
+#[should_panic]
+fn single_date_select_kernel_rejects_out_of_range_index() {
+    let kernel = KernelSet::select(0.0);
+    let _ = kernel.sum_terms_1date_u16(
+        &[1.0, 2.0, 3.0, 4.0],
+        &[1.0; 4],
+        &[0, 0, 0, 1],
+        &[[0.0, 1.0]],
+    );
+}
+
+#[test]
+fn validated_term_indices_checks_the_whole_plane_once() {
+    let indices = [0_u16, 5, 2, 3];
+    let token = KernelSet::validate_term_indices(&indices, 6).expect("in range");
+    assert_eq!(token.as_slice(), &indices);
+    assert_eq!(token.len(), indices.len());
+    assert!(!token.is_empty());
+    assert_eq!(token.table_len(), 6);
+    for too_short in 0..=5 {
+        assert!(
+            KernelSet::validate_term_indices(&indices, too_short).is_none(),
+            "table length {too_short} must reject index 5"
+        );
+    }
+    // Every u16 fits below 65_536 and the token caps the requirement there.
+    let high = [u16::MAX, 0];
+    let token = KernelSet::validate_term_indices(&high, usize::from(u16::MAX) + 1)
+        .expect("all u16 values fit");
+    assert_eq!(token.table_len(), 1 << 16);
+    assert!(KernelSet::validate_term_indices(&high, usize::from(u16::MAX)).is_none());
+    let token = KernelSet::validate_term_indices(&high, usize::MAX).expect("capped");
+    assert_eq!(token.table_len(), 1 << 16);
+
+    let empty: [u16; 0] = [];
+    let token = KernelSet::validate_term_indices(&empty, 0).expect("empty always valid");
+    assert!(token.is_empty());
+    assert_eq!(token.len(), 0);
+    assert_eq!(token.table_len(), 0);
+}
+
+#[test]
+fn prevalidated_single_date_sums_match_checked_paths_bit_for_bit() {
+    let cases = [
+        (1_usize, 0_usize),
+        (1, 1),
+        (1, 3),
+        (1, 4),
+        (3, 5),
+        (7, 9),
+        (17, 37),
+        (257, 4_003),
+    ];
+    for (args, terms) in cases {
+        let trig: std::vec::Vec<[f64; 2]> = (0..args)
+            .map(|arg| {
+                let (sin, cos) = portable::sin_cos(0.13 * (arg * 17) as f64 - 0.75);
+                [sin, cos]
+            })
+            .collect();
+        let sine: std::vec::Vec<f64> = samples(terms, 2.0, 0x5000 + terms as u64);
+        let cosine: std::vec::Vec<f64> = samples(terms, 2.0, 0x6000 + terms as u64);
+        let index: std::vec::Vec<u16> = if terms == 0 {
+            std::vec::Vec::new()
+        } else {
+            (0..terms)
+                .map(|term| ((term * 5 + 1) % args) as u16)
+                .collect()
+        };
+        let mut pairs = std::vec::Vec::with_capacity(terms * 2);
+        for term in 0..terms {
+            pairs.push(sine[term]);
+            pairs.push(cosine[term]);
+        }
+        let token = KernelSet::validate_term_indices(&index, args).expect("indices in range");
+        for kernel in kernels() {
+            let want_u16 = kernel.sum_terms_1date_u16(&sine, &cosine, &index, &trig);
+            let want_pairs = kernel.sum_terms_1date_pairs(&pairs, &index, &trig);
+            let want_sine = kernel.sum_terms_1date_sine(&sine, &index, &trig);
+            let want_cosine = kernel.sum_terms_1date_cosine(&cosine, &index, &trig);
+            let got_u16 = kernel.sum_terms_1date_u16_prevalidated(&sine, &cosine, &token, &trig);
+            let got_pairs = kernel.sum_terms_1date_pairs_prevalidated(&pairs, &token, &trig);
+            let got_sine = kernel.sum_terms_1date_sine_prevalidated(&sine, &token, &trig);
+            let got_cosine = kernel.sum_terms_1date_cosine_prevalidated(&cosine, &token, &trig);
+            assert_eq!(
+                got_u16.to_bits(),
+                want_u16.to_bits(),
+                "{} u16",
+                kernel.name()
+            );
+            assert_eq!(
+                got_pairs.to_bits(),
+                want_pairs.to_bits(),
+                "{} pairs",
+                kernel.name()
+            );
+            assert_eq!(
+                got_sine.to_bits(),
+                want_sine.to_bits(),
+                "{} sine",
+                kernel.name()
+            );
+            assert_eq!(
+                got_cosine.to_bits(),
+                want_cosine.to_bits(),
+                "{} cosine",
+                kernel.name()
+            );
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "trig table is shorter than the validated argument table")]
+fn prevalidated_u16_rejects_short_trig_table() {
+    let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    let token = KernelSet::validate_term_indices(&[1_u16], 2).expect("in range");
+    let _ = kernel.sum_terms_1date_u16_prevalidated(&[1.0], &[1.0], &token, &[[0.0, 1.0]]);
+}
+
+#[test]
+#[should_panic(expected = "trig table is shorter than the validated argument table")]
+fn prevalidated_pairs_rejects_short_trig_table() {
+    let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    let token = KernelSet::validate_term_indices(&[1_u16], 2).expect("in range");
+    let _ = kernel.sum_terms_1date_pairs_prevalidated(&[1.0, 2.0], &token, &[[0.0, 1.0]]);
+}
+
+#[test]
+#[should_panic(expected = "trig table is shorter than the validated argument table")]
+fn prevalidated_sine_rejects_short_trig_table() {
+    let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    let token = KernelSet::validate_term_indices(&[1_u16], 2).expect("in range");
+    let _ = kernel.sum_terms_1date_sine_prevalidated(&[1.0], &token, &[[0.0, 1.0]]);
+}
+
+#[test]
+#[should_panic(expected = "trig table is shorter than the validated argument table")]
+fn prevalidated_cosine_rejects_short_trig_table() {
+    let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    let token = KernelSet::validate_term_indices(&[1_u16], 2).expect("in range");
+    let _ = kernel.sum_terms_1date_cosine_prevalidated(&[1.0], &token, &[[0.0, 1.0]]);
+}
+
+#[test]
+#[should_panic(expected = "index plane must have the same length as the amplitudes")]
+fn prevalidated_u16_rejects_mismatched_amplitudes() {
+    let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    let token = KernelSet::validate_term_indices(&[0_u16], 1).expect("in range");
+    let _ =
+        kernel.sum_terms_1date_u16_prevalidated(&[1.0, 2.0], &[1.0, 2.0], &token, &[[0.0, 1.0]]);
+}
+
+#[test]
+#[should_panic(expected = "pairs must hold one (sin, cos) pair per term")]
+fn prevalidated_pairs_rejects_mismatched_pairs() {
+    let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    let token = KernelSet::validate_term_indices(&[0_u16], 1).expect("in range");
+    let _ = kernel.sum_terms_1date_pairs_prevalidated(&[1.0], &token, &[[0.0, 1.0]]);
+}
+
+#[test]
+fn prevalidated_empty_bank_accepts_empty_trig() {
+    let kernel = KernelSet::of(Strategy::Scalar).expect("scalar");
+    let empty: [u16; 0] = [];
+    let token = KernelSet::validate_term_indices(&empty, 0).expect("empty");
+    let trig: [[f64; 2]; 0] = [];
+    assert_eq!(
+        kernel
+            .sum_terms_1date_u16_prevalidated(&[], &[], &token, &trig)
+            .to_bits(),
+        0.0_f64.to_bits()
+    );
+    assert_eq!(
+        kernel
+            .sum_terms_1date_pairs_prevalidated(&[], &token, &trig)
+            .to_bits(),
+        0.0_f64.to_bits()
+    );
+    assert_eq!(
+        kernel
+            .sum_terms_1date_sine_prevalidated(&[], &token, &trig)
+            .to_bits(),
+        0.0_f64.to_bits()
+    );
+    assert_eq!(
+        kernel
+            .sum_terms_1date_cosine_prevalidated(&[], &token, &trig)
+            .to_bits(),
+        0.0_f64.to_bits()
+    );
+}
+
 fn f64_bytes(values: &[f64]) -> std::vec::Vec<u8> {
     let mut bytes = std::vec::Vec::with_capacity(values.len() * 8);
     for &value in values {
@@ -690,4 +980,165 @@ fn multi_arg_phase_rejects_inconsistent_bank() {
         cosine: false,
     };
     let _ = kernel.multi_arg_phase(&bank, &[0.0], &[0.0], &[1.0, 1.0]);
+}
+
+fn poly_fixture(count: usize, seed: u64) -> (std::vec::Vec<f64>, std::vec::Vec<f64>) {
+    let coefficients = samples(5 * count, 2.5, seed);
+    let amplitudes = samples(count, 1.25, seed ^ 0x5a5a);
+    (coefficients, amplitudes)
+}
+
+#[test]
+fn poly_bank_layout_checks() {
+    use crate::PolyPhaseBank;
+
+    let good = PolyPhaseBank {
+        coefficients: &[0.0; 10],
+        count: 2,
+        cosine: false,
+    };
+    assert!(good.is_consistent());
+    assert_eq!(good.plane(4).len(), 2);
+    let short = PolyPhaseBank {
+        coefficients: &[0.0; 9],
+        count: 2,
+        cosine: false,
+    };
+    assert!(!short.is_consistent());
+    let overflow = PolyPhaseBank {
+        coefficients: &[],
+        count: usize::MAX,
+        cosine: false,
+    };
+    assert!(!overflow.is_consistent());
+}
+
+#[test]
+#[should_panic(expected = "inconsistent polynomial-phase bank")]
+fn poly_phase_rejects_inconsistent_bank() {
+    use crate::{KernelSet, PolyPhaseBank};
+
+    let kernel = KernelSet::of(crate::Strategy::Scalar).expect("scalar");
+    let bank = PolyPhaseBank {
+        coefficients: &[0.0; 4],
+        count: 1,
+        cosine: false,
+    };
+    let _ = kernel.poly_phase(&bank, 0.0, &[1.0]);
+}
+
+#[test]
+#[should_panic(expected = "one amplitude per term")]
+fn poly_phase_rejects_amplitude_length_mismatch() {
+    use crate::{KernelSet, PolyPhaseBank};
+
+    let kernel = KernelSet::of(crate::Strategy::Scalar).expect("scalar");
+    let bank = PolyPhaseBank {
+        coefficients: &[0.0; 5],
+        count: 1,
+        cosine: false,
+    };
+    let _ = kernel.poly_phase(&bank, 0.0, &[1.0, 2.0]);
+}
+
+#[test]
+fn poly_scalar_matches_manual_formula_bit_for_bit() {
+    use crate::{KernelSet, PolyPhaseBank};
+
+    let count = 19;
+    let (coefficients, amplitudes) = poly_fixture(count, 0x7001);
+    let t = 0.37_f64;
+    let scalar = KernelSet::of(Strategy::Scalar).expect("scalar");
+    for cosine in [false, true] {
+        let bank = PolyPhaseBank {
+            coefficients: &coefficients,
+            count,
+            cosine,
+        };
+        let (got_value, got_rate) = scalar.poly_phase(&bank, t, &amplitudes);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let t4 = t3 * t;
+        let mut want_value = 0.0_f64;
+        let mut want_rate = 0.0_f64;
+        for term in 0..count {
+            let phase = coefficients[term]
+                + coefficients[count + term] * t
+                + coefficients[2 * count + term] * t2
+                + coefficients[3 * count + term] * t3
+                + coefficients[4 * count + term] * t4;
+            let phase_rate = coefficients[count + term]
+                + coefficients[2 * count + term] * (2.0 * t)
+                + coefficients[3 * count + term] * (3.0 * t2)
+                + coefficients[4 * count + term] * (4.0 * t3);
+            let gain = amplitudes[term];
+            let (sine, cos) = portable::sin_cos(phase);
+            if cosine {
+                want_value += gain * cos;
+                want_rate -= gain * phase_rate * sine;
+            } else {
+                want_value += gain * sine;
+                want_rate += gain * phase_rate * cos;
+            }
+        }
+        assert_eq!(got_value.to_bits(), want_value.to_bits(), "cosine={cosine}");
+        assert_eq!(got_rate.to_bits(), want_rate.to_bits(), "cosine={cosine}");
+    }
+}
+
+#[test]
+fn poly_kernels_agree_across_counts_and_tails() {
+    use crate::{KernelSet, PolyPhaseBank};
+
+    let scalar = KernelSet::of(Strategy::Scalar).expect("scalar");
+    for count in [0_usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 37] {
+        let (coefficients, amplitudes) = poly_fixture(count, 0x7100 + count as u64);
+        let t = -0.613_f64;
+        let scale: f64 = amplitudes.iter().map(|a| a.abs()).sum::<f64>().max(1.0);
+        for cosine in [false, true] {
+            let bank = PolyPhaseBank {
+                coefficients: &coefficients,
+                count,
+                cosine,
+            };
+            let (want_value, want_rate) = scalar.poly_phase(&bank, t, &amplitudes);
+            for kernel in kernels() {
+                let (got_value, got_rate) = kernel.poly_phase(&bank, t, &amplitudes);
+                let tolerance = 1.0e-11 * scale;
+                assert!(
+                    (got_value - want_value).abs() <= tolerance,
+                    "{} count={count} cosine={cosine} value: {got_value} vs {want_value}",
+                    kernel.name()
+                );
+                assert!(
+                    (got_rate - want_rate).abs() <= tolerance,
+                    "{} count={count} cosine={cosine} rate: {got_rate} vs {want_rate}",
+                    kernel.name()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn poly_reference_strategy_handles_large_phases() {
+    use crate::{KernelSet, PolyPhaseBank};
+
+    let reference = KernelSet::of(Strategy::Reference).expect("reference");
+    let coefficient = core::f64::consts::TAU;
+    let coefficients = [0.0, coefficient, 0.0, 0.0, 0.0];
+    let bank = PolyPhaseBank {
+        coefficients: &coefficients,
+        count: 1,
+        cosine: true,
+    };
+    // phase(t) = TAU * 5e7 radians: the platform/reference kernel must reduce it.
+    let t = 5.0e7_f64;
+    let (value, rate) = reference.poly_phase(&bank, t, &[1.0]);
+    let phase = coefficient * t;
+    assert!((value - phase.cos()).abs() < 1.0e-12, "value {value}");
+    assert!(
+        (rate - coefficient * -phase.sin()).abs() < 1.0e-12,
+        "rate {rate}"
+    );
 }

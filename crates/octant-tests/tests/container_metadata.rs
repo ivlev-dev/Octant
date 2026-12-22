@@ -1,14 +1,14 @@
-//! Shipped containers use the explicit schema-6 revision-3 layout.
+//! Shipped containers use the explicit format-4 layout.
 //!
-//! Every section is a linear per-term bank (`term_schema = 6`,
-//! `bank_mode = 2`, `time_unit = millennium`, `S = 0`, `C = A`,
+//! Every section is a linear per-term analytical bank (`term_schema = 8`,
+//! `bank_kind = 1`, `bank_mode = 2`, `time_unit = millennium`, `S = 0`, `C = A`,
 //! `phi0 = B`, `phi1 = C`). The checks inspect the raw section records as well
 //! as the decoded bank so that an accidental fallback to the v1 AoS layout
 //! cannot hide.
 
 use octant_data::{
-    Container, HEADER_LEN, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2,
-    Schema6View, Verify,
+    Container, FORMAT_VERSION_V5, HEADER_LEN, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION,
+    SECTION_LEN, Schema6View, Verify,
 };
 use octant_tests::{Variant, a, b, c, d, e, load_bytes};
 
@@ -76,7 +76,7 @@ fn section_metadata_is_explicit_and_consistent() {
         let bytes = load_bytes(expected.variant);
         let container =
             Container::parse(&bytes, Verify::Payload).expect("container parses with checksum");
-        assert_eq!(container.header().format_version, 3);
+        assert_eq!(container.header().format_version, FORMAT_VERSION_V5);
         assert_eq!(container.header().theory_id, expected.theory_id);
         assert_eq!(container.section_count(), expected.section_count);
         assert_eq!(container.header().total_len as usize, bytes.len());
@@ -84,8 +84,8 @@ fn section_metadata_is_explicit_and_consistent() {
         let mut total_terms = 0_u64;
         let mut bodies = Vec::new();
         for (index, section) in container.sections().enumerate() {
-            let base = HEADER_LEN + index * SECTION_LEN_V2;
-            let raw = &bytes[base..base + SECTION_LEN_V2];
+            let base = HEADER_LEN + index * SECTION_LEN;
+            let raw = &bytes[base..base + SECTION_LEN];
 
             assert_ne!(
                 raw[3],
@@ -106,12 +106,22 @@ fn section_metadata_is_explicit_and_consistent() {
                 expected.variant.letter(),
                 raw[11]
             );
+            assert_eq!(raw[2], 0, "frame_scheme is the Octant legacy id");
+            assert_eq!(raw[10], 1, "bank_kind is analytical");
             assert_eq!(
-                raw[15],
-                0,
-                "VSOP87{} section {index} uses the legacy alternate coordinate slot",
+                i32::from_le_bytes(raw[12..16].try_into().expect("frame_id")),
+                i32::from(expected.frame),
+                "VSOP87{} section {index} frame_id",
                 expected.variant.letter()
             );
+            assert_eq!(raw[64..68], [0; 4], "series_id is zero");
+            assert_eq!(
+                u16::from_le_bytes(raw[68..70].try_into().expect("bank_mode")),
+                2,
+                "bank_mode is linear per-term"
+            );
+            assert!(raw[70] <= 5, "alpha is within the VSOP87 range");
+            assert_eq!(raw[71], 1, "time_unit is millennium");
 
             assert_eq!(section.coordinate_system, raw[3]);
             assert_eq!(section.coordinate, raw[11]);
@@ -119,10 +129,11 @@ fn section_metadata_is_explicit_and_consistent() {
             assert_eq!(section.units, 1);
             assert_eq!(section.time_scale, 1);
             assert_eq!(section.kind, 2);
-            assert_eq!(section.term_schema, 6);
-            assert_eq!(section.term_size, 0);
-            assert_eq!(raw[99], 1, "time_unit is millennium");
-            assert_eq!(raw[100], 2, "bank_mode is linear per-term");
+            assert_eq!(section.term_schema, 8);
+            assert_eq!(section.bank_kind, 1);
+            assert_eq!(section.target, 0);
+            assert_eq!(section.center, 0);
+            assert_eq!(section.series_id, 0);
             let plane_len = (section.term_count as usize * 8).next_multiple_of(64);
             assert_eq!(
                 section.term_len,

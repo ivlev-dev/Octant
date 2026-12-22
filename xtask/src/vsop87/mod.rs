@@ -43,7 +43,7 @@ const USAGE: &str = "\
 usage: cargo xtask vsop87 <command> [options]
 
 commands:
-  convert6                build five schema-6 rev3 containers + manifest + SHA256SUMS
+  convert6                build five octant v5 containers + manifest + SHA256SUMS
   check6                  verify raw hashes, rebuild, compare byte-for-byte and check terms
 
 options:
@@ -51,7 +51,7 @@ options:
   --out <dir>             output directory (default: data/vsop87/octant)
   -h, --help              print this help
 
-The containers use term_schema 6, bank_mode 2 (linear per-term phases) and
+The containers use term_schema 8, bank_mode 2 (linear per-term phases) and
 time_unit 1 (Julian millennium). `convert` and `check` are aliases for
 `vsop87 convert6` and `vsop87 check6`; the generated files are committed under
 data/vsop87/octant.

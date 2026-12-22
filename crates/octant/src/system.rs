@@ -1035,7 +1035,7 @@ impl<'a> System<'a> {
     /// Groups the targets of one date by theory.
     fn plan(&self, targets: &[Target]) -> Result<Plan<'a>, SystemError> {
         let mut groups: [Option<Group<'a>>; 4] = [None, None, None, None];
-        let mut moon_slots = Vec::new();
+        let mut moon_slots = InlineList::new(0);
         let mut max_arguments = 0_usize;
         for (slot, target) in targets.iter().enumerate() {
             match target {
@@ -1043,8 +1043,8 @@ impl<'a> System<'a> {
                     let dataset = self.dataset(*target)?;
                     let group = groups[theory_slot(*theory)].get_or_insert_with(|| Group {
                         dataset,
-                        bodies: Vec::new(),
-                        slots: Vec::new(),
+                        bodies: InlineList::new(Body::ALL[0]),
+                        slots: InlineList::new(0),
                     });
                     group.bodies.push(*body);
                     group.slots.push(slot);
@@ -1061,7 +1061,7 @@ impl<'a> System<'a> {
             .unwrap_or(0);
         Ok(Plan {
             width: targets.len(),
-            groups: groups.into_iter().flatten().collect(),
+            groups,
             moon_slots,
             max_arguments,
             max_bodies,
@@ -1300,25 +1300,26 @@ impl<'a> System<'a> {
         out: &mut [SystemState],
         scratch: &mut WorkerScratch,
     ) -> Result<(), SystemError> {
-        for group in &plan.groups {
-            let count = group.bodies.len();
+        for group in plan.groups.iter().flatten() {
+            let bodies = group.bodies.as_slice();
+            let count = bodies.len();
             scratch.states.resize(count, ZERO_PLANET);
             group
                 .dataset
                 .states_for_bodies_at_with(
-                    &group.bodies,
+                    bodies,
                     time,
                     &mut scratch.states[..count],
                     &mut scratch.workspace,
                 )
                 .map_err(SystemError::Planet)?;
-            for (value, &slot) in scratch.states[..count].iter().zip(&group.slots) {
+            for (value, &slot) in scratch.states[..count].iter().zip(group.slots.as_slice()) {
                 out[slot] = SystemState::Planet(*value);
             }
         }
 
         let moon = self.moon.ok_or(SystemError::MissingMoon)?;
-        for &slot in &plan.moon_slots {
+        for &slot in plan.moon_slots.as_slice() {
             out[slot] = SystemState::Moon(moon.state(time).map_err(SystemError::Moon)?);
         }
         Ok(())
@@ -1426,16 +1427,66 @@ const fn theory_slot(theory: Theory) -> usize {
 /// The targets of one date that share a planetary container.
 struct Group<'a> {
     dataset: &'a Planetary<'a>,
-    bodies: Vec<Body>,
-    slots: Vec<usize>,
+    bodies: InlineList<Body, INLINE_TARGETS>,
+    slots: InlineList<usize, INLINE_TARGETS>,
 }
+
+/// A small fixed-capacity list that spills to the heap only for long requests.
+struct InlineList<T: Copy, const N: usize> {
+    inline: [T; N],
+    len: usize,
+    heap: Option<Vec<T>>,
+}
+
+impl<T: Copy, const N: usize> InlineList<T, N> {
+    const fn new(empty: T) -> Self {
+        Self {
+            inline: [empty; N],
+            len: 0,
+            heap: None,
+        }
+    }
+
+    fn push(&mut self, value: T) {
+        if let Some(heap) = &mut self.heap {
+            heap.push(value);
+        } else if self.len < N {
+            self.inline[self.len] = value;
+            self.len += 1;
+        } else {
+            let mut heap = Vec::with_capacity(N.saturating_mul(2));
+            heap.extend_from_slice(&self.inline[..self.len]);
+            heap.push(value);
+            self.heap = Some(heap);
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match &self.heap {
+            Some(heap) => heap.as_slice(),
+            None => &self.inline[..self.len],
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
+/// Inline capacity for a date's target slots before spilling to the heap.
+const INLINE_TARGETS: usize = 16;
 
 /// A prepared [`Mode::Dates`] evaluation.
 struct Plan<'a> {
     /// Targets per date (the stride of the date-major matrix).
     width: usize,
-    groups: Vec<Group<'a>>,
-    moon_slots: Vec<usize>,
+    groups: [Option<Group<'a>>; 4],
+    moon_slots: InlineList<usize, INLINE_TARGETS>,
     /// Largest distinct-argument table among the requested bodies.
     max_arguments: usize,
     /// Largest number of bodies in one theory group.
@@ -1706,26 +1757,37 @@ mod tests {
     }
 
     #[test]
+    fn plan_spills_long_target_lists_to_the_heap() {
+        let system = System::new();
+        let targets = vec![Target::moon(); 20];
+        let plan = system.plan(&targets).expect("moon targets need no data");
+        assert_eq!(plan.width, 20);
+        assert!(plan.groups.iter().all(Option::is_none));
+        let expected: Vec<usize> = (0..20).collect();
+        assert_eq!(plan.moon_slots.as_slice(), expected.as_slice());
+    }
+
+    #[test]
     fn plan_is_empty_or_single_target() {
         let system = System::new();
 
         let empty = system.plan(&[]).expect("an empty request needs no data");
         assert_eq!(empty.width, 0);
-        assert!(empty.groups.is_empty());
+        assert!(empty.groups.iter().all(Option::is_none));
         assert!(empty.moon_slots.is_empty());
 
         let one = system
             .plan(&[Target::moon()])
             .expect("the Moon is not a planetary group");
         assert_eq!(one.width, 1);
-        assert!(one.groups.is_empty());
-        assert_eq!(one.moon_slots, [0]);
+        assert!(one.groups.iter().all(Option::is_none));
+        assert_eq!(one.moon_slots.as_slice(), [0]);
 
         let repeated = system
             .plan(&[Target::moon(), Target::moon()])
             .expect("the Moon is not a planetary group");
         assert_eq!(repeated.width, 2);
-        assert!(repeated.groups.is_empty());
-        assert_eq!(repeated.moon_slots, [0, 1]);
+        assert!(repeated.groups.iter().all(Option::is_none));
+        assert_eq!(repeated.moon_slots.as_slice(), [0, 1]);
     }
 }

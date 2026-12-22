@@ -6,21 +6,61 @@
 //! compression instructions when available, falling back to the portable
 //! software implementation otherwise; the `asm` feature is not needed (and
 //! pulls in a C toolchain plus a block-by-block wrapper). Every path computes
-//! the standard FIPS 180-4 SHA-256 digest. The `xtask` converter deliberately
-//! keeps its own zero-dependency
-//! SHA-256 implementation so that the data tool can be built before the library
-//! crates exist and without adding a dependency to the data pipeline. Both
-//! implementations follow FIPS 180-4; the known-answer vectors below pin the
-//! runtime side, while `xtask check` compares generated files byte-for-byte
-//! against the committed containers.
+//! the standard FIPS 180-4 SHA-256 digest. The `xtask` data tool uses the same
+//! pinned `sha2` crate (SHA-NI accelerated at run time) for input, chunk and
+//! root hashing; the known-answer vectors below pin this module, while
+//! `xtask check` compares generated files byte-for-byte against the committed
+//! containers.
 //!
-//! The container header stores the SHA-256 of `bytes[128..total_len]`
-//! (`payload_sha256`); [`crate::Container::parse`] with
-//! [`crate::Verify::Payload`] compares it using this module.
+//! Format v5 stores a chunked payload integrity tree. The payload content is
+//! split into fixed [`CHUNK_SIZE`] (4 MiB) chunks; the header stores the
+//! SHA-256 root over a domain-separated encoding of the chunk digests
+//! (`payload_sha256`), and the chunk digest table is stored after the content.
+//! [`crate::Container::parse`] with [`crate::Verify::Payload`] checks every
+//! chunk digest and the root using this module.
 
 use sha2::{Digest, Sha256};
 
 use crate::DataError;
+
+/// Size of one hashed payload chunk in bytes (4 MiB).
+pub const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+
+/// Size of one chunk (or root) SHA-256 digest in bytes.
+pub const CHUNK_DIGEST_LEN: usize = 32;
+
+/// Domain separator used when hashing the v5 chunk-digest root.
+pub const ROOT_DOMAIN: &[u8; 24] = b"OCTANT-V5-CHUNKED-SHA256";
+
+/// Streaming hasher for the v5 chunk-tree root digest.
+///
+/// The hashed byte string is [`ROOT_DOMAIN`], then `CHUNK_SIZE` as a
+/// little-endian `u64`, `hashed_len`, `chunk_count`, and every 32-byte chunk
+/// digest in order (all three integers are little-endian `u64`).
+pub(crate) struct RootHasher {
+    hasher: Sha256,
+}
+
+impl RootHasher {
+    pub(crate) fn new(hashed_len: u64, chunk_count: u64) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(ROOT_DOMAIN);
+        hasher.update((CHUNK_SIZE as u64).to_le_bytes());
+        hasher.update(hashed_len.to_le_bytes());
+        hasher.update(chunk_count.to_le_bytes());
+        Self { hasher }
+    }
+
+    pub(crate) fn update_digest(&mut self, digest: &[u8; CHUNK_DIGEST_LEN]) {
+        self.hasher.update(digest);
+    }
+
+    pub(crate) fn finish(self) -> [u8; 32] {
+        let mut output = [0_u8; 32];
+        output.copy_from_slice(self.hasher.finalize().as_slice());
+        output
+    }
+}
 
 /// Computes the SHA-256 digest of `bytes`.
 ///

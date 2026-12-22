@@ -1,6 +1,6 @@
 //! Per-body series storage and the two accumulation strategies.
 //!
-//! A section of a schema-6 revision-3 container holds one coordinate (`a`,
+//! A section of a universal v4 container holds one coordinate (`a`,
 //! `l`, `k`, `h`, `q`, `p`) for one time power. Its contribution is
 //!
 //! ```text
@@ -20,7 +20,14 @@
 //!
 //! * [`Strategy::Shared`] evaluates `sin`/`cos` once per **distinct argument**
 //!   and gathers the value for every term. With the AVX2 kernel the arguments
-//!   are processed four at a time.
+//!   are processed four at a time. The single-date section sum uses the
+//!   `KernelSet::sum_terms_1date_*` prevalidated kernels (SIMD on x86-64,
+//!   portable otherwise) with the same four-lane term grouping and fold order
+//!   as the byte-decoding fallback, so every path is bit-identical. The
+//!   index plane is validated once in [`SectionData::new`] against the body's
+//!   shared argument count, which lets the native little-endian path skip the
+//!   per-call max scan; the evaluation invariant is that `trig` holds
+//!   `arguments.len()` rows, checked by the kernel in O(1).
 //! * [`Strategy::Dense`] evaluates four **consecutive terms** per call, walking
 //!   the term order and gathering the argument of each. It is the
 //!   diagnostic/reference path: it is about 3x slower than `Shared`.
@@ -47,7 +54,7 @@ use octant_data::{DataError, F64Array, U16Array};
 
 use crate::eval::{Elements, normalise};
 use crate::theory::Body;
-use octant_series::{FourDateTrig, KernelSet};
+use octant_series::{FourDateTrig, KernelSet, ValidatedTermIndices};
 
 /// Number of terms evaluated per sine/cosine call.
 pub(crate) const LANES: usize = 4;
@@ -96,24 +103,29 @@ pub(crate) struct SectionData<'a> {
     zero_s: bool,
     /// Whether `C` is a logical all-zero plane.
     zero_c: bool,
+    /// The index plane prevalidated against the body's argument table once at
+    /// load time. Present only when [`U16Array::as_slice`] yields a native
+    /// little-endian slice; byte-decoding fallbacks stay on the checked path.
+    validated: Option<ValidatedTermIndices<'a>>,
 }
 
 impl<'a> SectionData<'a> {
-    /// Creates a section from a schema-6 revision-3 bank.
+    /// Creates a section from a universal v4 linear-shared bank.
     ///
     /// Rejects mismatched plane lengths (including a pair plane that is not
     /// `2 * count` elements or an interleaved view with a zero component).
     pub(crate) fn new(
         coordinate: u8,
         alpha: u8,
-        count: usize,
         index: U16Array<'a>,
         sine: F64Array<'a>,
         cosine: F64Array<'a>,
         pair: Option<F64Array<'a>>,
+        argument_count: usize,
     ) -> Result<Self, DataError> {
+        let count = index.len();
         let pair_len = count.checked_mul(2).ok_or(DataError::InvalidSection)?;
-        if index.len() != count || sine.len() != count || cosine.len() != count {
+        if sine.len() != count || cosine.len() != count {
             return Err(DataError::InvalidSection);
         }
         if let Some(pair) = pair {
@@ -121,6 +133,24 @@ impl<'a> SectionData<'a> {
                 return Err(DataError::InvalidSection);
             }
         }
+        // Validate the index plane once against the body's shared argument
+        // table. Native slices get a token that the single-date kernels reuse
+        // without re-scanning; unaligned/big-endian byte fallbacks are still
+        // checked here and keep decoding safely on every evaluation.
+        let validated = if let Some(slice) = index.as_slice() {
+            Some(
+                KernelSet::validate_term_indices(slice, argument_count)
+                    .ok_or(DataError::InvalidIndex)?,
+            )
+        } else {
+            if !index
+                .iter()
+                .all(|value| usize::from(value) < argument_count)
+            {
+                return Err(DataError::InvalidIndex);
+            }
+            None
+        };
         let zero_s = sine.is_zero();
         let zero_c = cosine.is_zero();
         Ok(Self {
@@ -133,6 +163,7 @@ impl<'a> SectionData<'a> {
             pair,
             zero_s,
             zero_c,
+            validated,
         })
     }
 
@@ -144,15 +175,22 @@ impl<'a> SectionData<'a> {
 
     /// Sums this section at one date with the shared argument table.
     ///
-    /// `trig` holds one interleaved `(sin, cos)` pair per distinct argument.
-    /// Native little-endian planes take the slice fast path; the byte-decoding
-    /// fallback uses the same four-lane grouping and fold order, so both are
-    /// bit-identical.
-    pub(crate) fn sum_terms(&self, trig: &[[f64; 2]]) -> f64 {
+    /// `trig` holds one interleaved `(sin, cos)` pair per distinct argument
+    /// (at least `arguments.len()` rows). Native little-endian planes take the
+    /// `KernelSet` prevalidated fast path (SIMD or portable, with the same
+    /// four-lane grouping and fold order); the token was validated once at
+    /// load time, so the single-date path does not rescan the index plane.
+    /// Unaligned/big-endian byte-decoding fallbacks keep the same grouping
+    /// and fold order, so all paths are bit-identical.
+    pub(crate) fn sum_terms(&self, trig: &[[f64; 2]], kernel: KernelSet) -> f64 {
         let count = self.count;
         if let Some(pair) = self.pair {
-            if let (Some(pairs), Some(index)) = (pair.as_slice(), self.index.as_slice()) {
-                return sum_terms_slices_pairs(&pairs[..count * 2], &index[..count], trig);
+            if let (Some(pairs), Some(indices)) = (pair.as_slice(), self.validated) {
+                return kernel.sum_terms_1date_pairs_prevalidated(
+                    &pairs[..count * 2],
+                    &indices,
+                    trig,
+                );
             }
             return sum_terms_planes_pairs(pair, self.index, count, trig);
         }
@@ -160,23 +198,30 @@ impl<'a> SectionData<'a> {
             return 0.0;
         }
         if self.zero_s {
-            if let (Some(cosine), Some(index)) = (self.cosine.as_slice(), self.index.as_slice()) {
-                return sum_terms_slices_cosine(&cosine[..count], &index[..count], trig);
+            if let (Some(cosine), Some(indices)) = (self.cosine.as_slice(), self.validated) {
+                return kernel.sum_terms_1date_cosine_prevalidated(
+                    &cosine[..count],
+                    &indices,
+                    trig,
+                );
             }
             return sum_terms_planes_cosine(self.cosine, self.index, count, trig);
         }
         if self.zero_c {
-            if let (Some(sine), Some(index)) = (self.sine.as_slice(), self.index.as_slice()) {
-                return sum_terms_slices_sine(&sine[..count], &index[..count], trig);
+            if let (Some(sine), Some(indices)) = (self.sine.as_slice(), self.validated) {
+                return kernel.sum_terms_1date_sine_prevalidated(&sine[..count], &indices, trig);
             }
             return sum_terms_planes_sine(self.sine, self.index, count, trig);
         }
-        if let (Some(sine), Some(cosine), Some(index)) = (
-            self.sine.as_slice(),
-            self.cosine.as_slice(),
-            self.index.as_slice(),
-        ) {
-            return sum_terms_slices_u16(&sine[..count], &cosine[..count], &index[..count], trig);
+        if let (Some(sine), Some(cosine), Some(indices)) =
+            (self.sine.as_slice(), self.cosine.as_slice(), self.validated)
+        {
+            return kernel.sum_terms_1date_u16_prevalidated(
+                &sine[..count],
+                &cosine[..count],
+                &indices,
+                trig,
+            );
         }
         sum_terms_planes_u16(self.sine, self.cosine, self.index, count, trig)
     }
@@ -311,6 +356,37 @@ impl<'a> SectionData<'a> {
         let count = self.count;
         let mut acc = [0.0_f64; LANES];
         let mut done = 0;
+        // Full 32-term chunks compute all phases and evaluate one
+        // `sin_cos_batch` call instead of a function-pointer call every four
+        // terms. The per-lane accumulation order and every kernel result match
+        // the four-term loop below, so the output stays bit-identical.
+        const DENSE_CHUNK: usize = 32;
+        let mut phases = [0.0_f64; DENSE_CHUNK];
+        let mut s_buf = [0.0_f64; DENSE_CHUNK];
+        let mut c_buf = [0.0_f64; DENSE_CHUNK];
+        let mut sin_buf = [0.0_f64; DENSE_CHUNK];
+        let mut cos_buf = [0.0_f64; DENSE_CHUNK];
+        while done + DENSE_CHUNK <= count {
+            for lane in 0..DENSE_CHUNK {
+                let (s_lane, c_lane, argument) = term(done + lane);
+                let (phase0, phase1) = arguments.pair(usize::from(argument)).unwrap_or((0.0, 0.0));
+                phases[lane] = phase0 + phase1 * t;
+                s_buf[lane] = s_lane;
+                c_buf[lane] = c_lane;
+            }
+            kernel.sin_cos_batch(&phases, &mut sin_buf, &mut cos_buf);
+            for lane in 0..DENSE_CHUNK {
+                acc[lane % LANES] += contribution(
+                    s_buf[lane],
+                    c_buf[lane],
+                    sin_buf[lane],
+                    cos_buf[lane],
+                    self.zero_s,
+                    self.zero_c,
+                );
+            }
+            done += DENSE_CHUNK;
+        }
         while done + LANES <= count {
             let mut phases = [0.0_f64; LANES];
             let mut s = [0.0_f64; LANES];
@@ -382,7 +458,7 @@ impl BodyData<'_> {
     /// Elements at `t` (in the section time unit) with the shared table.
     ///
     /// `trig` must hold `self.arguments.len()` interleaved `(sin, cos)` pairs.
-    pub(crate) fn elements_shared(&self, t: f64, trig: &[[f64; 2]]) -> Elements {
+    pub(crate) fn elements_shared(&self, t: f64, trig: &[[f64; 2]], kernel: KernelSet) -> Elements {
         let mut powers = [1.0_f64; 21];
         for index in 1..21 {
             powers[index] = t * powers[index - 1];
@@ -391,7 +467,7 @@ impl BodyData<'_> {
         for section in &self.sections {
             let scale = powers[usize::from(section.alpha)];
             let coordinate = usize::from(section.coordinate) - 1;
-            out[coordinate] += scale * section.sum_terms(trig);
+            out[coordinate] += scale * section.sum_terms(trig, kernel);
         }
         out[1] = normalise(out[1]);
         out
@@ -520,123 +596,9 @@ fn fold_4dates(acc: [[f64; 4]; LANES]) -> [f64; 4] {
     out
 }
 
-/// Gathers `Σ (S·sin[arg] + C·cos[arg])` from native `u16` planes, four terms
-/// per iteration with independent accumulators.
-#[inline]
-fn sum_terms_slices_u16(sine: &[f64], cosine: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
-    let mut acc = [0.0_f64; LANES];
-    let mut s_chunks = sine.chunks_exact(LANES);
-    let mut c_chunks = cosine.chunks_exact(LANES);
-    let mut i_chunks = index.chunks_exact(LANES);
-
-    for ((s, c), indices) in s_chunks
-        .by_ref()
-        .zip(c_chunks.by_ref())
-        .zip(i_chunks.by_ref())
-    {
-        let sc0 = trig[usize::from(indices[0])];
-        let sc1 = trig[usize::from(indices[1])];
-        let sc2 = trig[usize::from(indices[2])];
-        let sc3 = trig[usize::from(indices[3])];
-        acc[0] += s[0] * sc0[0] + c[0] * sc0[1];
-        acc[1] += s[1] * sc1[0] + c[1] * sc1[1];
-        acc[2] += s[2] * sc2[0] + c[2] * sc2[1];
-        acc[3] += s[3] * sc3[0] + c[3] * sc3[1];
-    }
-
-    let s_tail = s_chunks.remainder();
-    let c_tail = c_chunks.remainder();
-    let i_tail = i_chunks.remainder();
-    for lane in 0..s_tail.len().min(c_tail.len()).min(i_tail.len()) {
-        let sc = trig[usize::from(i_tail[lane])];
-        acc[lane] += s_tail[lane] * sc[0] + c_tail[lane] * sc[1];
-    }
-    fold_acc(acc)
-}
-
-/// Gathers from one interleaved `[S_i, C_i]` pair plane, four terms per
-/// iteration.
-#[inline]
-fn sum_terms_slices_pairs(pairs: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
-    let mut acc = [0.0_f64; LANES];
-    let mut p_chunks = pairs.chunks_exact(LANES * 2);
-    let mut i_chunks = index.chunks_exact(LANES);
-
-    for (p, indices) in p_chunks.by_ref().zip(i_chunks.by_ref()) {
-        let sc0 = trig[usize::from(indices[0])];
-        let sc1 = trig[usize::from(indices[1])];
-        let sc2 = trig[usize::from(indices[2])];
-        let sc3 = trig[usize::from(indices[3])];
-        acc[0] += p[0] * sc0[0] + p[1] * sc0[1];
-        acc[1] += p[2] * sc1[0] + p[3] * sc1[1];
-        acc[2] += p[4] * sc2[0] + p[5] * sc2[1];
-        acc[3] += p[6] * sc3[0] + p[7] * sc3[1];
-    }
-
-    let p_tail = p_chunks.remainder();
-    let i_tail = i_chunks.remainder();
-    for lane in 0..i_tail.len().min(p_tail.len() / 2) {
-        let sc = trig[usize::from(i_tail[lane])];
-        acc[lane] += p_tail[lane * 2] * sc[0] + p_tail[lane * 2 + 1] * sc[1];
-    }
-    fold_acc(acc)
-}
-
-/// Gathers from the cosine plane only (`ZERO_S` bank), four terms per
-/// iteration.
-#[inline]
-fn sum_terms_slices_cosine(cosine: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
-    let mut acc = [0.0_f64; LANES];
-    let mut c_chunks = cosine.chunks_exact(LANES);
-    let mut i_chunks = index.chunks_exact(LANES);
-    for (c, indices) in c_chunks.by_ref().zip(i_chunks.by_ref()) {
-        let sc0 = trig[usize::from(indices[0])];
-        let sc1 = trig[usize::from(indices[1])];
-        let sc2 = trig[usize::from(indices[2])];
-        let sc3 = trig[usize::from(indices[3])];
-        acc[0] += c[0] * sc0[1];
-        acc[1] += c[1] * sc1[1];
-        acc[2] += c[2] * sc2[1];
-        acc[3] += c[3] * sc3[1];
-    }
-    let c_tail = c_chunks.remainder();
-    let i_tail = i_chunks.remainder();
-    for lane in 0..c_tail.len().min(i_tail.len()) {
-        let sc = trig[usize::from(i_tail[lane])];
-        acc[lane] += c_tail[lane] * sc[1];
-    }
-    fold_acc(acc)
-}
-
-/// Gathers from the sine plane only (`ZERO_C` bank), four terms per
-/// iteration.
-#[inline]
-fn sum_terms_slices_sine(sine: &[f64], index: &[u16], trig: &[[f64; 2]]) -> f64 {
-    let mut acc = [0.0_f64; LANES];
-    let mut s_chunks = sine.chunks_exact(LANES);
-    let mut i_chunks = index.chunks_exact(LANES);
-    for (s, indices) in s_chunks.by_ref().zip(i_chunks.by_ref()) {
-        let sc0 = trig[usize::from(indices[0])];
-        let sc1 = trig[usize::from(indices[1])];
-        let sc2 = trig[usize::from(indices[2])];
-        let sc3 = trig[usize::from(indices[3])];
-        acc[0] += s[0] * sc0[0];
-        acc[1] += s[1] * sc1[0];
-        acc[2] += s[2] * sc2[0];
-        acc[3] += s[3] * sc3[0];
-    }
-    let s_tail = s_chunks.remainder();
-    let i_tail = i_chunks.remainder();
-    for lane in 0..s_tail.len().min(i_tail.len()) {
-        let sc = trig[usize::from(i_tail[lane])];
-        acc[lane] += s_tail[lane] * sc[0];
-    }
-    fold_acc(acc)
-}
-
 /// Byte-plane fallback for separate `S`/`C` planes that are not zero-copy
 /// native slices (big-endian or unaligned). Same grouping and fold order as
-/// [`sum_terms_slices_u16`].
+/// [`KernelSet::sum_terms_1date_u16`].
 #[inline]
 fn sum_terms_planes_u16(
     sine: F64Array<'_>,
@@ -668,7 +630,7 @@ fn sum_terms_planes_u16(
 }
 
 /// Byte-plane fallback for an interleaved pair plane that is not a native
-/// slice. Same grouping and fold order as [`sum_terms_slices_pairs`].
+/// slice. Same grouping and fold order as the pair fast path.
 #[inline]
 fn sum_terms_planes_pairs(
     pair: F64Array<'_>,
@@ -755,7 +717,7 @@ fn sum_terms_planes_sine(
 }
 
 /// Byte-plane fallback for four dates from separate `S`/`C` planes.
-/// Same grouping and fold order as [`sum_terms_slices_u16`].
+/// Same grouping and fold order as the separate-plane fast path.
 #[inline]
 fn sum_terms_planes_u16_4dates(
     sine: F64Array<'_>,

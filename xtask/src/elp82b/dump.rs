@@ -3,12 +3,12 @@
 use std::fs;
 use std::path::Path;
 
-use crate::container6::{self, BankLayout, SectionView};
+use crate::container4::{self, BankLayout, SectionView};
 
 /// `dump` command.
 pub fn run(path: &Path, terms_section: Option<usize>) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let view = container6::parse(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    let view = container4::parse(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
 
     let mut out = String::new();
     out.push_str(&format!("file: {}\n", path.display()));
@@ -17,8 +17,12 @@ pub fn run(path: &Path, terms_section: Option<usize>) -> Result<String, String> 
     out.push_str(&format!("total_len: {}\n", view.header.total_len));
     out.push_str(&format!("sections: {}\n", view.header.section_count));
     out.push_str(&format!(
-        "payload_sha256: {}\n",
+        "payload_root_sha256: {}\n",
         crate::sha256::to_hex(&view.header.payload_sha256)
+    ));
+    out.push_str(&format!(
+        "chunk_table_offset: {} chunks: {}\n",
+        view.header.chunk_table_offset, view.header.chunk_count
     ));
     if let Some(first) = view.sections.first() {
         out.push_str(&format!(
@@ -37,7 +41,7 @@ pub fn run(path: &Path, terms_section: Option<usize>) -> Result<String, String> 
         out.push_str(&format!(
             "{index:>3} {:>6} {:<5} {:>5} {:>4} {:>7} {:>7} {:>9} [{}] {:>3} {:>4} {:>3} {:>6} {:>5} {:>8} {:>8}\n",
             section.series_id,
-            series_name(section.series_id),
+            series_name(u16::try_from(section.series_id).unwrap_or(u16::MAX)),
             section.coordinate,
             kind_name(section.kind),
             section.alpha,
@@ -74,7 +78,7 @@ pub fn run(path: &Path, terms_section: Option<usize>) -> Result<String, String> 
 }
 
 fn dump_multi(out: &mut String, bytes: &[u8], section: &SectionView) {
-    let planes = container6::read_multi_arg(bytes, section);
+    let planes = container4::read_multi_arg(bytes, section);
     let count = section.bank.count as usize;
     let arg_count = usize::from(section.arg_count);
     let coef_count = usize::from(section.coef_count);
@@ -104,7 +108,7 @@ fn dump_multi(out: &mut String, bytes: &[u8], section: &SectionView) {
 }
 
 fn dump_linear(out: &mut String, bytes: &[u8], section: &SectionView) {
-    let [phi0, phi1, s, c] = container6::read_planes(bytes, section);
+    let [phi0, phi1, s, c] = container4::read_planes(bytes, section);
     out.push_str("  index S C phi0 phi1\n");
     for index in 0..s.len() {
         out.push_str(&format!(
@@ -127,8 +131,9 @@ fn kind_name(kind: u8) -> &'static str {
 
 fn layout_name(layout: BankLayout) -> &'static str {
     match layout {
-        BankLayout::LinearShared => "rev3-shared",
-        BankLayout::LinearPerTerm => "rev3-linear",
-        BankLayout::MultiArg => "rev3-multi",
+        BankLayout::LinearShared => "v5-shared",
+        BankLayout::LinearPerTerm => "v5-linear",
+        BankLayout::MultiArg => "v5-multi",
+        BankLayout::Numeric => "v5-numeric",
     }
 }

@@ -60,6 +60,21 @@ pub enum DataError {
         /// Frame identifier found in a section.
         found: u8,
     },
+    /// The reference frame scheme identifier is unknown.
+    UnsupportedFrameScheme {
+        /// Frame scheme byte found in a section (must be `0` or `1`).
+        found: u8,
+    },
+    /// The section bank kind is unknown.
+    UnsupportedBankKind {
+        /// Bank kind byte found in a section.
+        found: u8,
+    },
+    /// The numeric bank encoding identifier is unknown.
+    UnsupportedNumericEncoding {
+        /// Encoding identifier found in the numeric bank header or section.
+        found: u16,
+    },
     /// The coordinate system identifier is unknown.
     UnsupportedCoordinateSystem {
         /// Coordinate system identifier found in a section.
@@ -87,18 +102,18 @@ pub enum DataError {
     },
     /// The term size does not match the schema.
     ///
-    /// Schema-6 banks always use `term_size = 0` because terms are described by
+    /// Legacy banks used `term_size = 0` because terms are described by
     /// the bank header and planes rather than fixed-size records.
     UnsupportedTermSize {
         /// Term size found in a section.
         found: u16,
     },
-    /// The revision of a schema-6 term bank header is not supported.
+    /// The revision of a term bank or index header is not supported.
     UnsupportedBankVersion {
         /// Revision found at offset 144 of the bank header.
         found: u16,
     },
-    /// A schema-6 bank uses unknown flag bits or conflicting mode flags.
+    /// A bank uses unknown flag bits or conflicting mode flags.
     BadBankFlags {
         /// Flags found in the bank header.
         found: u64,
@@ -134,9 +149,9 @@ pub enum DataError {
     /// validity window, zero term count/length, a term range outside the
     /// payload, or other per-section structural violations.
     InvalidSection,
-    /// The section extension or its schema-6 term bank is corrupt.
+    /// The section extension or its term bank is corrupt.
     ///
-    /// Covers inconsistent schema-6 flags/planes, wrong bank magic or length,
+    /// Covers inconsistent analytical/numerical flags/planes, wrong bank magic or length,
     /// bad padding, a shared table with the wrong offset, missing or reserved
     /// bytes that are non-zero, and invalid bank layout combinations.
     CorruptSection,
@@ -201,11 +216,15 @@ pub enum DataError {
         /// Coordinate byte found in the section.
         found: u8,
     },
-    /// The section index is out of order, duplicated or invalid.
+    /// The section table or optional container index is out of order,
+    /// duplicated or contains invalid references.
     ///
-    /// Sections must be strictly increasing by
-    /// `(body_id, coordinate, series_id, alpha)`.
+    /// Sections must be strictly increasing by the v4 section key
+    /// `(body_id, target, center, frame_scheme, frame_id, coordinate,
+    /// series_id, alpha)`.
     InvalidIndex,
+    /// The optional container index blob (`OCTIDX1`) is structurally corrupt.
+    CorruptIndex,
     /// Two term ranges overlap, or a section table/metadata range overlaps
     /// another payload range.
     SectionOverlap,
@@ -295,6 +314,15 @@ impl fmt::Display for DataError {
             Self::UnsupportedFrame { found } => {
                 write!(f, "unsupported frame id {found}")
             }
+            Self::UnsupportedFrameScheme { found } => {
+                write!(f, "unsupported frame scheme id {found}")
+            }
+            Self::UnsupportedBankKind { found } => {
+                write!(f, "unsupported section bank kind {found}")
+            }
+            Self::UnsupportedNumericEncoding { found } => {
+                write!(f, "unsupported numeric bank encoding {found}")
+            }
             Self::UnsupportedCoordinateSystem { found } => {
                 write!(f, "unsupported coordinate system id {found}")
             }
@@ -314,13 +342,13 @@ impl fmt::Display for DataError {
                 write!(f, "unsupported term size {found}")
             }
             Self::UnsupportedBankVersion { found } => {
-                write!(f, "unsupported schema-6 bank revision {found}")
+                write!(f, "unsupported term bank revision {found}")
             }
             Self::BadBankFlags { found } => {
-                write!(f, "invalid schema-6 bank flags {found:#x}")
+                write!(f, "invalid bank flags {found:#x}")
             }
             Self::BadBankMode { found } => {
-                write!(f, "invalid schema-6 bank mode {found}")
+                write!(f, "invalid bank mode {found}")
             }
             Self::BadTimeUnit { found } => {
                 write!(f, "invalid term time unit {found}")
@@ -369,7 +397,10 @@ impl fmt::Display for DataError {
             Self::BadCoordinate { found } => {
                 write!(f, "invalid coordinate component {found}")
             }
-            Self::InvalidIndex => f.write_str("section table is not sorted or is duplicated"),
+            Self::InvalidIndex => {
+                f.write_str("section table or index is not sorted or is duplicated")
+            }
+            Self::CorruptIndex => f.write_str("corrupt container index"),
             Self::SectionOverlap => f.write_str("overlapping section or term ranges"),
             Self::Unaligned => f.write_str("misaligned container offset"),
             Self::ChecksumMismatch { expected, actual } => {

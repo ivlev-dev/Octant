@@ -90,8 +90,8 @@ macro_rules! define_vsop87_variant {
             /// documentation): coordinates are AU and radians, velocities
             /// AU/day and radians/day, time is [`JulianDate<Tdb>`]. Construction
             /// validates the container against this variant (theory id, frame,
-            /// coordinate system, units, schema-6 revision-3 linear per-term
-            /// banks (including `ZERO_S`/`ZERO_C` logical zero planes), body
+            /// coordinate system, units, universal v4 linear per-term banks
+            /// (including `ZERO_S`/`ZERO_C` logical zero planes), body
             /// set) and selects the `sin`/`cos` kernel once. A
             /// dataset is immutable and `Copy`, can be shared across threads,
             /// and evaluation allocates nothing and uses no mutable scratch.
@@ -112,8 +112,6 @@ macro_rules! define_vsop87_variant {
             /// # }
             /// # Ok(())
             /// # }
-            /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
-            /// # fn main() {}
             /// ```
             #[derive(Clone, Copy)]
             pub struct Dataset<'a> {
@@ -134,9 +132,9 @@ macro_rules! define_vsop87_variant {
             }
 
             impl<'a> Dataset<'a> {
-                fn build(container: Container<'a>) -> Result<Self, DataError> {
+                fn build_checked(container: Container<'a>) -> Result<Self, DataError> {
                     let (bodies, max_argument) =
-                        crate::dataset::build_cache::<$body_count>(&container, &SPEC)?;
+                        crate::dataset::build_checked::<$body_count>(&container, &SPEC)?;
                     let kernel = octant_series::KernelSet::select(max_argument);
                     Ok(Self {
                         container,
@@ -184,12 +182,25 @@ macro_rules! define_vsop87_variant {
                 /// # }
                 /// # Ok(())
                 /// # }
-                /// # #[cfg(not(all(feature = "vsop87a", feature = "std")))]
-                /// # fn main() {}
                 /// ```
                 pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
-                    let container = crate::dataset::parse(bytes, &SPEC)?;
-                    Self::build(container)
+                    let container =
+                        Container::parse(bytes, octant_data::Verify::Payload)?;
+                    Self::build_checked(container)
+                }
+
+                /// Builds a dataset from an already parsed container, applying
+                /// the variant-level checks once.
+                ///
+                /// Used by the file loader so a `Verify::Payload` open parses
+                /// and validates the container once instead of parsing the
+                /// bytes a second time after the checksum pass.
+                #[cfg(all(
+                    feature = "std",
+                    any(feature = "mmap", feature = "copy-fallback")
+                ))]
+                pub(crate) fn from_container(container: Container<'a>) -> Result<Self, DataError> {
+                    Self::build_checked(container)
                 }
 
                 /// Parses a container with structural validation only.
@@ -205,8 +216,9 @@ macro_rules! define_vsop87_variant {
                 pub(crate) fn from_verified_bytes(
                     bytes: &'a [u8],
                 ) -> Result<Self, DataError> {
-                    let container = crate::dataset::parse_verified(bytes, &SPEC)?;
-                    Self::build(container)
+                    let container =
+                        Container::parse(bytes, octant_data::Verify::HeaderOnly)?;
+                    Self::build_checked(container)
                 }
 
                 /// Parses and validates a container from any data store.
@@ -221,8 +233,9 @@ macro_rules! define_vsop87_variant {
                 where
                     S: DataStore + ?Sized,
                 {
-                    let container = crate::dataset::parse_store(store, &SPEC)?;
-                    Self::build(container)
+                    let container =
+                        Container::parse(store.as_bytes(), octant_data::Verify::Payload)?;
+                    Self::build_checked(container)
                 }
 
                 /// Returns the underlying container view.
@@ -282,8 +295,6 @@ macro_rules! define_vsop87_variant {
                 /// # }
                 /// # Ok(())
                 /// # }
-                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
-                /// # fn main() {}
                 /// ```
                 pub fn position(
                     &self,
@@ -330,8 +341,6 @@ macro_rules! define_vsop87_variant {
                 /// # }
                 /// # Ok(())
                 /// # }
-                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
-                /// # fn main() {}
                 /// ```
                 pub fn state(
                     &self,
@@ -387,8 +396,6 @@ macro_rules! define_vsop87_variant {
                 /// # }
                 /// # Ok(())
                 /// # }
-                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
-                /// # fn main() {}
                 /// ```
                 pub fn states_into(
                     &self,
@@ -491,8 +498,6 @@ macro_rules! define_vsop87_variant {
                 /// # }
                 /// # Ok(())
                 /// # }
-                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
-                /// # fn main() {}
                 /// ```
                 pub fn states_for_bodies_into(
                     &self,
@@ -529,9 +534,11 @@ macro_rules! define_vsop87_variant {
                     #[cfg(feature = "parallel")]
                     {
                         use rayon::prelude::*;
-                        out.par_iter_mut()
-                            .zip(bodies.par_iter())
-                            .for_each(|(slot, body)| {
+                        if out.len() < 2 {
+                            // A single output has nothing to spread over the
+                            // pool; stay sequential and avoid the pool's job
+                            // allocation.
+                            for (slot, body) in out.iter_mut().zip(bodies) {
                                 let body_id = body.body_id();
                                 let cache = self.body_cache(body_id);
                                 let (position, velocity) = crate::dataset::state(
@@ -543,7 +550,24 @@ macro_rules! define_vsop87_variant {
                                     <$position>::new(position[0], position[1], position[2]),
                                     <$position>::new(velocity[0], velocity[1], velocity[2]),
                                 );
-                            });
+                            }
+                        } else {
+                            out.par_iter_mut()
+                                .zip(bodies.par_iter())
+                                .for_each(|(slot, body)| {
+                                    let body_id = body.body_id();
+                                    let cache = self.body_cache(body_id);
+                                    let (position, velocity) = crate::dataset::state(
+                                        self.kernel,
+                                        cache,
+                                        t,
+                                    );
+                                    *slot = State::new(
+                                        <$position>::new(position[0], position[1], position[2]),
+                                        <$position>::new(velocity[0], velocity[1], velocity[2]),
+                                    );
+                                });
+                        }
                     }
                     #[cfg(not(feature = "parallel"))]
                     for (slot, body) in out.iter_mut().zip(bodies) {
@@ -638,8 +662,6 @@ macro_rules! define_vsop87_variant {
                 /// # }
                 /// # Ok(())
                 /// # }
-                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
-                /// # fn main() {}
                 /// ```
                 #[must_use]
                 pub fn extrapolate(&self) -> Extrapolating<'_> {
@@ -928,8 +950,6 @@ macro_rules! define_vsop87_variant {
                 /// # }
                 /// # Ok(())
                 /// # }
-                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
-                /// # fn main() {}
                 /// ```
                 pub fn open_from_env() -> Result<Self, LoadError> {
                     Self::open_from_env_with_verify(Verify::Payload)
@@ -1027,17 +1047,36 @@ macro_rules! define_vsop87_variant {
                 /// # }
                 /// # Ok(())
                 /// # }
-                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
-                /// # fn main() {}
                 /// ```
                 pub fn dataset(&self) -> Result<Dataset<'_>, DataError> {
-                    // `HeaderOnly` deliberately skips the digest:
-                    // `from_verified_bytes` still runs the full structural
-                    // validation, and the checksum is left to `verify_payload`.
+                    let bytes = self.data.as_bytes();
                     if self.data.verify_mode() == Verify::Payload {
-                        self.data.verify_payload()?;
+                        if let Some(result) = self.data.cached_payload() {
+                            return match result {
+                                Ok(()) => Dataset::from_verified_bytes(bytes),
+                                Err(error) => Err(*error),
+                            };
+                        }
+                        // Parse and validate once (structure + SHA-256) and
+                        // build the dataset from that same container instead
+                        // of parsing the bytes a second time.
+                        let container = match Container::parse(bytes, Verify::Payload) {
+                            Ok(container) => container,
+                            Err(error) => {
+                                self.data.cache_payload(Err(error));
+                                return Err(error);
+                            }
+                        };
+                        let dataset = Dataset::from_container(container);
+                        self.data.cache_payload(Ok(()));
+                        dataset
+                    } else {
+                        // `HeaderOnly` deliberately skips the digest:
+                        // `from_verified_bytes` still runs the full structural
+                        // validation, and the checksum is left to
+                        // `verify_payload`.
+                        Dataset::from_verified_bytes(bytes)
                     }
-                    Dataset::from_verified_bytes(self.data.as_bytes())
                 }
             }
 
@@ -1150,8 +1189,28 @@ macro_rules! define_vsop87_variant {
                 fn rejects_format_version_two() {
                     let mut bytes = basic_bytes();
                     bytes[8..10].copy_from_slice(&2_u16.to_le_bytes());
-                    let digest = octant_data::sha256(&bytes[octant_data::HEADER_LEN..]);
-                    bytes[56..88].copy_from_slice(&digest);
+                    {
+                        let header_len = octant_data::HEADER_LEN;
+                        let offset = u64::from_le_bytes(bytes[120..128].try_into().expect("chunk table")) as usize;
+                        let digests: Vec<[u8; 32]> = bytes[header_len..offset]
+                            .chunks(octant_data::CHUNK_SIZE)
+                            .map(octant_data::sha256)
+                            .collect();
+                        for (index, digest) in digests.iter().enumerate() {
+                            let base = offset + index * 32;
+                            bytes[base..base + 32].copy_from_slice(digest);
+                        }
+                        let mut root = Vec::new();
+                        root.extend_from_slice(octant_data::ROOT_DOMAIN);
+                        root.extend_from_slice(&(octant_data::CHUNK_SIZE as u64).to_le_bytes());
+                        root.extend_from_slice(&((offset - header_len) as u64).to_le_bytes());
+                        root.extend_from_slice(&(digests.len() as u64).to_le_bytes());
+                        for digest in &digests {
+                            root.extend_from_slice(digest);
+                        }
+                        let digest = octant_data::sha256(&root);
+                        bytes[56..88].copy_from_slice(&digest);
+                    }
                     assert!(matches!(
                         Dataset::from_bytes(&bytes),
                         Err(DataError::UnsupportedVersion { found: 2, .. })
@@ -1344,7 +1403,24 @@ macro_rules! define_vsop87_variant {
                     use octant_data::HEADER_LEN;
 
                     fn refresh(bytes: &mut [u8]) {
-                        let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
+                        let offset = u64::from_le_bytes(bytes[120..128].try_into().expect("chunk table")) as usize;
+                        let digests: Vec<[u8; 32]> = bytes[HEADER_LEN..offset]
+                            .chunks(octant_data::CHUNK_SIZE)
+                            .map(octant_data::sha256)
+                            .collect();
+                        for (index, digest) in digests.iter().enumerate() {
+                            let base = offset + index * 32;
+                            bytes[base..base + 32].copy_from_slice(digest);
+                        }
+                        let mut root = Vec::new();
+                        root.extend_from_slice(octant_data::ROOT_DOMAIN);
+                        root.extend_from_slice(&(octant_data::CHUNK_SIZE as u64).to_le_bytes());
+                        root.extend_from_slice(&((offset - HEADER_LEN) as u64).to_le_bytes());
+                        root.extend_from_slice(&(digests.len() as u64).to_le_bytes());
+                        for digest in &digests {
+                            root.extend_from_slice(digest);
+                        }
+                        let digest = octant_data::sha256(&root);
                         bytes[56..88].copy_from_slice(&digest);
                     }
 
@@ -1352,9 +1428,9 @@ macro_rules! define_vsop87_variant {
                     let cases: [(&str, usize, u8); 5] = [
                         ("kind", base + 7, 1),
                         ("schema-low", base + 8, 1),
-                        ("time-unit", base + 99, 2),
-                        ("bank-mode", base + 100, 1),
-                        ("alpha", base + 10, 6),
+                        ("time-unit", base + 71, 2),
+                        ("bank-mode", base + 68, 1),
+                        ("alpha", base + 70, 6),
                     ];
                     for (name, offset, value) in cases {
                         let mut bytes = basic_bytes();
@@ -1501,10 +1577,19 @@ macro_rules! define_vsop87_variant {
                         assert!(!default.payload_verified());
                         let verified = default.dataset().expect("verified dataset");
                         assert!(default.payload_verified());
+                        let cached = default.dataset().expect("cached dataset");
                         assert!(default.verify_payload().is_ok(), "cached success");
                         let verified_state = verified
                             .state(Body::ALL[0], JulianDate::J2000)
                             .expect("state");
+                        assert_eq!(
+                            cached
+                                .state(Body::ALL[0], JulianDate::J2000)
+                                .expect("state")
+                                .position
+                                .to_array(),
+                            verified_state.position.to_array()
+                        );
 
                         let header =
                             open_verified(&root, &path, Verify::HeaderOnly).expect("header open");
@@ -1561,6 +1646,11 @@ macro_rules! define_vsop87_variant {
                             other => panic!("expected ChecksumMismatch, got {other:?}"),
                         }
                         assert!(!default.payload_verified());
+                        // A cached failure is returned without re-verifying.
+                        assert!(matches!(
+                            default.dataset(),
+                            Err(DataError::ChecksumMismatch { .. })
+                        ));
                         assert!(matches!(
                             default.verify_payload(),
                             Err(DataError::ChecksumMismatch { .. })

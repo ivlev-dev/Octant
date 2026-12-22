@@ -11,13 +11,21 @@
 //!   [`sha256`] and [`verify_sha256`].
 //! * `octant_vsop87` — the VSOP87 evaluator, re-exported as [`vsop87`]; its
 //!   [`EvalError`] is re-exported at the crate root.
-//! * `octant_elp2000` — the Moon, re-exported as [`elp2000`] (feature
-//!   `elp2000`; its error type is `elp2000::EvalError`).
+//! * `octant_elp2000` — the Moon (ELP2000-82B), re-exported as [`elp2000`]
+//!   (feature `elp2000`; its error type is `elp2000::EvalError`).
+//! * `octant_elpmpp02` — the Moon (ELP/MPP02, fetch-only data, LLR/DE405
+//!   variants), re-exported as [`elpmpp02`] (feature `elpmpp02`, off by
+//!   default; its error type is `elpmpp02::EvalError`).
 //! * `octant_planetary` — VSOP2013/2010 and TOP2013/2010, re-exported as
 //!   [`planetary`] (feature `planetary`; its error type is
 //!   `planetary::EvalError`).
 //! * [`system`] — planets and the Moon in one call (feature `system`, default;
 //!   enables `std`, `planetary` and `elp2000`).
+//! * `octant_spk` — the generic numerical v4 `OCTNUM4` reader, re-exported as
+//!   [`spk`] (feature `spk`, off by default).
+//! * `octant_jpl` — the JPL DE facade over `octant-spk`, re-exported as
+//!   [`jpl`] (feature `jpl`, off by default). States are ICRF/J2000
+//!   equatorial in AU/day or km/s, TDB, geometric (no light-time).
 //!
 //! The data are not bundled into the crate. Download/unpack the data archive
 //! (or use the vendored checkout tree), set `OCTANT_DATA_DIR` to the directory
@@ -139,6 +147,7 @@
 //! | [`vsop87::b`] / [`vsop87::d`] | heliocentric ecliptic J2000 / of date | spherical rad, AU; rad/day, AU/day |
 //! | [`vsop87::e`] | barycentric ecliptic J2000 | Cartesian AU, AU/day (includes Sun) |
 //! | [`elp2000`] | geocentric mean dynamical ecliptic J2000 | spherical arcsec, km; rates/day; Cartesian km, km/day |
+//! | [`elpmpp02`] | geocentric mean dynamical ecliptic J2000 | spherical arcsec, km; rates/day; Cartesian km, km/day (LLR/DE405 variants) |
 //! | [`planetary`] | heliocentric ecliptic J2000 | Cartesian AU, AU/day (`state_icrf` rotates to ICRF) |
 //! | [`system`] | per-slot source frame | planet: AU, AU/day; Moon: arcsec, km (see `SystemState::units`) |
 //!
@@ -194,15 +203,18 @@
 //! | `std` | yes | `std` support; required by `mmap`, `simd`, `parallel`, `system` |
 //! | `mmap` | yes | memory-mapped file loading (propagates to theory crates) |
 //! | `copy-fallback` | no | read files into memory instead of mapping |
-//! | `libm` | no | `no_std` math for ELP/planetary and platform-quality `sin`/`cos` beyond `LIMIT` |
+//! | `libm` | no | `no_std` math for ELP/planetary/SPK/Elements and platform-quality `sin`/`cos` beyond `LIMIT` |
 //! | `simd` | yes | runtime SIMD dispatch in `octant-series` |
 //! | `force-scalar` | no | never select a SIMD kernel |
 //! | `parallel` | yes | rayon batch evaluation in the theory crates and `system` |
 //! | `bench-kernels` | no | cross-kernel measurement hooks (not stable) |
 //! | `vsop87a` … `vsop87e` | yes | VSOP87 variants |
 //! | `elp2000` | yes | re-export `octant-elp2000` |
+//! | `elpmpp02` | no | re-export `octant-elpmpp02` (fetch-only ELP/MPP02 data) |
 //! | `planetary` | yes | re-export `octant-planetary` |
 //! | `system` | yes | mixed-theory [`system`] module (`std` + `planetary` + `elp2000`) |
+//! | `spk` | no | re-export `octant-spk` as [`spk`] (generic numerical v4 reader) |
+//! | `jpl` | no | re-export `octant-jpl` as [`jpl`] (JPL DE facade over `octant-spk`) |
 //!
 //! Default features are `std`, `mmap`, `simd`, all five VSOP87 variants,
 //! `elp2000`, `planetary`, `system` and `parallel`.
@@ -275,8 +287,17 @@ pub use octant_vsop87::vsop87;
 #[cfg(feature = "elp2000")]
 pub use octant_elp2000 as elp2000;
 
+#[cfg(feature = "elpmpp02")]
+pub use octant_elpmpp02 as elpmpp02;
+
 #[cfg(feature = "planetary")]
 pub use octant_planetary as planetary;
+
+#[cfg(feature = "spk")]
+pub use octant_spk as spk;
+
+#[cfg(feature = "jpl")]
+pub use octant_jpl as jpl;
 
 #[cfg(feature = "system")]
 pub mod system;
@@ -381,6 +402,31 @@ mod tests {
         assert_eq!(elp2000::THEORY_ID, 10);
         assert_eq!(elp2000::BODY_ID, 12);
         assert_eq!(elp2000::FRAME, Frame::GeocentricEclipticJ2000);
+    }
+
+    #[cfg(feature = "elpmpp02")]
+    #[test]
+    fn elpmpp02_is_reexported() {
+        assert_eq!(elpmpp02::THEORY_ID, 11);
+        assert_eq!(elpmpp02::BODY_ID, 12);
+        assert_eq!(elpmpp02::FRAME, Frame::GeocentricEclipticJ2000);
+        assert_eq!(elpmpp02::Variant::Llr.param_set(), 2);
+    }
+
+    #[cfg(feature = "jpl")]
+    #[test]
+    fn jpl_is_reexported() {
+        assert_eq!(jpl::THEORY_ID, 12);
+        assert_eq!(jpl::TERM_SCHEMA, 8);
+        assert_eq!(jpl::Body::Moon.id(), 12);
+        assert_eq!(jpl::FRAME, Frame::IcrfEquatorialJ2000);
+    }
+
+    #[cfg(feature = "spk")]
+    #[test]
+    fn spk_is_reexported() {
+        assert_eq!(spk::Target(399).id(), 399);
+        assert_eq!(spk::Center(0), spk::SSB);
     }
 
     #[cfg(feature = "planetary")]

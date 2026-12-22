@@ -5,7 +5,8 @@
 //! read out of bounds or hang. Errors are fine, panics are not.
 
 use octant_data::{
-    Container, F64Array, I16Array, Schema6View, TermView, U16Array, Verify, SCHEMA6_BANK_VERSION,
+    Container, F64Array, I16Array, NumericBank, Schema6View, TermView, U16Array, Verify,
+    NUMERIC_BANK_VERSION, SCHEMA6_BANK_VERSION,
 };
 
 /// Parses `data`, then exercises every public accessor reachable from a
@@ -27,27 +28,64 @@ pub fn parse_and_walk(data: &[u8]) {
 }
 
 fn walk_container(container: &Container<'_>) {
+    let _ = container.header();
     let _ = container.metadata();
     let _ = container.has_body(1);
     let _ = container.has_body(u16::MAX);
-    for section in container.sections() {
-        let _ = section.key();
-        let _ = section.time_unit();
-        let _ = section.bank_mode();
-        let _ = container.body_validity(section.body_id);
-        let _ = container.find(section.body_id, section.coordinate, section.alpha);
-        let _ = container.find_series(
-            section.body_id,
-            section.coordinate,
-            section.series_id,
-            section.alpha,
-        );
-        if let Ok(view) = section.terms_view() {
-            walk_terms(&view);
+    let _ = container.index_bytes();
+    for index in 0..=container.section_count() {
+        if let Some(section) = container.section(index) {
+            let _ = section.key();
+            let _ = section.time_unit();
+            let _ = section.bank_mode();
+            let _ = section.bank_kind();
+            let _ = section.numeric_encoding();
+            let _ = container.body_validity(section.body_id);
+            let _ = container.sections_for_body(section.body_id).count();
+            let _ = container.find(section.body_id, section.coordinate, section.alpha);
+            let _ = container.find_series(
+                section.body_id,
+                section.coordinate,
+                section.series_id,
+                section.alpha,
+            );
+            let _ = container
+                .sections_for_pair(section.target, section.center)
+                .count();
+            if let Ok(view) = section.terms_view() {
+                walk_terms(&view);
+            }
+            // Independent entry points into both bank kinds; a corrupt bank
+            // must be rejected here too.
+            let _ = section.schema6_bank();
+            let _ = section.numeric_bank();
+            let _ = section.try_numeric_bank();
         }
-        // A second, independent entry point into schema 6; a corrupt bank must
-        // be rejected here too.
-        let _ = section.schema6_bank();
+    }
+    // `fuzz_targets/common.rs` shares this file between bins.
+    #[allow(unused)]
+    {
+        let bytes = container.bytes();
+        let _ = bytes.len();
+    }
+    if let Some(index) = container.index() {
+        let _ = index.pair_count();
+        let _ = index.edge_count();
+        let _ = index.is_empty();
+        for pair in index.pairs() {
+            let _ = index.find_pair(pair.target, pair.center);
+            let _ = index.sections(pair).count();
+        }
+        for edge in index.edges() {
+            let _ = index.pair(edge.pair_index as usize);
+            let _ = index.edge(edge.pair_index as usize);
+        }
+        for probe in [0, index.pair_count(), index.pair_count().saturating_add(1)] {
+            let _ = index.pair(probe);
+        }
+        for probe in [0, index.edge_count(), index.edge_count().saturating_add(1)] {
+            let _ = index.edge(probe);
+        }
     }
 }
 
@@ -181,7 +219,108 @@ fn walk_terms(view: &TermView<'_>) {
                 _ => {}
             }
         }
+        TermView::Numeric(bank) => walk_numeric_bank(bank),
         _ => {}
+    }
+}
+
+fn walk_numeric_bank(bank: &NumericBank<'_>) {
+    debug_assert_eq!(bank.revision(), NUMERIC_BANK_VERSION);
+    let _ = bank.revision();
+    let _ = bank.encoding();
+    let _ = bank.flags();
+    let _ = bank.has_flag(0);
+    let _ = bank.target();
+    let _ = bank.center();
+    let _ = bank.priority();
+    let _ = bank.record_count();
+    let _ = bank.is_empty();
+    let _ = bank.bank_len();
+    let _ = bank.bank_bytes();
+    let _ = bank.grid_init_sec();
+    let _ = bank.grid_step_sec();
+    let _ = bank.grid_inv_step_sec();
+    let _ = bank.pos_coeffs();
+    let _ = bank.vel_coeffs();
+    let _ = bank.component_count();
+    let _ = bank.degree_or_window();
+    let _ = bank.record_stride();
+    let _ = bank.descriptor_stride();
+    let _ = bank.descriptor_offset();
+    let _ = bank.time_tags_offset();
+    let _ = bank.index_offset();
+    let _ = bank.index_len();
+    let _ = bank.aux_offset();
+    let _ = bank.gm_km3_s2();
+    let _ = bank.dscale();
+    let _ = bank.tscale();
+    for plane in [
+        bank.time_tags(),
+        bank.block_index(),
+        bank.aux_params(),
+        bank.elements(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        walk_f64_plane(plane);
+    }
+    for seconds in [-1.0, 0.0, 1.0, f64::NAN, f64::INFINITY] {
+        let _ = bank.uniform_record_index(seconds);
+        let _ = bank.find_table_record(seconds);
+    }
+    let count = bank.record_count();
+    let candidates = [0, count.saturating_sub(1), count, count.saturating_add(1)];
+    for index in candidates {
+        let _ = bank.record_epoch(index);
+        if let Some(record) = bank.uniform_record(index) {
+            let _ = record.position_coefficients();
+            let _ = record.velocity_coefficients();
+            let _ = record.has_stored_velocity();
+            walk_f64_plane(record.position());
+            if let Some(velocity) = record.velocity() {
+                walk_f64_plane(velocity);
+            }
+        }
+        if let Some(record) = bank.table_record(index) {
+            let _ = record.midpoint_sec();
+            let _ = record.radius_sec();
+            let _ = record.start_seconds();
+            let _ = record.end_seconds();
+            let _ = record.position_coefficients();
+            let _ = record.velocity_coefficients();
+            let _ = record.has_stored_velocity();
+            walk_f64_plane(record.position());
+            if let Some(velocity) = record.velocity() {
+                walk_f64_plane(velocity);
+            }
+        }
+        if let Some(record) = bank.velocity_record(index) {
+            walk_f64_plane(record);
+        }
+        if let Some(record) = bank.mda_record(index) {
+            walk_f64_plane(record);
+        }
+    }
+    if let Some(planes) = bank.state_planes() {
+        let _ = planes.len();
+        let _ = planes.is_empty();
+        let _ = planes.component_count();
+        let _ = planes.plane_size();
+        for component in 0..=planes.component_count() {
+            if let Some(plane) = planes.plane(component) {
+                walk_f64_plane(plane);
+            }
+            let _ = planes.get(component, 0);
+            let _ = planes.get(component, count);
+        }
+        for component in [
+            0,
+            planes.component_count(),
+            planes.component_count().saturating_add(1),
+        ] {
+            let _ = planes.plane(component);
+        }
     }
 }
 

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Fail if a published crate would contain data files.
 #
-# The data layer ships as a separate `octant-data-v3.tar.zst` release asset; raw
+# The data layer ships as a separate `octant-data-v5.tar.zst` release asset; raw
 # series files and generated `.octant` containers must never end up in a .crate.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-crates=(octant-core octant-data octant-series octant-vsop87 octant-elp2000 octant-planetary octant)
+crates=(octant-core octant-data octant-series octant-vsop87 octant-elp2000 octant-elpmpp02 octant-planetary octant-spk octant-jpl octant)
 temporary="$(mktemp -d)"
 trap 'rm -rf "$temporary"' EXIT
 

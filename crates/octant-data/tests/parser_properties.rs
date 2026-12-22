@@ -12,9 +12,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use octant_data::ids::{BankMode, SeriesKind, TermSchema, TimeUnit, theory_id};
 use octant_data::{
     BANK_FLAG_INTERLEAVED_SC, BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE,
-    BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_S, Container, ENDIANNESS_MARKER, FORMAT_VERSION_V3,
-    HEADER_LEN, MAGIC, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2,
-    SHARED_BANK_MAGIC, Schema6View, TermView, Verify,
+    BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_S, CHUNK_SIZE, Container, ENDIANNESS_MARKER,
+    FORMAT_VERSION_V5, HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, MAGIC, ROOT_DOMAIN,
+    SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2, SHARED_BANK_MAGIC, Schema6View,
+    TermView, Verify,
 };
 
 const VALIDITY: (f64, f64) = (2_400_000.0, 2_500_000.0);
@@ -44,6 +45,46 @@ fn align(value: usize, alignment: usize) -> usize {
     value.div_ceil(alignment) * alignment
 }
 
+fn chunk_digests(bytes: &[u8], chunk_table_offset: usize) -> Vec<[u8; 32]> {
+    let mut digests = Vec::new();
+    let mut start = HEADER_LEN;
+    while start < chunk_table_offset {
+        let end = (start + CHUNK_SIZE).min(chunk_table_offset);
+        digests.push(octant_data::sha256(&bytes[start..end]));
+        start = end;
+    }
+    digests
+}
+
+fn root_digest(hashed_len: u64, digests: &[[u8; 32]]) -> [u8; 32] {
+    let mut data = Vec::new();
+    data.extend_from_slice(ROOT_DOMAIN);
+    data.extend_from_slice(&(CHUNK_SIZE as u64).to_le_bytes());
+    data.extend_from_slice(&hashed_len.to_le_bytes());
+    data.extend_from_slice(&(digests.len() as u64).to_le_bytes());
+    for digest in digests {
+        data.extend_from_slice(digest);
+    }
+    octant_data::sha256(&data)
+}
+
+fn seal_v5(bytes: &mut Vec<u8>, chunk_table_offset: usize) {
+    let hashed_len = chunk_table_offset as u64 - HEADER_LEN as u64;
+    let digests = chunk_digests(bytes, chunk_table_offset);
+    let total_len = align(chunk_table_offset + digests.len() * 32, 64);
+    bytes.resize(total_len, 0);
+    for (index, digest) in digests.iter().enumerate() {
+        let base = chunk_table_offset + index * 32;
+        bytes[base..base + 32].copy_from_slice(digest);
+    }
+    let root = root_digest(hashed_len, &digests);
+    bytes[56..88].copy_from_slice(&root);
+    write_u64(bytes, 24, total_len as u64);
+    write_u64(bytes, 120, chunk_table_offset as u64);
+    let flags = u32::from_le_bytes(bytes[16..20].try_into().expect("flags"));
+    write_u32(bytes, 16, flags | HEADER_FLAG_CHUNKED_SHA256);
+}
+
 /// Builds a linear per-term schema-6 revision-3 bank.
 fn linear_per_term_bank(terms: &[(f64, f64, f64, f64)]) -> Vec<u8> {
     let count = terms.len();
@@ -63,7 +104,7 @@ fn linear_per_term_bank(terms: &[(f64, f64, f64, f64)]) -> Vec<u8> {
     let bank_len = align(bytes.len(), 64);
     bytes.resize(bank_len, 0);
 
-    bytes[..8].copy_from_slice(b"OCTBANK3");
+    bytes[..8].copy_from_slice(&SHARED_BANK_MAGIC);
     write_u64(
         &mut bytes,
         8,
@@ -88,15 +129,19 @@ fn valid_container(metadata: &[u8]) -> Vec<u8> {
         (0, terms_end)
     } else {
         let offset = align(terms_end, 8);
-        (offset, align(offset + metadata.len(), 8))
+        (offset, align(offset + metadata.len(), 64))
     };
 
     let mut bytes = vec![0_u8; total_len];
     bytes[..8].copy_from_slice(&MAGIC);
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
     write_u16(&mut bytes, 10, HEADER_LEN as u16);
     write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
-    write_u32(&mut bytes, 16, u32::from(!metadata.is_empty()));
+    write_u32(
+        &mut bytes,
+        16,
+        u32::from(!metadata.is_empty()) | HEADER_FLAG_CHUNKED_SHA256,
+    );
     write_u16(&mut bytes, 20, theory_id::ELP2000_82B);
     write_u64(&mut bytes, 24, total_len as u64);
     write_u64(&mut bytes, 32, HEADER_LEN as u64);
@@ -105,22 +150,26 @@ fn valid_container(metadata: &[u8]) -> Vec<u8> {
 
     let base = HEADER_LEN;
     write_u16(&mut bytes, base, 12);
-    bytes[base + 2] = 1;
+    bytes[base + 2] = 0;
     bytes[base + 3] = 1;
     write_u16(&mut bytes, base + 4, 1);
     bytes[base + 6] = 1;
     bytes[base + 7] = SeriesKind::Sine.id();
-    write_u16(&mut bytes, base + 8, TermSchema::Schema6.id());
-    bytes[base + 10] = 0;
+    write_u16(&mut bytes, base + 8, TermSchema::Universal.id());
+    bytes[base + 10] = octant_data::ids::BankKind::Analytical.id();
     bytes[base + 11] = 1;
-    write_u16(&mut bytes, base + 12, 0);
+    bytes[base + 12..base + 16].copy_from_slice(&1_i32.to_le_bytes());
     write_f64(&mut bytes, base + 16, VALIDITY.0);
     write_f64(&mut bytes, base + 24, VALIDITY.1);
     write_u64(&mut bytes, base + 32, bank_offset as u64);
     write_u64(&mut bytes, base + 40, bank.len() as u64);
     write_u64(&mut bytes, base + 48, TERMS.len() as u64);
-    bytes[base + 99] = TimeUnit::Millennium.id();
-    bytes[base + 100] = BankMode::LinearPerTerm.id();
+    write_u16(
+        &mut bytes,
+        base + 68,
+        u16::from(BankMode::LinearPerTerm.id()),
+    );
+    bytes[base + 71] = TimeUnit::Millennium.id();
 
     bytes[bank_offset..bank_offset + bank.len()].copy_from_slice(&bank);
     if !metadata.is_empty() {
@@ -128,8 +177,7 @@ fn valid_container(metadata: &[u8]) -> Vec<u8> {
         write_u64(&mut bytes, 96, metadata.len() as u64);
         bytes[metadata_offset..metadata_offset + metadata.len()].copy_from_slice(metadata);
     }
-    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&digest);
+    seal_v5(&mut bytes, total_len);
     bytes
 }
 
@@ -206,12 +254,13 @@ fn rev3_feature_container() -> Vec<u8> {
     let second_offset = align(first_offset + first_bank.len(), 64);
     let second_bank =
         rev3_interleaved_shared_bank((second_offset + SCHEMA6_BANK_HEADER_LEN) as u64);
-    let total_len = align(second_offset + second_bank.len(), 8);
+    let total_len = align(second_offset + second_bank.len(), 64);
     let mut bytes = vec![0_u8; total_len];
     bytes[..8].copy_from_slice(&MAGIC);
-    write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
     write_u16(&mut bytes, 10, HEADER_LEN as u16);
     write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
+    write_u32(&mut bytes, 16, HEADER_FLAG_CHUNKED_SHA256);
     write_u16(&mut bytes, 20, theory_id::ELP2000_82B);
     write_u64(&mut bytes, 24, total_len as u64);
     write_u64(&mut bytes, 32, HEADER_LEN as u64);
@@ -238,27 +287,26 @@ fn rev3_feature_container() -> Vec<u8> {
     {
         let base = HEADER_LEN + index * SECTION_LEN_V2;
         write_u16(&mut bytes, base, body);
-        bytes[base + 2] = 1;
+        bytes[base + 2] = 0;
         bytes[base + 3] = 1;
         write_u16(&mut bytes, base + 4, 1);
         bytes[base + 6] = 1;
         bytes[base + 7] = SeriesKind::Sine.id();
-        write_u16(&mut bytes, base + 8, TermSchema::Schema6.id());
-        bytes[base + 10] = 0;
+        write_u16(&mut bytes, base + 8, TermSchema::Universal.id());
+        bytes[base + 10] = octant_data::ids::BankKind::Analytical.id();
         bytes[base + 11] = coordinate;
-        write_u16(&mut bytes, base + 12, 0);
+        bytes[base + 12..base + 16].copy_from_slice(&1_i32.to_le_bytes());
         write_f64(&mut bytes, base + 16, VALIDITY.0);
         write_f64(&mut bytes, base + 24, VALIDITY.1);
         write_u64(&mut bytes, base + 32, offset as u64);
         write_u64(&mut bytes, base + 40, bank_len as u64);
         write_u64(&mut bytes, base + 48, 1);
-        bytes[base + 99] = TimeUnit::Millennium.id();
-        bytes[base + 100] = bank_mode.id();
+        write_u16(&mut bytes, base + 68, u16::from(bank_mode.id()));
+        bytes[base + 71] = TimeUnit::Millennium.id();
     }
     bytes[first_offset..first_offset + first_bank.len()].copy_from_slice(&first_bank);
     bytes[second_offset..second_offset + second_bank.len()].copy_from_slice(&second_bank);
-    let digest = octant_data::sha256(&bytes[HEADER_LEN..]);
-    bytes[56..88].copy_from_slice(&digest);
+    seal_v5(&mut bytes, total_len);
     bytes
 }
 
@@ -534,9 +582,12 @@ fn structural_field_mutations_never_panic() {
     let bank_base = usize::try_from(container.section(0).expect("section").term_offset)
         .expect("offset fits usize");
 
-    let header_offsets = [8usize, 10, 12, 16, 20, 24, 32, 40, 48, 56, 88, 96];
+    let header_offsets = [
+        8usize, 10, 12, 16, 20, 24, 32, 40, 48, 52, 56, 88, 96, 104, 112, 120,
+    ];
     let section_offsets = [
-        0usize, 2, 4, 6, 7, 8, 10, 11, 12, 16, 24, 32, 40, 48, 64, 65, 66, 67, 85, 88, 97, 99, 100,
+        0usize, 2, 3, 4, 6, 7, 8, 10, 11, 12, 16, 24, 32, 40, 48, 56, 60, 64, 68, 70, 71, 72, 76,
+        80, 81, 82, 83, 101, 102, 103, 104, 113, 120, 127,
     ];
     let bank_offsets = [
         8usize, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 146,
@@ -545,6 +596,11 @@ fn structural_field_mutations_never_panic() {
     let mut interesting: Vec<usize> = header_offsets.to_vec();
     interesting.extend(section_offsets.iter().map(|offset| section_base + offset));
     interesting.extend(bank_offsets.iter().map(|offset| bank_base + offset));
+    let chunk_table_offset =
+        u64::from_le_bytes(seed[120..128].try_into().expect("chunk_table_offset")) as usize;
+    interesting.push(chunk_table_offset);
+    interesting.push(chunk_table_offset + 1);
+    interesting.push(seed.len() - 1);
 
     let edges = [
         0_u64,
@@ -625,7 +681,7 @@ fn random_buffers_never_panic() {
         }
         if case % 4 == 0 && bytes.len() >= HEADER_LEN {
             bytes[..8].copy_from_slice(&MAGIC);
-            write_u16(&mut bytes, 8, FORMAT_VERSION_V3);
+            write_u16(&mut bytes, 8, FORMAT_VERSION_V5);
             write_u16(&mut bytes, 10, HEADER_LEN as u16);
             write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
         }
@@ -712,6 +768,8 @@ fn huge_declared_sizes_are_rejected_without_allocating() {
         ("section_table_len", 40, u64::MAX),
         ("metadata_offset", 88, u64::MAX),
         ("metadata_len", 96, u64::MAX),
+        ("index_offset", 104, u64::MAX),
+        ("index_len", 112, u64::MAX),
         ("section_count", 48, u64::from(u32::MAX)),
         ("section.term_offset", HEADER_LEN + 32, u64::MAX),
         ("section.term_len", HEADER_LEN + 40, u64::MAX),

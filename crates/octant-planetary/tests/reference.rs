@@ -4,7 +4,7 @@
 //! no-op unless the containers and the reference files are present:
 //!
 //! * `OCTANT_PLANETARY_DIR` (default `/tmp/octant-planetary-out`) holds the
-//!   schema-6 revision-3 containers produced by `cargo xtask planetary convert`;
+//!   v4 universal containers produced by `cargo xtask planetary convert`;
 //! * `OCTANT_PLANETARY_DATA` (default `/tmp/octant-planetary-data`) holds the
 //!   official `.ctl` files fetched by `scripts/fetch-planetary-data.sh`.
 //!

@@ -1,18 +1,25 @@
 # libFuzzer dictionary for `.octant` containers.
 #
-# The parser accepts exactly one layout: `format_version = 3`,
-# `term_schema = 6`, a 112-byte section record and the 192-byte `OCTBANK3`
-# bank header with `bank_version = 3`. Tokens are kept short on purpose:
-# libFuzzer inserts them into mutated inputs and the parser dispatches on exact
-# magic and small integer enums.
+# The parser accepts exactly one layout: `format_version = 5`,
+# `term_schema = 8`, 128-byte section records, analytical `OCTBANK4` banks
+# (`bank_version = 4`) and numerical `OCTNUM4` banks (`bank_version = 4`).
+# Tokens are kept short on purpose: libFuzzer inserts them into mutated inputs
+# and the parser dispatches on exact magic and small integer enums.
 
 "OCTANT\x00\x00"
-"OCTBANK3"
-"\x03\x00"      # format_version 3 / bank_version 3
-"\x06\x00"      # term_schema 6
-"\x01\x00"      # time_unit 1 (millennium)
-"\x02\x00"      # time_unit 2 (century)
+"OCTBANK4"
+"OCTNUM4\x00"
+"OCTIDX1\x00"
+"\x04\x00"      # bank_version 4
+"\x05\x00"      # format_version 5
+"\x08\x00"      # term_schema 8
+"\x01\x00"      # time_unit 1 (millennium) / bank_mode 1 (linear shared)
+"\x02\x00"      # time_unit 2 (century) / bank_mode 2 (linear per-term)
+"\x03\x00"      # time_unit 3 (TDB seconds) / bank_mode 3 (multi-arg)
 "\x04\x03\x02\x01"  # endianness marker 0x01020304
+"\x04\x00\x00\x00"  # header flags CHUNKED_SHA256 (bit 2)
+"\x80\x00\x00\x00\x00\x00\x00\x00"  # header_len 128 / section_len 128
+"\x00\x01\x00\x00\x00\x00\x00\x00"  # numeric header_len 256
 "\x01\x00\x00\x00\x00\x00\x00\x00"  # bank flags LINEAR (1 << 0)
 "\x02\x00\x00\x00\x00\x00\x00\x00"  # bank flags MULTI_ARG (1 << 1)
 "\x04\x00\x00\x00\x00\x00\x00\x00"  # bank flags SHARED_TABLE (1 << 2)
@@ -20,8 +27,6 @@
 "\x10\x00\x00\x00\x00\x00\x00\x00"  # bank flags HAS_COEFS (1 << 4)
 "\x20\x00\x00\x00\x00\x00\x00\x00"  # bank flags HAS_CAL (1 << 5)
 "\x40\x00\x00\x00\x00\x00\x00\x00"  # bank flags HAS_PERIOD (1 << 6)
-"\x80\x00\x00\x00\x00\x00\x00\x00"  # bank flags ZERO_S (1 << 7) / header_len 128
-"\x00\x01\x00\x00\x00\x00\x00\x00"  # bank flags ZERO_C (1 << 8)
 "\x00\x02\x00\x00\x00\x00\x00\x00"  # bank flags ZERO_A (1 << 9)
 "\x00\x04\x00\x00\x00\x00\x00\x00"  # bank flags ZERO_B (1 << 10)
 "\x00\x08\x00\x00\x00\x00\x00\x00"  # bank flags ZERO_CAL_B (1 << 11)
@@ -32,5 +37,16 @@
 "\x09\x01\x00\x00\x00\x00\x00\x00"  # LINEAR | PER_TERM_PHI | ZERO_C
 "\x05\x10\x00\x00\x00\x00\x00\x00"  # LINEAR | SHARED_TABLE | INTERLEAVED_SC
 "\x32\x0c\x00\x00\x00\x00\x00\x00"  # MULTI_ARG | HAS_COEFS | HAS_CAL | ZERO_B | ZERO_CAL_B
-"\x70\x00\x00\x00\x00\x00\x00\x00"  # section record 112 as u64
-"\xc0\x00\x00\x00\x00\x00\x00\x00"  # bank header 192 as u64
+# Numeric flags (u32 at OCTNUM4 offset 16).
+"\x01\x00\x00\x00"  # UNIFORM_GRID
+"\x02\x00\x00\x00"  # STORED_VELOCITY
+"\x04\x00\x00\x00"  # DERIVED_VELOCITY
+"\x08\x00\x00\x00"  # LAGRANGE
+"\x10\x00\x00\x00"  # SPLIT_HERMITE
+"\x20\x00\x00\x00"  # VELOCITY_ONLY
+"\x40\x00\x00\x00"  # HAS_BLOCK_INDEX
+"\x80\x00\x00\x00"  # NORMALIZED_KM
+"\x00\x01\x00\x00"  # LAGRANGE18
+# Fixed sizes.
+"\x70\x00\x00\x00\x00\x00\x00\x00"  # legacy 112 as u64 (rejection probe)
+"\xc0\x00\x00\x00\x00\x00\x00\x00"  # analytical bank header 192 as u64

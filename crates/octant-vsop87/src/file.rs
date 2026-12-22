@@ -47,6 +47,16 @@ impl FileData {
         self.payload.get().is_some_and(Result::is_ok)
     }
 
+    /// Returns the cached payload-verification outcome, if any.
+    pub(crate) fn cached_payload(&self) -> Option<&Result<(), DataError>> {
+        self.payload.get()
+    }
+
+    /// Caches a payload-verification outcome (first writer wins).
+    pub(crate) fn cache_payload(&self, result: Result<(), DataError>) {
+        let _ = self.payload.set(result);
+    }
+
     /// Verifies the payload SHA-256 once for this file handle.
     ///
     /// Later calls are free. `OnceLock` makes concurrent first calls wait for

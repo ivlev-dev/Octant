@@ -22,7 +22,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::Path;
 
-use crate::container6::{
+use crate::container4::{
     self, BANK_MODE_LINEAR_PER_TERM, BANK_MODE_MULTI_ARG, BankData, LinearTerm, MultiArgBank,
     SectionInput, SectionSpec, TIME_UNIT_CENTURY,
 };
@@ -50,9 +50,9 @@ pub struct Output {
     /// Verified raw inputs.
     pub inputs: RawInputs,
     /// Built container.
-    pub built: container6::BuiltContainer,
+    pub built: container4::BuiltContainer,
     /// Parsed view of the built container.
-    pub view: container6::ContainerView,
+    pub view: container4::ContainerView,
     /// Rendered manifest.
     pub manifest: String,
     /// SHA-256 of the manifest.
@@ -108,7 +108,7 @@ pub fn build_outputs(raw_dir: &Path) -> Result<Output, String> {
     let inputs = inputs::verify_raw_inputs(raw_dir)?;
     let dataset = parse::parse_dataset(raw_dir)?;
     let built = build_container(&dataset)?;
-    let view = container6::parse(&built.bytes)
+    let view = container4::parse(&built.bytes)
         .map_err(|error| format!("{CONTAINER_FILE}: generated container is invalid: {error}"))?;
     let manifest = manifest6_out::render(&dataset, &built, &view, &inputs);
     let manifest_sha256 = sha256::hash(manifest.as_bytes());
@@ -127,7 +127,7 @@ pub fn build_outputs(raw_dir: &Path) -> Result<Output, String> {
     })
 }
 
-fn build_container(dataset: &Dataset) -> Result<container6::BuiltContainer, String> {
+fn build_container(dataset: &Dataset) -> Result<container4::BuiltContainer, String> {
     if dataset.series.len() != spec::TOTAL_SECTIONS {
         return Err(format!(
             "expected {} sections, parsed {}",
@@ -155,7 +155,7 @@ fn build_container(dataset: &Dataset) -> Result<container6::BuiltContainer, Stri
             },
         })
         .collect();
-    container6::build(spec::THEORY_ID, "", &inputs)
+    container4::build(spec::THEORY_ID, "", &inputs)
 }
 
 fn plan_series(series: &SeriesData) -> Result<Plan, String> {
@@ -350,12 +350,12 @@ pub fn run(config: &crate::elp82b::Config) -> Result<String, String> {
 
     let main_terms = output.dataset.group_terms(Group::Main);
     let mut report = String::new();
-    report.push_str("converted ELP2000-82B to schema-6 revision 3:\n");
+    report.push_str("converted ELP2000-82B to octant v5:\n");
     report.push_str(&format!(
         "  layout: main multi-arg (bank_mode {BANK_MODE_MULTI_ARG}), \
          perturbations linear per-term (bank_mode {BANK_MODE_LINEAR_PER_TERM}), \
          term_schema {}  time_unit {TIME_UNIT_CENTURY}\n",
-        container6::TERM_SCHEMA
+        container4::TERM_SCHEMA
     ));
     report.push_str(&format!(
         "  files: {}  sections: {}  terms: {} (main {}, perturbations {})\n",
@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn builds_all_sections_and_terms_deterministically() {
         let output = build_outputs(&raw_dir()).expect("build");
-        assert_eq!(output.view.header.format_version, 3);
+        assert_eq!(output.view.header.format_version, 5);
         assert_eq!(output.view.sections.len(), spec::TOTAL_SECTIONS);
         let terms: u64 = output
             .view
@@ -423,7 +423,7 @@ mod tests {
             .iter()
             .find(|section| section.series_id == 1)
             .expect("ELP1 section");
-        assert_eq!(section.layout, container6::BankLayout::MultiArg);
+        assert_eq!(section.layout, container4::BankLayout::MultiArg);
         assert_eq!(section.kind, 2);
         assert_eq!(section.term_count, 1_023);
         assert_eq!(section.coef_count, 6);
@@ -431,11 +431,11 @@ mod tests {
         assert_eq!(section.cal_param_ids, [0, 1, 2, 3, 4, 0, 0, 0]);
         assert_eq!(
             section.bank.flags,
-            container6::BANK_FLAG_MULTI_ARG
-                | container6::BANK_FLAG_HAS_COEFS
-                | container6::BANK_FLAG_HAS_CAL
-                | container6::BANK_FLAG_ZERO_B
-                | container6::BANK_FLAG_ZERO_CAL_B
+            container4::BANK_FLAG_MULTI_ARG
+                | container4::BANK_FLAG_HAS_COEFS
+                | container4::BANK_FLAG_HAS_CAL
+                | container4::BANK_FLAG_ZERO_B
+                | container4::BANK_FLAG_ZERO_CAL_B
         );
         assert_eq!(section.bank.b, 0);
         assert_eq!(section.bank.cal_b, 0);
@@ -443,7 +443,7 @@ mod tests {
         assert_ne!(section.bank.m, 0);
         assert_ne!(section.bank.cal_partials, 0);
 
-        let planes = container6::read_multi_arg(&output.built.bytes, section);
+        let planes = container4::read_multi_arg(&output.built.bytes, section);
         assert_eq!(planes.amplitudes[0].to_bits(), (-411.602_87_f64).to_bits());
         assert_eq!(planes.phases[0].to_bits(), 0.0_f64.to_bits());
         // ELP1 record 1 is `0 0 0 2`: multiplier 2 on F.
@@ -471,22 +471,22 @@ mod tests {
             .iter()
             .find(|section| section.series_id == 4)
             .expect("ELP4 section");
-        assert_eq!(section.layout, container6::BankLayout::LinearPerTerm);
+        assert_eq!(section.layout, container4::BankLayout::LinearPerTerm);
         assert_eq!(section.term_count, 347);
         assert_eq!(section.coef_count, 0);
         assert_eq!(section.cal_count, 0);
         assert_eq!(section.has_period, 0);
         assert_eq!(
             section.bank.flags,
-            container6::BANK_FLAG_LINEAR
-                | container6::BANK_FLAG_PER_TERM_PHI
-                | container6::BANK_FLAG_ZERO_C
+            container4::BANK_FLAG_LINEAR
+                | container4::BANK_FLAG_PER_TERM_PHI
+                | container4::BANK_FLAG_ZERO_C
         );
         assert_eq!(section.bank.c, 0);
         assert_ne!(section.bank.s, 0);
         assert_eq!(section.bank.s % 64, 0);
 
-        let [phi0, phi1, s, c] = container6::read_planes(&output.built.bytes, section);
+        let [phi0, phi1, s, c] = container4::read_planes(&output.built.bytes, section);
         assert_eq!(s[0].to_bits(), 0.000_03_f64.to_bits());
         assert_eq!(c[0].to_bits(), 0.0_f64.to_bits());
         // ELP4 record 1 is native `0 0 0 0 1` = F, phase 270°.

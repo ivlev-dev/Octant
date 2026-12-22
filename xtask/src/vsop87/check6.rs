@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use crate::container6::{
+use crate::container4::{
     self, BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_ZERO_S, BANK_MODE_LINEAR_PER_TERM,
     BankLayout, SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SectionView, TERM_SCHEMA,
     TIME_UNIT_MILLENNIUM,
@@ -106,7 +106,7 @@ pub fn run(config: &Config) -> Result<String, String> {
 }
 
 fn check_container(variant: &VariantOutput, bytes: &[u8]) -> Result<(), String> {
-    let view = container6::parse(bytes)
+    let view = container4::parse(bytes)
         .map_err(|error| format!("{}: generated container is invalid: {error}", variant.file))?;
     if view.header.theory_id != variant.data.variant.theory_id {
         return Err(format!(
@@ -122,7 +122,7 @@ fn check_container(variant: &VariantOutput, bytes: &[u8]) -> Result<(), String> 
             variant.built.sections.len()
         ));
     }
-    if container6::detect_layout(bytes).map_err(|error| format!("{}: {error}", variant.file))?
+    if container4::detect_layout(bytes).map_err(|error| format!("{}: {error}", variant.file))?
         != BankLayout::LinearPerTerm
     {
         return Err(format!(
@@ -201,16 +201,16 @@ fn check_section(section: &SectionView, bytes: &[u8], file: &str) -> Result<(), 
     let bank = bytes
         .get(start..end)
         .ok_or_else(|| format!("{file}: bank is out of bounds"))?;
-    if crate::container6::read_u16(bank, 144) != Some(SCHEMA6_BANK_VERSION) {
+    if crate::container4::read_u16(bank, 144) != Some(SCHEMA6_BANK_VERSION) {
         return Err(format!("{file}: unexpected bank_version"));
     }
-    if crate::container6::read_u64(bank, 136) != Some(section.term_len) {
+    if crate::container4::read_u64(bank, 136) != Some(section.term_len) {
         return Err(format!("{file}: bank_len does not match the section"));
     }
     Ok(())
 }
 
-fn check_parity(variant: &VariantOutput, view: &container6::ContainerView) -> Result<(), String> {
+fn check_parity(variant: &VariantOutput, view: &container4::ContainerView) -> Result<(), String> {
     let file = &variant.file;
     let mut seen = BTreeSet::new();
     for body in &variant.data.bodies {
@@ -237,7 +237,7 @@ fn check_parity(variant: &VariantOutput, view: &container6::ContainerView) -> Re
                     series.terms.len()
                 ));
             }
-            let [phi0, phi1, s, c] = container6::read_planes(&variant.built.bytes, section);
+            let [phi0, phi1, s, c] = container4::read_planes(&variant.built.bytes, section);
             for (index, term) in series.terms.iter().enumerate() {
                 if s[index].to_bits() != 0.0_f64.to_bits()
                     || c[index].to_bits() != term.a.to_bits()

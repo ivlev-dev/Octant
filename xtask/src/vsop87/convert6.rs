@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::Path;
 
-use crate::container6::{self, BankData, LinearTerm, SectionInput, SectionSpec};
+use crate::container4::{self, BankData, LinearTerm, SectionInput, SectionSpec};
 use crate::inputs;
 use crate::parse::{self, VariantData};
 use crate::sha256;
@@ -17,16 +17,16 @@ use crate::vsop87::manifest_out;
 /// Manifest file name.
 pub const MANIFEST_FILE: &str = "manifest.toml";
 /// `time_unit` of a VSOP87 schema-6 bank.
-const TIME_UNIT: u8 = container6::TIME_UNIT_MILLENNIUM;
+const TIME_UNIT: u8 = container4::TIME_UNIT_MILLENNIUM;
 /// `bank_mode` of a VSOP87 schema-6 bank.
-const BANK_MODE: u8 = container6::BANK_MODE_LINEAR_PER_TERM;
+const BANK_MODE: u8 = container4::BANK_MODE_LINEAR_PER_TERM;
 
 /// One converted variant.
 pub struct VariantOutput {
     /// Parsed raw data.
     pub data: VariantData,
     /// Built container.
-    pub built: container6::BuiltContainer,
+    pub built: container4::BuiltContainer,
     /// Container file name.
     pub file: String,
 }
@@ -104,7 +104,7 @@ pub fn build_outputs(raw_dir: &Path) -> Result<Output, String> {
     })
 }
 
-fn build_variant(data: &VariantData) -> Result<container6::BuiltContainer, String> {
+fn build_variant(data: &VariantData) -> Result<container4::BuiltContainer, String> {
     let mut pending: Vec<(u16, u8, u8, &spec::BodySpec, Vec<LinearTerm>)> = Vec::new();
     for body in &data.bodies {
         for series in &body.series {
@@ -179,7 +179,7 @@ fn build_variant(data: &VariantData) -> Result<container6::BuiltContainer, Strin
             bank: BankData::LinearPerTerm { terms },
         })
         .collect();
-    container6::build(data.variant.theory_id, "", &inputs)
+    container4::build(data.variant.theory_id, "", &inputs)
 }
 
 mod container {
@@ -237,10 +237,10 @@ pub fn run(config: &Config) -> Result<String, String> {
     )?;
 
     let mut report = String::new();
-    report.push_str("vsop87 schema-6 rev3 data (shipped containers):\n");
+    report.push_str("vsop87 octant v5 data (shipped containers):\n");
     report.push_str(&format!(
         "  layout: linear per-term, term_schema {}  bank_mode {BANK_MODE}  time_unit {TIME_UNIT}\n",
-        container6::TERM_SCHEMA
+        container4::TERM_SCHEMA
     ));
     report.push_str(&format!(
         "  raw: {} files, {} bytes, SHA-256 verified\n",
@@ -291,7 +291,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::container6::{
+    use crate::container4::{
         BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_ZERO_S, BankLayout,
     };
 
@@ -305,8 +305,8 @@ mod tests {
         let output = build_outputs(&raw).expect("build");
         assert_eq!(output.variants.len(), 5);
         for variant in &output.variants {
-            let view = container6::parse(&variant.built.bytes).expect("parse");
-            assert_eq!(view.header.format_version, 3);
+            let view = container4::parse(&variant.built.bytes).expect("parse");
+            assert_eq!(view.header.format_version, 5);
             for section in &view.sections {
                 assert_eq!(section.layout, BankLayout::LinearPerTerm);
                 assert_eq!(
@@ -319,13 +319,14 @@ mod tests {
                 assert_eq!(section.term_len % 64, 0);
             }
         }
-        assert!(output.manifest.contains("format_version = 3\n"));
-        assert!(output.manifest.contains("term_schema = 6\n"));
-        assert!(output.manifest.contains("bank_version = 3\n"));
+        assert!(output.manifest.contains("format_version = 5\n"));
+        assert!(output.manifest.contains("container = \"v5\"\n"));
+        assert!(output.manifest.contains("term_schema = 8\n"));
+        assert!(output.manifest.contains("bank_version = 4\n"));
         assert!(
             output
                 .manifest
-                .contains("term_layout = \"schema6-rev3-linear-per-term\"\n")
+                .contains("term_layout = \"octant-v5-linear-per-term\"\n")
         );
     }
 }
