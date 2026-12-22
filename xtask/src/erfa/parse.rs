@@ -20,7 +20,7 @@ pub const S06_SP_COUNT: usize = 6;
 
 /// ERFA `DAS2R` from `erfam.h` (radians per arcsecond), used to turn the
 /// `ERFA_DMAS2R` factors in `nut00b.c` into radians.
-const ERFA_DAS2R: f64 = 4.848136811095359935899141e-6;
+const ERFA_DAS2R: f64 = 4.848_136_811_095_36e-6;
 
 /// A parsed `dat.c` leap-second entry (`LeapEntry` in the generated table).
 #[derive(Clone, Copy, Debug, PartialEq)]
