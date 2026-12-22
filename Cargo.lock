@@ -284,6 +284,7 @@ dependencies = [
  "octant-frames",
  "octant-jpl",
  "octant-observer",
+ "octant-pck",
  "octant-planetary",
  "octant-spk",
  "octant-stars",
@@ -369,6 +370,16 @@ version = "0.1.0"
 dependencies = [
  "octant-apparent",
  "octant-core",
+ "octant-frames",
+ "octant-time",
+]
+
+[[package]]
+name = "octant-pck"
+version = "0.1.0"
+dependencies = [
+ "octant-core",
+ "octant-data",
  "octant-frames",
  "octant-time",
 ]

@@ -7,10 +7,12 @@ use crate::LoadError;
 /// Container file names accepted by [`crate::DataRoot::open`].
 ///
 /// VSOP87A–E and ELP2000-82B are bundled with the data archive; the four
-/// planetary containers and `jpl_de.octant` (JPL DE numerical v4) are fetch-only
+/// planetary containers, `jpl_de.octant` (JPL DE numerical v4) and
+/// `lunar.octant` (lunar PCK orientation, `OCTAUX1`) are fetch-only
 /// (see `NOTICE`/`docs/jpl.md`) but are legitimate container names of this
-/// workspace, so a data directory populated by `cargo xtask planetary convert`
-/// or `cargo xtask jpl convert` resolves them through the same allowlist.
+/// workspace, so a data directory populated by `cargo xtask planetary convert`,
+/// `cargo xtask jpl convert` or `cargo xtask pck convert` resolves them
+/// through the same allowlist.
 pub const ALLOWED_FILE_NAMES: &[&str] = &[
     "vsop87a.octant",
     "vsop87b.octant",
@@ -27,6 +29,7 @@ pub const ALLOWED_FILE_NAMES: &[&str] = &[
     "top2010.octant",
     "jpl_de.octant",
     "small-bodies.octant",
+    "lunar.octant",
 ];
 
 /// Returns whether `name` is one of the bundled container file names.
@@ -90,7 +93,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_the_fetch_only_planetary_containers() {
+    fn accepts_the_fetch_only_containers() {
         for name in [
             "vsop2013.octant",
             "vsop2010.octant",
@@ -101,6 +104,7 @@ mod tests {
             "elpmpp02-llr.octant",
             "elpmpp02-de405.octant",
             "small-bodies.octant",
+            "lunar.octant",
         ] {
             assert!(is_allowed_file_name(name), "rejected {name:?}");
             assert!(validate_file_name(name).is_ok(), "invalid {name:?}");
@@ -124,6 +128,9 @@ mod tests {
             "small-bodies.octant.tmp",
             "small-bodies.bin",
             "Small-Bodies.octant",
+            "lunar.octant.bak",
+            "Lunar.octant",
+            "moon.octant",
         ] {
             assert!(!is_allowed_file_name(name), "accepted {name:?}");
         }

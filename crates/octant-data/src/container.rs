@@ -31,8 +31,11 @@
 //!    `bank_version = 5`) for numerical ephemeris encodings 1..=7;
 //!  * `bank_kind = 3`: the 256-byte [`CatalogBank`] header (`OCTCAT1`,
 //!    `bank_version = 1`, schema 1) for small-body catalogs;
-//!  * `bank_kind = 4` (`OCTAUX1`): recognized service-section shell rejected
-//!    with [`DataError::UnsupportedBankKind`].
+//!  * `bank_kind = 4`: the 128-byte [`AuxBank`] header (`OCTAUX1`,
+//!    `bank_version = 1`) for auxiliary tables (implemented schema: PCK
+//!    orientation [`PckBank`], `aux_kind = 3`, `aux_schema = 1`; unknown
+//!    kinds/schemas return typed [`DataError::UnsupportedAuxKind`]/
+//!    [`DataError::UnsupportedAuxSchema`]).
 //!
 //! Legacy container versions v1..v5, old term schemas and older bank revisions
 //! are rejected. The full byte layout is documented in
@@ -58,6 +61,7 @@
 //! Numerical banks store km/km/s (or encoding-specific scaled units) over TDB
 //! seconds past J2000.
 
+use crate::aux::{AuxBank, PckBank};
 use crate::catalog::CatalogBank;
 use crate::checksum::{CHUNK_DIGEST_LEN, CHUNK_SIZE, RootHasher, sha256};
 use crate::error::DataError;
@@ -752,7 +756,8 @@ impl<'a> Section<'a> {
                 Ok(TermView::Numeric(bank))
             }
             Some(BankKind::Catalog) => Ok(TermView::Catalog(self.catalog_bank()?)),
-            Some(BankKind::AuxTable) | None => Err(DataError::UnsupportedBankKind {
+            Some(BankKind::AuxTable) => Ok(TermView::Aux(self.aux_bank()?)),
+            None => Err(DataError::UnsupportedBankKind {
                 found: self.bank_kind,
             }),
         }
@@ -837,6 +842,48 @@ impl<'a> Section<'a> {
     /// [`CatalogBank::from_section`].
     pub fn catalog_bank(&self) -> Result<CatalogBank<'a>, DataError> {
         CatalogBank::from_section(self)
+    }
+
+    /// Returns the validated auxiliary bank (`OCTAUX1`) of this section.
+    ///
+    /// Containers produced by [`Container::parse`] have already validated the
+    /// bank, so this re-decodes the header and returns a zero-copy view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataError::UnsupportedTermSchema`],
+    /// [`DataError::UnsupportedBankKind`], [`DataError::InvalidSection`],
+    /// [`DataError::BadBankMode`], or the validation errors documented on
+    /// [`AuxBank::from_section`].
+    pub fn aux_bank(&self) -> Result<AuxBank<'a>, DataError> {
+        AuxBank::from_section(self)
+    }
+
+    /// Returns the validated PCK orientation payload (`OCTPCK1`) of this
+    /// auxiliary section.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Section::aux_bank`] and
+    /// [`DataError::UnsupportedAuxSchema`] when the section is not a PCK
+    /// orientation bank (`aux_kind = 3`, `aux_schema = 1`).
+    pub fn pck_bank(&self) -> Result<PckBank<'a>, DataError> {
+        self.aux_bank()?.pck_orientation()
+    }
+
+    /// Returns whether the raw service-reserved section bytes are all zero.
+    pub(crate) fn service_reserved_zero(&self) -> bool {
+        self.raw
+            .get(76..80)
+            .is_some_and(|reserved| reserved.iter().all(|byte| *byte == 0))
+            && self
+                .raw
+                .get(80..113)
+                .is_some_and(|extension| extension.iter().all(|byte| *byte == 0))
+            && self
+                .raw
+                .get(113..SECTION_LEN)
+                .is_some_and(|reserved| reserved.iter().all(|byte| *byte == 0))
     }
 }
 
@@ -1219,6 +1266,61 @@ impl<'a> Container<'a> {
         section.catalog_bank()
     }
 
+    /// Returns the validated auxiliary bank (`OCTAUX1`) of section
+    /// `section_index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataError::InvalidSection`] when `section_index` is out of
+    /// bounds, [`DataError::UnsupportedBankKind`] when the section is not an
+    /// auxiliary bank, or any error of [`Section::aux_bank`].
+    pub fn aux_bank(&self, section_index: usize) -> Result<AuxBank<'a>, DataError> {
+        let section = self
+            .section(section_index)
+            .ok_or(DataError::InvalidSection)?;
+        section.aux_bank()
+    }
+
+    /// Returns the validated PCK orientation payload (`OCTPCK1`) of section
+    /// `section_index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataError::InvalidSection`] when `section_index` is out of
+    /// bounds, or any error of [`Section::pck_bank`].
+    pub fn pck_bank(&self, section_index: usize) -> Result<PckBank<'a>, DataError> {
+        let section = self
+            .section(section_index)
+            .ok_or(DataError::InvalidSection)?;
+        section.pck_bank()
+    }
+
+    /// Finds a service section by its `service_id` (`section.series_id`) in
+    /// `O(log n)`.
+    ///
+    /// Service sections use the key `(0, 0, 0, 0, 0, 0, service_id, 0)`.
+    /// Returns `None` when no catalog or auxiliary section has that service id.
+    #[must_use]
+    pub fn service(&self, service_id: u32) -> Option<Section<'a>> {
+        let section = self.find_key((0, 0, 0, 0, 0, 0, service_id, 0))?;
+        matches!(
+            BankKind::from_id(section.bank_kind),
+            Some(BankKind::Catalog | BankKind::AuxTable)
+        )
+        .then_some(section)
+    }
+
+    /// Iterates over all service sections (`bank_kind = 3` catalog or
+    /// `bank_kind = 4` auxiliary tables) in table order.
+    pub fn services(&self) -> impl Iterator<Item = Section<'a>> + 'a {
+        self.sections().filter(|section| {
+            matches!(
+                BankKind::from_id(section.bank_kind),
+                Some(BankKind::Catalog | BankKind::AuxTable)
+            )
+        })
+    }
+
     fn validate_index(&self) -> Result<(), DataError> {
         if let Some(bytes) = self.index_bytes() {
             ContainerIndex::parse(bytes, self)?;
@@ -1464,9 +1566,8 @@ impl<'a> Container<'a> {
                     return Ok(section_term_end);
                 }
                 BankKind::AuxTable => {
-                    return Err(DataError::UnsupportedBankKind {
-                        found: section.bank_kind,
-                    });
+                    let _bank = AuxBank::from_section(section)?;
+                    return Ok(section_term_end);
                 }
                 _ => return Err(DataError::InvalidSection),
             }
@@ -1704,19 +1805,7 @@ impl<'a> Container<'a> {
         {
             return Err(DataError::InvalidSection);
         }
-        if section
-            .raw
-            .get(76..80)
-            .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
-            || section
-                .raw
-                .get(80..113)
-                .is_none_or(|extension| extension.iter().any(|byte| *byte != 0))
-            || section
-                .raw
-                .get(113..SECTION_LEN)
-                .is_none_or(|reserved| reserved.iter().any(|byte| *byte != 0))
-        {
+        if !section.service_reserved_zero() {
             return Err(DataError::CorruptSection);
         }
         if section.series_id == 0 {
@@ -1724,7 +1813,7 @@ impl<'a> Container<'a> {
         }
         let expected_mode = match BankKind::from_id(section.bank_kind) {
             Some(BankKind::Catalog) => Some(1_u16..=1_u16),
-            Some(BankKind::AuxTable) => Some(1_u16..=4_u16),
+            Some(BankKind::AuxTable) => Some(1_u16..=u16::MAX),
             _ => None,
         };
         match expected_mode {
@@ -2654,6 +2743,8 @@ pub enum TermView<'a> {
     Numeric(NumericBank<'a>),
     /// `bank_kind = 3`: small-body catalog bank (`OCTCAT1`).
     Catalog(CatalogBank<'a>),
+    /// `bank_kind = 4`: auxiliary table bank (`OCTAUX1`).
+    Aux(AuxBank<'a>),
 }
 
 /// Resolves one `count`-element plane that must start at or after `min_offset`.

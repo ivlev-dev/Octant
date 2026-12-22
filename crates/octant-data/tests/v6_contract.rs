@@ -419,13 +419,14 @@ fn old_bank_magic_inside_v6_is_rejected() {
 
 #[test]
 fn service_bank_shells_are_recognized_and_rejected_typed() {
-    // Auxiliary tables remain a reserved shell and are rejected typed.
+    // Auxiliary tables are implemented: a shell-sized zero bank with the aux
+    // kind passes service-field validation and then fails OCTAUX1 validation.
     let kind = BankKind::AuxTable.id();
     assert_eq!(u16::from(kind), BANK_KIND_AUX_TABLE);
     let bytes = build_service(kind);
     assert_eq!(
         Container::parse(&bytes, Verify::Payload).unwrap_err(),
-        DataError::UnsupportedBankKind { found: kind }
+        DataError::CorruptAuxBank
     );
 
     // Catalog banks are now implemented: a shell-sized zero bank with the
@@ -505,13 +506,24 @@ fn service_bank_shells_are_recognized_and_rejected_typed() {
         DataError::BadBankMode { found: 2 }
     );
 
-    for mode in [0_u16, 5] {
+    // Auxiliary bank_mode must be non-zero; non-zero values reach the typed
+    // aux-kind/schema checks after the zero shell fails its OCTAUX1 header.
+    {
         let mut bytes = build_service(BankKind::AuxTable.id());
-        w16(&mut bytes, HEADER_LEN + 68, mode);
+        w16(&mut bytes, HEADER_LEN + 68, 0);
         reseal(&mut bytes);
         assert_eq!(
             Container::parse(&bytes, Verify::Payload).unwrap_err(),
-            DataError::BadBankMode { found: mode as u8 }
+            DataError::BadBankMode { found: 0 }
+        );
+    }
+    {
+        let mut bytes = build_service(BankKind::AuxTable.id());
+        w16(&mut bytes, HEADER_LEN + 68, 5);
+        reseal(&mut bytes);
+        assert_eq!(
+            Container::parse(&bytes, Verify::Payload).unwrap_err(),
+            DataError::CorruptAuxBank
         );
     }
 

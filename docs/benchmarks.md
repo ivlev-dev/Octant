@@ -467,8 +467,10 @@ Payload, покрытие).
 (отдельные цифры не публиковались): release-тест `real_numerical_sources` с
 `OCTANT_EPM_SPK=…/epm2021h.octant` прошёл (2 passed), геоцентрическая Луна
 против DE440s в допуске 10 м, parse/verify Payload и покрытие проверены.
-Лунная либрационная `.bpc` не читается/не преобразуется ни для одного из этих
-источников (`epm2021h.bpc` в этой работе не скачивался). См.
+Лунная либрационная `.bpc` не входит в SPK-конвертеры и не участвует в этих
+замерах; она преобразуется отдельно `cargo xtask pck convert` в
+`OCTAUX1`/`OCTPCK1` ([`pck.md`](pck.md); EPM2021/INPOP21a m100 проверены,
+`epm2021h.bpc` не скачивался/не проверялся). См.
 [`numerical-sources.md`](numerical-sources.md) — скрипты, лицензии, покрытие,
 тесты и ограничения.
 
@@ -814,8 +816,8 @@ ELP/VSOP идентичны).
 занимал **2 975 571 Б**, SHA-256
 `31be48aa7ba380491eefcef1c376101141c5c0110cbf08a509eaa7871d1bea14`
 (13 файлов). Он заменён и удалён; текущий архив v6 —
-`dist/octant-data-v6.tar.zst` — **2 977 991 Б**, SHA-256
-`22344e2e06588c474364fa8473deb31efcd0e1409c39d1a9dc8668e09e508e9b`
+`dist/octant-data-v6.tar.zst` — **2 980 433 Б**, SHA-256
+`4771b56bc5614a1e8b0631835e24dec8b13867ea7c3e6446361d7a04f761ec43`
 (исторический v5 был 2 976 228 Б, SHA-256 `ffda0bac…93478`; также удалён)
 (13 файлов; см. Y2 и `docs/data.md`). `scripts/verify-data.sh` проходит, а
 `cargo xtask check` / `cargo xtask elp82b check` остаются побайтово

@@ -40,9 +40,11 @@
 //! series_id, alpha)` and point at an analytical bank (`bank_kind = 1`,
 //! [`Schema6Bank`] with [`LinearView`] or [`MultiArgView`]), a numerical bank
 //! (`bank_kind = 2`, [`NumericBank`]) in km and TDB seconds past J2000, or a
-//! small-body catalog bank (`bank_kind = 3`, [`CatalogBank`]). Service bank
-//! kind `4` (`OCTAUX1`) is a recognized shell that returns
-//! [`DataError::UnsupportedBankKind`].
+//! small-body catalog bank (`bank_kind = 3`, [`CatalogBank`]).
+//! Auxiliary table banks (`bank_kind = 4`, [`AuxBank`]) validate the `OCTAUX1`
+//! envelope and the implemented PCK orientation schema (`aux_kind = 3`,
+//! `aux_schema = 1`, [`PckBank`]); known but unimplemented kinds/schemas
+//! return typed `UnsupportedAuxSchema`/`UnsupportedAuxKind`.
 //! All views are zero-copy borrows of the input byte slice.
 //!
 //! # Container invariants
@@ -226,6 +228,8 @@ pub mod ids;
 mod index;
 mod numeric;
 
+mod aux;
+
 #[cfg(all(feature = "std", feature = "mmap"))]
 mod mmap;
 #[cfg(feature = "std")]
@@ -235,6 +239,16 @@ mod path;
 #[cfg(feature = "std")]
 mod store;
 
+pub use aux::{
+    AUX_FIELD_PCK_COEFF_PHI, AUX_FIELD_PCK_COEFF_PSI, AUX_FIELD_PCK_COEFF_THETA,
+    AUX_FIELD_PCK_COVERAGE_END, AUX_FIELD_PCK_COVERAGE_START, AUX_FIELD_PCK_SEGMENT_END,
+    AUX_FIELD_PCK_SEGMENT_INTERVAL, AUX_FIELD_PCK_SEGMENT_START, AUX_FLAGS_KNOWN, AUX_KIND_EOP,
+    AUX_KIND_LEAP, AUX_KIND_PCK_ORIENTATION, AUX_KIND_STAR_CATALOG, AUX_SCHEMA_PCK_ORIENTATION_V1,
+    AuxBank, AuxKind, MAX_ABS_EPOCH_ET, MAX_PCK_DEGREE, MAX_PCK_SEGMENTS,
+    PCK_ANGLE_CONVENTION_SPICE_313, PCK_ANGLE_UNIT_RAD, PCK_BASE_FRAME_SCHEME_NAIF,
+    PCK_DESCRIPTOR_LEN, PCK_PAYLOAD_HEADER_LEN, PCK_PAYLOAD_MAGIC, PCK_PAYLOAD_VERSION,
+    PCK_REPRESENTATION_CHEBYSHEV_EULER, PCK_TIME_SCALE_TDB, PckBank, PckSegment, PckSegments,
+};
 pub use catalog::{
     CATALOG_CONDITION_UNKNOWN, CATALOG_ELEMENTS_FRAME_ID_ECLIPJ2000,
     CATALOG_ELEMENTS_FRAME_SCHEME_NAIF, CATALOG_ELEMENTS_TIME_SCALE_TT,

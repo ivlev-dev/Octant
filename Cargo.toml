@@ -11,6 +11,7 @@ members = [
     "crates/octant-spk",
     "crates/octant-jpl",
     "crates/octant-catalog",
+    "crates/octant-pck",
     "crates/octant-time",
     "crates/octant-frames",
     "crates/octant-stars",
@@ -35,6 +36,7 @@ octant-stars = { path = "crates/octant-stars", version = "0.1.0", default-featur
 octant-apparent = { path = "crates/octant-apparent", version = "0.1.0", default-features = false }
 octant-observer = { path = "crates/octant-observer", version = "0.1.0", default-features = false }
 octant-catalog = { path = "crates/octant-catalog", version = "0.1.0", default-features = false }
+octant-pck = { path = "crates/octant-pck", version = "0.1.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

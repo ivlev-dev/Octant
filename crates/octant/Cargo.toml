@@ -20,6 +20,7 @@ octant-jpl = { path = "../octant-jpl", version = "0.1.0", default-features = fal
 octant-time = { workspace = true, optional = true }
 octant-frames = { workspace = true, optional = true }
 octant-catalog = { workspace = true, optional = true }
+octant-pck = { workspace = true, optional = true }
 octant-stars = { workspace = true, optional = true }
 octant-apparent = { workspace = true, optional = true }
 octant-observer = { workspace = true, optional = true }
@@ -40,9 +41,9 @@ default = [
     "system",
     "parallel",
 ]
-std = ["octant-data/std", "octant-vsop87/std", "octant-elp2000?/std", "octant-elpmpp02?/std", "octant-planetary?/std", "octant-spk?/std", "octant-jpl?/std", "octant-catalog?/std", "octant-observer?/std"]
-mmap = ["std", "octant-vsop87/mmap", "octant-elp2000?/mmap", "octant-elpmpp02?/mmap", "octant-planetary?/mmap", "octant-spk?/mmap", "octant-jpl?/mmap", "octant-catalog?/mmap"]
-copy-fallback = ["std", "octant-vsop87/copy-fallback", "octant-elp2000?/copy-fallback", "octant-elpmpp02?/copy-fallback", "octant-planetary?/copy-fallback", "octant-spk?/copy-fallback", "octant-jpl?/copy-fallback", "octant-catalog?/copy-fallback"]
+std = ["octant-data/std", "octant-vsop87/std", "octant-elp2000?/std", "octant-elpmpp02?/std", "octant-planetary?/std", "octant-spk?/std", "octant-jpl?/std", "octant-catalog?/std", "octant-pck?/std", "octant-observer?/std"]
+mmap = ["std", "octant-vsop87/mmap", "octant-elp2000?/mmap", "octant-elpmpp02?/mmap", "octant-planetary?/mmap", "octant-spk?/mmap", "octant-jpl?/mmap", "octant-catalog?/mmap", "octant-pck?/mmap"]
+copy-fallback = ["std", "octant-vsop87/copy-fallback", "octant-elp2000?/copy-fallback", "octant-elpmpp02?/copy-fallback", "octant-planetary?/copy-fallback", "octant-spk?/copy-fallback", "octant-jpl?/copy-fallback", "octant-catalog?/copy-fallback", "octant-pck?/copy-fallback"]
 libm = ["octant-vsop87/libm", "octant-elp2000?/libm", "octant-elpmpp02?/libm", "octant-planetary?/libm", "octant-spk?/libm", "octant-jpl?/libm"]
 simd = ["std", "octant-vsop87/simd", "octant-elp2000?/simd", "octant-elpmpp02?/simd", "octant-planetary?/simd", "octant-spk?/simd", "octant-jpl?/simd"]
 force-scalar = ["octant-vsop87/force-scalar", "octant-elp2000?/force-scalar", "octant-elpmpp02?/force-scalar", "octant-planetary?/force-scalar", "octant-spk?/force-scalar", "octant-jpl?/force-scalar"]
@@ -66,6 +67,10 @@ time = ["dep:octant-time"]
 frames = ["time", "dep:octant-frames"]
 # Small-body catalog reader/resolver (`octant-catalog`); optional, off by default.
 small-bodies = ["dep:octant-catalog"]
+# Lunar PCK orientation reader/evaluator (`octant-pck`); optional, off by
+# default. Implies `frames` (and therefore `time`) because epochs are
+# `Epoch<Tdb>` and rotations are `octant_frames::Rot3`.
+pck = ["frames", "dep:octant-pck"]
 # Stage 2: IAU 2006/2000A tables (off by default; implies `frames`).
 frames-iau2000a = ["frames", "octant-frames/iau2000a", "octant-apparent?/iau2000a", "octant-observer?/iau2000a"]
 # Astrometry and apparent places for stars and Solar System bodies (implies `frames`).

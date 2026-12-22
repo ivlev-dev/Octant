@@ -26,10 +26,14 @@
 - `bank_kind = 3` (**каталог малых тел**): 256-байтовый банк `OCTCAT1`
   (`bank_version = 1`, `schema = 1`); служебная секция с `series_id = 1`,
   `bank_mode = 1`. Описан в §4.2.
-- `bank_kind = 4` (**вспомогательная таблица**): `OCTAUX1` (`bank_version =
-  1`) зарезервирован; парсер распознаёт оболочку и отклоняет
-  `DataError::UnsupportedBankKind`. Формат `OCTAUX1` в текущем ядре не
-  реализован (PCK/EOP/leap/звёздные каталоги не входят в поставку).
+- `bank_kind = 4` (**вспомогательная таблица**): 128-байтовый заголовок
+  `OCTAUX1` (`bank_version = 1`) + обязательная область данных
+  (`data_off`/`data_len`), опциональный TLV `OCTEXT1` и (в схеме 1 не
+  используется) `aux_index`. Реализована схема `(aux_kind = 3, aux_schema =
+  1)` — PCK-ориентация (`OCTPCK1`, углы Эйлера-Чебышёва). Известные, но не
+  поддержанные виды/схемы (EOP, leap seconds, звёздный каталог, иные
+  `aux_schema`) отклоняются типизированно `UnsupportedAuxSchema`; неизвестный
+  `aux_kind` — `UnsupportedAuxKind`. Подробно — §4.3 и [`pck.md`](pck.md).
 
 Старые контейнеры отклоняются: v1..v5, старые схемы членов и
 `OCTBANK4`/`OCTNUM4` завершаются ошибкой
@@ -156,7 +160,7 @@
 | 6 | 1 | `time_scale` (`1` TDB, `2` TT, `3` UTC) |
 | 7 | 1 | `kind` (`1..=3` аналитический; `4` Чебышёв, `5` Tabular, `6` MDA, `7` Кеплер, `8` Elements) |
 | 8 | 2 | `term_schema` (`9` UniversalV6) |
-| 10 | 1 | `bank_kind` (`1` аналитический `OCTBANK5`, `2` численный `OCTNUM5`, `3` каталог `OCTCAT1`, `4` служебный `OCTAUX1` — зарезервирован и отклоняется `UnsupportedBankKind`) |
+| 10 | 1 | `bank_kind` (`1` аналитический `OCTBANK5`, `2` численный `OCTNUM5`, `3` каталог `OCTCAT1`, `4` служебный `OCTAUX1`) |
 | 11 | 1 | `coordinate` (индекс компоненты в `coordinate_system`, с 1) |
 | 12 | 4 | `frame_id: i32` (id Octant для схемы 0, id NAIF для схемы 1) |
 | 16 | 8 | `validity_start: f64` (JD в `time_scale`) |
@@ -210,11 +214,14 @@
   `time_unit`, `kind`, `alpha`, `flags` и всё аналитическое расширение
   (`arg_count`..`cal_param_ids`), `series_id != 0` (service_id: `1` —
   каталог, `2` — EOP, `3` — leap seconds, `4` — PCK orientation, `5` —
-  звёздный каталог; для `OCTCAT1` допустим только `series_id = 1`),
-  `bank_mode = schema` (`1` для `OCTCAT1`), `term_count > 0`, `term_len`
-  кратен 64; `validity_start/end` конечны и упорядочены (для каталога —
-  диапазон эпох элементов или `0..0`, если элементов нет). `OCTCAT1`
-  требует также `bank_kind = 3`, `bank_mode = 1`, `term_schema = 9`.
+  звёздный каталог; для `OCTCAT1` допустим только `series_id = 1`,
+  `bank_mode = 1`; для `OCTAUX1` — `series_id == service_id(aux_kind)` и
+  `bank_mode == aux_kind`), `term_count > 0`, `term_len` кратен 64;
+  `validity_start/end` конечны и упорядочены (для каталога — диапазон эпох
+  элементов или `0..0`, если элементов нет; для `OCTAUX1` PCK — совпадают с
+  покрытием payload в JD TDB в пределах `1e-8` суток). `OCTCAT1` требует
+  также `bank_kind = 3`, `bank_mode = 1`, `term_schema = 9`; `OCTAUX1`
+  требует `bank_kind = 4`, `term_schema = 9`.
 - **Численные** секции должны иметь `coordinate_system = 1` (XYZ),
   `coordinate = 1` (банк хранит полный вектор XYZ/состояния),
   `alpha = 0`, `time_unit = 3` (секунды TDB после J2000), `bank_mode = encoding`
@@ -255,7 +262,7 @@
 | Поле | Значения |
 |---|---|
 | `kind` | аналитический 1 косинус, 2 синус/линейный, 3 косинус с несколькими аргументами; численный 4 Чебышёв, 5 Tabular, 6 MDA, 7 Кеплер, 8 Elements |
-| `bank_kind` | 1 аналитический, 2 численный, 3 каталог `OCTCAT1`, 4 `OCTAUX1` (зарезервирован, отклоняется `UnsupportedBankKind`) |
+| `bank_kind` | 1 аналитический, 2 численный, 3 каталог `OCTCAT1`, 4 служебный `OCTAUX1` |
 | `time_unit` | 1 тысячелетие, 2 век, 3 секунды TDB после J2000 |
 | `bank_mode` | аналитический 1 linear-shared, 2 linear-per-term, 3 multi-argument; численный 1..=7 кодировка |
 | `arg_set` | 0 пользовательский, 1 ELP82B, 2 ELP/MPP02, 3 VSOP2013, 4 VSOP2010, 5 TOP2013, 6 TOP2010 |
@@ -547,7 +554,8 @@ value_i = T^alpha * A_eff * sin_or_cos(F_i)
 
 ## 4.1. TLV-расширение `OCTEXT1`
 
-Каждый заголовок банка v6 (`OCTBANK5`, `OCTNUM5`, `OCTCAT1`) содержит
+Каждый заголовок банка v6 (`OCTBANK5`, `OCTNUM5`, `OCTCAT1`, `OCTAUX1`)
+содержит
 `(ext_off, ext_len)` — банк-относительные смещение и длину необязательного
 блока расширения. Если оба равны нулю, расширения нет; иначе `ext_off` и
 `ext_len` кратны 8, `ext_len >= 16`, область лежит внутри банка после
@@ -614,6 +622,86 @@ reserved = 0 (u32)
 (`Catalog`, `SmallBody`, `Elements`, `Lookup`, `TargetId`, `BodyName`,
 `ResolveError`). Подробное описание API, сборки и ограничений —
 [`small-bodies.md`](small-bodies.md).
+
+## 4.3. Вспомогательный банк `OCTAUX1` (`bank_kind = 4`)
+
+Реализована единственная схема — **PCK orientation**:
+
+| Поле | Значение |
+|---|---|
+| `bank_kind` | `4` |
+| `bank_version` | `1` |
+| `aux_kind` (`AuxKind`) | `1` EOP, `2` LeapSeconds, `3` PckOrientation, `4` StarCatalog; поддерживается только `3` |
+| `service_id` (`section.series_id`) | `2` EOP, `3` LeapSeconds, `4` PCK orientation, `5` StarCatalog (каталог — `1`) |
+| `section.bank_mode` | равен `aux_kind` (`3` для PCK) |
+| `aux_schema` | `1` — Chebyshev Euler angles (`OCTPCK1`); для `aux_kind = 3` иное значение и любые схемы EOP/leap/star → `UnsupportedAuxSchema` |
+
+Заголовок `OCTAUX1` — 128 байт, little-endian: magic `OCTAUX1\0` (0..8),
+`bank_version = 1` (8), `header_len = 128` (10), `bank_kind = 4` (12),
+`aux_kind` (14), `aux_schema` (16), `flags = 0` (18), `row_count` (`u32`,
+20), `bank_len` (`u64`, 24), `data_off`/`data_len` (`u64`, 32/40),
+`aux_index_off`/`aux_index_len` (48/56), `ext_off`/`ext_len` (64/72),
+`required_features` (`u64`, 80), `reserved` 40 Б (88..128, нули).
+
+Инварианты: `row_count == section.term_count > 0`; `bank_len ==
+section.term_len == bank.len()`, кратно 64; `data_off >= 128` выровнен по 8
+(писатель — по 64), `data_len > 0`; области данных/индекса/расширения не
+пересекаются, лежат внутри банка, промежутки и хвост нулевые; `aux_index` в
+схеме 1 должен отсутствовать (`0/0`); `required_features &
+!SUPPORTED_BANK_FEATURES_V6 == 0` (иначе `UnsupportedFeature`); `flags &
+!AUX_FLAGS_KNOWN == 0` (`AUX_FLAGS_KNOWN = 0`, иначе `BadBankFlags`);
+`ext` валидируется как `OCTEXT1` (неизвестный критический тег →
+`UnsupportedExtensionTag`). Неизвестный `aux_kind` → `UnsupportedAuxKind`;
+известный, но с иной схемой → `UnsupportedAuxSchema`; структурные ошибки —
+`CorruptAuxBank`; `NaN`/`±Inf` в payload-полях — `NonFiniteAuxValue { aux_kind,
+row, field }` (`field`: 0/1 — `coverage_start_et`/`coverage_end_et`, 2–4 —
+`start_et`/`end_et`/`interval_et`, 5–7 — коэффициенты `phi`/`theta`/`psi`).
+
+Для `(aux_kind = 3, aux_schema = 1)` область данных — payload `OCTPCK1`:
+
+- заголовок 128 байт: `OCTPCK1\0`, `payload_version = 1` (8),
+  `header_len = 128` (10), `flags = 0` (`u32`, 12), `representation = 1`
+  (16), `angle_convention = 1` (18), `time_scale = 1` (20), `angle_unit = 1`
+  (22), `segment_count` (`u32`, 24), `total_records` (`u32`, 28),
+  `coverage_start_et`/`coverage_end_et` (`f64`, 32/40),
+  `descriptors_off/len` (48/56), `records_off/len` (64/72), `reserved`
+  80..128 (нули);
+- `segment_count ∈ 1..=MAX_PCK_SEGMENTS (65 536)`, `total_records ∈
+  1..=MAX_RECORDS_PER_BANK (10 000 000)`, покрытие равно `min(start_et)`/
+  `max(end_et)` дескрипторов побитово, `data_len == records_off +
+  records_len`;
+- дескриптор 64 Б: `body_id i32` (0), `frame_class_id i32` (4),
+  `base_frame_id i32` (8), `base_frame_scheme u8 = 1` (12), `flags u8 = 0`
+  (13), `reserved u16` (14), `start_et f64` (16), `end_et f64` (24),
+  `interval_et f64 > 0` (32), `records_off u64` (40), `record_count u32 > 0`
+  (48), `degree u16 <= MAX_PCK_DEGREE (32)` (52), `reserved u16` (54),
+  `reserved u64` (56); все `body_id`/`frame_class_id`/`base_frame_id != 0`;
+- сегменты упорядочены по `(frame_class_id, start_et)`: при равном классе
+  совпадают `body_id`, `base_frame_id`, `base_frame_scheme`, а
+  `prev.end_et <= next.start_et` (стык разрешён, перекрытие запрещено;
+  зазоры допустимы). Записи хранятся в порядке дескрипторов, каждая запись
+  начинается с выравнивания по 64 Б, промежутки нулевые, последняя
+  заканчивается ровно на границе `data_len`; все `|ET| <= MAX_ABS_EPOCH_ET
+  (1e14)` с и конечны;
+- запись: `3·(degree + 1)` `f64` — `[phi[0..=D], theta[0..=D],
+  psi[0..=D]]`, радианы; `u = (ET − mid_i)/(interval_et/2)`,
+  `mid_i = start_et + (i + 0.5)·interval_et`; конвенция `R = Rz(psi) · Rx(theta)
+  · Rz(phi)`, `phi = RA + π/2`, `theta = π/2 − DEC`, `psi = W`; рантайм
+  поддерживает только `base_frame_id = 1` (иное — `UnsupportedBaseFrame`).
+
+API: `AuxKind::{Eop, LeapSeconds, PckOrientation, StarCatalog}` (`id`,
+`from_id`, `service_id`), константы `AUX_KIND_*`, `AUX_SCHEMA_*`,
+`PCK_*`, лимиты `MAX_PCK_SEGMENTS`, `MAX_PCK_DEGREE`, `MAX_ABS_EPOCH_ET`,
+`MAX_RECORDS_PER_BANK`; `AuxBank::{from_section, kind, aux_kind, schema,
+flags, row_count, bank_len, data, aux_index, extension, raw_bytes,
+pck_orientation}`; `PckBank::{parse, segment_count, total_records,
+coverage_et, segment, segments, raw_bytes}`; `PckSegment` — геттеры
+дескриптора, `coefficients(record, angle)`, `coefficient(record, angle, k)`.
+Секция и контейнер дают `Section::aux_bank`, `Section::pck_bank`,
+`Container::aux_bank(index)`, `Container::pck_bank(index)`, `TermView::Aux`.
+`Container::parse` валидирует `OCTAUX1` нетерпеливо (как `OCTCAT1`);
+`OCTCAT1` не изменён. Формат/конвертер/рантайм и ограничения —
+[`pck.md`](pck.md) и [`design/pck-aux.md`](design/pck-aux.md).
 
 ## 5. Опциональный индекс контейнера `OCTIDX1`
 
@@ -742,18 +830,23 @@ model_pars/coverage/SHA-256` переносятся в метаданные; н�
    численные поля расширения все нулевые и `target != center`,
    `bank_mode == encoding`, `kind` соответствует кодировке; служебные секции
    `bank_kind = 3/4` — все служебные поля/расширение нулевые, `series_id != 0`
-   (каталог — `series_id = 1`, `bank_mode = 1`); `OCTAUX1` возвращает
-   `UnsupportedBankKind`;
+   (каталог — `series_id = 1`, `bank_mode = 1`; `OCTAUX1` —
+   `bank_mode == aux_kind`, `series_id == service_id(aux_kind)`); полная
+   валидация `CatalogBank`/`AuxBank` (включая `OCTPCK1` для `aux_kind = 3`,
+   `aux_schema = 1`) выполняется здесь же;
 3. байты банков: заголовок/флаги/плоскости/инварианты нулевой плоскости
    `OCTBANK5`, правила чередующегося `SC`, владение/равенство общей таблицы,
    `args_count` 1..=65 536, индексы `u16`, конечные `f64`, нулевое хвостовое
    дополнение; или заголовок/флаги/шаги записей/таблицу дескрипторов/
    временные метки/блочный индекс/aux параметры/конечные плоскости/инварианты
    кодировок `OCTNUM5` (`MdaLayout`, `MAXDIM` 15..=25, `KQ`/`G`),
-   `OCTCAT1` (заголовок/SoA/строки/отсортированные индексы), строго
-   возрастающие неперекрывающиеся дескрипторы или временные метки, нулевые
-   разрывы/дополнение; проверка `OCTEXT1` (`required_features` = 0,
-   неизвестный критический тег → `UnsupportedExtensionTag`);
+   `OCTCAT1` (заголовок/SoA/строки/отсортированные индексы), `OCTAUX1`
+   (`OCTAUX1`/`OCTPCK1`: заголовки, ID службы, раскладка, дескрипторы,
+   покрытие, конечность коэффициентов, порядок/неперекрытие сегментов,
+   `section.validity` против покрытия), строго возрастающие неперекрывающиеся
+   дескрипторы или временные метки, нулевые разрывы/дополнение; проверка
+   `OCTEXT1` (`required_features = 0`, неизвестный критический тег →
+   `UnsupportedExtensionTag`);
 4. отсортированные строго возрастающие ключи секций, согласованность
    аналитики по телам (система/координата/единицы/шкала времени/валидность),
    непересечение диапазонов членов в порядке таблицы, валидацию blob индекса;
@@ -781,7 +874,8 @@ model_pars/coverage/SHA-256` переносятся в метаданные; н�
 `UnsupportedArgSet`, `UnsupportedParamSet`, `InvalidIndex`, `CorruptIndex`,
 `SectionOverlap`, `Unaligned`, `ChecksumMismatch`, `MissingTheory`,
 `MissingBody`, `InconsistentValidity`, `InvalidValidity`,
-`TheoryWindowMismatch`, `NonFiniteTerm`.
+`TheoryWindowMismatch`, `NonFiniteTerm`, `UnsupportedAuxKind`,
+`UnsupportedAuxSchema`, `CorruptAuxBank`, `NonFiniteAuxValue`.
 
 **Последовательный и параллельный пути.** Валидация не выделяет память и
 последовательна во всех сборках `no_std`, в `std` по умолчанию без
@@ -935,9 +1029,11 @@ TT−TDB `1000000001→1000000000`), **EPM2021** (22 секции, SPK type
 v6, 10 941 680 064 Б, JD −3 100 000…8 000 000, SPK type 20/2, те же цели, что
 у EPM2021), локально в `~/.cache/{inpop21a,epm}-converted`, и никогда не
 коммитится и не архивируется (локальные кэши эпохи v5 требуют повторной
-конвертации в v6). Лунные либрационные PCK-файлы `.bpc` не
-преобразуются (`epm2021h.bpc` в этой работе не скачивался). См.
-[`numerical-sources.md`](numerical-sources.md).
+конвертации в v6). Лунные либрационные PCK-файлы `.bpc` преобразуются
+отдельным конвертером `cargo xtask pck convert` в контейнер с банком
+`OCTAUX1` (`aux_kind = 3`, `aux_schema = 1`) и не входят в релизный архив;
+`epm2021h.bpc` в этой работе не скачивался/не проверялся. См.
+[`numerical-sources.md`](numerical-sources.md) и [`pck.md`](pck.md).
 
 ## 10. Заметки о совместимости
 
@@ -959,7 +1055,11 @@ v6, 10 941 680 064 Б, JD −3 100 000…8 000 000, SPK type 20/2, те же ц�
 - Раскладка полезной нагрузки аналитического банка, флаги и плоскости
   идентичны `OCTBANK4`; заголовки/записи секций остались 128-байтовыми.
   `OCTCAT1` — новый служебный банк (`bank_kind = 3`); `OCTAUX1`
-  (`bank_kind = 4`) зарезервирован и отклоняется `UnsupportedBankKind`.
+  (`bank_kind = 4`) реализован для PCK-ориентации (`aux_kind = 3`,
+  `aux_schema = 1`); остальные известные `aux_kind`/схемы отклоняются
+  `UnsupportedAuxSchema`, неизвестные — `UnsupportedAuxKind`. Старые
+  v6-контейнеры с `bank_kind = 4`, не являющиеся валидным `OCTAUX1`,
+  отклоняются `CorruptAuxBank`/`UnsupportedAuxKind`/`UnsupportedAuxSchema`.
 - Ключ сортировки секций —
   `(body_id, target, center, frame_scheme, frame_id, coordinate, series_id, alpha)`.
   Одноерийные аналитические вызывающие, использовавшие

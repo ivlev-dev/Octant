@@ -48,6 +48,9 @@
 //! * `octant_catalog` — the allocation-free small-body catalog reader and
 //!   resolver over `OCTCAT1` banks, re-exported as [`catalog`] (feature
 //!   `small-bodies`, off by default).
+//! * `octant_pck` — the allocation-free lunar PCK orientation reader and
+//!   evaluator over `OCTAUX1`/`OCTPCK1` banks, re-exported as [`pck`] (feature
+//!   `pck`, off by default; implies `frames` and `time`).
 //!
 //! See `docs/astronomy.md` for time scales, frames, the IAU 2006/2000A
 //! tables and the EOP/leap-second model, and `docs/observer.md` for the
@@ -246,6 +249,7 @@
 //! | `frames` | no | re-export `octant-frames` as [`frames`] (implies `time`) |
 //! | `frames-iau2000a` | no | enable the implemented IAU 2006/2000A tables (`octant-frames/iau2000a`, plus `octant-apparent?/iau2000a` and `octant-observer?/iau2000a`; implies `frames`) |
 //! | `small-bodies` | no | re-export `octant-catalog` as [`catalog`] (small-body resolver) |
+//! | `pck` | no | re-export `octant-pck` as [`pck`] (lunar PCK orientations; implies `frames`/`time`) |
 //! | `apparent` | no | re-export `octant-apparent` as [`apparent`] and `octant-stars` as [`stars`] (implies `frames`/`time`; no `std`/`libm`) |
 //! | `observer` | no | re-export `octant-observer` as [`observer`] (EOP/leap parsers, refraction, rise/set; implies `apparent`; `std` adds `EopFile`/`LeapFile`) |
 //!
@@ -358,6 +362,9 @@ pub use octant_stars as stars;
 
 #[cfg(feature = "small-bodies")]
 pub use octant_catalog as catalog;
+
+#[cfg(feature = "pck")]
+pub use octant_pck as pck;
 
 #[cfg(feature = "system")]
 pub mod system;
@@ -551,6 +558,18 @@ mod tests {
             catalog::Lookup::Name(catalog::BodyName("Chiron"))
         );
         assert!(catalog::Catalog::from_bytes(&[]).is_err());
+    }
+
+    #[cfg(feature = "pck")]
+    #[test]
+    fn pck_is_reexported() {
+        assert_eq!(pck::MOON_BODY_ID, 301);
+        assert_eq!(pck::J2000_BASE_FRAME_ID, 1);
+        assert!(matches!(
+            pck::Pck::from_bytes(&[]),
+            Err(pck::PckError::Container(_))
+        ));
+        let _ = pck::Workspace::default();
     }
 
     #[cfg(feature = "planetary")]

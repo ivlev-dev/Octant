@@ -4,13 +4,18 @@
 (`format_version = 6`, `term_schema = 9`, чанковый SHA-256 с чанками 4 MiB и
 корнем `OCTANT-V6-CHUNKED-SHA256`, аналитический `OCTBANK5`, численный
 `OCTNUM5` и каталог `OCTCAT1`, `bank_version = 5/5/1`; поля
-`required_features` и TLV `OCTEXT1`; зарезервированный `OCTAUX1` не
-реализован и отклоняется `UnsupportedBankKind`), архив данных **v6**
-(`octant-data-v6.tar.zst`, 2 977 851 Б, SHA-256 `f41897f2…2c2a4e`), VSOP87
+`required_features` и TLV `OCTEXT1`; `OCTAUX1` (`bank_kind = 4`, `aux_kind =
+1..=4`, `service_id = 2..=5`) реализован для PCK-ориентации (`aux_kind = 3`,
+`aux_schema = 1`, payload `OCTPCK1`), остальные известные виды/схемы
+отклоняются `UnsupportedAuxSchema`, неизвестные — `UnsupportedAuxKind`),
+архив данных **v6**
+(`octant-data-v6.tar.zst`, 2 980 433 Б, SHA-256 `4771b56b…1ec43`), VSOP87
 A–E, ELP2000-82B, путь ELP/MPP02 только через загрузку (`octant-elpmpp02`,
 фича `elpmpp02`), VSOP2013/VSOP2010/TOP2013/TOP2010 только через загрузку,
 численный путь JPL DE/SPK только через загрузку (`octant-spk` + `octant-jpl`),
-включая ядра INPOP21a/EPM2021/EPM2021H только через загрузку, а также
+включая ядра INPOP21a/EPM2021/EPM2021H только через загрузку, лунные
+либрационные PCK `.bpc/.tf` EPM2021/INPOP21a m100/NAIF DE421 только через
+загрузку (`octant-pck`, `xtask pck`), а также
 малые тела: Horizons SPK и каталог `small-bodies.octant` (`OCTCAT1`,
 `octant-catalog`, фича `small-bodies`), fetch-only. SPK type 21/MDA
 проверяется и вычисляется в encoding 5 (`MAXDIM` 15..=25, `DLSIZE =
@@ -43,8 +48,9 @@ EOP/leap-данных IERS (сами данные не входят в репо�
 | Релизный архив | артефакт, который пользователи реально устанавливают | `dist/octant-data-v6.tar.zst` |
 | Каталог малых тел | индексирует идентификаторы/алиасы/элементы; отдельный fetch-only контейнер | `crates/octant-data/src/catalog.rs`, `crates/octant-catalog/**`, `small-bodies.octant` |
 | Horizons/каталог-скрипты | читают сетевые API и недоверенные JSON/CSV/JSON-манифесты, пишут только в кэш вне репозитория | `scripts/fetch-horizons-spk.sh`, `scripts/fetch-small-body-catalog.sh`, `xtask/src/catalog/**`, `xtask/src/spk/source_manifest.rs` |
-| Лицензионная граница | данные VSOP/TOP, ELP/MPP02, INPOP21a/EPM и NAIF/JPL нельзя перераспространять | `NOTICE`, `docs/licenses.md`, скрипты упаковки |
+| Лицензионная граница | данные VSOP/TOP, ELP/MPP02, INPOP21a/EPM, лунные PCK и NAIF/JPL нельзя перераспространять | `NOTICE`, `docs/licenses.md`, `docs/pck.md`, скрипты упаковки |
 | Конвертер SPK | читает недоверенные многогигабайтные бинарные файлы SPK; атомарный вывод | `xtask/src/spk/{daf,convert,mmap}.rs` |
+| PCK-банк и конвертер | `OCTAUX1`/`OCTPCK1` (Чебышёвы углы/скорости, покрытие, сегменты), DAF/PCK type 2/20, `.tf`, `--source-manifest`; ошибки не должны давать панику/выход за границы или нефинитные углы/матрицу | `crates/octant-data/src/aux.rs`, `crates/octant-pck/**`, `xtask/src/pck/**` |
 | Парсеры EOP/leap | обрабатывают недоверенные текстовые файлы IERS/USNO/NIST без `alloc`; не должны паниковать/читать за границами/обойти лимиты | `crates/octant-observer/src/eop/**` |
 | Наблюдатель и видимые места | валидация входов/доменов, поиск восходов/заказов/транзитов, `ObserverState`/`Star` | `crates/octant-stars/**`, `crates/octant-apparent/**`, `crates/octant-observer/**` |
 | EOP/leap скрипт загрузки | сетевой доступ только здесь, жёсткий allowlist, запись вне репозитория | `scripts/fetch-iers-eop.sh` |
@@ -356,7 +362,16 @@ u64 LE `CHUNK_SIZE` ‖ u64 LE `hashed_len` ‖ u64 LE `chunk_count` ‖
 `DLSIZE` 71..=111, `MAXDIM` 15..=25, `KQMAX1`, `KQ`, `G`, эпохи);
 `OCTCAT1` (заголовок 256 Б, SoA, индексы, строки, выравнивание/нули);
 `OCTEXT1` TLV (теги/флаги/длины/дополнение/критические теги);
-`OCTAUX1` → `UnsupportedBankKind`; строго возрастающие ключи секций,
+`OCTAUX1` (`bank_kind = 4`: magic/версия/`bank_kind`/`aux_kind`/`aux_schema`,
+`bank_mode == aux_kind`, `series_id == service_id(aux_kind)`, `flags = 0`,
+`required_features`, границы/выравнивание/нулевые промежутки, запрет
+`aux_index` в схеме 1, `OCTPCK1` — заголовок/дескрипторы/порядок/неперекрытие/
+покрытие/конечность/лимиты `MAX_PCK_SEGMENTS = 65 536`,
+`MAX_RECORDS_PER_BANK = 10 000 000`, `MAX_PCK_DEGREE = 32`,
+`MAX_ABS_EPOCH_ET = 1e14`, `section.validity` против покрытия; неизвестный
+`aux_kind` → `UnsupportedAuxKind`, иная схема → `UnsupportedAuxSchema`,
+`NaN`/`±Inf` → `NonFiniteAuxValue`, структурные ошибки → `CorruptAuxBank`);
+строго возрастающие ключи секций,
 согласованность аналитики по телам, непересечение диапазонов между секциями,
 структуру опционального индекса `OCTIDX1`; проверку таблицы чанков/корня при
 `Verify::Payload`; нулевое хвостовое дополнение таблицы чанков и `< 64` байт.
@@ -511,8 +526,8 @@ VSOP2013, ELP/MPP02, INPOP21a/EPM или JPL DE только через загр
 планетарные данные, ELP/MPP02, INPOP/EPM, JPL/DE, Horizons SPK и каталог
 MPCORB/SBDB. Битовый шаблон архива воспроизводим, поэтому независимые
 пересборки можно сравнить вне канала; текущий артефакт — `octant-data-v6.tar.zst`
-(**2 977 851 Б**, SHA-256
-`f41897f294e17ac9f64f99f7ac83fb9f0964a72cbde0e1a1498fa9d8a82c2a4e`).
+(**2 980 433 Б**, SHA-256
+`4771b56bc5614a1e8b0631835e24dec8b13867ea7c3e6446361d7a04f761ec43`).
 
 **Остаточный риск.** Подписи или журнала прозрачности нет. Зеркало,
 контролирующее оба файла, побеждает контрольную сумму. Потребителям следует
@@ -528,8 +543,9 @@ MPCORB/SBDB. Битовый шаблон архива воспроизводим
 **Сценарий.** Разработчик запускает `cargo xtask planetary convert`,
 `cargo xtask elpmpp02 convert`, `cargo xtask spk convert` или
 `cargo xtask catalog build` в репозиторий, или редактирует скрипт упаковки, и
-контейнеры IMCCE planetary/ELP-MPP02, INPOP21a/EPM, NAIF/JPL DE, Horizons SPK,
-каталог MPCORB/SBDB или EOP/leap-файлы IERS
+контейнеры IMCCE planetary/ELP-MPP02, INPOP21a/EPM, NAIF/JPL DE, лунные
+PCK `.bpc/.tf` EPM2021/INPOP21a m100/NAIF DE421 и сконвертированный
+`lunar.octant`, Horizons SPK, каталог MPCORB/SBDB или EOP/leap-файлы IERS
 (`finals2000A`/`eopc04`/`leap-seconds.list`/`tai-utc.dat`) попадают в архив,
 `data/` или крейт.
 
@@ -549,15 +565,22 @@ IERS/USNO/Paris Observatory и IERS/NIST. Это юридический и ре�
 `data/` на лишние контейнеры; `verify-data.sh` отклоняет имена, содержащие
 `vsop2013`, `vsop2010`, `top2013` или `top2010`, а список архива содержит
 только шесть закоммиченных аналитических контейнеров;
-`scripts/check-crate-contents.sh` включает `octant-elpmpp02` и падает, если
-какой-либо крейт упакует файлы данных; `Elpmpp02::from_bytes` валидирует
+`scripts/check-crate-contents.sh` включает `octant-elpmpp02`, `octant-pck` и
+падает, если какой-либо крейт упакует файлы данных (`.octant`/`.bpc`/`.tf`/
+`.tar.zst`); `Elpmpp02::from_bytes` валидирует
 `theory_id`/`arg_set`/`param_set`/метаданные секций;
 `scripts/fetch-numerical-sources.sh` отклоняет небезопасные пути элементов tar
 INPOP до извлечения; `scripts/fetch-iers-eop.sh` требует `--accept-license`,
 отказывается писать в git-репозиторий (включая `data/` и корень проекта) и
-хранит данные только в локальном кэше. `NOTICE` и `docs/licenses.md` излагают
+хранит данные только в локальном кэше; `scripts/fetch-lunar-pck.sh` требует
+`--accept-license`, использует жёсткий allowlist EPM2021/INPOP21a m100/NAIF
+DE421, отказывается писать в git/`data/`, проверяет закреплённые размеры/
+SHA-256 и пишет только в кэш вне репозитория (`--dest`/`$OCTANT_PCK_CACHE`/
+`~/.cache/octant-pck`), а `.bpc/.tf`/`lunar.octant` не попадают в git,
+`.crate` и архив; `xtask pck convert` пишет только `--out` атомарно.
+`NOTICE` и `docs/licenses.md` излагают
 ограничения, включая правила только через загрузку для ELP/MPP02, INPOP21a,
-EPM2021/EPM2021H, JPL/SPK и EOP/leap IERS.
+EPM2021/EPM2021H, лунных PCK, JPL/SPK и EOP/leap IERS.
 
 **Остаточный риск.** Человек всё ещё может обойти скрипты. Контроль — ревью
 кода списка упаковки и запуск `verify-data.sh` в CI. Локальные кэши
@@ -573,8 +596,8 @@ EPM2021/EPM2021H, JPL/SPK и EOP/leap IERS.
 `scripts/fetch-elpmpp02.sh`, `scripts/fetch-numerical-sources.sh`,
 `scripts/convert-numerical-sources.sh`, `scripts/fetch-horizons-spk.sh`,
 `scripts/fetch-small-body-catalog.sh`, `scripts/fetch-iers-eop.sh`,
-`scripts/package-data.sh`, `scripts/verify-data.sh`,
-`scripts/check-crate-contents.sh`.
+`scripts/fetch-lunar-pck.sh`, `scripts/package-data.sh`,
+`scripts/verify-data.sh`, `scripts/check-crate-contents.sh`.
 
 ### T-10 — Лицензионное загрязнение кода
 
@@ -590,7 +613,8 @@ VSOP87 `vsop87.f`/`example.f` исключены. Сгенерированные
 контейнеры покрыты той же атрибуцией, что их исходные данные, и не
 перелицензируются. Коэффициенты ELP/MPP02 и файлы Fortran/PDF доступны только
 через загрузку и не вендорятся; численные ядра SPK/JPL, INPOP21a и
-EPM2021/EPM2021H и их контейнеры не поставляются вовсе. Лицензии кода и данных
+EPM2021/EPM2021H, лунные PCK `.bpc/.tf` EPM2021/INPOP21a m100/NAIF DE421 и
+сконвертированные `lunar.octant` не поставляются вовсе. Лицензии кода и данных
 указаны отдельно в `NOTICE` и `docs/licenses.md`. Скрипты только через
 загрузку никогда не помещают данные в крейт, а `octant-elpmpp02` содержит
 только код вычислителя и синтетические тесты. ERFA-производные таблицы/порты
@@ -725,8 +749,15 @@ CI и документированы в `docs/architecture.md` §"Unsafe" и `do
 соотношение `section_table_len = 128 * section_count`, связь
 `chunk_count`/`total_len`, проверки таблицы чанков/корня
 (`OCTANT-V6-CHUNKED-SHA256`) и магии банка (`OCTBANK5`/`OCTNUM5`/`OCTCAT1`).
-`OCTAUX1`/`bank_kind = 4` (PCK/EOP/leap/звёздные таблицы) не реализован и
-отклоняется `UnsupportedBankKind`, PCK-либрация `.bpc` не читается. Устаревшего
+`OCTAUX1`/`bank_kind = 4` реализован для `(aux_kind = 3, aux_schema = 1)`
+(PCK orientation, `OCTPCK1`); остальные известные `aux_kind`/схемы
+отклоняются `UnsupportedAuxSchema`, неизвестный `aux_kind` —
+`UnsupportedAuxKind`, структурные ошибки PCK — `CorruptAuxBank`,
+`NaN`/`±Inf` — `NonFiniteAuxValue`. `xtask pck convert`/`check` читают
+недоверенные DAF/PCK (type 2/20, LE/BE), проверяют `.tf` (только
+identity-`MATRIX`-цепочки) и `--source-manifest` (strict JSON ≤ 1 МиБ);
+`octant-pck` отклоняет `base_frame_id != 1`, `PckError::OutOfRange` без
+экстраполяции и `InvalidMatrix` для неортонормальной матрицы. Устаревшего
 запасного читателя, двойного читателя v5 и `rewrap-v5`/`rewrap-v6` нет.
 
 **Остаточный риск.** Будущая схема, добавленная без повышения
@@ -821,13 +852,15 @@ no_std/std/`iau2000a`.
 
 1. Парсер никогда не паникует на произвольных байтах и никогда не читает за
    пределами переданного среза (включая аналитический `OCTBANK5`, численный
-   `OCTNUM5`, каталог `OCTCAT1`, TLV `OCTEXT1`, метаданные, индекс `OCTIDX1`
-   и EOP/leap-парсеры `finals2000A`/C04/`leap-seconds.list`/`tai-utc.dat`).
+   `OCTNUM5`, каталог `OCTCAT1`, `OCTAUX1`/`OCTPCK1`, TLV `OCTEXT1`,
+   метаданные, индекс `OCTIDX1`, DAF/PCK/`.tf` в `xtask pck` и EOP/leap-парсеры
+   `finals2000A`/C04/`leap-seconds.list`/`tai-utc.dat`).
 2. Никакого `unsafe` в крейтах вне трёх файлов инвентаря и пяти атрибутов
    allow (`mmap.rs` 1, `container.rs` 3 хелпера `as_slice`, `sincos/x86.rs` 1);
    у `xtask` ровно одно отдельное разрешение в `xtask/src/spk/mmap.rs`.
-   Предвалидированные токены индексов (Y3) — безопасный код, и их нельзя
-   подделать вне `KernelSet::validate_term_indices`.
+   `octant-pck` — `forbid(unsafe_code)`. Предвалидированные токены индексов
+   (Y3) — безопасный код, и их нельзя подделать вне
+   `KernelSet::validate_term_indices`.
 3. `DataRoot::open` принимает только имена из белого списка; `open_path`
    остаётся внутри канонического корня и отклоняет симлинки/точки повторного
    разбора. Явные пути `OCTANT_*_FILE` требуют `OCTANT_DATA_DIR`, разрешаются
@@ -835,12 +868,14 @@ no_std/std/`iau2000a`.
 4. Каждый принятый контейнер имеет проверенную таблицу чанков и корень
    (`payload_sha256`), когда вызывающий использует `Verify::Payload`;
    проверяльщик архива всегда проверяет каждый дайджест 4-MiB чанка и корень.
-5. Все хранимые значения `f64` в валидированном контейнере (аналитическом и
-   численном) конечны.
+5. Все хранимые значения `f64` в валидированном контейнере (аналитическом,
+   численном и `OCTAUX1`/`OCTPCK1`) конечны.
 6. Релизные архивы содержат ровно файлы из белого списка; никогда —
    VSOP2013, VSOP2010, TOP2013, TOP2010, данные JPL DE/SPK, Horizons SPK,
-   каталог MPCORB/SBDB (`small-bodies.octant`) или EOP/leap-данные IERS.
-7. Крейты никогда не содержат `data/`, `dist/`, `*.octant`, `*.tar.zst` или
+   каталог MPCORB/SBDB (`small-bodies.octant`), лунные PCK `.bpc/.tf`/
+   `lunar.octant` или EOP/leap-данные IERS.
+7. Крейты никогда не содержат `data/`, `dist/`, `*.octant`, `*.bpc`, `*.tf`,
+   `*.tar.zst` или
    EOP/leap-данные IERS; библиотека не ходит в сеть, а
    `scripts/fetch-iers-eop.sh` пишет только в кэш вне git-репозитория.
 8. Упаковка детерминирована: две сборки из одного дерева побайтово идентичны.
@@ -859,7 +894,9 @@ no_std/std/`iau2000a`.
 | Детерминизм и содержимое архива | `./scripts/package-data.sh` (собирает дважды, сравнивает) |
 | Независимый аудит архива | `./scripts/verify-data.sh` |
 | Отсутствие данных в крейтах | `./scripts/check-crate-contents.sh` |
-| Тесты парсера | `cargo test -p octant-data --all-features` (включая `v6_contract`, `catalog`, `numeric`) |
+| Тесты парсера | `cargo test -p octant-data --all-features` (включая `v6_contract`, `catalog`, `numeric`, `aux`) |
+| PCK-рантайм/конвертер | `cargo test -p octant-pck --all-features`; `cargo test --manifest-path xtask/Cargo.toml pck`; `cargo check -p octant-pck --no-default-features`; опционально `OCTANT_LUNAR_PCK=…/lunar.octant`, `OCTANT_EPM_BPC`/`OCTANT_INPOP_BPC`/`OCTANT_NAIF_BPC` |
+| Скрипт PCK | `scripts/fetch-lunar-pck.sh --dry-run --source epm` (план/allowlist без сети) |
 | Тесты численных кодировок/графа | `cargo test -p octant-spk` (включая `type21`), `cargo test -p octant-jpl` |
 | Тесты каталога/резолвера | `cargo test -p octant-catalog --all-features` |
 | Тесты конвертера SPK/каталога | `cargo test -p xtask` (type 21/DAF, source-manifest, catalog; и `octant-spk --test writer_roundtrip`) |
@@ -883,9 +920,12 @@ no_std/std/`iau2000a`.
 - инвентарь `unsafe` (`octant-data` mmap/as_slice, `octant-series`, `xtask`
   SPK mmap);
 - новый источник данных, особенно с ограничениями на перераспространение
-  (добавлены ELP/MPP02, INPOP21a, EPM2021/EPM2021H, MPC/SBDB и Horizons как
-  доступные только через загрузку, а также EOP/leap-данные IERS через
+  (добавлены ELP/MPP02, INPOP21a, EPM2021/EPM2021H, лунные PCK
+  EPM2021/INPOP21a m100/NAIF DE421, MPC/SBDB и Horizons как доступные только
+  через загрузку, а также EOP/leap-данные IERS через
   `scripts/fetch-iers-eop.sh`);
+- `OCTAUX1`/`OCTPCK1`, `octant-pck`, `xtask pck` (DAF/PCK/.tf/манифест) или
+  скрипт `scripts/fetch-lunar-pck.sh`;
 - парсеры/обёртки `octant-observer::eop` (`EopFile`/`LeapFile`), серверная
   часть/allowlist `scripts/fetch-iers-eop.sh`, `FindRiseSet`/транзиты,
   `octant-apparent`/`octant-stars` и их фичи (`apparent`, `observer`,
@@ -926,21 +966,27 @@ no_std/std/`iau2000a`.
   запрос с `curl -k` и предупреждением в stderr, сохраняя проверку размера и
   SHA-256; `OCTANT_FETCH_INSECURE_TLS=1` форсирует этот режим только для
   EPM-хостов. INPOP/NAIF всегда используют обычный TLS.
-- Лунная либрационная PCK `.bpc` от INPOP21a/EPM не читается конвейером SPK;
-  парсера PCK нет, поэтому она вне поверхности угроз (и вне функциональности).
-- `OCTAUX1`/`bank_kind = 4` (EOP/leap/PCK/звёздные таблицы) не реализован:
-  оболочка распознаётся и отклоняется `UnsupportedBankKind`; конкретные
-  `aux_kind` появятся только в будущем формате/этапе. Текстовые EOP/leap
-  парсеры при этом реализованы в `octant-observer::eop` и не используют
-  `OCTAUX1`.
+- Лунная либрационная PCK поддерживается отдельно: `OCTAUX1`/`OCTPCK1`
+  (`aux_kind = 3`, `aux_schema = 1`), `xtask pck`, `octant-pck`,
+  `scripts/fetch-lunar-pck.sh`. Реальные `.bpc` (EPM2021/INPOP21a m100/NAIF
+  DE421) не коммитятся; остаточные риски: непроверенные EPM2021H/m1000 PCK,
+  отсутствие экстраполяции (`OutOfRange`), поддержка только `base_frame_id =
+  1`, type 3 не поддержан, TLS fallback `-k` только для `ftp.iaaras.ru` по
+  ошибке TLS или `OCTANT_FETCH_INSECURE_TLS=1` с проверкой размера/SHA-256;
+  библиотека не читает `.bpc` в рантайме (читается только сконвертированный
+  `.octant`).
+- `OCTAUX1` для EOP/leap/звёздного каталога (`aux_kind = 1/2/4`) не
+  реализован: такие банки отклоняются `UnsupportedAuxSchema`; конкретные
+  схемы появятся в будущем этапе. Текстовые EOP/leap парсеры при этом
+  реализованы в `octant-observer::eop` и не используют `OCTAUX1`.
 - Парсеры `octant-observer::eop` не имеют отдельной цели `cargo-fuzz`;
   устойчивость проверяется синтетическими/мутированными/усечёнными входами в
   `eop_parsers.rs`. `EopFile`/`LeapFile` не используют `O_NOFOLLOW`, поэтому
   гонка `symlink_metadata`/`open` остаётся остаточным риском для недоверенных
   каталогов (см. T-15).
-- Звёздный каталог (`OCTAUX1`, Hipparcos-2/Gaia) не реализован и в
-  поверхность угроз не входит; `octant-stars` содержит только валидированные
-  типы без парсера и данных.
+- Звёздный каталог (`OCTAUX1`, `aux_kind = 4`, Hipparcos-2/Gaia) не
+  реализован и в поверхность угроз не входит; `octant-stars` содержит только
+  валидированные типы без парсера и данных.
 - Каталог малых тел: `small-bodies.octant`, как и Horizons SPK, доступен только
   через загрузку; `File::open_from_env` принимает явный
   `OCTANT_CATALOG_FILE`/`OCTANT_SMALL_BODIES_FILE` или

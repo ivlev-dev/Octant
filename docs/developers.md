@@ -8,6 +8,7 @@
 [`system.md`](system.md), [`elp2000.md`](elp2000.md), [`elpmpp02.md`](elpmpp02.md),
 [`planetary.md`](planetary.md), [`numerical-sources.md`](numerical-sources.md),
 [`astronomy.md`](astronomy.md), [`observer.md`](observer.md),
+[`pck.md`](pck.md),
 [`small-bodies.md`](small-bodies.md), [`licenses.md`](licenses.md),
 [`design/time-frames.md`](design/time-frames.md),
 [`design/v6-small-bodies.md`](design/v6-small-bodies.md),
@@ -57,6 +58,18 @@ cargo xtask erfa check
 scripts/fetch-iers-eop.sh --dest "$HOME/.cache/octant-iers" \
     --kind all --accept-license
 # План без сети: scripts/fetch-iers-eop.sh --dry-run --kind c04
+
+# Лунная PCK-ориентация (только fetch-only данные; фича фасада pck):
+scripts/fetch-lunar-pck.sh --dest "$HOME/.cache/octant-pck" \
+    --source epm --accept-license
+cargo xtask pck convert \
+    --in "$HOME/.cache/octant-pck/moonlibr_epm2021.bpc" \
+    --tf "$HOME/.cache/octant-pck/moonlibr_epm2021.tf" \
+    --source-manifest "$HOME/.cache/octant-pck/manifest.json" \
+    --body 301 --out "$HOME/.cache/octant-pck/lunar.octant"
+cargo xtask pck check --in "$HOME/.cache/octant-pck/lunar.octant" --inspect
+export OCTANT_DATA_DIR="$HOME/.cache/octant-pck"
+export OCTANT_PCK_FILE="$HOME/.cache/octant-pck/lunar.octant"
 ```
 
 В релизном архиве `octant-data-v6.tar.zst` все шесть базовых контейнеров лежат
@@ -269,6 +282,66 @@ SIMD/zero-copy не требуют 64-байтового выравнивани�
   чанками, если секций меньше `2 × threads` (см. «Параллельная валидация»
   ниже).
 
+### Лунная PCK-ориентация (`octant-pck`, `xtask pck`, фича `pck`)
+
+Крейт `octant-pck` (`#![cfg_attr(not(feature = "std"), no_std)]`,
+`forbid(unsafe_code)`, `deny(missing_docs)`) читает `OCTAUX1`
+(`aux_kind = 3`, `aux_schema = 1`, payload `OCTPCK1`) из v6-контейнера.
+Фичи: `default = ["std", "mmap"]`, `std`, `mmap`, `copy-fallback`; без
+`std` доступны `Pck::from_bytes`/`from_store`, с `std`+`mmap`/`copy-fallback`
+— `File` (`lunar.octant`, `OCTANT_PCK_FILE`, алиас
+`OCTANT_LUNAR_PCK_FILE`, `Verify::Payload` по умолчанию, `verify_payload()`).
+Фасадная фича `pck` (выключена по умолчанию) подразумевает `frames` и `time`
+и реэкспортирует `octant_pck` как `octant::pck`.
+
+```rust
+use octant::pck::{LunarOrientation, Pck};
+use octant::time::{Epoch, Tdb};
+
+// Cargo: features = ["pck"]; данные — сконвертированный lunar.octant.
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = std::fs::read("/tmp/octant-pck/lunar.octant")?;
+    let pck = Pck::from_bytes(&bytes)?; // проверяет chunked SHA-256 и OCTAUX1/OCTPCK1
+    let frame = pck.frame(301, 1_800_304).ok_or("нет лунного кадра")?;
+    let lunar = LunarOrientation::from_bytes(&bytes)?;
+    let orientation = lunar.orientation(Epoch::<Tdb>::J2000)?;
+    println!(
+        "class={} records={} phi={:.9} R00={:.9}",
+        frame.frame_class_id,
+        frame.records,
+        orientation.angles[0],
+        orientation.rotation.matrix.rows()[0][0]
+    );
+    let icrs = lunar.rotation_from_icrs(Epoch::<Tdb>::J2000)?; // frame bias ~20 mas
+    println!("icrs R00={:.9}", icrs.matrix.rows()[0][0]);
+    Ok(())
+}
+```
+
+Команды и проверки:
+
+```bash
+scripts/fetch-lunar-pck.sh --dest "$HOME/.cache/octant-pck" \
+    --source epm|inpop|naif|all --accept-license
+cargo xtask pck inspect "$HOME/.cache/octant-pck/moonlibr_epm2021.bpc" \
+    --tf "$HOME/.cache/octant-pck/moonlibr_epm2021.tf" --body 301
+cargo xtask pck convert --in ... --out "$HOME/.cache/octant-pck/lunar.octant" \
+    [--tf ...] [--source-manifest ...] --body 301
+cargo xtask pck check --in "$HOME/.cache/octant-pck/lunar.octant" --inspect
+cargo xtask pck check --in "$HOME/.cache/octant-pck/moon_pa_de421_1900-2050.bpc"
+cargo test -p octant-data -p octant-pck --all-features
+cargo test --manifest-path xtask/Cargo.toml pck
+cargo check -p octant-pck --no-default-features
+cargo check -p octant --no-default-features --features pck
+```
+
+`.bpc/.tf` и сконвертированные `.octant` не коммитятся; `scripts/fetch-lunar-pck.sh`
+пишет только в кэш вне репозитория, `--accept-license` обязателен,
+EPM2021H/m1000 `.bpc` не загружаются. Реальные данные — env-gated:
+`OCTANT_EPM_BPC`/`OCTANT_INPOP_BPC`/`OCTANT_NAIF_BPC` (сырые `.bpc` для
+`xtask`), `OCTANT_LUNAR_PCK` (сконвертированный `.octant` для `octant-pck`).
+Подробно — [`pck.md`](pck.md).
+
 ### Внешние численные источники (INPOP21a, EPM2021, EPM2021H)
 
 Отдельного крейта/API нет: используются `octant-spk`/`octant-jpl` и тот же
@@ -301,8 +374,9 @@ real_numerical_sources` с
 2 passed). Опциональные тесты `octant-spk/tests/real_numerical_sources.rs`
 включаются `OCTANT_INPOP_SPK`/`OCTANT_EPM_SPK` (без них пропускаются; для
 EPM2021H отдельной переменной нет — задайте `OCTANT_EPM_SPK` на
-`epm2021h.octant`, проверено). PCK `.bpc` (лунная либрация) не
-читается/не преобразуется (`epm2021h.bpc` в этой работе не скачивался). Для
+`epm2021h.octant`, проверено). PCK `.bpc` (лунная либрация) не входит в
+SPK-конвейер; она обрабатывается отдельно `scripts/fetch-lunar-pck.sh` +
+`cargo xtask pck convert`/`octant-pck` (см. раздел выше). Для
 `ftp.iaaras.ru` fetch-скрипт при ошибке TLS (истёкший сертификат/`Unexpected
 TLS EOF`) повторяет запрос с `curl -k` и предупреждением в stderr с проверкой
 размера/SHA-256; `OCTANT_FETCH_INSECURE_TLS=1` форсирует этот режим только
@@ -476,7 +550,7 @@ rename, `SHA256SUMS`/`manifest.json`). Полный текст ограниче�
 | Крейт | Роль | Зависимости |
 |---|---|---|
 | `octant-core` | `JulianDate<Tdb>`, `Cartesian`, `Spherical`, `State`, `Frame`, `AU_KM`, `TimeError`. `no_std`, без зависимостей. | — |
-| `octant-data` | `.octant` v6 контейнер (`OCTBANK5`/`OCTNUM5`/`OCTCAT1`/`OCTEXT1`/`OCTAUX1`), `Container`/`Section`/`Verify`, `DataStore`, `DataRoot`, `MmapStore`, опциональный `CopyStore`, чанковый SHA-256 `OCTANT-V6-CHUNKED-SHA256` (таблица чанков + корень; SHA-NI через `sha2`), белый список путей, `DataError`/`LoadError`, `CatalogBank`/`MdaLayout`, `parallel::physical_core_count`/`rayon_thread_limit`, параллельная валидация и чанковое хеширование больших контейнеров (`parallel`). | `octant-core`, `sha2` (`=0.10.9`), `memmap2` (опц.), `rayon` (опц., `=1.12.0`), `libc` (unix) |
+| `octant-data` | `.octant` v6 контейнер (`OCTBANK5`/`OCTNUM5`/`OCTCAT1`/`OCTEXT1`/`OCTAUX1`+`OCTPCK1`), `Container`/`Section`/`Verify`, `DataStore`, `DataRoot`, `MmapStore`, опциональный `CopyStore`, чанковый SHA-256 `OCTANT-V6-CHUNKED-SHA256` (таблица чанков + корень; SHA-NI через `sha2`), белый список путей, `DataError`/`LoadError`, `CatalogBank`/`AuxBank`/`PckBank`/`MdaLayout`, `parallel::physical_core_count`/`rayon_thread_limit`, параллельная валидация и чанковое хеширование больших контейнеров (`parallel`). | `octant-core`, `sha2` (`=0.10.9`), `memmap2` (опц.), `rayon` (опц., `=1.12.0`), `libc` (unix) |
 | `octant-series` | Общие ядра `sin`/`cos` и диспетчеризация во время выполнения (основное AVX2 256-бит, запасное SSE4.1, переносимый scalar, reference); `PolyPhaseBank` + `KernelSet::poly_phase` (полиномиальные фазы степени 4: AVX2 8 термов/итерацию, SSE4.1 2 терма, portable/Scalar/Reference, `no_std`/`libm`); `ValidatedTermIndices` и суммы членов `*_prevalidated`. | `libm` (опц.) |
 | `octant-vsop87` | VSOP87 A–E: позиции и аналитические скорости. | `octant-core`, `octant-data`, `octant-series`, `libm`/`rayon` (опц.) |
 | `octant-elp2000` | ELP2000-82B: геоцентрическая Луна. | то же + `alloc` |
@@ -485,14 +559,15 @@ rename, `SHA256SUMS`/`manifest.json`). Полный текст ограниче�
 | `octant-spk` | Универсальный численный читатель/вычислитель v6 `OCTNUM5`: 7 кодировок (MDA/type 1/21, `MdaLayout`, рантайм-валидация записей), пути графа, батчи, `Workspace` (путь, табличные/MDA-брекеты, план Эрмита, записи MDA, `ChebTableCache`), `ChebFast`/`ChebVelocityFast`/`FastCheb`, трёхкомпонентные Tabular-ядра, const-generic SIMD, `no_std`/`libm`; `forbid(unsafe_code)`. Также читает преобразованные ядра INPOP21a, EPM2021/EPM2021H и Horizons. | `octant-core`, `octant-data`, `octant-series`, `libm`/`rayon` (опц.) |
 | `octant-jpl` | Фасад JPL DE над `octant-spk`: `Body`, состояния в а. е./а. е.-сутки и км/км-с, покрытие/сегменты, `File`, `no_std`/`libm`; `forbid(unsafe_code)`. | `octant-core`, `octant-data`, `octant-spk` |
 | `octant-catalog` | Резолвер малых тел над `OCTCAT1`: `Catalog`, `SmallBody`, `Elements`, `Lookup`, `TargetId`, `BodyName`, `ResolveError`, `File`; `no_std`/`core`, zero-alloc, `forbid(unsafe_code)`. | `octant-data` |
+| `octant-pck` | Лунная PCK-ориентация над `OCTAUX1`/`OCTPCK1`: `Pck`, `LunarOrientation`, `Orientation`, `FrameInfo`, `Workspace`, `PckError`, `File` (`std`); Clenshaw значения+производной, `Rot3`, `rotation_from_icrs` (frame bias ~20 mas), `no_std`-ядро + `std`/`mmap`/`copy-fallback`; `forbid(unsafe_code)`. | `octant-core`, `octant-data`, `octant-time`, `octant-frames` |
 | `octant-time` | Двухчастные эпохи `Epoch<S>`, шкалы Tai/Tt/Tdb/Tcg/Tcb/Utc/Ut1, `TimeDelta`, календарь Julian/Gregorian и ISO 8601, `LeapTable`/`EopTable` с валидацией дат, монотонности и физических пределов (интерполяция `UT1−TAI`; `Eop::new`/геттеры), TDB−TT ERFA `eraDtdb` (787 членов), мост к `JulianDate<Tdb>`; точный `fmod` и Payne–Hanek для больших `sin_cos`; безусловно `no_std`, без `alloc`/`libm`, `forbid(unsafe_code)`. | `octant-core` (без default features) |
 | `octant-frames` | `Mat3`/`Rot3`/`Transform`, маркеры кадров, IAU 2006 P03 + IAU 2000B и IAU 2006/2000A (`nut00a`/`nut06a` под `iau2000a`), ERA/GMST06/GAST06/`eors`, CIO `s06`, GCRS↔CIRS↔ITRS (`W·Rz(ERA)·Q`), полярное движение, WGS84, `observer_gcrs`; `c2ixys`/`eors`/геодезия возвращают `Result` с проверкой домена; безусловно `no_std`, без `alloc`/`libm`, `forbid(unsafe_code)`. | `octant-core`, `octant-time` |
 | `octant-stars` | `Star`, `CatalogEpoch`, `StarError`, `epoch_from_julian_year`; только тип, без парсера/контейнера/данных; безусловно `no_std`, без `alloc`/`libm`; `LICENSE-ERFA` не требуется (собственный код). | `octant-time` |
 | `octant-apparent` | `BarycentricState`/`GeometricState`/`EarthSunState`, `Site`/`ObserverState`, порты ERFA `ab`/`ld`/`ldsun`/`pmpx`/`pmsafe`/`starpm`/`starpv`/`pvstar`, `StarExt`, `apparent_star`/`apparent_body`/`geometric_body`/`astrometric_body`, `GeometricPlace`/`AstrometricPlace`/`ApparentPlace`; безусловно `no_std`, без `alloc`/`libm`, `forbid(unsafe_code)`, `LICENSE-ERFA` (ERFA-порты). | `octant-core`, `octant-time`, `octant-frames`, `octant-stars` |
 | `octant-observer` | EOP/leap-парсеры (`parse_*_into`, `EopError`, `EopMeta`, `PredictionPolicy`), `EopFile`/`LeapFile` под `std`, `Weather`/`Refraction`/`refco`, `observe`/`ObservedPlace`, `find_rise_set`/`find_meridional_transits`, `RiseSet*`/`TransitSet`; `no_std`-ядро + `std`, `forbid(unsafe_code)`, `LICENSE-ERFA`. | `octant-core`, `octant-time`, `octant-frames`, `octant-apparent` |
-| `octant` | Фасад: реэкспорт стабильного API, `Vsop87`, `system`, опц. `spk`/`jpl`/`elpmpp02`/`time`/`frames`/`frames-iau2000a`/`apparent`/`observer`/`small-bodies`. | `octant-core`, `octant-data`, `octant-vsop87`; опц. `octant-elp2000`/`octant-elpmpp02`/`octant-planetary`/`octant-spk`/`octant-jpl`/`octant-catalog`/`octant-time`/`octant-frames`/`octant-stars`/`octant-apparent`/`octant-observer` |
+| `octant` | Фасад: реэкспорт стабильного API, `Vsop87`, `system`, опц. `spk`/`jpl`/`elpmpp02`/`time`/`frames`/`frames-iau2000a`/`apparent`/`observer`/`small-bodies`/`pck`. | `octant-core`, `octant-data`, `octant-vsop87`; опц. `octant-elp2000`/`octant-elpmpp02`/`octant-planetary`/`octant-spk`/`octant-jpl`/`octant-catalog`/`octant-pck`/`octant-time`/`octant-frames`/`octant-stars`/`octant-apparent`/`octant-observer` |
 | `octant-tests` | Кросс-крейтовые интеграционные тесты и бенчмарки (не публикуется). | `octant-core`, `octant-data`, `octant-vsop87`, dev `octant` |
-| `xtask` | Отдельный workspace для конвертации/проверки данных (`memmap2` для SPK-входов, `sha2 = "=0.10.9"` с SHA-NI для входных/выходных хешей, `elpmpp02` конвертер/чекер, `erfa gen/check` — генератор таблиц ERFA v2.0.1, `publish = false`). | `memmap2`, `sha2` |
+| `xtask` | Отдельный workspace для конвертации/проверки данных (`memmap2` для SPK-входов, `sha2 = "=0.10.9"` с SHA-NI для входных/выходных хешей, `elpmpp02` конвертер/чекер, `pck` inspect/convert/check для DAF/PCK и `.tf`, `erfa gen/check` — генератор таблиц ERFA v2.0.1, `publish = false`). | `memmap2`, `sha2` |
 
 Направление зависимостей: `octant` → `octant-vsop87` (+ опционально
 `octant-elp2000`, `octant-elpmpp02`, `octant-planetary`, `octant-spk`,
@@ -532,7 +607,8 @@ rename, `SHA256SUMS`/`manifest.json`). Полный текст ограниче�
 | `octant-apparent` | — | `iau2000a` (`octant-frames/iau2000a`) |
 | `octant-observer` | — | `std` (`EopFile`/`LeapFile`, чтение файлов), `iau2000a` (`octant-apparent/iau2000a`) |
 | `octant-catalog` | `std`, `mmap` | `copy-fallback` |
-| `octant` | `std`, `mmap`, `simd`, `vsop87a`…`e`, `elp2000`, `planetary`, `system`, `parallel` | `copy-fallback`, `libm`, `force-scalar`, `bench-kernels`, `spk`, `jpl`, `elpmpp02`, `time`, `frames`, `frames-iau2000a`, `apparent`, `observer`, `small-bodies` (опциональны, не по умолчанию) |
+| `octant-pck` | `std`, `mmap` | `copy-fallback` (`std` включает `octant-data/std`; `mmap`/`copy-fallback` — загрузчик `File`; без `std` — `no_std` `Pck::from_bytes`/`from_store`) |
+| `octant` | `std`, `mmap`, `simd`, `vsop87a`…`e`, `elp2000`, `planetary`, `system`, `parallel` | `copy-fallback`, `libm`, `force-scalar`, `bench-kernels`, `spk`, `jpl`, `elpmpp02`, `time`, `frames`, `frames-iau2000a`, `apparent`, `observer`, `small-bodies`, `pck` (опциональны, не по умолчанию) |
 
 Пояснения:
 
@@ -568,7 +644,10 @@ rename, `SHA256SUMS`/`manifest.json`). Полный текст ограниче�
   `octant-observer` получает `std` только через свою фичу `std` (её
   пробрасывает `std` фасада). `small-bodies` реэкспортирует
   `octant-catalog` как `octant::catalog`, также не включает `std`/`libm` и
-  выключена по умолчанию.
+  выключена по умолчанию. `pck` реэкспортирует `octant-pck` как
+  `octant::pck` (подразумевает `frames` → `time`, не включает `std`/`libm`;
+  `File` фасада доступен только со `std`+`mmap`/`copy-fallback`, как у
+  `octant-pck`; `std` фасада пробрасывает `octant-pck?/std`).
 - Фича `libm` в теориях включает `octant-series/libm` и math-shims крейта.
 
 ### Матрица `no_std`
@@ -592,13 +671,14 @@ rename, `SHA256SUMS`/`manifest.json`). Полный текст ограниче�
 | `octant-apparent` | да | да (фичи нет) | всегда `no_std`, без `alloc`/`libm`; `iau2000a` опциональна; без зависимостей от эфемеридных крейтов; `forbid(unsafe_code)` |
 | `octant-observer` | да | да (фичи нет) | `no_std`-ядро без `alloc`/`libm`; `std` добавляет `EopFile`/`LeapFile` и чтение файлов; `iau2000a` опциональна; `forbid(unsafe_code)` |
 | `octant-catalog` | да | да (фичи нет) | `Catalog::from_bytes`/`from_store` без `alloc`/`std`; `File`/`DataRoot` только со `std`+`mmap`/`copy-fallback`; `forbid(unsafe_code)` |
-| `octant` | да, включая `time`/`frames`/`frames-iau2000a`/`apparent`/`observer`/`small-bodies` (и VSOP87-фичи без `elp2000`/`planetary`/`system`) | да (кроме `system`) | `system` всегда требует `std`; `spk`/`jpl` включают соответствующие крейты; `time`/`frames`/`apparent`/`observer`/`small-bodies` не включают `std`/`libm` (только `std` фасада включает `octant-observer?/std`); без `std` нет `File`/`DataRoot`/`LoadError` |
+| `octant-pck` | да | да (фичи нет) | `Pck::from_bytes`/`from_store`, вычисление и батчи без `alloc`/`std`; `File`/`DataRoot` только со `std`+`mmap`/`copy-fallback`; `forbid(unsafe_code)`; `LICENSE-ERFA` не требуется (своего ERFA-кода/таблиц нет) |
+| `octant` | да, включая `time`/`frames`/`frames-iau2000a`/`apparent`/`observer`/`small-bodies`/`pck` (и VSOP87-фичи без `elp2000`/`planetary`/`system`) | да (кроме `system`) | `system` всегда требует `std`; `spk`/`jpl`/`pck` включают соответствующие крейты; `time`/`frames`/`apparent`/`observer`/`small-bodies`/`pck` не включают `std`/`libm` (только `std` фасада включает `octant-observer?/std` и `octant-pck?/std`); без `std` нет `File`/`DataRoot`/`LoadError` |
 
 На `no_std` контейнеры передаются как байты или через `DataStore`:
 `Dataset::from_bytes` / `Elp82b::from_bytes` / `Elpmpp02::from_bytes` /
 `Planetary::from_bytes` / `octant_spk::Ephemeris::from_bytes` /
-`octant_jpl::Ephemeris::from_bytes` / `octant_catalog::Catalog::from_bytes`
-(и `from_store`). `File` и загрузчики по env доступны только при `std` и хотя бы
+`octant_jpl::Ephemeris::from_bytes` / `octant_catalog::Catalog::from_bytes` /
+`octant_pck::Pck::from_bytes` (и `from_store`). `File` и загрузчики по env доступны только при `std` и хотя бы
 одной из фич `mmap`/`copy-fallback`. `octant-time` и `octant-frames` не
 требуют ни контейнеров, ни `DataStore`, ни аллокатора; проверка фич фасада:
 
@@ -610,6 +690,9 @@ cargo check -p octant --no-default-features --features apparent --locked
 cargo check -p octant --no-default-features --features observer --locked
 cargo check -p octant --no-default-features --features "observer,frames-iau2000a" --locked
 cargo check -p octant --no-default-features --features "observer,std" --locked
+cargo check -p octant --no-default-features --features pck --locked
+cargo check -p octant --no-default-features --features "pck,std" --locked
+cargo check -p octant-pck --no-default-features --locked
 cargo build -p octant-time --target thumbv7em-none-eabihf --locked
 cargo build -p octant-frames --target thumbv7em-none-eabihf --locked
 cargo build -p octant-stars --target thumbv7em-none-eabihf --locked
@@ -633,6 +716,8 @@ cargo build -p octant --no-default-features --features observer --target thumbv7
 | `OCTANT_SPK_FILE` | Явный путь к численному v6 контейнеру для `octant-spk`/`octant-jpl`; проверяется раньше `OCTANT_JPL_FILE`. |
 | `OCTANT_CATALOG_FILE` | Явный путь к `small-bodies.octant` (`OCTCAT1`) внутри `OCTANT_DATA_DIR` для `octant-catalog::File::open_from_env`; приоритетнее следующей переменной. |
 | `OCTANT_SMALL_BODIES_FILE` | Алиас `OCTANT_CATALOG_FILE`. |
+| `OCTANT_PCK_FILE` | Явный путь к `lunar.octant` (`OCTAUX1`/`OCTPCK1`) внутри `OCTANT_DATA_DIR` для `octant-pck::File::open_from_env`; проверяется раньше алиаса; без него — `OCTANT_DATA_DIR/lunar.octant`. |
+| `OCTANT_LUNAR_PCK_FILE` | Алиас `OCTANT_PCK_FILE`. |
 | `OCTANT_MAX_FILE_SIZE` | Переопределение лимита размера файла (байты) для `DataRoot::from_env`; по умолчанию 128 MiB (аналитика) / 16 GiB (`DataRoot::new_numeric`). |
 | `RAYON_NUM_THREADS`, `RAYON_RS_NUM_CPUS` | Управляют числом потоков rayon; при установке библиотека не переопределяет пул (см. §7). |
 
@@ -646,10 +731,14 @@ cargo build -p octant --no-default-features --features observer --target thumbv7
 `OCTANT_ELPMPP02_DIR` (тестовые пути, приоритетнее `OCTANT_ELPMPP02_FILE`),
 `ELPMPP02_REFERENCE_DIR` (сетка официального Fortran) и общий
 `OCTANT_REQUIRE_DATA=1`; для численных источников — `OCTANT_INPOP_SPK`,
-`OCTANT_EPM_SPK` (опциональные тесты `octant-spk`). Кэши скриптов:
+`OCTANT_EPM_SPK` (опциональные тесты `octant-spk`); для PCK — `OCTANT_EPM_BPC`,
+`OCTANT_INPOP_BPC`, `OCTANT_NAIF_BPC` (сырые `.bpc` в `xtask` тестах) и
+`OCTANT_LUNAR_PCK` (сконвертированный `.octant` в `octant-pck`). Кэши скриптов:
 `OCTANT_ELPMPP02_CACHE`, `OCTANT_INPOP_CACHE`, `OCTANT_EPM_CACHE`,
 `OCTANT_EPM2021H_CACHE`, `OCTANT_FETCH_MAX_TIME`,
-`OCTANT_FETCH_INSECURE_TLS` (только EPM-хосты); для малых тел —
+`OCTANT_PCK_CACHE`, `OCTANT_LUNAR_PCK_ATTEMPTS`,
+`OCTANT_LUNAR_PCK_BACKOFF`, `OCTANT_FETCH_INSECURE_TLS` (только EPM-хосты);
+для малых тел —
 `OCTANT_HORIZONS_CACHE` (и `OCTANT_CATALOG_FILE`/`OCTANT_SMALL_BODIES_FILE`);
 для каталога — `OCTANT_SMALL_BODY_CATALOG_CACHE`, `OCTANT_CATALOG_ATTEMPTS`,
 `OCTANT_CATALOG_BACKOFF`, `OCTANT_CATALOG_PAUSE`,
@@ -671,10 +760,13 @@ cargo build -p octant --no-default-features --features observer --target thumbv7
   `vsop87a.octant` … `vsop87e.octant`, `elp82b.octant`, `elpmpp02.octant`,
   `elpmpp02-llr.octant`, `elpmpp02-de405.octant`, `vsop2013.octant`,
   `vsop2010.octant`, `top2013.octant`, `top2010.octant`, `jpl_de.octant`,
-  `small-bodies.octant`. `octant_catalog::File::open_from_env()` открывает
+  `octant-top2010.octant`, `jpl_de.octant`, `small-bodies.octant`,
+  `lunar.octant`. `octant_catalog::File::open_from_env()` открывает
   `OCTANT_CATALOG_FILE`/`OCTANT_SMALL_BODIES_FILE` (если заданы) или
-  `OCTANT_DATA_DIR/small-bodies.octant`. Никакого неявного поиска и сетевого
-  доступа нет; `manifest*.toml` в runtime не читаются.
+  `OCTANT_DATA_DIR/small-bodies.octant`; `octant_pck::File::open_from_env()`
+  — `OCTANT_PCK_FILE`/`OCTANT_LUNAR_PCK_FILE` или `lunar.octant`. Никакого
+  неявного поиска и сетевого доступа нет; `manifest*.toml` в runtime не
+  читаются.
 - Лимит файла по умолчанию — `DEFAULT_MAX_FILE_SIZE = 128 MiB`
   (`DataRoot::with_max_file_size` меняет его); для численных загрузчиков
   `DataRoot::new_numeric` даёт `DEFAULT_MAX_FILE_SIZE_NUMERIC = 16 GiB`.
@@ -972,13 +1064,15 @@ leap seconds и EOP, полную геоцентрическую модель TD
 | Тип | Где живёт | Основные варианты / смысл |
 |---|---|---|
 | `TimeError` | `octant-core` | `NonFinite` из `JulianDate::from_jd` |
-| `DataError` | `octant-data` (`octant::DataError`) | Структура/формат контейнера: `InvalidMagic`, `UnsupportedVersion`, `UnsupportedTheory`, `UnsupportedFrame`, `UnsupportedCoordinateSystem`, `UnsupportedUnits`, `UnsupportedTimeScale`, `UnsupportedTermSchema`, `UnsupportedBankVersion`, `BadBankMode`, `InvalidSection`, `CorruptSection`, `BadCoordinate`, `SectionOverlap`, `Unaligned`, `ChecksumMismatch { expected, actual }`, `MissingTheory`, `MissingBody`, `InconsistentValidity`, `InvalidValidity`, `TheoryWindowMismatch`, `NonFiniteTerm { .. }` и др. |
+| `DataError` | `octant-data` (`octant::DataError`) | Структура/формат контейнера: `InvalidMagic`, `UnsupportedVersion`, `UnsupportedTheory`, `UnsupportedFrame`, `UnsupportedCoordinateSystem`, `UnsupportedUnits`, `UnsupportedTimeScale`, `UnsupportedTermSchema`, `UnsupportedBankVersion`, `BadBankMode`, `InvalidSection`, `CorruptSection`, `BadCoordinate`, `SectionOverlap`, `Unaligned`, `ChecksumMismatch { expected, actual }`, `MissingTheory`, `MissingBody`, `InconsistentValidity`, `InvalidValidity`, `TheoryWindowMismatch`, `NonFiniteTerm { .. }`, `UnsupportedAuxKind { found }`, `UnsupportedAuxSchema { aux_kind, found }`, `CorruptAuxBank`, `NonFiniteAuxValue { aux_kind, row, field }` и др. |
 | `LoadError` | `octant-data`, только `std` | `Io`, `Data(DataError)`, `DataDirNotSet`, `DataDirRequiredForExplicitPath { path }`, `FileNotFound`, `NotAFile`, `InvalidFileName`, `EmptyFile`, `PathNotAllowed { path, root }`, `SymlinkNotAllowed { path }`, `SizeChanged`, `ConcurrentModification`, `TooLarge { path, size, limit }`, `MmapFailed { path, source }` |
 | `EvalError` (VSOP87) | `octant-vsop87` / `octant::EvalError` | `OutOfRange { body_id, start_jd, end_jd, jd }`, `LengthMismatch { expected, found }` |
 | `EvalError` (ELP2000) | `octant-elp2000` / `octant::elp2000::EvalError` | `OutOfRange` (`body_id = 12`), `LengthMismatch` |
 | `EvalError` (ELP/MPP02) | `octant-elpmpp02` / `octant::elpmpp02::EvalError` | `OutOfRange { body_id = 12, start_jd, end_jd, jd }`, `LengthMismatch` |
 | `EvalError` (planetary) | `octant-planetary` / `octant::planetary::EvalError` | `UnsupportedBody { body_id }`, `OutOfRange`, `LengthMismatch`, `Degenerate { body_id, jd }` (ELLXYZ: `1−q²−p² <= 0`, 40 итераций Кеплера не сошлись или не-конечный результат) |
 | `SystemError` | `octant::system` | `LengthMismatch`, `MissingTheory { target }`, `MissingMoon`, `UnsupportedBody { target }`, `OutOfRange { target, start_jd, end_jd, jd }`, `Planet(planetary::EvalError)`, `Moon(elp2000::EvalError)` |
+| `PckError` | `octant-pck` / `octant::pck` | `Container(DataError)`, `MissingPck`, `MultiplePck`, `MissingFrame { body_id, frame_class_id }`, `MissingBody { body_id }`, `AmbiguousBodyFrame { body_id, count }`, `UnsupportedBaseFrame { found }`, `UnsupportedFrameScheme { found }`, `OutOfRange { body_id, frame_class_id, coverage_start_jd, coverage_end_jd, jd }`, `NonFiniteTime`, `NonFiniteEvaluation`, `LengthMismatch { expected, found }`, `InvalidMatrix` |
+| `PckConvertError` | `xtask` (`pck/error.rs`) | `BadMagic`, `InvalidFileLength`, `UnsupportedSummaryFormat { nd, ni }`, `BadEndianness`, `Truncated`, `SummaryOutOfRange`, `SummaryCycle`, `BadSummary`, `UnsupportedPckType { found }`, `InvalidRsize`, `ZeroRecords`, `TooManyRecords`, `DegreeOutOfRange`, `TrailerInvalid`, `NonFiniteValue`, `SegmentBoundsMismatch`, `SizeOverflow`, `EpochsMismatch`, `NonUniformPckSegment`, `OverlappingPckSegments`, `SegmentWordOverlap`, `UnsupportedBaseFrame`, `ConversionSelfCheck`, `InvalidSegment`, `AllocationFailed`, `BadTf`, `TfTooLarge`, `UnsupportedTfChain`, `TfMismatch`, `BodyRequired`, `BodyMismatch`, `ManifestInvalid`, `MetadataTooLarge`, `ContainerBuild`, `Io` |
 
 Обработка:
 
@@ -991,7 +1085,8 @@ leap seconds и EOP, полную геоцентрическую модель TD
 - `OutOfRange` содержит `body_id` и границы `start_jd..=end_jd` вместе с
   запрошенным `jd`; границы включительны. Для всех аналитических теорий
   (включая ELP/MPP02) вне окна используйте заимствованный view из
-  `dataset.extrapolate()`; численные SPK/INPOP/EPM не экстраполируют.
+  `dataset.extrapolate()`; численные SPK/INPOP/EPM и PCK (`PckError::
+  OutOfRange` с `coverage_start_jd`/`coverage_end_jd`) не экстраполируют.
 - В `SystemError` ошибки запроса (`LengthMismatch`, `MissingTheory`,
   `MissingMoon`, `UnsupportedBody`, `OutOfRange`) проверяются **до** первой
   записи; `Planet`/`Moon` (например `Degenerate`) могут возникнуть после
@@ -1503,8 +1598,10 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
   - `octant-series/src/sincos/x86.rs` — 1 разрешение: интринсики AVX2/SSE4.1,
     доступные только после `is_x86_feature_detected!`.
   `octant-core`, `octant-vsop87`, `octant-elp2000`, `octant-elpmpp02`,
-  `octant-planetary`, `octant-spk`, `octant-jpl`, `octant-time`,
-  `octant-frames`, `octant` и `system` — `#![forbid(unsafe_code)]`;
+  `octant-planetary`, `octant-spk`, `octant-jpl`, `octant-catalog`,
+  `octant-pck`, `octant-time`, `octant-frames`, `octant-stars`,
+  `octant-apparent`, `octant-observer`, `octant` и `system` —
+  `#![forbid(unsafe_code)]`;
   `octant-data` и `octant-series` — `#![deny(unsafe_code)]` только с этим
   белым списком. Отдельно **`xtask`**:
   `xtask/src/main.rs` держит `#![deny(unsafe_code)]`, единственное разрешение —
@@ -1549,9 +1646,20 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
   `std`+`parallel` и `chunk_count > 1` чанки хешируются параллельно на rayon,
   ошибки/порядок детерминированы, структурная ошибка приоритетнее
   `ChecksumMismatch`; `Verify::HeaderOnly` не хеширует. v1..v5 отклоняются
-  (`UnsupportedVersion { found, supported: 6 }`), `OCTCAT1`/`OCTEXT1`
-  валидируются в том же последовательном/параллельном конвейере, `OCTAUX1`
-  отклоняется `UnsupportedBankKind`.
+  (`UnsupportedVersion { found, supported: 6 }`), `OCTCAT1`/`OCTEXT1`/
+  `OCTAUX1`/`OCTPCK1` валидируются в том же последовательном/параллельном
+  конвейере; неизвестный `aux_kind` → `UnsupportedAuxKind`, неподдержанная
+  схема → `UnsupportedAuxSchema`, структурные ошибки PCK → `CorruptAuxBank`,
+  `NaN`/`±Inf` → `NonFiniteAuxValue`. `OCTAUX1` для `(aux_kind = 3,
+  aux_schema = 1)` поддержан; EOP/leap/star-схемы — нет.
+- **PCK-ориентация:** `xtask pck`/`octant-pck` проверяют DAF/PCK type 2/20
+  (LE/BE), `.tf` (только identity `MATRIX`-цепочки), `OCTAUX1`/`OCTPCK1`
+  (заголовки/смещения/порядок/покрытие/конечность/лимиты), `base_frame_id = 1`,
+  chunked SHA-256 v6; вне покрытия — `OutOfRange`, без экстраполяции; матрица
+  проверяется на ортонормальность/`det = +1` (`InvalidMatrix`). `.bpc/.tf` и
+  сконвертированные `.octant` — fetch-only, не входят в git/`data/`/`.crate`/
+  архив; `octant-pck` не содержит `unsafe` и собственного ERFA-кода/таблиц,
+  `LICENSE-ERFA` ему не требуется.
 - **Предвалидированные индексы Y3:** `ValidatedTermIndices<'a>` создаётся
   только `KernelSet::validate_term_indices`, `*_prevalidated` методы проверяют
   длины плоскостей и `trig.len() >= table_len` за O(1) и не сканируют индексы
@@ -1627,6 +1735,9 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
 | `cargo xtask catalog inspect --in FILE [--resolve QUERY]...` | Счётчики/размеры/SHA-256 и примеры резолвинга (по умолчанию Chiron) |
 | `cargo xtask spk inspect <spk|dir>...` | Сводки DAF/имена входов SPK |
 | `cargo xtask spk dump <file.octant>` | Секции/численные банки контейнера v6 |
+| `cargo xtask pck inspect <file.bpc> [--in FILE] [--raw FILE] [--tf FILE] [--body ID] [--json]` | DAF/PCK header, summary, трейлер, покрытие, углы/матрица; при `--tf` — имена/алиасы |
+| `cargo xtask pck convert --in FILE.bpc [--raw FILE.bpc] --out FILE.octant [--body ID] [--tf FILE] [--source-manifest FILE]` | DAF/PCK type 2/20 (LE/BE) → v6 `OCTAUX1`/`OCTPCK1` атомарно; `--tf` проверяет KPL/алиасы; без `--tf` нужен `--body` |
+| `cargo xtask pck check --in FILE [--raw FILE] [--inspect]` | Специализированная проверка сырого `.bpc` или v6-контейнера PCK (заголовки, покрытие, порядок, chunked SHA-256) |
 | `cargo xtask dump <file.octant> [--terms N]` | Просмотр заголовка/секций/членов |
 | `cargo xtask elp82b dump <file>` | Просмотр контейнера ELP |
 | `cargo xtask erfa gen` | Проверяет `data/erfa/SHA256SUMS`, разбирает вендоренные C-файлы ERFA v2.0.1 и атомарно перезаписывает `crates/octant-time/src/tables.rs`, `crates/octant-frames/src/tables.rs` и `crates/octant-frames/src/tables_2000a.rs` (из `nut00a.c`) |
@@ -1646,15 +1757,37 @@ scripts/fetch-iers-eop.sh --dry-run [--dest DIR] [--kind ...]
 `manifest.json` и `<file>.json`; запись в git-репозиторий запрещена; данные
 не входят в git/`data/`/`.crate`/архив.
 
+Скрипт лунной PCK (не `xtask`):
+
+```bash
+scripts/fetch-lunar-pck.sh --dest DIR --accept-license \
+    [--source epm|epm2021|inpop|inpop21a|inpop21a-m100|naif|naif-de421|all] \
+    [--force] [--dry-run] [--help]
+```
+
+Кэш по умолчанию `$OCTANT_PCK_CACHE` или `~/.cache/octant-pck`; allowlist —
+EPM2021 `moonlibr_epm2021.bpc/.tf`, INPOP21a m100 архив
+`inpop21a_TDB_m100_p100_spice.tar.gz` (извлекаются только `.bpc`/`.tf`),
+NAIF DE421 `moon_pa_de421_1900-2050.bpc`; `--accept-license` обязателен,
+`--dest` вне git-репозитория, `.part` + атомарное переименование, pinned
+размер/SHA-256, `SHA256SUMS`/`SHA256SUMS.pck`/`manifest.json` (совместим с
+`--source-manifest`); для `ftp.iaaras.ru` — TLS fallback `-k` по ошибке TLS
+или `OCTANT_FETCH_INSECURE_TLS=1` с предупреждением, размер/SHA-256 всё равно
+проверяются; `ftp.imcce.fr` и `naif.jpl.nasa.gov` — только проверенный TLS.
+EPM2021H/m1000 `.bpc` не качаются; `.bpc/.tf`/сконвертированные `.octant` не
+входят в git/`data/`/`.crate`/архив.
+
 Данные и воспроизводимость:
 
 - Все контейнеры — `format_version = 6`, `term_schema = 9`, банк
-  `bank_version = 5`: аналитический `OCTBANK5`, численный `OCTNUM5` или
-  каталог `OCTCAT1`, обязательный бит 2 флага заголовка (`CHUNKED_SHA256`),
+  `bank_version = 5`: аналитический `OCTBANK5`, численный `OCTNUM5`,
+  каталог `OCTCAT1` или PCK `OCTAUX1` (`aux_kind = 3`, `aux_schema = 1`),
+  обязательный бит 2 флага заголовка (`CHUNKED_SHA256`),
   `required_features = 0`, `chunk_table_offset` в байтах 120..128, таблица
   32-байтных дайджестов 4-MiB чанков и корень `OCTANT-V6-CHUNKED-SHA256` в
   `payload_sha256`; поля расширения `ext_off`/`ext_len`/`required_features` и
-  TLV `OCTEXT1`; `OCTAUX1` пока отклоняется `UnsupportedBankKind`. Устаревшие
+  TLV `OCTEXT1`; `OCTAUX1` для PCK поддержан, остальные `aux_kind`/схемы
+  отклоняются типизированно. Устаревшие
   v1..v5, старые схемы членов и банки отклоняются при загрузке
   (`UnsupportedVersion { found, supported: 6 }`,
   `UnsupportedTermSchema`/`UnsupportedBankVersion`/`UnsupportedNumericEncoding`
@@ -1678,8 +1811,8 @@ scripts/fetch-iers-eop.sh --dry-run [--dest DIR] [--kind ...]
 - Упаковка: `./scripts/package-data.sh` (дважды собирает детерминированный
   ustar с режимом 0644, uid/gid 0, mtime 0, `zstd -19 -T1`, сравнивает байты)
   → `dist/octant-data-v6.tar.zst` + `dist/SHA256SUMS`; архив
-  (**2 977 991 Б**, SHA-256
-  `22344e2e06588c474364fa8473deb31efcd0e1409c39d1a9dc8668e09e508e9b`)
+  (**2 980 433 Б**, SHA-256
+  `4771b56bc5614a1e8b0631835e24dec8b13867ea7c3e6446361d7a04f761ec43`)
   содержит 13 файлов (6 контейнеров, 3 манифеста, NOTICE, 2 PROVENANCE,
   SHA256SUMS) и никогда не содержит данные VSOP/TOP, JPL/DE, Horizons SPK,
   каталог MPCORB/SBDB или EOP/leap-данные IERS. Манифесты v6: `format_version = 6`,
@@ -1700,10 +1833,19 @@ scripts/fetch-iers-eop.sh --dry-run [--dest DIR] [--kind ...]
   (INPOP21a ±100/±1000, 13 секций), 153,8 МБ (EPM2021, 22 секции) и
   10 941 680 064 Б (EPM2021H, 22 секции, покрытие JD −3 100 000…8 000 000,
   конвертация 81,626 с; размеры v5 сохранены, SHA-256 пересчитывается) в
-  `~/.cache/{inpop21a,epm}-converted`; `.bpc` не преобразуется;
+  `~/.cache/{inpop21a,epm}-converted`; `.bpc` лунной либрации этим
+  SPK-конвейером не преобразуется (отдельно `scripts/fetch-lunar-pck.sh` +
+  `xtask pck convert`/`octant-pck`, см. [`pck.md`](pck.md));
   `epm2021h.bpc` в этой работе не скачивался. Fetch-скрипт для EPM-хостов при
   ошибке TLS автоматически повторяет запрос с `-k`
   (`OCTANT_FETCH_INSECURE_TLS=1` — принудительно), проверяя размер/SHA-256.
+- PCK-ориентация только через загрузку: `scripts/fetch-lunar-pck.sh`
+  (allowlist EPM2021/INPOP21a m100/NAIF DE421, `--accept-license`, кэш вне
+  git, `.part`, pinned размер/SHA-256, `SHA256SUMS`/`manifest.json`; EPM-хост
+  с TLS fallback по ошибке/`OCTANT_FETCH_INSECURE_TLS=1`, INPOP/NAIF только
+  verified TLS) и `cargo xtask pck convert`/`inspect`/`check`; локальный
+  `lunar.octant` не коммитится и не архивируется. EPM2021H/m1000 `.bpc` не
+  проверялись и не качаются.
 - JPL/SPK только через загрузку: `scripts/fetch-jpl-ephemeris.sh`,
   `scripts/convert-jpl-ephemeris.sh`, `cargo xtask spk convert` (псевдоним
   `jpl convert`, `--source-manifest`), `cargo xtask spk inspect/dump`;
@@ -1832,6 +1974,12 @@ cargo check -p octant --no-default-features --features frames-iau2000a --locked
 cargo check -p octant --no-default-features --features apparent --locked
 cargo check -p octant --no-default-features --features observer --locked
 cargo check -p octant --no-default-features --features "observer,std" --locked
+cargo check -p octant --no-default-features --features pck --locked
+cargo check -p octant --no-default-features --features "pck,std" --locked
+cargo check -p octant-pck --no-default-features --locked
+cargo test -p octant-data -p octant-pck --all-features --locked
+cargo test --manifest-path xtask/Cargo.toml pck
+scripts/fetch-lunar-pck.sh --dry-run --source epm
 scripts/fetch-iers-eop.sh --dry-run --kind all
 ```
 
@@ -1844,6 +1992,8 @@ scripts/fetch-iers-eop.sh --dry-run --kind all
 (смешанные системы), [`elp2000.md`](elp2000.md), [`elpmpp02.md`](elpmpp02.md),
 [`planetary.md`](planetary.md), [`jpl.md`](jpl.md),
 [`numerical-sources.md`](numerical-sources.md) (теории, точность, данные),
+[`pck.md`](pck.md) (лунная PCK-ориентация, `OCTAUX1`/`OCTPCK1`, `xtask pck`,
+`octant-pck`),
 [`astronomy.md`](astronomy.md) (время, шкалы, календарь, leap/EOP, системы
 отсчёта, IAU 2006/2000A, ERFA), [`observer.md`](observer.md) (звёзды,
 видимые места, наблюдатель, EOP/leap-парсеры, рефракция, восходы/заходы),

@@ -1,0 +1,24 @@
+[package]
+name = "octant-pck"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Allocation-free lunar PCK orientation reader and evaluator for Octant OCTAUX1 banks"
+keywords = ["astronomy", "ephemeris", "pck", "orientation", "no-std"]
+categories = ["science", "no-std"]
+
+[dependencies]
+octant-core = { path = "../octant-core", version = "0.1.0", default-features = false }
+octant-data = { path = "../octant-data", version = "0.1.0", default-features = false }
+octant-time = { path = "../octant-time", version = "0.1.0", default-features = false }
+octant-frames = { path = "../octant-frames", version = "0.1.0", default-features = false }
+
+[features]
+default = ["std", "mmap"]
+std = ["octant-data/std"]
+mmap = ["std", "octant-data/mmap"]
+copy-fallback = ["std", "octant-data/copy-fallback"]
+
+[lints]
+workspace = true

@@ -7,8 +7,8 @@
 //! accepted.
 
 use octant_data::{
-    CatalogBank, Container, F64Array, I16Array, NUMERIC_BANK_VERSION, NumericBank,
-    SCHEMA6_BANK_VERSION, Schema6View, TermView, U16Array, Verify,
+    AuxBank, CatalogBank, Container, F64Array, I16Array, NUMERIC_BANK_VERSION, NumericBank,
+    PckBank, SCHEMA6_BANK_VERSION, Schema6View, TermView, U16Array, Verify,
 };
 
 /// Parses `data`, then exercises every public accessor reachable from a
@@ -230,8 +230,74 @@ fn walk_terms(view: &TermView<'_>) {
         }
         TermView::Numeric(bank) => walk_numeric_bank(bank),
         TermView::Catalog(bank) => walk_catalog_bank(bank),
+        TermView::Aux(bank) => walk_aux_bank(bank),
         _ => {}
     }
+}
+
+fn walk_aux_bank(bank: &AuxBank<'_>) {
+    let _ = bank.kind();
+    let _ = bank.aux_kind();
+    let _ = bank.schema();
+    let _ = bank.flags();
+    let _ = bank.row_count();
+    let _ = bank.bank_len();
+    let _ = bank.data().len();
+    let _ = bank.aux_index().map(<[u8]>::len);
+    let _ = bank.extension().map(<[u8]>::len);
+    let _ = bank.raw_bytes().len();
+    if let Ok(pck) = bank.pck_orientation() {
+        walk_pck_bank(&pck);
+    }
+}
+
+fn walk_pck_bank(bank: &PckBank<'_>) {
+    let _ = bank.segment_count();
+    let _ = bank.total_records();
+    let _ = bank.coverage_et();
+    let _ = bank.raw_bytes().len();
+    let count = bank.segment_count();
+    for probe in [
+        0,
+        count / 2,
+        count.saturating_sub(1),
+        count,
+        count.saturating_add(1),
+    ] {
+        if let Some(segment) = bank.segment(probe) {
+            let _ = segment.body_id();
+            let _ = segment.frame_class_id();
+            let _ = segment.base_frame_id();
+            let _ = segment.base_frame_scheme();
+            let _ = segment.start_et();
+            let _ = segment.end_et();
+            let _ = segment.interval_et();
+            let _ = segment.record_count();
+            let _ = segment.degree();
+            let _ = segment.records_bytes().len();
+            let records = segment.record_count();
+            let coefficients = usize::from(segment.degree()).saturating_add(1);
+            for record in [
+                0,
+                records.saturating_sub(1),
+                records,
+                records.saturating_add(1),
+            ] {
+                for angle in [0, 1, 2, 3] {
+                    let _ = segment.coefficients(record, angle).map(<[u8]>::len);
+                    for k in [
+                        0,
+                        coefficients.saturating_sub(1),
+                        coefficients,
+                        coefficients.saturating_add(1),
+                    ] {
+                        let _ = segment.coefficient(record, angle, k);
+                    }
+                }
+            }
+        }
+    }
+    let _ = bank.segments().count();
 }
 
 fn walk_catalog_bank(bank: &CatalogBank<'_>) {

@@ -8,7 +8,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-crates=(octant-core octant-data octant-series octant-vsop87 octant-elp2000 octant-elpmpp02 octant-planetary octant-spk octant-jpl octant-catalog octant-time octant-frames octant-stars octant-apparent octant-observer octant)
+crates=(octant-core octant-data octant-series octant-vsop87 octant-elp2000 octant-elpmpp02 octant-planetary octant-spk octant-jpl octant-catalog octant-pck octant-time octant-frames octant-stars octant-apparent octant-observer octant)
 temporary="$(mktemp -d)"
 trap 'rm -rf "$temporary"' EXIT
 
@@ -17,9 +17,9 @@ for crate in "${crates[@]}"; do
     list="$temporary/$crate.txt"
     cargo package --list --allow-dirty --locked -p "$crate" >"$list"
 
-    if grep -Eq '(^|/)(data|dist)/|\.octant$|\.tar\.zst$' "$list"; then
+    if grep -Eq '(^|/)(data|dist)/|\.octant$|\.tar\.zst$|\.bpc$|\.tf$' "$list"; then
         echo "error: $crate would package data files:" >&2
-        grep -En '(^|/)(data|dist)/|\.octant$|\.tar\.zst$' "$list" >&2
+        grep -En '(^|/)(data|dist)/|\.octant$|\.tar\.zst$|\.bpc$|\.tf$' "$list" >&2
         status=1
     fi
     if grep -Eq '^target/' "$list"; then

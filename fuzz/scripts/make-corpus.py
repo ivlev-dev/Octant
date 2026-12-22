@@ -18,6 +18,10 @@ real ephemeris values:
 * `elpmpp02-synthetic.octant` — a multi-argument ELP/MPP02-shaped seed;
 * `catalog-chiron.octant` — a one-entry Chiron `OCTCAT1` small-body catalog
   (`bank_kind = 3`, service section, elements, key/id indexes, string pool);
+* `pck-orientation*.octant` — synthetic `OCTAUX1` (`aux_kind = 3`,
+  `aux_schema = 1`) + `OCTPCK1` lunar orientation payloads (one and two
+  segments, body 301, frame classes 1800304/1900301, base frame 1, Chebyshev
+  coefficients and container metadata);
 * `numeric-*.octant` — one tiny `OCTNUM5` numerical container per encoding
   (ChebUniformFixed stored/derived, ChebTable with and without block index,
   ChebVelocity normalized/unnormalized, Tabular Lagrange/Lagrange18/Hermite/
@@ -1038,6 +1042,177 @@ def synthetic_catalog_container() -> bytes:
     return seal_container(container)
 
 
+def pck_orientation_container(
+    segments: list[dict], metadata: bytes
+) -> bytes:
+    """Build a synthetic v6 container with `OCTAUX1` + `OCTPCK1` payload."""
+    if not 1 <= len(segments) <= 64:
+        raise ValueError("pck seed needs 1..=64 segments")
+    descriptors_off = 128
+    descriptors_len = len(segments) * 64
+    records_off = descriptors_off + descriptors_len
+    offsets = []
+    cursor = records_off
+    for segment in segments:
+        offset = align(cursor, 64)
+        offsets.append(offset)
+        stride = 3 * (int(segment["degree"]) + 1) * 8
+        cursor = offset + int(segment["records"]) * stride
+    data_len = cursor
+    payload = bytearray(data_len)
+
+    total_records = sum(int(segment["records"]) for segment in segments)
+    coverage_start = min(float(segment["start_et"]) for segment in segments)
+    coverage_end = max(
+        float(segment["start_et"])
+        + float(segment["interval_et"]) * float(segment["records"])
+        for segment in segments
+    )
+    payload[0:8] = b"OCTPCK1\0"
+    struct.pack_into("<HHIHHHH", payload, 8, 1, 128, 0, 1, 1, 1, 1)
+    struct.pack_into("<II", payload, 24, len(segments), total_records)
+    struct.pack_into("<dd", payload, 32, coverage_start, coverage_end)
+    struct.pack_into(
+        "<QQQQ",
+        payload,
+        48,
+        descriptors_off,
+        descriptors_len,
+        records_off,
+        data_len - records_off,
+    )
+    for index, segment in enumerate(segments):
+        degree = int(segment["degree"])
+        records = int(segment["records"])
+        start_et = float(segment["start_et"])
+        interval_et = float(segment["interval_et"])
+        end_et = start_et + interval_et * records
+        descriptor = descriptors_off + index * 64
+        struct.pack_into(
+            "<iiibB", payload, descriptor,
+            int(segment["body_id"]), int(segment["frame_class_id"]),
+            int(segment["base_frame_id"]), int(segment.get("base_frame_scheme", 1)), 0,
+        )
+        struct.pack_into(
+            "<dddQIH",
+            payload, descriptor + 16,
+            start_et, end_et, interval_et, offsets[index], records, degree,
+        )
+        coefficients = degree + 1
+        stride = 3 * coefficients * 8
+        for record in range(records):
+            base = offsets[index] + record * stride
+            for angle in range(3):
+                for k in range(coefficients):
+                    if k == 0:
+                        if angle == 1:
+                            value = 0.5 + 0.01 * record
+                        elif angle == 2:
+                            value = 1.0 + 0.02 * record
+                        else:
+                            value = 0.25 + 0.03 * record
+                    else:
+                        value = 0.001 * (angle + 1) * k
+                    struct.pack_into(
+                        "<d", payload, base + (angle * coefficients + k) * 8, value
+                    )
+
+    bank = bytearray(128 + len(payload))
+    bank[128:] = payload
+    bank_len = align(len(bank), 64)
+    bank.extend(bytes(bank_len - len(bank)))
+    bank[0:8] = b"OCTAUX1\0"
+    struct.pack_into("<HHHHHH", bank, 8, 1, 128, 4, 3, 1, 0)
+    struct.pack_into("<I", bank, 20, total_records)
+    struct.pack_into("<QQQQQQQ", bank, 24, bank_len, 128, len(payload), 0, 0, 0, 0)
+    struct.pack_into("<Q", bank, 80, 0)
+
+    start_jd = 2_451_545.0 + coverage_start / 86_400.0
+    end_jd = 2_451_545.0 + coverage_end / 86_400.0
+    bank_offset = align(HEADER_LEN + SECTION_LEN, 64)
+    metadata_offset = align(bank_offset + bank_len, 8)
+    content_len = align(metadata_offset + len(metadata), 64)
+    container = bytearray(content_len)
+    container[0:8] = b"OCTANT\0\0"
+    struct.pack_into("<H", container, 8, FORMAT_VERSION)
+    struct.pack_into("<H", container, 10, HEADER_LEN)
+    struct.pack_into("<I", container, 12, 0x0102_0304)
+    struct.pack_into("<I", container, 16, 1)  # metadata flag; seal sets chunked
+    struct.pack_into("<Q", container, 24, content_len)
+    struct.pack_into("<Q", container, 32, HEADER_LEN)
+    struct.pack_into("<Q", container, 40, SECTION_LEN)
+    struct.pack_into("<I", container, 48, 1)
+    struct.pack_into("<QQ", container, 88, metadata_offset, len(metadata))
+
+    base = HEADER_LEN
+    struct.pack_into("<H", container, base + 8, TERM_SCHEMA)
+    container[base + 10] = 4  # aux table section
+    struct.pack_into("<dd", container, base + 16, start_jd, end_jd)
+    struct.pack_into("<QQQ", container, base + 32, bank_offset, bank_len, total_records)
+    struct.pack_into("<I", container, base + 64, 4)  # PCK orientation service id
+    struct.pack_into("<H", container, base + 68, 3)  # aux_kind = 3 (bank_mode)
+
+    container[bank_offset:bank_offset + bank_len] = bank
+    container[metadata_offset:metadata_offset + len(metadata)] = metadata
+    return seal_container(container)
+
+
+def synthetic_pck_seeds() -> dict[str, bytes]:
+    single_segment = [
+        {
+            "body_id": 301,
+            "frame_class_id": 1_900_301,
+            "base_frame_id": 1,
+            "start_et": 0.0,
+            "interval_et": 86_400.0,
+            "records": 2,
+            "degree": 2,
+        }
+    ]
+    multi_segments = [
+        {
+            "body_id": 301,
+            "frame_class_id": 1_800_304,
+            "base_frame_id": 1,
+            "start_et": 0.0,
+            "interval_et": 43_200.0,
+            "records": 2,
+            "degree": 1,
+        },
+        {
+            "body_id": 301,
+            "frame_class_id": 1_900_301,
+            "base_frame_id": 1,
+            "start_et": 100_000.0,
+            "interval_et": 86_400.0,
+            "records": 3,
+            "degree": 2,
+        },
+    ]
+    single_metadata = (
+        b'{"format_version":6,"term_schema":9,'
+        b'"generator":"fuzz/scripts/make-corpus.py",'
+        b'"source":"synthetic lunar PCK orientation",'
+        b'"bank_magic":"OCTAUX1","payload_magic":"OCTPCK1",'
+        b'"body_id":301,"frame_class_id":1900301}'
+    )
+    multi_metadata = (
+        b'{"format_version":6,"term_schema":9,'
+        b'"generator":"fuzz/scripts/make-corpus.py",'
+        b'"source":"synthetic lunar PCK orientation (two segments)",'
+        b'"bank_magic":"OCTAUX1","payload_magic":"OCTPCK1",'
+        b'"body_id":301,"frame_classes":[1800304,1900301]}'
+    )
+    return {
+        "pck-orientation.octant": pck_orientation_container(
+            single_segment, single_metadata
+        ),
+        "pck-orientation-multi.octant": pck_orientation_container(
+            multi_segments, multi_metadata
+        ),
+    }
+
+
 def synthetic_numeric_seeds() -> dict[str, bytes]:
     seeds: dict[str, bytes] = {}
     seeds["numeric-enc1-derived.octant"] = build_enc1(False)
@@ -1158,6 +1333,7 @@ def main() -> int:
         "catalog-chiron.octant": synthetic_catalog_container(),
     }
     synthetic_seeds.update(synthetic_numeric_seeds())
+    synthetic_seeds.update(synthetic_pck_seeds())
     for name, seed in synthetic_seeds.items():
         written += write_seed(output / "synthetic", name, seed)
         for offset in boundaries(seed):

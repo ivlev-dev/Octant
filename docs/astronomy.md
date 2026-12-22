@@ -11,29 +11,34 @@
   `octant-apparent` (астрометрия, световое время, аберрация, солнечное
   отклонение, видимые места звёзд и тел, `ObserverState`) и
   `octant-observer` (парсеры EOP/leap, погода, рефракция, горизонтальные
-  координаты, восходы/заходы и транзиты) — см. [`observer.md`](observer.md).
+  координаты, восходы/заходы и транзиты) — см. [`observer.md`](observer.md);
+- `octant-pck` — чтение и вычисление лунной PCK-ориентации из `OCTAUX1`
+  (`aux_kind = 3`, `aux_schema = 1`, `OCTPCK1`) с конвертером `xtask pck`
+  и fetch-only загрузкой — см. [`pck.md`](pck.md).
 
 Фасад `octant` получил опциональные фичи `time`, `frames`,
-`frames-iau2000a`, `apparent`, `observer` (все выключены по умолчанию).
-Проектные спецификации — [`design/time-frames.md`](design/time-frames.md),
-[`design/apparent-observer.md`](design/apparent-observer.md); требования
-безопасности — [`design/security-astronomy.md`](design/security-astronomy.md).
+`frames-iau2000a`, `apparent`, `observer`, `pck` (все выключены по
+умолчанию). Проектные спецификации —
+[`design/time-frames.md`](design/time-frames.md),
+[`design/apparent-observer.md`](design/apparent-observer.md),
+[`design/pck-aux.md`](design/pck-aux.md); требования безопасности —
+[`design/security-astronomy.md`](design/security-astronomy.md).
 
-Контейнер `.octant` v6 (`OCTBANK5`/`OCTNUM5`/`OCTCAT1`/`OCTEXT1`), SPK type 21
-(MDA), каталог малых тел (`octant-catalog`, фича фасада `small-bodies`) и
-Horizons SPK уже реализованы в этой ветке — см.
-[`container.md`](container.md), [`jpl.md`](jpl.md) и
-[`small-bodies.md`](small-bodies.md); проектным остаётся только
-[`design/v6-small-bodies.md`](design/v6-small-bodies.md) для нереализованных
-частей (`OCTAUX1`, будущие EOP/leap/PCK/звёздные таблицы, `rewrap-v6`).
+Контейнер `.octant` v6 (`OCTBANK5`/`OCTNUM5`/`OCTCAT1`/`OCTAUX1` + `OCTPCK1`/
+`OCTEXT1`), SPK type 21 (MDA), каталог малых тел (`octant-catalog`, фича
+фасада `small-bodies`), Horizons SPK и PCK-ориентация уже реализованы в этой
+ветке — см. [`container.md`](container.md), [`jpl.md`](jpl.md),
+[`small-bodies.md`](small-bodies.md) и [`pck.md`](pck.md); проектным остаётся
+только [`design/v6-small-bodies.md`](design/v6-small-bodies.md) для
+нереализованных частей (EOP/leap/звёздные таблицы `OCTAUX1`, `rewrap-v6`).
 
 Остаются вне реализованного объёма (см. раздел
 [«Что дальше»](#9-что-дальше)): топоцентрическая поправка TDB−TT; ненулевые
 производные `Wdot`/`sdot` и поправок CIP; планетные гравитационные
 дефлекторы (`eraLdn`) и вторые релятивистские порядки; 3D-ветка
-`exact_space_motion` для звёзд; `OCTAUX1` (EOP/leap/PCK/звёздный каталог),
-парсер звёздного каталога (Hipparcos-2/Gaia — только загрузка), PCK-либрация
-и `rewrap-v6`.
+`exact_space_motion` для звёзд; `OCTAUX1` для EOP/leap/звёздного каталога,
+парсер звёздного каталога (Hipparcos-2/Gaia — только загрузка) и
+`rewrap-v6`.
 
 ## 1. Что входит в слой
 
@@ -70,6 +75,7 @@ default-фич не менялся):
 | `apparent` | нет | реэкспорт `octant_apparent` как `octant::apparent` и `octant_stars` как `octant::stars`; подразумевает `frames`; не включает `std`/`libm` |
 | `observer` | нет | реэкспорт `octant_observer` как `octant::observer`; подразумевает `apparent`; не включает `std`/`libm` (используйте фичу `std` фасада для `EopFile`/`LeapFile`) |
 | `small-bodies` | нет | реэкспорт `octant_catalog` как `octant::catalog` (`OCTCAT1`-резолвер; см. [`small-bodies.md`](small-bodies.md)) |
+| `pck` | нет | реэкспорт `octant_pck` как `octant::pck` (лунная PCK-ориентация; подразумевает `frames` → `time`; данные — только загруженный/сконвертированный `lunar.octant`; см. [`pck.md`](pck.md)) |
 
 ```toml
 [dependencies]
@@ -84,6 +90,9 @@ octant = { version = "0.1", default-features = false, features = ["frames-iau200
 
 # Видимые места и наблюдатель (см. observer.md):
 octant = { version = "0.1", default-features = false, features = ["observer"] }
+
+# Лунная PCK-ориентация (подразумевает frames/time; см. pck.md):
+octant = { version = "0.1", features = ["pck"] }
 
 # С существующими теориями фасада:
 # octant = { version = "0.1", features = ["time", "frames"] }
@@ -672,8 +681,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   в `octant-observer::eop` (no_std-ядро + `std`-обёртки `EopFile`/`LeapFile`),
   но сами данные библиотека не скачивает и не ходит в сеть; загрузка —
   только локальным fetch-only скриптом `scripts/fetch-iers-eop.sh` (см.
-  [`observer.md`](observer.md) §3). `OCTAUX1` для EOP/leap пока не
-  реализован.
+  [`observer.md`](observer.md) §3). `OCTAUX1` для EOP/leap не реализован
+  (`aux_kind = 1/2` → `UnsupportedAuxSchema`); реализован только `aux_kind =
+  3` (PCK orientation, `aux_schema = 1`) — см. [`pck.md`](pck.md).
 - **Leap seconds.** Встроенная таблица покрывает 1960–2017 (`LeapTable::iers`,
   42 записи); до 1960 UTC не определён (`LeapSecondUnknown`), после 2017
   используется последнее смещение 37 с без будущих скачков. Пользовательская
@@ -698,16 +708,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   релятивистские порядки не реализованы; топоцентрическая `TDB−TT` не
   реализована (только геоцентрическая); `exact_space_motion` для звёзд
   возвращает `ApparentError::UnsupportedOption`; парсер звёздного каталога
-  (`OCTAUX1`) отсутствует. Подробности — [`observer.md`](observer.md).
-- **Контейнер v6 и малые тела реализованы.** Формат `.octant` v6
-  (`format_version = 6`, `term_schema = 9`, `OCTBANK5`/`OCTNUM5`/`OCTCAT1`,
-  `OCTEXT1`), SPK type 21/MDA, Horizons SPK и каталог малых тел
-  (`octant-catalog`, фича `small-bodies`) доступны в этой ветке. PCK/`.bpc`
-  (лунная либрация) и бинарный `OCTAUX1` (EOP/leap/PCK/звёздные таблицы)
-  не реализованы; `OCTCAT1` не поставляется в основном архиве (каталог
-  fetch-only). Текстовые парсеры EOP/leap при этом реализованы в
-  `octant-observer::eop`, а каталог `small-bodies.octant` открывается
-  `File::open_from_env`/`open_path` (имя входит в `ALLOWED_FILE_NAMES`).
+  (`OCTAUX1`, `aux_kind = 4`) отсутствует. Подробности —
+  [`observer.md`](observer.md).
+- **Контейнер v6, малые тела и PCK реализованы.** Формат `.octant` v6
+  (`format_version = 6`, `term_schema = 9`, `OCTBANK5`/`OCTNUM5`/`OCTCAT1`/
+  `OCTAUX1`/`OCTPCK1`, `OCTEXT1`), SPK type 21/MDA, Horizons SPK, каталог
+  малых тел (`octant-catalog`, фича `small-bodies`) и лунная PCK-ориентация
+  (`octant-pck`, `xtask pck`, фича `pck`) доступны в этой ветке. `OCTAUX1`
+  поддерживает `(aux_kind = 3, aux_schema = 1)`; EOP/leap/звёздные таблицы
+  (`aux_kind = 1/2/4`) остаются зарезервированными и отклоняются
+  `UnsupportedAuxSchema`. `OCTCAT1` не поставляется в основном архиве (каталог
+  fetch-only), `.bpc/.tf` и сконвертированный `lunar.octant` — только
+  локальные fetch-only артефакты. Текстовые парсеры EOP/leap при этом
+  реализованы в `octant-observer::eop`, а `small-bodies.octant` и
+  `lunar.octant` входят в `ALLOWED_FILE_NAMES`.
 
 ## 6. `no_std`, детерминизм и безопасность
 
@@ -720,7 +734,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   реализуют `core::error::Error`. Фичи фасада `std`/`libm` в
   `octant-time`/`octant-frames`/`octant-stars`/`octant-apparent` не
   пробрасываются; `std` фасада пробрасывает только
-  `octant-observer?/std`.
+  `octant-observer?/std` и `octant-pck?/std`. `octant-pck` — `no_std`-ядро
+  (`Pck::from_bytes`/`from_store`, вычисление и батчи без `alloc`/`std`),
+  `forbid(unsafe_code)`; `std`/`mmap`/`copy-fallback` нужны только для
+  загрузчика `File` ([`pck.md`](pck.md)).
 - Математика детерминированная: только операции IEEE, битовые операции и
   целочисленные преобразования; без `libm`, `std` и `mul_add` (FMA), чтобы
   результаты воспроизводились побитово между платформами. `fmod` — точный
@@ -884,6 +901,14 @@ SOFA, перелицензированная с разрешения IAU SOFA Bo
   оракул, полярные случаи, касание/множественные пересечения, движущееся
   склонение, ошибки опций/источника, полная цепочка «звезда -> observer ->
   observe -> rise/set».
+- `octant-pck`: `tests/synthetic.rs` (синтетические контейнеры `OCTAUX1`/
+  `OCTPCK1`, Clenshaw/границы/стыки/зазоры/`OutOfRange`, `Workspace`/батч,
+  `File`/env), `property.rs` (мутации без паник, Clenshaw против независимой
+  рекурсии) и `reference.rs` (эталоны J2000 EPM2021/INPOP21a и frame bias;
+  env-gated `OCTANT_LUNAR_PCK` — реальный сконвертированный `.octant`).
+  `octant-data/tests/aux.rs` проверяет `OCTAUX1`/`OCTPCK1`/ошибки; `xtask
+  pck/tests.rs` — DAF/PCK type 2/20 LE/BE, `.tf`, манифест и реальные
+  env-gated `OCTANT_EPM_BPC`/`OCTANT_INPOP_BPC`/`OCTANT_NAIF_BPC`.
 
 Типичные команды:
 
@@ -898,6 +923,7 @@ cargo check -p octant --no-default-features --features frames-iau2000a
 cargo check -p octant --no-default-features --features apparent
 cargo check -p octant --no-default-features --features observer
 cargo check -p octant --no-default-features --features "observer,frames-iau2000a"
+cargo check -p octant --no-default-features --features pck
 cargo xtask erfa check
 ```
 
@@ -929,13 +955,15 @@ ERFA проверяются `erfa check` (включая `tables_2000a.rs`), а
   Hipparcos-2/Gaia (с `--accept-license`, без включения данных в
   репозиторий/`.crate`/архив) — следующая фаза; см.
   [`design/apparent-observer.md`](design/apparent-observer.md) §6.
-- **v6 и малые тела (реализовано), оставшееся.** Универсальный контейнер
-  `.octant` v6, SPK type 21 (MDA), каталог малых тел `OCTCAT1`
-  (MPCORB/SBDB), Horizons SPK и резолвер `octant-catalog` реализованы; см.
-  [`small-bodies.md`](small-bodies.md), [`container.md`](container.md) и
-  [`jpl.md`](jpl.md). Остаются на будущее: `OCTAUX1` (EOP/leap/PCK/звёздные
-  каталоги; сейчас распознаётся и отклоняется `UnsupportedBankKind`),
-  `rewrap-v6`, PCK-либрация; требования безопасности —
+- **v6, малые тела и PCK (реализовано), оставшееся.** Универсальный
+  контейнер `.octant` v6, SPK type 21 (MDA), каталог малых тел `OCTCAT1`
+  (MPCORB/SBDB), Horizons SPK, резолвер `octant-catalog` и лунная
+  PCK-ориентация (`OCTAUX1`/`OCTPCK1`, `octant-pck`, `xtask pck`, скрипт
+  `scripts/fetch-lunar-pck.sh`) реализованы; см.
+  [`small-bodies.md`](small-bodies.md), [`container.md`](container.md),
+  [`jpl.md`](jpl.md) и [`pck.md`](pck.md). Остаются на будущее: `OCTAUX1`
+  для EOP/leap/звёздного каталога (`aux_kind = 1/2/4` сейчас отклоняются
+  `UnsupportedAuxSchema`), `rewrap-v6`; требования безопасности —
   [`design/security-astronomy.md`](design/security-astronomy.md).
 - **Данные EOP/leap.** Парсеры и fetch-only скрипт
   `scripts/fetch-iers-eop.sh` реализованы; локальный бинарный кэш
@@ -948,8 +976,11 @@ ERFA проверяются `erfa check` (включая `tables_2000a.rs`), а
   `octant-observer`: состояния тел, EOP/leap-парсеры, `ObserverState`,
   видимые места звёзд и тел, горизонт/рефракция, восходы/заходы/транзиты,
   ограничения и лицензии.
+- [`pck.md`](pck.md) — лунная PCK-ориентация: `OCTAUX1`/`OCTPCK1`, реальные
+  файлы EPM2021/INPOP21a/NAIF DE421, `xtask pck`, `octant-pck`, фича `pck`,
+  ограничения и лицензии.
 - [`licenses.md`](licenses.md) — лицензии кода, ERFA и данных (включая
-  IERS EOP/leap).
+  IERS EOP/leap и лунные PCK).
 - [`design/time-frames.md`](design/time-frames.md) — полная спецификация
   `octant-time` и `octant-frames` (MVP и IAU 2006/2000A).
 - [`design/apparent-observer.md`](design/apparent-observer.md) — полная
@@ -957,7 +988,9 @@ ERFA проверяются `erfa check` (включая `tables_2000a.rs`), а
 - [`design/v6-small-bodies.md`](design/v6-small-bodies.md) — архитектурная
   спецификация v6, SPK type 21 и каталога малых тел (реализованные части —
   [`container.md`](container.md) и [`small-bodies.md`](small-bodies.md);
-  `OCTAUX1`/PCK и `rewrap-v6` остаются проектными).
+  EOP/leap/звёздные части `OCTAUX1` и `rewrap-v6` остаются проектными;
+  PCK-часть реализована и описана в [`design/pck-aux.md`](design/pck-aux.md)
+  и [`pck.md`](pck.md)).
 - [`design/security-astronomy.md`](design/security-astronomy.md) — модель
   угроз и требования безопасности астрономического расширения.
 - [`architecture.md`](architecture.md) — карта крейтов, фичи, unsafe,

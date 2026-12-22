@@ -116,6 +116,33 @@ pub enum DataError {
         /// Term schema identifier found in a section.
         found: u16,
     },
+    /// The `aux_kind` in an `OCTAUX1` bank is not in the known registry.
+    UnsupportedAuxKind {
+        /// `aux_kind` identifier found in the bank header.
+        found: u16,
+    },
+    /// A known `aux_kind` uses an unsupported `aux_schema`.
+    UnsupportedAuxSchema {
+        /// `aux_kind` identifier from the bank header.
+        aux_kind: u16,
+        /// `aux_schema` identifier found in the bank header.
+        found: u16,
+    },
+    /// An `OCTAUX1` bank or its PCK payload is structurally corrupt.
+    ///
+    /// Covers malformed headers, offsets/alignments, regions, padding,
+    /// PCK descriptor ordering/overlaps/coverage gaps/record layout, and
+    /// section/header inconsistencies.
+    CorruptAuxBank,
+    /// A payload field of an auxiliary bank is `NaN` or infinite.
+    NonFiniteAuxValue {
+        /// `aux_kind` of the auxiliary bank.
+        aux_kind: u16,
+        /// Record/descriptor row (`0` for a payload header field).
+        row: u32,
+        /// Field code documented in the `aux` module.
+        field: u8,
+    },
     /// The term size does not match the schema.
     ///
     /// Legacy banks used `term_size = 0` because terms are described by
@@ -363,6 +390,22 @@ impl fmt::Display for DataError {
             Self::UnsupportedTermSchema { found } => {
                 write!(f, "unsupported term schema id {found}")
             }
+            Self::UnsupportedAuxKind { found } => {
+                write!(f, "unsupported auxiliary bank kind {found}")
+            }
+            Self::UnsupportedAuxSchema { aux_kind, found } => write!(
+                f,
+                "unsupported auxiliary schema {found} for auxiliary kind {aux_kind}"
+            ),
+            Self::CorruptAuxBank => f.write_str("corrupt auxiliary bank"),
+            Self::NonFiniteAuxValue {
+                aux_kind,
+                row,
+                field,
+            } => write!(
+                f,
+                "non-finite auxiliary value in kind {aux_kind}, row {row}, field {field}"
+            ),
             Self::UnsupportedTermSize { found } => {
                 write!(f, "unsupported term size {found}")
             }

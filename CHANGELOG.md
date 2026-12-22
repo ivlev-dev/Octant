@@ -7,6 +7,101 @@
 
 ## [Не выпущено]
 
+### 2026-12-22 — лунная PCK-ориентация: `OCTAUX1`/`OCTPCK1`, `octant-pck`, `xtask pck` и fetch-only загрузка
+
+#### Добавлено
+
+- **`octant-data`: `OCTAUX1` и PCK schema 1.** Служебный банк `bank_kind = 4`
+  поддерживает `aux_kind = 3` (PCK orientation), `aux_schema = 1`, payload
+  `OCTPCK1` (Чебышёвы полиномы углов Эйлера `(phi, theta, psi)` в радианах на
+  равномерной TDB-сетке). Реестр: `AuxKind::{Eop=1, LeapSeconds=2,
+  PckOrientation=3, StarCatalog=4}` с `service_id` 2/3/4/5 (`service_id`
+  каталога — 1); для `OCTAUX1` `section.bank_mode == aux_kind`, `series_id ==
+  service_id(aux_kind)`. Новые `DataError`: `UnsupportedAuxKind { found }`,
+  `UnsupportedAuxSchema { aux_kind, found }`, `CorruptAuxBank`,
+  `NonFiniteAuxValue { aux_kind, row, field }` (коды полей 0..7). EOP/leap/
+  star-схемы отклоняются типизированно; `OCTCAT1` не затронут. Добавлены
+  `TermView::Aux`, `Section::aux_bank`/`pck_bank`, `Container::aux_bank`/
+  `pck_bank`, `Container::service(s)`, zero-copy `AuxBank`/`PckBank`/
+  `PckSegment`/`PckSegments`, лимиты `MAX_PCK_SEGMENTS = 65 536`,
+  `MAX_RECORDS_PER_BANK = 10_000_000`, `MAX_PCK_DEGREE = 32`,
+  `MAX_ABS_EPOCH_ET = 1e14`; `Container::parse` валидирует `OCTAUX1`
+  нетерпеливо. Тесты `crates/octant-data/tests/aux.rs` (валидные/мутации/
+  TLV/NaN/лимиты/порядок/перекрытие/свойства) и обновлённые контрактные
+  тесты.
+- **`octant-pck`.** Новый крейт (`#![cfg_attr(not(feature = "std"), no_std)]`,
+  `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`): `Pck`,
+  `LunarOrientation`, `Orientation`, `FrameInfo`, `Workspace`, `PckError`,
+  `File`; фичи `default = ["std", "mmap"]`, `std`, `mmap`, `copy-fallback`.
+  Читает только v6-контейнер с `OCTAUX1`/`OCTPCK1`, проверяет chunked SHA-256
+  (`Verify::Payload` по умолчанию), вычисляет углы и производные
+  одновременным Clenshaw, строит `Rot3` по `R = Rz(psi)·Rx(theta)·Rz(phi)`
+  (`phi = RA + π/2`, `theta = π/2 − DEC`, `psi = W`), `rotation_from_icrs`
+  добавляет frame bias ICRS↔J2000 (~20 mas). Стык сегментов выбирает правый,
+  зазор/вне покрытия — `OutOfRange` (без экстраполяции), `base_frame_id != 1`
+  — `UnsupportedBaseFrame`, неортонормальная матрица — `InvalidMatrix`.
+  `Workspace` и `orientation_batch` без аллокаций; `File` — `lunar.octant`,
+  `OCTANT_PCK_FILE` (алиас `OCTANT_LUNAR_PCK_FILE`), `DataRoot::new_numeric`.
+  Тесты `tests/{synthetic,property,reference}.rs`; env-gated
+  `OCTANT_LUNAR_PCK` (сконвертированный `.octant`).
+- **Фасад `octant`:** фича `pck` (не в `default`; подразумевает
+  `frames`/`time`, реэкспортирует `octant_pck` как `octant::pck`).
+- **`xtask pck`.** Команды `inspect <file.bpc> [--in/--raw FILE] [--tf FILE]
+  [--body ID] [--json]`, `convert --in/--raw FILE.bpc --out FILE.octant
+  [--body ID] [--tf FILE] [--source-manifest FILE]`, `check --in/--raw FILE
+  [--inspect]` (автоопределение сырого DAF/PCK и v6-контейнера). DAF/PCK
+  `ND = 2, NI = 5`, little-/big-endian; PCK type 2 и type 20 (интегрирование
+  скоростей в углы, входная степень ≤ 31 → выходная ≤ 32; EPM2021 14 → 15);
+  midpoint-покрытие summary (DE421) и полная сетка; `.tf` — строгий
+  минимальный KPL (MATRIX identity-цепочки, алиасы/имена только в
+  метаданных); `--source-manifest` (strict JSON ≤ 1 МиБ); атомарная запись с
+  повторной проверкой `Container::parse(Verify::Payload)`; `base_frame_id != 1`
+  отклоняется; type 3/неизвестные типы, перекрытия и неоднородная сетка —
+  типизированные ошибки. Тесты на синтетике/мутациях/LE-BE и env-gated
+  `OCTANT_EPM_BPC`/`OCTANT_INPOP_BPC`/`OCTANT_NAIF_BPC`.
+- **`scripts/fetch-lunar-pck.sh`.** Fetch-only allowlist: EPM2021
+  `moonlibr_epm2021.bpc/.tf`, INPOP21a m100 архив
+  `inpop21a_TDB_m100_p100_spice.tar.gz` (извлекаются только `.bpc`/`.tf`),
+  NAIF DE421 `moon_pa_de421_1900-2050.bpc`; `--dest` (по умолчанию
+  `$OCTANT_PCK_CACHE`/`~/.cache/octant-pck`), `--source
+  epm|epm2021|inpop|inpop21a|inpop21a-m100|naif|naif-de421|all`,
+  `--accept-license`, `--force`, `--dry-run`, `--help`. Отказ писать в
+  git-репозиторий/`data/`; `<file>.part` + атомарное переименование; pinned
+  размер/SHA-256; retry/backoff (`OCTANT_FETCH_MAX_TIME`,
+  `OCTANT_LUNAR_PCK_ATTEMPTS`, `OCTANT_LUNAR_PCK_BACKOFF`); TLS: `ftp.imcce.fr`
+  и `naif.jpl.nasa.gov` — только verified, `ftp.iaaras.ru` — verified с
+  fallback `curl -k` при TLS-ошибке/`OCTANT_FETCH_INSECURE_TLS=1` и
+  предупреждением; `SHA256SUMS`, `SHA256SUMS.pck`, `manifest.json` (совместим
+  с `--source-manifest`). EPM2021H и INPOP21a m1000 `.bpc` не загружаются.
+- **Документация:** новый [`docs/pck.md`](docs/pck.md); обновлены `README.md`,
+  `NOTICE`, `THREAT_MODEL.md`, `SECURITY.md`, `CHANGELOG.md`,
+  `docs/{container,astronomy,architecture,data,developers,jpl,licenses,numerical-sources,benchmarks}.md`,
+  `docs/design/pck-aux.md`, `fuzz/README.md`.
+- **Фаззинг/контракт:** `TermView::Aux` и `PckBank` обходятся в
+  `fuzz/fuzz_targets/common.rs` и `fuzz/fuzz_like/src/main.rs`; в корпус
+  добавлены синтетические PCK-семена `pck-orientation.octant` и
+  `pck-orientation-multi.octant` (`OCTAUX1`/`OCTPCK1`); словарь дополнен
+  `OCTAUX1\0`, `OCTPCK1\0`, `DAF/PCK `; `scripts/check-crate-contents.sh`
+  включает `octant-pck` и запрещает `.bpc`/`.tf` в `.crate`.
+
+#### Ограничения
+
+- PCK-ориентация поддерживает только `base_frame_id = 1` (J2000), только
+  `aux_kind = 3`, `aux_schema = 1` и PCK type 2/20; type 3 и прочие типы —
+  `UnsupportedPckType`. `OCTAUX1` для EOP/leap/звёздного каталога
+  (`aux_kind = 1/2/4`) отклоняется `UnsupportedAuxSchema`.
+- Реальные `.bpc` EPM2021/INPOP21a m100/NAIF DE421 проверены локально (не в
+  git); EPM2021H (`epm2021h.bpc`, 852 485 120 Б) и INPOP21a m1000 `.bpc`
+  (24 000 512 Б) не проверялись и скриптом не загружаются. Данные и
+  сконвертированные `.octant` — fetch-only, не входят в `.crate`/архив;
+  лицензии ИПА РАН/IMCCE/NASA-JPL не перелицензируются.
+- `octant-pck` не содержит собственных ERFA-производных файлов/таблиц и
+  `LICENSE-ERFA` не требует (frame bias берётся из `octant-frames`).
+- Абсолютные размеры/хеши локальных `*.octant` зависят от метаданных и
+  провенанса и не являются стабильным контрактом; релизный архив
+  `octant-data-v6.tar.zst` не содержит PCK-контейнеров (при изменении
+  `NOTICE` архив должен быть пересобран, хэш синхронизируется отдельно).
+
 ### 2026-12-22 — IAU 2006/2000A, звёзды, видимые места и наблюдатель (`octant-stars`, `octant-apparent`, `octant-observer`)
 
 #### Добавлено
@@ -147,8 +242,8 @@
   E `358574c16b60cbd5fd7d20b5228ce5555aa062abb4885690776269e354a68b06`,
   ELP82B `c43c93537b06da61a36508a103d87068dfe3404ddf8315e13959e717200ba4a3`;
   манифесты `0a86be37…9fecb27` (VSOP87) и `fcc9a88a…c760e06c31` (ELP82B).
-  Релизный архив — `dist/octant-data-v6.tar.zst`, **2 977 991 Б**, SHA-256
-  `22344e2e06588c474364fa8473deb31efcd0e1409c39d1a9dc8668e09e508e9b`
+  Релизный архив — `dist/octant-data-v6.tar.zst`, **2 980 433 Б**, SHA-256
+  `4771b56bc5614a1e8b0631835e24dec8b13867ea7c3e6446361d7a04f761ec43`
   (13 файлов; v5-архив заменён и удалён). Численные кэши fetch-only
   (INPOP21a/EPM2021/EPM2021H/JPL/ELP-MPP02) требуют повторной конвертации в
   v6; их прежние v5-хеши не относятся к v6-контейнерам.

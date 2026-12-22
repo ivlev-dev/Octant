@@ -307,7 +307,7 @@ pub enum BankKind {
     Numerical = 2,
     /// Small-body catalog bank (`OCTCAT1`).
     Catalog = 3,
-    /// Auxiliary table bank (`OCTAUX1`, reserved shell).
+    /// Auxiliary table bank (`OCTAUX1`).
     AuxTable = 4,
 }
 

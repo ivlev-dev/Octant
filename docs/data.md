@@ -9,9 +9,10 @@ Octant поставляет две аналитические теории в о
 - **ELP2000-82B** (Луна) в контейнере v6 с тем же банком `OCTBANK5`, один
   файл.
 
-Каталог малых тел (`OCTCAT1`, `small-bodies.octant`) и SPK малых тел из JPL
-Horizons — отдельные fetch-only данные; см. §8 и
-[`small-bodies.md`](small-bodies.md).
+Каталог малых тел (`OCTCAT1`, `small-bodies.octant`), SPK малых тел из JPL
+Horizons и лунная PCK-ориентация (`OCTAUX1`/`OCTPCK1`, `lunar.octant`) —
+отдельные fetch-only данные; см. §8,
+[`small-bodies.md`](small-bodies.md) и [`pck.md`](pck.md).
 
 Все семейства контейнеров (VSOP87, ELP2000-82B, ELP/MPP02 только через
 загрузку, планетарные теории только через загрузку, JPL DE/SPK только через
@@ -28,10 +29,11 @@ Horizons — отдельные fetch-only данные; см. §8 и
 v1..v5 отклоняются (`UnsupportedVersion { found, supported: 6 }`).
 Планетарные теории **VSOP2013/VSOP2010/TOP2013/TOP2010**, лунная теория
 **ELP/MPP02**, численные ядра **INPOP21a / EPM2021 / EPM2021H** и **JPL DE**,
+лунные либрационные **PCK `.bpc`** (EPM2021/INPOP21a m100/NAIF DE421),
 а также **Horizons SPK** и каталог малых тел доступны только через загрузку: никогда не коммитятся, не упаковываются и не
 перераспространяются; они преобразуются локально; см. §8,
-[`elpmpp02.md`](elpmpp02.md), [`numerical-sources.md`](numerical-sources.md)
-и [`jpl.md`](jpl.md).
+[`elpmpp02.md`](elpmpp02.md), [`numerical-sources.md`](numerical-sources.md),
+[`jpl.md`](jpl.md) и [`pck.md`](pck.md).
 
 Всё здесь офлайново и воспроизводимо. Исходные файлы вендорены побайтово;
 конвертеры никогда их не редактируют. Формат на уровне байтов описан в
@@ -282,9 +284,9 @@ uid/gid 0, mtime 0 и пустыми именами владельцев (ustar)
 плоскостей и индексы `u16`, `chunk_table_offset`, таблицу чанков и корень),
 точные размеры контейнеров и оба манифеста — объединённый и тематические
 (`container = "v6"`, `term_layout` v6).
-Текущий релизный архив — **`octant-data-v6.tar.zst` — 2 977 991 байта**,
+Текущий релизный архив — **`octant-data-v6.tar.zst` — 2 980 433 байта**,
 SHA-256
-`22344e2e06588c474364fa8473deb31efcd0e1409c39d1a9dc8668e09e508e9b`;
+`4771b56bc5614a1e8b0631835e24dec8b13867ea7c3e6446361d7a04f761ec43`;
 `dist/SHA256SUMS` покрывает только этот архив. Суффикс `v6` — это
 `format_version` контейнера (= `term_schema = 9`); архив v5 заменён и удалён.
 Архив собирается однопоточным `zstd -19` (детерминированно, две сборки
@@ -420,8 +422,9 @@ export OCTANT_DATA_DIR="$HOME/.local/share/octant"
 - Каждый поставляемый контейнер архива — `format_version = 6`,
   `term_schema = 9`, аналитический `OCTBANK5` (`bank_version = 5`) с
   обязательным флагом `CHUNKED_SHA256`; банк каталога — `OCTCAT1`
-  (`bank_kind = 3`), служебные `OCTAUX1`/`bank_kind = 4` не реализованы и
-  отклоняются `UnsupportedBankKind`. Численные контейнеры v6 используют
+  (`bank_kind = 3`), служебный `OCTAUX1` (`bank_kind = 4`) реализован для
+  PCK-ориентации (`aux_kind = 3`, `aux_schema = 1`, payload `OCTPCK1`);
+  EOP/leap/звёздные схемы отклоняются типизированно. Численные контейнеры v6 используют
   `OCTNUM5` (`bank_version = 5`, кодировка 1..7) с тем же форматом
   заголовка/секций. Любая другая версия формата (v1..v5), схема членов,
   отсутствующий чанковый флаг, вид/версия банка или численная кодировка
@@ -531,11 +534,49 @@ SHA-256 `ad4d841a…96e9`, type 20/2, frame 1, 22 сегмента; конвер
 интегратором (`cargo test --release -p octant-spk --test
 real_numerical_sources` с `OCTANT_EPM_SPK=…/epm2021h.octant` — 2 passed;
 геоцентрическая Луна против DE440s в допуске 10 м, parse/verify Payload,
-покрытие). Лунная либрационная PCK `.bpc` не читается конвейером SPK и не
-преобразуется (`epm2021h.bpc` в этой работе не скачивался). Опциональные
+покрытие). SPK-конвейер не читает лунную либрационную PCK `.bpc`; она
+обрабатывается отдельным конвейером `scripts/fetch-lunar-pck.sh` +
+`cargo xtask pck` (`octant-pck`), см. ниже и [`pck.md`](pck.md).
+`epm2021h.bpc` в этой работе не скачивался и не проверялся. Опциональные
 тесты: `crates/octant-spk/tests/real_numerical_sources.rs`
 (`OCTANT_INPOP_SPK`, `OCTANT_EPM_SPK`; отдельной переменной для EPM2021H пока
 нет). См. [`numerical-sources.md`](numerical-sources.md).
+
+### Лунные либрационные PCK только через загрузку
+
+Лунная PCK-ориентация (`moonlibr_epm2021.bpc/.tf` EPM2021, `.bpc/.tf` из
+архива INPOP21a m100, `moon_pa_de421_1900-2050.bpc` NAIF DE421) **не**
+входит в репозиторий, `data/`, `.crate` или релизный архив. Загрузка — только
+fetch-only скриптом в кэш вне репозитория:
+
+```bash
+scripts/fetch-lunar-pck.sh --dest "$HOME/.cache/octant-pck" \
+    --source epm|epm2021|inpop|inpop21a-m100|naif|naif-de421|all \
+    --accept-license [--force] [--dry-run]
+cargo xtask pck inspect "$HOME/.cache/octant-pck/moonlibr_epm2021.bpc" \
+    --tf "$HOME/.cache/octant-pck/moonlibr_epm2021.tf" --body 301
+cargo xtask pck convert \
+    --in "$HOME/.cache/octant-pck/moonlibr_epm2021.bpc" \
+    --tf "$HOME/.cache/octant-pck/moonlibr_epm2021.tf" \
+    --source-manifest "$HOME/.cache/octant-pck/manifest.json" \
+    --body 301 --out "$HOME/.cache/octant-pck/lunar.octant"
+cargo xtask pck check --in "$HOME/.cache/octant-pck/lunar.octant" --inspect
+export OCTANT_DATA_DIR="$HOME/.cache/octant-pck"
+export OCTANT_PCK_FILE="$HOME/.cache/octant-pck/lunar.octant"
+```
+
+Скрипт пишет только в `$OCTANT_PCK_CACHE`/`~/.cache/octant-pck` (или
+`--dest`), отказывается писать в git-репозиторий, требует `--accept-license`,
+проверяет закреплённые размер и SHA-256, кладёт `.part` + атомарное
+переименование, `SHA256SUMS`/`SHA256SUMS.pck` и `manifest.json` (совместим с
+`--source-manifest`). Для `ftp.imcce.fr`/`naif.jpl.nasa.gov` — только
+проверенный TLS; для `ftp.iaaras.ru` при ошибке TLS (или
+`OCTANT_FETCH_INSECURE_TLS=1`) — повтор с `curl -k` и предупреждением в stderr
+с проверкой размера/SHA-256. EPM2021H (`epm2021h.bpc`) и INPOP21a m1000 PCK
+скрипт не качает и они не проверены. Формат `OCTAUX1`/`OCTPCK1`, API
+`octant-pck`, ограничения и лицензии — [`pck.md`](pck.md). Опциональные тесты:
+`OCTANT_EPM_BPC`/`OCTANT_INPOP_BPC`/`OCTANT_NAIF_BPC` (сырые `.bpc` в
+`xtask`) и `OCTANT_LUNAR_PCK` (сконвертированный `.octant` в `octant-pck`).
 
 ### Данные JPL/SPK только через загрузку
 
@@ -622,8 +663,8 @@ v6.
 [`licenses.md`](licenses.md) §4. То же относится к ELP/MPP02 только через
 загрузку (явной открытой лицензии нет), INPOP21a (IMCCE Legal Notice) и
 EPM2021/EPM2021H (IAA RAS Terms of Use). Закоммиченные данные и релизный
-архив — v6: `dist/octant-data-v6.tar.zst` **2 977 991 Б**, SHA-256
-`22344e2e06588c474364fa8473deb31efcd0e1409c39d1a9dc8668e09e508e9b`.
+архив — v6: `dist/octant-data-v6.tar.zst` **2 980 433 Б**, SHA-256
+`4771b56bc5614a1e8b0631835e24dec8b13867ea7c3e6446361d7a04f761ec43`.
 
 ### CI: синтетическое в запросах на слияние, официальное в запланированном запуске
 
@@ -683,15 +724,17 @@ cargo test -p octant-planetary --test structural --test reference_synthetic --te
 ```
 
 Корпус фаззинга генерируется из закоммиченных контейнеров v6 (пять файлов
-VSOP87 и `elp82b.octant`) плюс синтетические аналитические и численные
-контейнеры v6 (с таблицами чанков и корнями) и негативные v5-семена; он
-никогда не использует данные только через загрузку. `python3
+VSOP87 и `elp82b.octant`) плюс синтетические аналитические, численные,
+каталожные и PCK-контейнеры v6 (с таблицами чанков и корнями) и негативные
+v5-семена; он никогда не использует данные только через загрузку. `python3
 fuzz/scripts/make-corpus.py` пишет корпус с покрытием семи численных
 кодировок (включая MDA/type 21), нулевых/чередующихся аналитических
 плоскостей, опционального индекса `OCTIDX1`, общих таблиц, границ таблиц
-чанков и синтетического сида ELP/MPP02 (`elpmpp02-synthetic.octant`;
+чанков, синтетического сида ELP/MPP02 (`elpmpp02-synthetic.octant`;
 реальные коэффициенты MPP02 доступны только через загрузку и никогда не
-используются как сиды). Цели cargo-fuzz — `container`, `container_v6` и
+используются как сиды), каталога (`catalog-chiron.octant`) и синтетических
+PCK-семян (`pck-orientation.octant`, `pck-orientation-multi.octant`;
+`OCTAUX1`/`OCTPCK1`). Цели cargo-fuzz — `container`, `container_v6` и
 `theories`; `container_v4` удалена; см.
 [`../fuzz/README.md`](../fuzz/README.md). Запасной `fuzz_like` проверяет
 валидные/негативные/префиксные/мутированные семена. CI загружает архивный
@@ -707,9 +750,11 @@ fuzz/scripts/make-corpus.py` пишет корпус с покрытием се�
 общественным достоянием по принятию риска, перераспространяются без
 изменений с атрибуцией и **не** перелицензируются. Планетарные VSOP/TOP,
 ELP/MPP02 (IMCCE/SYRTE, явной открытой лицензии нет), INPOP21a (IMCCE Legal
-Notice), EPM2021/EPM2021H (IAA RAS Terms of Use), ядра NAIF/JPL SPK и их
+Notice), EPM2021/EPM2021H (IAA RAS Terms of Use), лунные PCK
+`.bpc/.tf` EPM2021/INPOP21a m100 и NAIF DE421 (ИПА РАН / IMCCE / NASA/JPL),
+ядра NAIF/JPL SPK и их
 преобразованные контейнеры, а также Horizons SPK и каталог MPC/SBDB доступны
 только через загрузку и не перераспространяются проектом; MPCORB требует
 указания источника Minor Planet Center, SBDB/Horizons — NASA/JPL SSD Fair
-Use. Прочитайте [`licenses.md`](licenses.md) и
+Use. Прочитайте [`licenses.md`](licenses.md), [`pck.md`](pck.md) и
 `NOTICE` перед распространением чего-либо.

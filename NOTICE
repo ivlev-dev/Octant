@@ -195,6 +195,41 @@ convert`).
   или производные контейнеры. Этот NOTICE не является юридической
   консультацией.
 
+## Лунные либрационные PCK-ядра INPOP21a, EPM2021 и NAIF DE421 (только загрузка)
+
+Лунные либрационные PCK-файлы: `moonlibr_epm2021.bpc` и
+`moonlibr_epm2021.tf` (EPM2021, ИПА РАН), `inpop21a_TDB_m100_p100_spice.bpc` и
+`.tf` из архива INPOP21a m100 (IMCCE / Observatoire de Paris),
+`moon_pa_de421_1900-2050.bpc` (NAIF/JPL, эталон PCK type 2), а также любые
+сконвертированные из них контейнеры `.octant` (`OCTAUX1`, `aux_kind = 3`,
+`aux_schema = 1`, payload `OCTPCK1`, например `lunar.octant`) **не** входят в
+этот репозиторий, ни в один опубликованный крейт и ни в один релизный архив.
+Они загружаются только локально вне репозитория скриптом
+`scripts/fetch-lunar-pck.sh` (с `--accept-license`, жёстким allowlist URL и
+кэшем вне git) и преобразуются локально командой `cargo xtask pck convert`.
+EPM2021H (`epm2021h.bpc`) и INPOP21a m1000 PCK этим скриптом не загружаются и
+не проверялись.
+
+Атрибуция и условия:
+
+- **EPM2021**, Институт прикладной астрономии РАН (ИПА РАН), Россия:
+  <https://ftp.iaaras.ru/pub/epm/EPM2021/SPICE/>. IAA RAS Terms of Use:
+  научное использование с атрибуцией и признанием проекта EPM и его публикаций;
+  не распространять ядра в составе Octant.
+- **INPOP21a**, IMCCE -- Observatoire de Paris, France:
+  <https://ftp.imcce.fr/pub/ephem/planets/inpop21a/>. IMCCE Legal Notice
+  (<https://www.imcce.fr/mentions-legales>): воспроизведение и коммерческое
+  или профессиональное использование требуют предварительного разрешения
+  IMCCE; только локальная загрузка.
+- **NAIF DE421**, NASA/JPL NAIF:
+  <https://naif.jpl.nasa.gov/pub/naif/generic_kernels/pck/>. NASA/JPL public
+  data; используется только для локальных эталонных тестов, не входит в
+  релизные архивы/крейты.
+- Лицензии MIT и Apache-2.0 применяются **только к программному обеспечению**
+  (`octant-pck`, `xtask pck`, скрипт и изменения `octant-data`). Они не
+  перелицензируют `.bpc/.tf` или производные контейнеры. Этот NOTICE не
+  является юридической консультацией.
+
 ## Сгенерированные контейнеры данных и релизный архив
 
 `data/vsop87/octant/*.octant` и `data/elp82b/octant/elp82b.octant` — это
@@ -209,12 +244,14 @@ MIT/Apache-2.0.
 
 Релизный архив `octant-data-v6.tar.zst` содержит эти шесть контейнеров, оба
 манифеста теорий, объединённый индекс `manifest.toml`, оба файла
-`PROVENANCE`, `SHA256SUMS` и этот NOTICE (2 977 851 B). Он **не** содержит
+`PROVENANCE`, `SHA256SUMS` и этот NOTICE (актуальные размер и SHA-256 — в
+`dist/SHA256SUMS`/`README.md`). Он **не** содержит
 данные VSOP2013/VSOP2010/TOP2013/TOP2010, ELP/MPP02, INPOP21a,
 EPM2021/EPM2021H, доступные только через загрузку серии IMCCE, ни одного
 ядра JPL/NAIF SPK или преобразованного DE/численного контейнера, ни Horizons
-SPK малых тел, ни каталог MPCORB/SBDB (`small-bodies.octant`), ни какой-либо
-эталонный код на Fortran, ни какой-либо исполняемый файл. Точный список файлов
+SPK малых тел, ни каталог MPCORB/SBDB (`small-bodies.octant`), ни лунные PCK
+`.bpc/.tf` или сконвертированный `lunar.octant`, ни какой-либо эталонный код
+на Fortran, ни какой-либо исполняемый файл. Точный список файлов
 см. в `docs/data.md`, а чек-лист распространения — в `docs/licenses.md`.
 
 ## Ядра JPL/NAIF SPK и преобразованные численные контейнеры (только загрузка)
@@ -326,9 +363,11 @@ see LICENSE-ERFA`. Они не перелицензируются под `MIT OR
 в пакеты попадают только сгенерированные `src/tables.rs`/`src/tables_2000a.rs`
 и `LICENSE-ERFA` (проверяется `scripts/check-crate-contents.sh`). Лицензии
 MIT и Apache-2.0 в этом репозитории относятся только к оригинальному коду
-Octant и не перелицензируют ERFA-производные части. Крейт `octant-stars`
-содержит только собственный код (`Star`, `CatalogEpoch`, `StarError`) и
-`LICENSE-ERFA` не требует.
+Octant и не перелицензируют ERFA-производные части. Крейты `octant-stars`
+и `octant-pck` содержат только собственный код (у `octant-pck` нет собственных
+ERFA-производных файлов/таблиц: frame bias берётся из
+`octant_frames::icrs_to_equator_j2000()`), поэтому `LICENSE-ERFA` в них не
+копируется; зависимость `octant-frames` несёт `LICENSE-ERFA`.
 
 ## IERS EOP и leap-second данные (только загрузка)
 
@@ -356,9 +395,10 @@ finals|c04|leap|all`, `--force`, `--dry-run`, `.part`+атомарное
 ## Ссылки на данные только через загрузку
 
 Планетарные серии IMCCE (VSOP2013/2010, TOP2013/2010), ELP/MPP02, INPOP21a,
-EPM2021/EPM2021H, ядра NAIF/JPL SPK/DE, Horizons SPK, MPCORB/SBDB и EOP/leap
-данные IERS не распространяются Octant и не перелицензируются под
-`MIT OR Apache-2.0`; см. разделы выше и `docs/licenses.md`.
+EPM2021/EPM2021H, ядра NAIF/JPL SPK/DE, лунные PCK `.bpc/.tf` EPM2021/
+INPOP21a m100/NAIF DE421, Horizons SPK, MPCORB/SBDB и EOP/leap данные IERS
+не распространяются Octant и не перелицензируются под `MIT OR Apache-2.0`;
+см. разделы выше, `docs/licenses.md` и `docs/pck.md`.
 
 ## Стороннее программное обеспечение
 

@@ -1336,14 +1336,15 @@ fn section_contract_checks_catalog_service_fields() {
         DataError::UnsupportedTermSchema { found: 8 }
     );
 
-    // Auxiliary table sections stay a reserved shell.
+    // Changing a catalog section to bank_kind = 4 makes its OCTCAT1 bank fail
+    // OCTAUX1 header validation.
     let mut bytes = base.clone();
     bytes[HEADER_LEN + 10] = BankKind::AuxTable.id();
     w16(&mut bytes, HEADER_LEN + 68, 1);
     resealed(&mut bytes);
     assert_eq!(
         Container::parse(&bytes, Verify::Payload).unwrap_err(),
-        DataError::UnsupportedBankKind { found: 4 }
+        DataError::CorruptAuxBank
     );
 
     // Out-of-range section index for the catalog accessor.
