@@ -310,8 +310,8 @@ impl<'a> Planetary<'a> {
     /// # Examples
     ///
     /// ```no_run
-    /// # #[cfg(all(feature = "std", feature = "mmap"))]
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # #[cfg(all(feature = "std", feature = "mmap"))]
     /// # {
     /// use octant_core::{JulianDate, Tdb};
     /// use octant_planetary::{Body, File, Theory};
@@ -581,8 +581,8 @@ impl<'a> Planetary<'a> {
     /// # Examples
     ///
     /// ```no_run
-    /// # #[cfg(all(feature = "std", feature = "mmap"))]
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # #[cfg(all(feature = "std", feature = "mmap"))]
     /// # {
     /// use octant_core::{JulianDate, Tdb};
     /// use octant_planetary::{Body, File, Theory};
@@ -679,8 +679,8 @@ impl<'a> Planetary<'a> {
     /// # Examples
     ///
     /// ```no_run
-    /// # #[cfg(all(feature = "std", feature = "mmap"))]
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # #[cfg(all(feature = "std", feature = "mmap"))]
     /// # {
     /// use octant_core::{JulianDate, Tdb};
     /// use octant_planetary::{Body, File, Theory};
@@ -738,8 +738,8 @@ impl<'a> Planetary<'a> {
     /// # Examples
     ///
     /// ```no_run
-    /// # #[cfg(all(feature = "std", feature = "mmap"))]
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # #[cfg(all(feature = "std", feature = "mmap"))]
     /// # {
     /// use octant_core::{JulianDate, Tdb};
     /// use octant_planetary::{Body, File, Theory};
