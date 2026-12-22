@@ -112,8 +112,6 @@ macro_rules! define_vsop87_variant {
             /// # }
             /// # Ok(())
             /// # }
-            /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
-            /// # fn main() {}
             /// ```
             #[derive(Clone, Copy)]
             pub struct Dataset<'a> {
@@ -184,8 +182,6 @@ macro_rules! define_vsop87_variant {
                 /// # }
                 /// # Ok(())
                 /// # }
-                /// # #[cfg(not(all(feature = "vsop87a", feature = "std")))]
-                /// # fn main() {}
                 /// ```
                 pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
                     let container =
@@ -299,8 +295,6 @@ macro_rules! define_vsop87_variant {
                 /// # }
                 /// # Ok(())
                 /// # }
-                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
-                /// # fn main() {}
                 /// ```
                 pub fn position(
                     &self,
@@ -347,8 +341,6 @@ macro_rules! define_vsop87_variant {
                 /// # }
                 /// # Ok(())
                 /// # }
-                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
-                /// # fn main() {}
                 /// ```
                 pub fn state(
                     &self,
@@ -404,8 +396,6 @@ macro_rules! define_vsop87_variant {
                 /// # }
                 /// # Ok(())
                 /// # }
-                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
-                /// # fn main() {}
                 /// ```
                 pub fn states_into(
                     &self,
@@ -508,8 +498,6 @@ macro_rules! define_vsop87_variant {
                 /// # }
                 /// # Ok(())
                 /// # }
-                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
-                /// # fn main() {}
                 /// ```
                 pub fn states_for_bodies_into(
                     &self,
@@ -674,8 +662,6 @@ macro_rules! define_vsop87_variant {
                 /// # }
                 /// # Ok(())
                 /// # }
-                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
-                /// # fn main() {}
                 /// ```
                 #[must_use]
                 pub fn extrapolate(&self) -> Extrapolating<'_> {
@@ -964,8 +950,6 @@ macro_rules! define_vsop87_variant {
                 /// # }
                 /// # Ok(())
                 /// # }
-                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
-                /// # fn main() {}
                 /// ```
                 pub fn open_from_env() -> Result<Self, LoadError> {
                     Self::open_from_env_with_verify(Verify::Payload)
@@ -1063,8 +1047,6 @@ macro_rules! define_vsop87_variant {
                 /// # }
                 /// # Ok(())
                 /// # }
-                /// # #[cfg(not(all(feature = "vsop87a", feature = "mmap")))]
-                /// # fn main() {}
                 /// ```
                 pub fn dataset(&self) -> Result<Dataset<'_>, DataError> {
                     let bytes = self.data.as_bytes();

@@ -46,12 +46,26 @@ pub fn require_data() -> bool {
     std::env::var("OCTANT_REQUIRE_DATA").is_ok_and(|value| !value.is_empty() && value != "0")
 }
 
-/// Skips (or fails in required-data mode) when the fetch-only data are absent.
+/// Skips when the fetch-only ELP/MPP02 data are absent.
+///
+/// The coefficients are fetch-only (no explicit licence), so
+/// `OCTANT_REQUIRE_DATA=1` (used by CI for committed data) must not turn
+/// their absence into a failure. A failure is raised only when the caller
+/// explicitly configured an ELP/MPP02 data path via the environment but the
+/// file is missing or unreadable.
 pub fn skip_or_fail(message: impl AsRef<str>) {
     let message = message.as_ref();
+    let configured = [
+        "OCTANT_ELPMPP02_FILE",
+        "OCTANT_ELPMPP02_LLR_FILE",
+        "OCTANT_ELPMPP02_DE405_FILE",
+        "OCTANT_ELPMPP02_DIR",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some());
     assert!(
-        !require_data(),
-        "required test data is missing: {message} (OCTANT_REQUIRE_DATA=1)"
+        !(configured && require_data()),
+        "configured ELP/MPP02 test data is missing: {message}"
     );
     eprintln!("skipping: {message}");
 }

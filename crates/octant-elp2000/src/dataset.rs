@@ -77,8 +77,6 @@ const LAST_MAIN_SERIES: u16 = 3;
 /// # }
 /// # Ok(())
 /// # }
-/// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-/// # fn main() {}
 /// ```
 pub struct Elp82b<'a> {
     container: Container<'a>,
@@ -225,8 +223,6 @@ impl<'a> Elp82b<'a> {
     /// # }
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-    /// # fn main() {}
     /// ```
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
         Self::build(Container::parse(bytes, Verify::Payload)?)
@@ -442,8 +438,6 @@ impl<'a> Elp82b<'a> {
     /// # }
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-    /// # fn main() {}
     /// ```
     pub fn state(&self, time: JulianDate<Tdb>) -> Result<crate::LunarState, EvalError> {
         self.check(time)?;
@@ -478,8 +472,6 @@ impl<'a> Elp82b<'a> {
     /// # }
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-    /// # fn main() {}
     /// ```
     pub fn state_cartesian(
         &self,
@@ -524,8 +516,6 @@ impl<'a> Elp82b<'a> {
     /// # }
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-    /// # fn main() {}
     /// ```
     pub fn state_batch(
         &self,
@@ -590,8 +580,6 @@ impl<'a> Elp82b<'a> {
     /// # }
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-    /// # fn main() {}
     /// ```
     #[must_use]
     pub fn extrapolate(&self) -> Extrapolating<'_> {

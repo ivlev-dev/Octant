@@ -392,8 +392,6 @@ pub(crate) enum SeriesRef<'a> {
 /// # }
 /// # Ok(())
 /// # }
-/// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-/// # fn main() {}
 /// ```
 #[derive(Clone, Copy, Debug)]
 pub struct SeriesAudit<'a> {

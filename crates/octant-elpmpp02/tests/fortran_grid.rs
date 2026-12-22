@@ -48,11 +48,11 @@ fn load_reference(variant: Variant) -> Option<(Vec<f64>, Vec<[f64; 6]>)> {
 }
 
 fn compare(variant: Variant) {
-    let Some(path) = support::data_path(variant) else {
-        support::skip_or_fail(format!("{} container is not present", variant.file_name()));
+    let Some((dates, references)) = load_reference(variant) else {
         return;
     };
-    let Some((dates, references)) = load_reference(variant) else {
+    let Some(path) = support::data_path(variant) else {
+        support::skip_or_fail(format!("{} container is not present", variant.file_name()));
         return;
     };
     let bytes = std::fs::read(&path).expect("read container");

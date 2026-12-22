@@ -276,10 +276,14 @@ INPOP21a 13 секций (вкл. TT−TDB), EPM2021 и EPM2021H по 22 сек�
 SHA-256 `ad4d841a…`) полностью скачан и потоково преобразован в
 `epm2021h.octant` 10 941 680 064 Б (SHA-256 `9ec36ddd…`, 22 секции, покрытие
 JD −3 100 000…8 000 000, 81,626 с, MaxRSS 10 728 292 КБ включая mmap-страницы
-11 ГиБ входа); сквозная проверка parse/state в release ожидается
-интегратором. Опциональные тесты `octant-spk/tests/real_numerical_sources.rs`
+11 ГиБ входа); сквозная проверка parse/state в release выполнена
+интегратором (`cargo test --release -p octant-spk --test
+real_numerical_sources` с
+`OCTANT_EPM_SPK=/home/ivlev_dev/.cache/epm-converted/epm2021h.octant` —
+2 passed). Опциональные тесты `octant-spk/tests/real_numerical_sources.rs`
 включаются `OCTANT_INPOP_SPK`/`OCTANT_EPM_SPK` (без них пропускаются; для
-EPM2021H отдельной переменной пока нет). PCK `.bpc` (лунная либрация) не
+EPM2021H отдельной переменной нет — задайте `OCTANT_EPM_SPK` на
+`epm2021h.octant`, проверено). PCK `.bpc` (лунная либрация) не
 читается/не преобразуется (`epm2021h.bpc` в этой работе не скачивался). Для
 `ftp.iaaras.ru` fetch-скрипт при ошибке TLS (истёкший сертификат/`Unexpected
 TLS EOF`) повторяет запрос с `curl -k` и предупреждением в stderr с проверкой
@@ -1382,8 +1386,8 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
 - Упаковка: `./scripts/package-data.sh` (дважды собирает детерминированный
   ustar с режимом 0644, uid/gid 0, mtime 0, `zstd -19 -T1`, сравнивает байты)
   → `dist/octant-data-v5.tar.zst` + `dist/SHA256SUMS`; архив
-  (**2 974 922 Б**, SHA-256
-  `e3909c30120cb1320d13e9b72101fcd40feeee5e435fb4607f0573578463e1ee`)
+  (**2 976 228 Б**, SHA-256
+  `ffda0bac9e6683f61fdf2ac8adb14091e32388d4ab8b14d33e472e8697893478`)
   содержит 13 файлов (6 контейнеров, 3 манифеста, NOTICE, 2 PROVENANCE,
   SHA256SUMS) и никогда не содержит данные VSOP/TOP или JPL/DE. Манифесты v5:
   `format_version = 5`, `container = "v5"`, `term_layout` v5,

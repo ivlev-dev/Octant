@@ -208,9 +208,11 @@
   потоково преобразован в контейнер 10 941 680 064 Б (SHA-256 `9ec36ddd…`,
   22 секции, JD −3 100 000 … 8 000 000, конвертация 81,626 с; MaxRSS
   10 728 292 КБ включает mmap-страницы 11 ГиБ входа); сквозная проверка
-  parse/state в release ожидается интегратором (время `state` EPM2021H
-  отдельно не измерялось — тот же type 20 / `ChebVelocityFast`), `.bpc` не
-  конвертируется.
+  parse/state в release выполнена интегратором — `real_numerical_sources` с
+  `OCTANT_EPM_SPK=…/epm2021h.octant` прошёл, 2 passed (геоцентрическая Луна
+  против DE440s в допуске 10 м, parse/verify Payload, покрытие; время `state`
+  EPM2021H отдельно не измерялось — тот же type 20 / `ChebVelocityFast`),
+  `.bpc` не конвертируется.
 - Точность существующих теорий не изменилась: оракул `vsop87.chk` 420/420;
   планетарный эталон `.ctl` худшее 5,106e-11 (допуск 5,198e-11), дальний
   диапазон 4,814e-9 а. е. (допуск 1e-8 а. е.); ELP2000-82B Table H худшее
@@ -367,8 +369,8 @@ tar --zstd -xf octant-data-v5.tar.zst -C "$HOME/.local/share/octant"
 export OCTANT_DATA_DIR="$HOME/.local/share/octant"
 ```
 
-Текущий архив занимает **2 974 922 байта** с SHA-256
-`e3909c30120cb1320d13e9b72101fcd40feeee5e435fb4607f0573578463e1ee`; суффикс
+Текущий архив занимает **2 976 228 байта** с SHA-256
+`ffda0bac9e6683f61fdf2ac8adb14091e32388d4ab8b14d33e472e8697893478`; суффикс
 `v5` соответствует `format_version` контейнера. Его 13 файлов содержат шесть
 контейнеров (`vsop87a.octant` … `vsop87e.octant`, размеры 1 083 776 / 897 600 /
 1 202 752 / 815 680 / 1 308 224 Б, и `elp82b.octant` 1 135 616 Б; все
@@ -376,8 +378,8 @@ v5/OCTBANK4), два манифеста теорий (`format_version = 5`,
 `container = "v5"`), объединённый индекс `manifest.toml`, `NOTICE`, оба файла
 `PROVENANCE` и `SHA256SUMS`. Он никогда не содержит VSOP2013/VSOP2010/
 TOP2013/TOP2010, ELP/MPP02, INPOP21a, EPM2021/EPM2021H или данные JPL DE;
-архив остаётся неизменным — **2 974 922 Б** (SHA-256
-`e3909c30120cb1320d13e9b72101fcd40feeee5e435fb4607f0573578463e1ee`), а
+архив остаётся неизменным — **2 976 228 Б** (SHA-256
+`ffda0bac9e6683f61fdf2ac8adb14091e32388d4ab8b14d33e472e8697893478`), а
 архив v4 заменён и удалён.
 
 `OCTANT_DATA_DIR` должен содержать `vsop87a.octant` … `vsop87e.octant`;

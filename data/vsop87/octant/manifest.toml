@@ -10,7 +10,7 @@ time_unit = "millennium"
 units = "AU,rad"
 time_scale = "TDB"
 raw_files = 45
-raw_bytes = 28018031
+raw_bytes = 28018574
 
 [[dataset]]
 theory = "VSOP87A"

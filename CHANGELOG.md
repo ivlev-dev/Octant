@@ -112,7 +112,7 @@
   `docs/numerical-sources.md`, `docs/jpl.md`, `docs/developers.md`,
   `docs/architecture.md`, `docs/elp2000.md`, `docs/planetary.md`,
   `docs/system.md`, `README.md`. Закоммиченные данные v5 и релизный архив не
-  менялись (**2 974 922 Б**, SHA-256 `e3909c30…3e1ee`); Rust-код не
+  менялись (**2 976 228 Б**, SHA-256 `ffda0bac…93478`); Rust-код не
   откатывался и новых `unsafe` не добавлял.
 
 ### Лунная теория ELP/MPP02, численные источники INPOP21a и EPM2021/EPM2021H (только загрузка)
@@ -249,8 +249,12 @@
   **22 секции**; конвертация 81,626 с, MaxRSS 10 728 292 КБ (включает
   mmap-страницы 11 ГиБ входа; конвертер потоковый), например `target 301` —
   5 550 000 записей, банк 2 131 200 256 Б. Сквозная проверка parse/state в
-  release ожидается интегратором (сравнение с DE440s ожидается аналогичным
-  EPM2021; цифры до прогона не приводятся). `epm2021h.bpc` 852 485 120 Б в
+  release выполнена интегратором: `cargo test --release -p octant-spk --test
+  real_numerical_sources` с
+  `OCTANT_EPM_SPK=/home/ivlev_dev/.cache/epm-converted/epm2021h.octant` прошёл
+  (2 passed; геоцентрическая Луна против DE440s в допуске 10 м, parse/verify
+  Payload, покрытие; отдельные цифры планетного сравнения с DE440s не
+  публиковались). `epm2021h.bpc` 852 485 120 Б в
   этой работе не скачивался и не конвертируется (PCK лунной либрации не
   поддерживается SPK-контуром).
 - **Тесты/документация:** опциональный env-gated
@@ -264,7 +268,7 @@
   `docs/benchmarks.md`, `docs/elp2000.md`, `docs/container.md`,
   `docs/licenses.md`, `NOTICE`, `README.md`, `THREAT_MODEL.md`, `SECURITY.md`,
   `fuzz/README.md`. Закоммиченные данные v5 и релизный архив остаются
-  **2 974 922 Б** / SHA-256 `e3909c30…3e1ee` (не тронуты).
+  **2 976 228 Б** / SHA-256 `ffda0bac…93478` (не тронуты).
 - **Лицензирование/атрибуция:** коэффициенты ELP/MPP02 не имеют явной
   открытой лицензии (IMCCE/SYRTE/Observatoire de Paris; Chapront & Francou
   2003, A&A 404, 735) — только загрузка, не вендорятся/не архивируются.
@@ -344,8 +348,8 @@
   содержимого те же): VSOP87 всего **5 308 032 Б** (A 1 083 776, B 897 600,
   C 1 202 752, D 815 680, E 1 308 224; +320 Б к v4) и ELP82B
   **1 135 616 Б** (+64 Б). Релизный архив теперь
-  `dist/octant-data-v5.tar.zst`: **2 974 922 Б**, SHA-256
-  `e3909c30120cb1320d13e9b72101fcd40feeee5e435fb4607f0573578463e1ee`
+  `dist/octant-data-v5.tar.zst`: **2 976 228 Б**, SHA-256
+  `ffda0bac9e6683f61fdf2ac8adb14091e32388d4ab8b14d33e472e8697893478`
   (13 файлов; архив v4 удалён). Манифесты имеют версию v5
   (`format_version = 5`, `container = "v5"`, `term_layout` v5,
   `bank_version = 4`, `term_schema = 8`); кэши `~/.cache/v5-planetary` и

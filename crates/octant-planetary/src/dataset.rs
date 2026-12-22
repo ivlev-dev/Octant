@@ -323,8 +323,6 @@ impl<'a> Planetary<'a> {
     /// # }
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-    /// # fn main() {}
     /// ```
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, DataError> {
         Self::build(Container::parse(bytes, Verify::Payload)?)
@@ -600,8 +598,6 @@ impl<'a> Planetary<'a> {
     /// # }
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-    /// # fn main() {}
     /// ```
     #[must_use]
     pub fn extrapolate(&self) -> Extrapolating<'_> {
@@ -696,8 +692,6 @@ impl<'a> Planetary<'a> {
     /// # }
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-    /// # fn main() {}
     /// ```
     pub fn elements(&self, body: Body, time: JulianDate<Tdb>) -> Result<Elements, EvalError> {
         self.with_scratch(|workspace| self.elements_with(body, time, workspace))
@@ -757,8 +751,6 @@ impl<'a> Planetary<'a> {
     /// # }
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-    /// # fn main() {}
     /// ```
     pub fn state(&self, body: Body, time: JulianDate<Tdb>) -> Result<State<Cartesian>, EvalError> {
         self.with_scratch(|workspace| self.state_with(body, time, workspace))

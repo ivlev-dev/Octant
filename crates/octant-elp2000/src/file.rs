@@ -210,8 +210,6 @@ impl File {
     /// # }
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-    /// # fn main() {}
     /// ```
     pub fn open_from_env() -> Result<Self, LoadError> {
         Self::open_from_env_with_verify(Verify::Payload)
@@ -343,8 +341,6 @@ impl File {
     /// # }
     /// # Ok(())
     /// # }
-    /// # #[cfg(not(all(feature = "std", feature = "mmap")))]
-    /// # fn main() {}
     /// ```
     pub fn dataset(&self) -> Result<Elp82b<'_>, DataError> {
         let bytes = self.store.as_bytes();
