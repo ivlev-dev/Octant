@@ -26,6 +26,13 @@
 //! * `octant_jpl` — the JPL DE facade over `octant-spk`, re-exported as
 //!   [`jpl`] (feature `jpl`, off by default). States are ICRF/J2000
 //!   equatorial in AU/day or km/s, TDB, geometric (no light-time).
+//! * `octant_time` — two-part epochs, time scales, calendar, ISO 8601,
+//!   leap seconds, EOP and the TDB−TT series, re-exported as [`time`]
+//!   (feature `time`, off by default).
+//! * `octant_frames` — reference frames, IAU 2006/2000B precession-nutation,
+//!   sidereal time, GCRS↔ITRS and WGS84, re-exported as [`frames`] (feature
+//!   `frames`, off by default; `frames-iau2000a` reserves the IAU
+//!   2006/2000A tables).
 //!
 //! The data are not bundled into the crate. Download/unpack the data archive
 //! (or use the vendored checkout tree), set `OCTANT_DATA_DIR` to the directory
@@ -215,6 +222,9 @@
 //! | `system` | yes | mixed-theory [`system`] module (`std` + `planetary` + `elp2000`) |
 //! | `spk` | no | re-export `octant-spk` as [`spk`] (generic numerical v4 reader) |
 //! | `jpl` | no | re-export `octant-jpl` as [`jpl`] (JPL DE facade over `octant-spk`) |
+//! | `time` | no | re-export `octant-time` as [`time`] (epochs, scales, calendar, EOP) |
+//! | `frames` | no | re-export `octant-frames` as [`frames`] (implies `time`) |
+//! | `frames-iau2000a` | no | enable `octant-frames/iau2000a` (reserved 2000A tables; implies `frames`) |
 //!
 //! Default features are `std`, `mmap`, `simd`, all five VSOP87 variants,
 //! `elp2000`, `planetary`, `system` and `parallel`.
@@ -261,6 +271,9 @@
 //!
 //! `File`, `DataRoot` and `LoadError` are available only with `std`; without
 //! `std` use the container bytes directly with `from_bytes`/`from_store`.
+//! The optional `time` and `frames` crates are themselves unconditionally
+//! `no_std` and allocation-free, have no `std`/`libm` features, and are not
+//! tied to the facade's `std` or `libm` features.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -298,6 +311,12 @@ pub use octant_spk as spk;
 
 #[cfg(feature = "jpl")]
 pub use octant_jpl as jpl;
+
+#[cfg(feature = "time")]
+pub use octant_time as time;
+
+#[cfg(feature = "frames")]
+pub use octant_frames as frames;
 
 #[cfg(feature = "system")]
 pub mod system;
@@ -427,6 +446,25 @@ mod tests {
     fn spk_is_reexported() {
         assert_eq!(spk::Target(399).id(), 399);
         assert_eq!(spk::Center(0), spk::SSB);
+    }
+
+    #[cfg(feature = "time")]
+    #[test]
+    fn time_is_reexported() {
+        let epoch = time::Epoch::<time::Tt>::from_jd_parts(2_451_545.0, 0.0).expect("J2000 TT");
+        assert_eq!(epoch.seconds_of_day(), 43_200.0);
+        assert_eq!(time::LeapTable::iers().id(), "IERS-Bulletin-C-2017");
+    }
+
+    #[cfg(feature = "frames")]
+    #[test]
+    fn frames_is_reexported() {
+        assert!(
+            frames::icrs_to_equator_j2000()
+                .matrix()
+                .is_orthonormal(1e-15)
+        );
+        let _ = frames::PnModel::default();
     }
 
     #[cfg(feature = "planetary")]

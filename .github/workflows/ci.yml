@@ -127,6 +127,7 @@ jobs:
           toolchain: 1.100.1
       - run: cargo run --locked --manifest-path xtask/Cargo.toml -- check
       - run: cargo run --locked --manifest-path xtask/Cargo.toml -- elp82b check --raw data/elp82b --out data/elp82b/octant
+      - run: cargo run --locked --manifest-path xtask/Cargo.toml -- erfa check
       - name: Fail on generated diff
         run: |
           git diff --exit-code
@@ -219,6 +220,10 @@ jobs:
       - run: cargo build -p octant-elp2000 --no-default-features --features libm --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant-planetary --no-default-features --features libm --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant-jpl --no-default-features --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant-time --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant-frames --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant --no-default-features --features frames --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant --no-default-features --features frames-iau2000a --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features libm,elp2000,vsop87a --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features libm,planetary --target thumbv7em-none-eabihf --locked
 
@@ -323,6 +328,8 @@ jobs:
           grep -q 'forbid(unsafe_code)' crates/octant-elp2000/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-planetary/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-jpl/src/lib.rs
+          grep -q 'forbid(unsafe_code)' crates/octant-time/src/lib.rs
+          grep -q 'forbid(unsafe_code)' crates/octant-frames/src/lib.rs
           grep -q 'deny(unsafe_code)' crates/octant-data/src/lib.rs
           grep -q 'deny(unsafe_code)' crates/octant-series/src/lib.rs
           ! grep -q 'forbid(unsafe_code)' crates/octant-data/src/lib.rs

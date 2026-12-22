@@ -16,6 +16,15 @@
 - **VSOP2013/VSOP2010 и TOP2013/TOP2010** (`octant-planetary`, v0.3):
   планетные теории IMCCE, доступные только через загрузку;
 - **общие ядра `sin`/`cos`** (`octant-series`, v0.4);
+- **время и системы отсчёта** (`octant-time`, `octant-frames`, v0.1):
+  двухчастные эпохи `Epoch<S>`, шкалы Tai/Tt/Tdb/Tcg/Tcb/Utc/Ut1, календарь
+  Julian/Gregorian и ISO 8601, leap seconds и EOP-таблица/интерполяция
+  UT1−TAI, полная ERFA-модель TDB−TT (787 членов), IAU 2006 P03 + IAU 2000B,
+  ERA/GMST06/GAST06, CIO `s06`, GCRS↔CIRS↔ITRS, полярное движение, WGS84 и
+  `observer_gcrs`; фичи фасада `time`, `frames`, `frames-iau2000a`
+  (опциональные, по умолчанию выключены); см. [`docs/astronomy.md`](docs/astronomy.md).
+  Оба крейта безусловно `no_std`, без `alloc`/`libm`/внешних зависимостей и
+  `forbid(unsafe_code)`;
 - **численные эфемериды SPK/JPL DE**: универсальный `octant-spk` (семь
   численных кодировок, произвольный граф target/center, SIMD-ядра Чебышёва) и
   фасад DE `octant-jpl` (DE440s/DE440/DE441/…, ядра спутников/астероидов/
@@ -232,9 +241,11 @@
 | `octant-planetary` | Планетные теории VSOP2013/2010 и TOP2013/2010 (гелиоцентрическая J2000). |
 | `octant-spk` | Универсальный читатель/вычислитель численного v5 `OCTNUM4`: 7 кодировок, предвычисленные/кэшированные пути графа, батчи и кэши `Workspace` (путь, табличные/MDA-брекеты, план Эрмита, записи MDA, `ChebTableCache`), `ChebFast`/`ChebVelocityFast`/`FastCheb`, трёхкомпонентные Tabular-ядра, const-generic SIMD, `no_std`/`libm`; `forbid(unsafe_code)`. Также читает преобразованные ядра INPOP21a и EPM2021/EPM2021H. |
 | `octant-jpl` | Фасад JPL DE над `octant-spk`: `Body`, состояния в а. е./а. е.-сутки и км/км-с, покрытие/сегменты, `File`; фича `jpl` в фасаде (опциональная). |
-| `octant` | Фасад, реэкспортирующий стабильный API (фичи `spk`, `jpl` и `elpmpp02` по умолчанию выключены; `elpmpp02` требует явного включения). |
+| `octant-time` | Двухчастные эпохи `Epoch<S>`, шкалы Tai/Tt/Tdb/Tcg/Tcb/Utc/Ut1, `TimeDelta`, календарь Julian/Gregorian и ISO 8601, `LeapTable`/`EopTable` (валидация дат, монотонности и физических пределов; `UT1−TAI`-интерполяция; `Eop::new`/геттеры), полная геоцентрическая модель TDB−TT (ERFA `eraDtdb`, 787 членов), мост `Epoch<Tdb>↔JulianDate<Tdb>`; точный `fmod` и Payne–Hanek для больших `sin_cos`. `no_std`, без `alloc`/`libm`/зависимостей кроме `octant-core`, `forbid(unsafe_code)`. |
+| `octant-frames` | `Mat3`/`Rot3`/`Transform` с производными по TT-суткам, IAU 2006 P03 + IAU 2000B, ERA/GMST06/GAST06/`eors`, CIO `s06`, GCRS↔CIRS↔ITRS через `W·Rz(ERA)·Q`, полярное движение, WGS84 geodetic↔ITRS (`c2ixys`/`eors` и геодезия возвращают `Result` с проверкой домена), `observer_gcrs`; фича `iau2000a` зарезервирована (2000A — этап 2). `no_std`, без `alloc`/`libm`, `forbid(unsafe_code)`. |
+| `octant` | Фасад, реэкспортирующий стабильный API (фичи `spk`, `jpl`, `elpmpp02`, `time`, `frames`, `frames-iau2000a` по умолчанию выключены; `elpmpp02` требует явного включения). |
 | `octant-tests` | Межкрейтовые интеграционные тесты и бенчмарки. |
-| `xtask` | Автономный конвертер/проверяльщик данных (`convert`, `elp82b`, `planetary`, `elpmpp02` с `convert`/`check`, `spk` с `convert`/`rewrap-v5`/`inspect`/`dump`, `jpl` — псевдоним для `spk`), закреплённый `sha2`/SHA-NI, не публикуется. |
+| `xtask` | Автономный конвертер/проверяльщик данных (`convert`, `elp82b`, `planetary`, `elpmpp02` с `convert`/`check`, `spk` с `convert`/`rewrap-v5`/`inspect`/`dump`, `jpl` — псевдоним для `spk`, `erfa` с `gen`/`check`), закреплённый `sha2`/SHA-NI, не публикуется. |
 
 ## Сборка
 
@@ -652,7 +663,8 @@ zero-copy-хелперы `F64Array`/`I16Array`/`U16Array::as_slice`, три ра
 и `octant-series/src/sincos/x86.rs` (основное AVX2-ядро и запасное SSE4.1,
 одно разрешение). `octant-data` и `octant-series` используют
 `#![deny(unsafe_code)]` только с этими исключениями; все остальные крейты,
-включая `octant-spk` и `octant-jpl`, используют `#![forbid(unsafe_code)]`.
+включая `octant-spk`, `octant-jpl`, `octant-time` и `octant-frames`,
+используют `#![forbid(unsafe_code)]`.
 В `xtask` есть одно отдельно проверенное разрешение в
 `xtask/src/spk/mmap.rs` для отображения входов SPK; CI-задача `unsafe-audit`
 обеспечивает соблюдение обоих списков разрешений. Парсер никогда не паникует
@@ -670,7 +682,11 @@ VSOP2013/VSOP2010/TOP2013/TOP2010 доступны только через за�
 перераспространяются. ELP/MPP02 (IMCCE/SYRTE, явной открытой лицензии нет),
 INPOP21a (IMCCE Legal Notice), EPM2021/EPM2021H (IAA RAS Terms of Use) и
 ядра JPL/NAIF SPK доступны только через загрузку и преобразуются локально;
-проект их не поставляет и не перелицензирует. Прочитайте [`NOTICE`](NOTICE),
+проект их не поставляет и не перелицензирует. Формулы и сгенерированные
+таблицы времени/систем отсчёта происходят из ERFA v2.0.1 (BSD-3-Clause;
+`data/erfa/`, `LICENSE-ERFA` в крейтах `octant-time`/`octant-frames`,
+см. [`data/erfa/PROVENANCE.md`](data/erfa/PROVENANCE.md) и
+[`docs/astronomy.md`](docs/astronomy.md)). Прочитайте [`NOTICE`](NOTICE),
 [`docs/licenses.md`](docs/licenses.md) и оба файла
 [`data/vsop87/PROVENANCE.md`](data/vsop87/PROVENANCE.md) и
 [`data/elp82b/PROVENANCE.md`](data/elp82b/PROVENANCE.md) перед

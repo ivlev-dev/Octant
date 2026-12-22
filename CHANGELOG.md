@@ -7,6 +7,106 @@
 
 ## [Не выпущено]
 
+### Астрономический слой: время и системы отсчёта (`octant-time`, `octant-frames`, MVP)
+
+#### Добавлено
+
+- **Новый крейт `octant-time`** (v0.1, безусловно `#![no_std]`, без `alloc`,
+  `#![forbid(unsafe_code)]`, единственная зависимость — `octant-core` без
+  default features, Cargo-фич нет). Двухчастные эпохи `Epoch<S>`
+  (`day: i64` от MJD 51544 + `sec: f64`) и `TimeDelta`; шкалы
+  `Tai`/`Tt`/`Tdb`/`Tcg`/`Tcb`/`Utc`/`Ut1`; преобразования TAI↔TT
+  (`TTMTAI = 32.184` с), TT↔TDB по полной геоцентрической модели ERFA
+  `eraDtdb` (787 членов Фэрхеда–Бретаньона + поправка масс JPL,
+  `tdb_minus_tt_geocentric`), TT↔TCG (`ELG`, опорная эпоха 1977-01-01),
+  TDB↔TCB (`ELB`, `TDB0`); календарь Julian/Gregorian (явный выбор,
+  астрономическая нумерация, годы `-4799..=9999`, `GREGORIAN_REFORM_MJD =
+  -100_840`), ISO 8601 parse/format в буфер вызывающего; `LeapTable::iers()`
+  (42 записи ERFA `dat.c`: 14 drift 1960–1971 + 28 скачков 1972–2017,
+  `"IERS-Bulletin-C-2017"`), `EopTable`/`EopSample`/`Eop`/`EarthOrientation`
+  с линейной интерполяцией `UT1−TAI` в TAI и ошибкой `MissingEop` вне
+  покрытия. `Eop` хранит поля приватно и создаётся через `Eop::new`
+  (геттеры `ut1_minus_tai()`/`orientation()`), `EopTable::new` валидирует
+  непустоту/id, диапазон дат, монотонность, конечность и физические пределы
+  (`|UT1−UTC| <= 2 с`, `|xp|,|yp| <= 1″`, `|dx|,|dy| <= 100 mas`;
+  `Eop::new` — `|UT1−TAI| <= 1000 с`), `LeapTable::new` — диапазон дат,
+  `|offset| <= 100 с`, `|rate| <= 1 с/сутки` и шаг ровно `+1 с`;
+  конструкторы `Epoch` возвращают `NonFinite`/`OutOfRange` на экстремальных
+  значениях (безопасная бесцикловая нормализация), а UTC
+  `jd_parts`/`from_jd_parts` необратимы внутри `23:59:60` (документировано в
+  rustdoc и тесте); явный мост
+  `Epoch<Tdb>::to_julian_date`/`from_julian_date` к
+  `octant_core::JulianDate<Tdb>`; детерминированная математика без
+  `libm`/`std`/`mul_add` (doc-hidden `__math` для `octant-frames`): точный
+  IEEE `fmod`, Cody–Waite до `6.7e9` и Payne–Hanek для больших аргументов
+  `sin_cos` (нефинитные → `NaN`); `TimeError` (`#[non_exhaustive]`,
+  `core::error::Error`).
+- **Новый крейт `octant-frames`** (v0.1, `#![no_std]`, без `alloc`,
+  `#![forbid(unsafe_code)]`, зависимости `octant-core` и `octant-time`;
+  фича `iau2000a` объявлена и зарезервирована). `Mat3`, `Rot3`, типизированные
+  `Transform<F, T>` с аналитическими производными по TT-суткам
+  (`apply_state_per_day`/`apply_state_per_second`); маркеры
+  `Icrs`/`Gcrs`, `EquatorJ2000`, `EclipticJ2000`, `EquatorOfDate`,
+  `TrueEquatorOfDate`, `Cirs`, `Tirs`, `Itrs`; IAU 2006 P03 (`obl06`,
+  `pfw06`, `fw2m`, `frame_bias`, `precession_bias`) + IAU 2000B
+  (`nut00b`, 77 членов) и `PnModel::Iau2006_2000B` по умолчанию;
+  ICRS↔EclipticJ2000 (наклонность IAU 2006 `84 381.406″`),
+  ICRS↔EquatorJ2000, ICRS→средний/истинный экватор даты; `era00`,
+  `gmst06`, `gast06`, `eors`, CIO `s06`, `c2ixys`, `gcrs_to_cirs`,
+  `pom00`, `sp00`, `gcrs_to_itrs`/`itrs_to_gcrs` (`W·Rz(ERA)·Q`);
+  `c2ixys`/`eors` возвращают `Result` с проверкой домена/конечности;
+  `is_orthonormal` отклоняет нефинитные матрицы и `tol <= 0`/`NaN`/`Inf`;
+  `geodetic_to_itrs`/`itrs_to_geodetic` (WGS84, метры/радианы; границы
+  домена и `fmod`-редукция долготы), `observer_gcrs` (позиция и скорость в
+  GCRS); `FrameError` (`#[non_exhaustive]`, `core::error::Error`).
+- **Фасад `octant`:** опциональные фичи `time`, `frames` (подразумевает
+  `time`) и `frames-iau2000a` (подразумевает `frames`), все выключены по
+  умолчанию; `default` не менялся; реэкспорт `octant::time`/`octant::frames`.
+  Существующий `octant::Tdb` остаётся маркером `octant-core`, маркер эпохи —
+  `octant::time::Tdb`.
+- **Данные ERFA v2.0.1 и генерация таблиц:** вендорены `data/erfa/`
+  (`LICENSE`, `dat.c`, `dtdb.c`, `nut00b.c`, `s06.c`, `SHA256SUMS`,
+  `PROVENANCE.md`; тег `v2.0.1`, коммит
+  `9915ba38c9365f8b0738269b8c2ac1fdd5f8dee3`, 5 файлов / 108 431 Б,
+  BSD-3-Clause); `cargo xtask erfa gen` проверяет SHA256SUMS и генерирует
+  `crates/octant-time/src/tables.rs` и `crates/octant-frames/src/tables.rs`,
+  `cargo xtask erfa check` сверяет их побайтово; копии `LICENSE-ERFA` лежат в
+  обоих крейтах для `.crate`, сам `data/erfa/` в `.crate` не входит.
+- **Тесты и документация:** golden-векторы ERFA v2.0.1 (`t_erfa_c.c` и
+  таблица дизайна), календарные/ISO-тесты, тесты точности математики
+  (включая точный `fmod` и Payne–Hanek), тесты валидации таблиц/экстремальных
+  входов (`validation.rs`), property-тесты (ортонормальность, `det = +1`,
+  производные против конечных разностей, обратимость WGS84,
+  композиция/обращение) в `crates/octant-time/tests/` и
+  `crates/octant-frames/tests/`; новый документ
+  [`docs/astronomy.md`](docs/astronomy.md), обновлены `README.md`,
+  `docs/architecture.md`, `docs/developers.md`; CI проверяет `erfa check`,
+  `no_std`-сборки новых крейтов и фасада с `frames`/`frames-iau2000a`,
+  `forbid(unsafe_code)` для обоих крейтов. Проектные документы:
+  `docs/design/time-frames.md`, `docs/design/v6-small-bodies.md`,
+  `docs/design/security-astronomy.md`.
+
+#### Ограничения MVP (не реализовано)
+
+- IAU 2006/2000A: `PnModel::Iau2006_2000A` существует в API, но всегда
+  возвращает `FrameError::ModelUnavailable`; фичи `iau2000a` /
+  `frames-iau2000a` зарезервированы под этап 2 (таблицы 2000A не добавлены).
+- `Wdot`/`sdot` и производные поправок CIP равны нулю в MVP; `Qdot` и
+  скорость ERA включены.
+- TDB−TT только геоцентрическая (`tdb_minus_tt_geocentric`); топоцентрическая
+  `tdb_minus_tt_topo` не реализована.
+- Нет встроенной таблицы EOP, парсинга `finals2000A`/C04, сетевого доступа и
+  загрузки данных внутри библиотеки; EOP и пользовательские leap-таблицы
+  задаёт вызывающий (вне покрытия — `MissingEop`/`LeapSecondUnknown`).
+  Встроенная таблица leap seconds покрывает 1960–2017 и не предсказывает
+  будущие скачки.
+- Нет переносов начала координат (барицентр/геоцентр/топоцентр), светового
+  времени, аберрации, отклонения света и рефракции; видимые места и
+  `octant-observer`/`octant-apparent` — в планах.
+- Контейнер `.octant` v6, SPK type 21, каталог малых тел и Horizons —
+  только архитектурный проект `docs/design/v6-small-bodies.md`, в этой ветке
+  не реализованы.
+
 ### Оптимизации OPT-A, OPT-B, OPT-C: ELP/MPP02 SIMD-фазы, SPK/JPL/INPOP/EPM, аналитика и аллокации
 
 #### Добавлено

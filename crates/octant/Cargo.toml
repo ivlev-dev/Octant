@@ -17,6 +17,8 @@ octant-elpmpp02 = { path = "../octant-elpmpp02", version = "0.1.0", default-feat
 octant-planetary = { path = "../octant-planetary", version = "0.1.0", default-features = false, optional = true }
 octant-spk = { workspace = true, optional = true }
 octant-jpl = { path = "../octant-jpl", version = "0.1.0", default-features = false, optional = true }
+octant-time = { workspace = true, optional = true }
+octant-frames = { workspace = true, optional = true }
 rayon = { version = "=1.12.0", optional = true }
 
 [features]
@@ -52,6 +54,14 @@ spk = ["dep:octant-spk"]
 jpl = ["dep:octant-jpl"]
 # Mixed-theory systems: planets plus the Moon in one call.
 system = ["std", "planetary", "elp2000"]
+# Two-part epochs, time scales, calendar, leap seconds, EOP and TDB-TT.
+# Optional and off by default; does not enable std or libm.
+time = ["dep:octant-time"]
+# Reference frames, precession-nutation, sidereal time, GCRS<->ITRS, WGS84.
+# Optional and off by default; implies `time`.
+frames = ["time", "dep:octant-frames"]
+# Stage 2: IAU 2006/2000A tables (off by default; implies `frames`).
+frames-iau2000a = ["frames", "octant-frames/iau2000a"]
 vsop87a = ["octant-vsop87/vsop87a"]
 vsop87b = ["octant-vsop87/vsop87b"]
 vsop87c = ["octant-vsop87/vsop87c"]

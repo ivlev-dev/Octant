@@ -8,7 +8,8 @@
 //! - `elp82b`  — ELP2000-82B converter;
 //! - `elpmpp02` — ELP/MPP02 converter (fetch-only);
 //! - `planetary` — VSOP2013/2010 and TOP2013/2010 converters;
-//! - `spk`       — streaming NAIF DAF/SPK → v5 `.octant` (`jpl` is an alias).
+//! - `spk`       — streaming NAIF DAF/SPK → v5 `.octant` (`jpl` is an alias);
+//! - `erfa`      — ERFA v2.0.1 vendored-data check and Rust table generator.
 //!
 //! The tool is deliberately independent from the library crates so it can run
 //! before they exist.
@@ -20,6 +21,7 @@ mod container4;
 mod dump;
 mod elp82b;
 mod elpmpp02;
+mod erfa;
 mod inputs;
 mod parse;
 mod planetary;
@@ -47,6 +49,7 @@ commands:
   vsop87 <command>        VSOP87 octant v5 converter (convert6, check6)
   spk <command>           streaming DAF/SPK → v5 converter (convert, rewrap-v5, inspect, dump)
   jpl <command>           alias of spk (convert)
+  erfa <command>          ERFA v2.0.1 table generator (gen, check)
 
 options:
   --root <dir>            repository root (default: .)
@@ -99,6 +102,12 @@ fn run() -> Result<(), String> {
         Some("spk") | Some("jpl")
     ) {
         let report = spk::run_cli(&arguments[1..])?;
+        print!("{report}");
+        return Ok(());
+    }
+
+    if arguments.first().map(String::as_str) == Some("erfa") {
+        let report = erfa::run_cli(&arguments[1..])?;
         print!("{report}");
         return Ok(());
     }
@@ -198,5 +207,6 @@ mod tests {
         assert!(USAGE.contains("elp82b"));
         assert!(USAGE.contains("elpmpp02"));
         assert!(USAGE.contains("jpl"));
+        assert!(USAGE.contains("erfa"));
     }
 }

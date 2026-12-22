@@ -263,6 +263,38 @@ SLEEF и аналогичные), поэтому для них не требую
 значение и усечённую до 24 бит тройку) — это математические константы,
 вычисленные из `pi`, а не код.
 
+## ERFA v2.0.1 (BSD-3-Clause)
+
+В `data/erfa/` вендорены без изменений (побайтово) минимально необходимые
+файлы ERFA v2.0.1: `LICENSE`, `dat.c`, `dtdb.c`, `nut00b.c`, `s06.c`.
+ERFA (Essential Routines for Fundamental Astronomy) — перелицензированная с
+разрешения IAU SOFA Board версия библиотеки SOFA (Standards Of Fundamental
+Astronomy) с префиксом `era`. Источник: <https://github.com/liberfa/erfa>,
+тег `v2.0.1`, коммит `9915ba38c9365f8b0738269b8c2ac1fdd5f8dee3` (2023-10-13);
+происхождение, размеры, SHA-256 и перечень портированных функций описаны в
+`data/erfa/PROVENANCE.md` и `data/erfa/SHA256SUMS`.
+
+ERFA распространяется под **BSD-3-Clause**: Copyright (C) 2013-2021, NumFOCUS
+Foundation (в заголовках исходников указано 2013-2023). Оригинальный текст
+лицензии сохранён без изменений в `data/erfa/LICENSE`; его копии лежат как
+`LICENSE-ERFA` в корне репозитория и в крейтах `crates/octant-time/LICENSE-ERFA`
+и `crates/octant-frames/LICENSE-ERFA`, чтобы попадать в `.crate`. Признание
+происхождения SOFA сохраняется в тексте лицензии; условие 3 запрещает
+использовать имена Standards Of Fundamental Astronomy Board, IAU и участников
+для продвижения производных продуктов без письменного разрешения.
+
+Сгенерированные таблицы `crates/octant-time/src/tables.rs` и
+`crates/octant-frames/src/tables.rs` (команда `cargo xtask erfa gen`) и
+вручную портированные в `octant-time`/`octant-frames` формулы ERFA являются
+производными ERFA и несут атрибуцию BSD-3-Clause в заголовках и комментариях
+`// ERFA v2.0.1 (BSD-3-Clause); Copyright (C) 2013-2023 NumFOCUS Foundation;
+see LICENSE-ERFA`. Они не перелицензируются под `MIT OR Apache-2.0`.
+Исходные C-файлы `data/erfa/*.c` не компилируются и **не** входят в `.crate`;
+в пакеты попадают только сгенерированные `src/tables.rs` и `LICENSE-ERFA`
+(проверяется `scripts/check-crate-contents.sh`). Лицензии MIT и Apache-2.0 в
+этом репозитории относятся только к оригинальному коду Octant и не
+перелицензируют ERFA-производные части.
+
 ## Стороннее программное обеспечение
 
 Опциональная фича `parallel` добавляет [`rayon`](https://crates.io/crates/rayon)

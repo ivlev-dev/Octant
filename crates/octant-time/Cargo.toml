@@ -1,0 +1,18 @@
+[package]
+name = "octant-time"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Two-part epochs, time scales, calendar and EOP support for the Octant ephemeris library"
+keywords = ["astronomy", "ephemeris", "time", "leap-seconds", "no-std"]
+categories = ["science", "no-std"]
+
+[dependencies]
+octant-core = { path = "../octant-core", version = "0.1.0", default-features = false }
+
+[features]
+default = []
+
+[lints]
+workspace = true

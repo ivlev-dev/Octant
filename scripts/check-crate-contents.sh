@@ -8,7 +8,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-crates=(octant-core octant-data octant-series octant-vsop87 octant-elp2000 octant-elpmpp02 octant-planetary octant-spk octant-jpl octant)
+crates=(octant-core octant-data octant-series octant-vsop87 octant-elp2000 octant-elpmpp02 octant-planetary octant-spk octant-jpl octant-time octant-frames octant)
 temporary="$(mktemp -d)"
 trap 'rm -rf "$temporary"' EXIT
 
@@ -25,6 +25,14 @@ for crate in "${crates[@]}"; do
     if grep -Eq '^target/' "$list"; then
         echo "error: $crate would package build output" >&2
         status=1
+    fi
+    if [ "$crate" = "octant-time" ] || [ "$crate" = "octant-frames" ]; then
+        for required in LICENSE-ERFA src/tables.rs; do
+            if ! grep -qx "$required" "$list"; then
+                echo "error: $crate .crate is missing $required" >&2
+                status=1
+            fi
+        done
     fi
     echo "$crate: $(wc -l <"$list") files, no data payload"
 done

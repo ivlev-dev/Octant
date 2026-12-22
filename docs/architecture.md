@@ -50,6 +50,19 @@ EPM2021/EPM2021H и JPL DE/SPK доступны только через загр
   Плюс `xtask spk rewrap-v5 --in <v4> --out <v5>` — потоковая переупаковка
   v4→v5 без потерь (проверяет старый SHA полезной нагрузки v4, копирует
   содержимое, пишет таблицу чанков/корень).
+- **Астрономический слой (MVP):** `octant-time` (двухчастные `Epoch<S>`,
+  шкалы Tai/Tt/Tdb/Tcg/Tcb/Utc/Ut1, календарь Julian/Gregorian и ISO 8601,
+  `LeapTable`, `EopTable` с интерполяцией `UT1−TAI`, полная геоцентрическая
+  модель TDB−TT ERFA `eraDtdb`, мост к `JulianDate<Tdb>`) и `octant-frames`
+  (матрицы/производные, IAU 2006 P03 + IAU 2000B, ERA/GMST06/GAST06/`eors`,
+  CIO `s06`, GCRS↔CIRS↔ITRS, WGS84, `observer_gcrs`). Оба крейта
+  безусловно `no_std`, без `alloc`/`libm`/внешних зависимостей (кроме
+  `octant-core`/`octant-time`) и `forbid(unsafe_code)`; таблицы генерируются
+  из вендоренного ERFA v2.0.1 (`data/erfa/`, `cargo xtask erfa gen/check`).
+  Фасад получает опциональные фичи `time`, `frames` (подразумевает `time`),
+  `frames-iau2000a` (подразумевает `frames`), выключенные по умолчанию;
+  `PnModel::Iau2006_2000A` пока возвращает `FrameError::ModelUnavailable`
+  (этап 2). Подробности — [`astronomy.md`](astronomy.md).
 - **Unsafe:** 3 файла / 5 `#[allow(unsafe_code)]` в крейтах + 1 отдельное
   разрешение в `xtask/src/spk/mmap.rs` (mmap входов SPK); CI-задача
   `unsafe-audit` проверяет оба списка.
@@ -65,7 +78,8 @@ Octant/
 ├── THREAT_MODEL.md, SECURITY.md, docs/, fuzz/, scripts/, dist/
 ├── data/
 │   ├── vsop87/                 # raw byte-exact + octant/ (v5, OCTBANK4)
-│   └── elp82b/                 # raw byte-exact + octant/ (v5, OCTBANK4)
+│   ├── elp82b/                 # raw byte-exact + octant/ (v5, OCTBANK4)
+│   └── erfa/                   # вендоренный ERFA v2.0.1 (LICENSE, dat.c, dtdb.c, nut00b.c, s06.c, SHA256SUMS, PROVENANCE.md)
 ├── crates/
 │   ├── octant-core/            # время, координаты, Frame, State, ошибки
 │   ├── octant-data/            # контейнер v5, OCTBANK4/OCTNUM4/OCTIDX1, DataRoot, Verify
@@ -76,7 +90,9 @@ Octant/
 │   ├── octant-planetary/       # VSOP2013/2010, TOP2013/2010 (fetch-only данные)
 │   ├── octant-spk/             # generic численный OCTNUM4 reader/evaluator
 │   ├── octant-jpl/             # DE-фасад над octant-spk
-│   ├── octant/                 # фасад; features spk/jpl/elpmpp02 опциональны
+│   ├── octant-time/            # двухчастные эпохи, шкалы времени, календарь, leap/EOP, TDB-TT
+│   ├── octant-frames/          # кадры, P03+2000B, ERA/GAST, GCRS<->TIRS/ITRS, WGS84
+│   ├── octant/                 # фасад; features spk/jpl/elpmpp02/time/frames/frames-iau2000a опциональны
 │   ├── octant-tests/           # интеграционные тесты и бенчмарки
 │   └── (xtask — отдельный workspace, publish = false)
 └── xtask/
@@ -84,6 +100,7 @@ Octant/
         ├── main.rs, config.rs, container4.rs, dump.rs, inputs.rs, parse.rs,
         │   sha256.rs (sha2/SHA-NI), spec.rs, sums.rs, validate.rs
         ├── vsop87/, elp82b/, elpmpp02/, planetary/
+        ├── erfa/{mod.rs, parse.rs, tables.rs}
         └── spk/{mod.rs, daf.rs, convert.rs, mmap.rs, tests.rs}
 ```
 
@@ -99,12 +116,16 @@ octant (facade)
  ├─ octant-planetary ── octant-data, octant-series
  ├─ octant-spk ── octant-data, octant-series
  ├─ octant-jpl ── octant-spk
- ├─ octant-elp2000? / octant-elpmpp02? / octant-planetary? / octant-spk? / octant-jpl?
+ ├─ octant-time ── octant-core (безусловно no_std, без libm/alloc)
+ ├─ octant-frames ── octant-core, octant-time (безусловно no_std, без libm/alloc)
+ ├─ octant-elp2000? / octant-elpmpp02? / octant-planetary? / octant-spk? / octant-jpl? / octant-time? / octant-frames?
  └─ octant-system
 ```
 
 `octant-core` не имеет зависимостей. Теории не зависят друг от друга;
-`octant-spk`/`octant-jpl` не зависят от аналитических теорий. `xtask` —
+`octant-spk`/`octant-jpl` не зависят от аналитических теорий;
+`octant-time`/`octant-frames` не зависят от контейнеров/данных и имеют
+только `octant-core`/`octant-time`. `xtask` —
 отдельный workspace с `memmap2 = "=0.9.12"` (mmap входов SPK) и
 `sha2 = "=0.10.9"` (SHA-NI для входных/выходных хешей), не публикуется
 и может собираться до появления библиотечных крейтов.
@@ -140,12 +161,27 @@ octant (facade)
   барицентр/гелио/гео, батчи, `coverage(body)`, `validity`, `segments`,
   `container`, `spk`), `File`, `EvalError`; реэкспорт `octant_spk` как `spk`,
   типов `Target`/`Center`/`SSB`/`Query`/`Workspace`.
+- `octant-time`: `Epoch<S>`, `TimeDelta`, шкалы `Tai`/`Tt`/`Tdb`/`Tcg`/
+  `Tcb`/`Utc`/`Ut1`, `Calendar`, `CivilDate`, `CivilDateTime`,
+  `parse_iso8601`/`format_iso8601`, `LeapEntry`/`LeapTable`,
+  `Eop`/`EopSample`/`EopTable`/`EarthOrientation`,
+  `tdb_minus_tt_geocentric`, `ELG`, `ELB`, `TDB0`, `TTMTAI`, `DAS2R`,
+  `D2PI`, `TimeError`; `UniformScale`/`TimeScale`.
+- `octant-frames`: `Mat3`, `Rot3`, `Transform`, `ReferenceFrame` и маркеры
+  `Icrs`/`Gcrs`, `EquatorJ2000`, `EclipticJ2000`, `EquatorOfDate`,
+  `TrueEquatorOfDate`, `Cirs`, `Tirs`, `Itrs`; `PnModel`, `FrameError`;
+  `obl06`, `pfw06`, `fw2m`, `frame_bias`, `precession_bias`, `pnm`,
+  `nut00b`, `era00`, `gmst06`, `gast06`, `eors`, `s06`, `c2ixys`,
+  `gcrs_to_cirs`, `gcrs_to_itrs`, `itrs_to_gcrs`, `pom00`, `sp00`,
+  `geodetic_to_itrs`, `itrs_to_geodetic`, `GeodeticWgs84`, `ItrsMeters`,
+  `observer_gcrs`, `ObserverGcrs`, `EPS0_J2000`, `fad03`…`fapa03`.
 - `octant::system`: `System::new().with_planetary(...).with_moon(...)`,
   `Target`, `SystemState`, `SystemUnits`, `SystemBatch`,
   `Parallelism::{Auto, Sequential, Dates, Targets, Both}`.
 - `octant`: `DataRoot`, `Verify`, `JulianDate`, `Tdb`, `Frame`, `State`,
   `Vsop87`, `vsop87`, `elp2000`, `elpmpp02` (фича `elpmpp02`),
-  `planetary`, `system`, `spk` (фича `spk`), `jpl` (фича `jpl`).
+  `planetary`, `system`, `spk` (фича `spk`), `jpl` (фича `jpl`),
+  `time` (фича `time`), `frames` (фича `frames`).
 
 ---
 
@@ -468,6 +504,69 @@ octant (facade)
 steady-state — 0/0; производительность на 64/1000 — паритет в шуме, биты
 совпали; тест spill добавлен.
 
+### 4.5. Время и системы отсчёта (`octant-time`, `octant-frames`, MVP)
+
+- **`octant-time`** (безусловно `no_std`, без `alloc`/`libm`, только
+  `octant-core`, фич нет): `Epoch<S>` (`day: i64` от MJD 51544 + `sec: f64`)
+  и `TimeDelta`; шкалы `Tai`/`Tt`/`Tdb`/`Tcg`/`Tcb`/`Utc`/`Ut1`; TAI↔TT
+  (`TTMTAI = 32.184` с), TT↔TDB по полной геоцентрической модели ERFA
+  `eraDtdb` (787 членов + поправка масс JPL, `tdb_minus_tt_geocentric`),
+  TT↔TCG (`ELG`, эпоха 1977-01-01), TDB↔TCB (`ELB`, `TDB0`); календарь
+  Julian/Gregorian (явный выбор, годы `-4799..=9999`,
+  `GREGORIAN_REFORM_MJD = -100_840`) и ISO 8601
+  (`parse_iso8601`/`format_iso8601`, форматирование в буфер вызывающего);
+  `LeapTable::iers()` (42 записи ERFA `dat.c`: 14 drift 1960–1971 + 28
+  скачков 1972–2017, `"IERS-Bulletin-C-2017"`); `EopTable`/`EopSample` с
+  линейной интерполяцией `UT1−TAI` в TAI и `MissingEop` вне покрытия.
+  `LeapTable::new` и `EopTable::new` валидируют непустоту, диапазон дат,
+  монотонность, конечность и физические пределы (`|UT1−UTC| <= 2 с`,
+  `|xp|,|yp| <= 1″`, `|dx|,|dy| <= 100 mas`; для leap — `|offset| <= 100 с`,
+  `|rate| <= 1 с/сутки`, шаг `+1 с`); `Eop` имеет приватные поля,
+  `Eop::new` (`|UT1−TAI| <= 1000 с`) и геттеры `ut1_minus_tai()`/
+  `orientation()`. Конструкторы `Epoch` возвращают `NonFinite`/`OutOfRange`
+  на экстремальных значениях; UTC `jd_parts`/`from_jd_parts` необратимы
+  внутри `23:59:60` (для leap-метки — `new`/`from_civil`).
+  Явный мост `Epoch<Tdb>::to_julian_date`/`from_julian_date` к
+  `octant_core::JulianDate<Tdb>` (потеря ~40,2 мкс около J2000);
+  детерминированная математика без `libm`/`std`/`mul_add` (doc-hidden
+  `__math` для `octant-frames`): точный IEEE `fmod`, Cody–Waite до `6.7e9`
+  и Payne–Hanek для больших аргументов `sin_cos` (нефинитные → `NaN`).
+- **`octant-frames`** (`no_std`, без `alloc`, `octant-core` + `octant-time`;
+  фича `iau2000a` зарезервирована): `Mat3`/`Rot3`/`Transform` с производными
+  по TT-суткам (`apply_state_per_day`/`apply_state_per_second`); маркеры
+  `Icrs`/`Gcrs`, `EquatorJ2000`, `EclipticJ2000`, `EquatorOfDate`,
+  `TrueEquatorOfDate`, `Cirs`, `Tirs`, `Itrs`; IAU 2006 P03 (`obl06`,
+  `pfw06`, `fw2m`, `frame_bias`, `precession_bias`) + IAU 2000B (`nut00b`,
+  77 членов) и `PnModel::Iau2006_2000B` по умолчанию; ICRS↔EclipticJ2000
+  (наклонность IAU 2006 `84 381.406″`), ICRS↔EquatorJ2000,
+  ICRS→средний/истинный экватор даты; `era00`, `gmst06`, `gast06`, `eors`,
+  CIO `s06`, `c2ixys`, `gcrs_to_cirs`, `pom00`, `sp00`,
+  `gcrs_to_itrs`/`itrs_to_gcrs` (`W·Rz(ERA)·Q`); `geodetic_to_itrs`/
+  `itrs_to_geodetic` (WGS84, метры/радианы) и `observer_gcrs`.
+  `c2ixys`/`eors`/геодезические функции возвращают `Result` и проверяют
+  домен (`NonFinite`/`OutOfRange`/`GeodeticDomain`); `is_orthonormal`
+  отклоняет нефинитные элементы и некорректный `tol`.
+- **Ограничения MVP:** `PnModel::Iau2006_2000A` возвращает
+  `FrameError::ModelUnavailable` (таблицы 2000A — этап 2, фичи `iau2000a`/
+  `frames-iau2000a` объявлены); `Wdot`/`sdot` и производные поправок CIP
+  равны нулю, `Qdot` и скорость ERA включены; TDB−TT только
+  геоцентрическая (топоцентрическая `tdb_minus_tt_topo` не реализована);
+  встроенной таблицы EOP нет, нет сети/парсинга `finals2000A`/C04, leap
+  seconds покрывают 1960–2017; переносов начала координат, светового
+  времени/аберрации/рефракции нет.
+- **Данные ERFA v2.0.1:** `data/erfa/` (`LICENSE`, `dat.c`, `dtdb.c`,
+  `nut00b.c`, `s06.c`, `SHA256SUMS`, `PROVENANCE.md`; BSD-3-Clause;
+  5 файлов / 108 431 Б) не входит в `.crate`; таблицы генерируются
+  `cargo xtask erfa gen` и проверяются `cargo xtask erfa check`
+  (`crates/octant-time/src/tables.rs`, `crates/octant-frames/src/tables.rs`);
+  `LICENSE-ERFA` копируется в оба крейта. Формулы и golden-векторы — ERFA
+  v2.0.1 (коммит `9915ba38c9365f8b0738269b8c2ac1fdd5f8dee3`).
+- **Фасад:** `octant::time` (фича `time`), `octant::frames` (фича `frames`,
+  подразумевает `time`), `frames-iau2000a` (подразумевает `frames`) — все
+  выключены по умолчанию. `octant::Tdb` остаётся маркером `octant-core`,
+  `octant::time::Tdb` — маркером эпохи. Подробно —
+  [`astronomy.md`](astronomy.md).
+
 ---
 
 ## 5. Численный конвейер: `octant-spk`, `octant-jpl`, `xtask spk`
@@ -632,6 +731,13 @@ steady-state — 0/0; производительность на 64/1000 — па
   размеры и манифесты (v5 `container = "v5"`, `term_layout`,
   `format_version = 5`); `check-crate-contents.sh` проверяет отсутствие данных
   в `.crate` (включая `octant-spk` и `octant-elpmpp02`).
+- `data/erfa/` — вендоренные исходники ERFA v2.0.1 (BSD-3-Clause) для
+  генерации таблиц `octant-time`/`octant-frames`; 5 файлов, 108 431 Б,
+  `SHA256SUMS`/`PROVENANCE.md`, в `.crate` и релизный архив не входят;
+  проверяются `cargo xtask erfa check` (`gen` перезаписывает сгенерированные
+  `tables.rs`, `check` сверяет побайтово). Лицензия — `LICENSE-ERFA` в обоих
+  крейтах; код Octant остаётся `MIT OR Apache-2.0` и ERFA-производные части
+  не перелицензирует.
 - Только через загрузку: планетарные (`scripts/fetch-planetary-data.sh` +
   `xtask planetary convert`), ELP/MPP02 (`scripts/fetch-elpmpp02.sh` +
   `xtask elpmpp02 convert/check`), INPOP21a/EPM2021/EPM2021H и JPL/SPK
@@ -677,8 +783,10 @@ steady-state — 0/0; производительность на 64/1000 — па
 
 `octant-data` и `octant-series` — `#![deny(unsafe_code)]` только с этим белым
 списком; `octant-core`, `octant-vsop87`, `octant-elp2000`,
-`octant-elpmpp02`, `octant-planetary`, `octant-spk`, `octant-jpl`, `octant`,
-`octant-system` — `#![forbid(unsafe_code)]`.
+`octant-elpmpp02`, `octant-planetary`, `octant-spk`, `octant-jpl`,
+`octant-time`, `octant-frames`, `octant`, `octant-system` —
+`#![forbid(unsafe_code)]`. Оба новых крейта не добавляют файлов/атрибутов
+`unsafe`; `unsafe-audit` в CI проверяет и их `forbid(unsafe_code)`.
 
 `xtask`: отдельное **1 разрешение** в `xtask/src/spk/mmap.rs` (mmap входов SPK
 только для чтения); `xtask/src/main.rs` — `#![deny(unsafe_code)]`. CI-задача
@@ -731,8 +839,26 @@ steady-state — 0/0; производительность на 64/1000 — па
   больших фазах).
 - `octant-jpl`: `synthetic.rs`, `file_env.rs`, `real_de440s.rs` (опционально
   `OCTANT_JPL_DE440S`).
+- `octant-time`: `golden_erfa.rs` (ERFA v2.0.1 `t_erfa_c.c`: TAI↔TT, TCG,
+  TDB↔TCB, `eraDtdb`, обратимость/монотонность TDB↔TT, смещения leap seconds
+  1960/1966/1968/1972–2017, поведение leap second, границы), `calendar.rs`
+  (MJD, Julian/Gregorian, реформа 1582, нормализация `Epoch`/`TimeDelta`,
+  ISO 8601), `math.rs` (точность/особые значения `sin`/`cos`/`sqrt`/`atan2`,
+  `fmod` и Payne–Hanek на больших аргументах, `NaN` для нефинитных входов),
+  `validation.rs` (экстремальные входы конструкторов, необратимость UTC
+  `jd_parts` в leap second, физические пределы `EopTable`/`Eop`/`LeapTable`),
+  `property.rs` (свойства преобразований/таблиц).
+- `octant-frames`: `golden_erfa.rs` (`era00`, `gmst06`, `gast06`, `obl06`,
+  `pfw06`, `nut00b`, `pmat06`, `pnm` P03+2000B, `pom00`, `c2ixys`,
+  `gcrs_to_itrs`/`itrs_to_gcrs`, WGS84, `fw2m`, `sp00`, недоступность 2000A,
+  ортонормальность/`det = +1`, взаимность эклиптического поворота),
+  `property.rs` (ортонормальность/`det = +1` на сетке дат, производные против
+  конечных разностей, композиция/обращение `Rot3`/`Transform`, единицы
+  `per_day`/`per_second`, обратимость WGS84 и домен/ориентация).
 - `xtask`: `spk/tests.rs` (DAF/SPK LE/BE все поддерживаемые типы, слияние,
-  системы координат, ошибки), тесты разбора/пересборки аналитики.
+  системы координат, ошибки), тесты разбора/пересборки аналитики; генератор
+  таблиц ERFA (`erfa gen/check`) проверяется в CI (`erfa check`, расхождение
+  с `tables.rs` — ошибка).
 - `octant-vsop87`/`octant-elp2000`/`octant-planetary`/`octant-tests`: оракул
   `vsop87.chk` 420/420, согласованность, производные, границы, ядра,
   `table_h`, `fortran_grid`, `reference_synthetic`, `reference`
@@ -743,10 +869,11 @@ steady-state — 0/0; производительность на 64/1000 — па
   passed / 0 failed / 2 ignored, `xtask` 103, `fuzz_like` 1264 seeds,
   fmt/clippy/rustdoc/`no_std` зелёные; биты 14/14 хешей base/current совпали.
 - CI: fmt, clippy, тесты, документация, проверка данных
-  (`xtask check`/`elp82b`), упаковка v5, матрица фич, `no_std`, MSRV,
-  компиляция бенчмарков, размер пакета, `unsafe-audit`,
-  `generated-constants`, `perf-gate` (не блокирующий), планетарный эталон
-  (еженедельно/вручную).
+  (`xtask check`/`elp82b`/`erfa check`), упаковка v5, матрица фич, `no_std`
+  (включая `octant-time`, `octant-frames` и фасад с `frames`/
+  `frames-iau2000a` для `thumbv7em-none-eabihf`), MSRV, компиляция
+  бенчмарков, размер пакета, `unsafe-audit`, `generated-constants`,
+  `perf-gate` (не блокирующий), планетарный эталон (еженедельно/вручную).
 - Бенчмарки: `octant-tests` (eval/system), `octant-elp2000`,
   `octant-elpmpp02`, `octant-planetary`; OPT-A/B/C, v5/Y2/Y3, регрессия v4 и
   JPL SIMD/конвертация — в [`benchmarks.md`](benchmarks.md).
@@ -773,7 +900,19 @@ steady-state — 0/0; производительность на 64/1000 — па
 - `octant-spk/tests/writer_roundtrip.rs` подключает исходники `xtask` через
   `../../../xtask/...`: это тест репозитория, не предназначенный для
   публикации крейта отдельно от монорепозитория.
-- Документация: [`container.md`](container.md), [`jpl.md`](jpl.md),
+- Астрономический слой MVP: добавлены `octant-time` и `octant-frames`
+  (двухчастные эпохи/шкалы/календарь/leap/EOP/TDB−TT; кадры IAU 2006
+  P03+2000B, ERA/GMST/GAST/CIO, GCRS↔ITRS, WGS84, `observer_gcrs`) и
+  фичи фасада `time`/`frames`/`frames-iau2000a`. Следующие этапы: IAU
+  2006/2000A (`PnModel::Iau2006_2000A`, таблицы 2000A), топоцентрическая
+  TDB−TT, видимые места/наблюдатель (`octant-observer`/`octant-apparent` в
+  дизайне), контейнер v6/SPK type 21/каталог малых тел — см.
+  [`astronomy.md`](astronomy.md), [`design/time-frames.md`](design/time-frames.md),
+  [`design/v6-small-bodies.md`](design/v6-small-bodies.md),
+  [`design/security-astronomy.md`](design/security-astronomy.md); v6 и малые
+  тела в текущей ветке не реализованы.
+- Документация: [`astronomy.md`](astronomy.md), [`container.md`](container.md),
+  [`jpl.md`](jpl.md),
   [`numerical-sources.md`](numerical-sources.md), [`data.md`](data.md),
   [`benchmarks.md`](benchmarks.md), [`developers.md`](developers.md),
   [`planetary.md`](planetary.md), [`elp2000.md`](elp2000.md),

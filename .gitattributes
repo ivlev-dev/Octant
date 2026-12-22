@@ -21,6 +21,9 @@ data/elp82b/elp82b.ps binary
 data/elp82b/SHA256SUMS -text
 data/elp82b/PROVENANCE.md -text
 
+# ERFA v2.0.1 sources and license: byte-exact, no EOL conversion.
+data/erfa/** -text
+
 # Binary artifacts.
 *.octant binary
 *.tar.zst binary

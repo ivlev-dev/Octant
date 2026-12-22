@@ -279,9 +279,11 @@ dependencies = [
  "octant-data",
  "octant-elp2000",
  "octant-elpmpp02",
+ "octant-frames",
  "octant-jpl",
  "octant-planetary",
  "octant-spk",
+ "octant-time",
  "octant-vsop87",
  "rayon",
 ]
@@ -321,6 +323,14 @@ dependencies = [
  "octant-data",
  "octant-series",
  "rayon",
+]
+
+[[package]]
+name = "octant-frames"
+version = "0.1.0"
+dependencies = [
+ "octant-core",
+ "octant-time",
 ]
 
 [[package]]
@@ -370,6 +380,13 @@ dependencies = [
  "octant-core",
  "octant-data",
  "octant-vsop87",
+]
+
+[[package]]
+name = "octant-time"
+version = "0.1.0"
+dependencies = [
+ "octant-core",
 ]
 
 [[package]]

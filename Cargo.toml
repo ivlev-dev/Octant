@@ -10,6 +10,8 @@ members = [
     "crates/octant-planetary",
     "crates/octant-spk",
     "crates/octant-jpl",
+    "crates/octant-time",
+    "crates/octant-frames",
     "crates/octant",
     "crates/octant-tests",
 ]
@@ -23,6 +25,8 @@ octant-data = { path = "crates/octant-data", version = "0.1.0" }
 octant-series = { path = "crates/octant-series", version = "0.1.0", default-features = false }
 octant-vsop87 = { path = "crates/octant-vsop87", version = "0.1.0" }
 octant-spk = { path = "crates/octant-spk", version = "0.1.0", default-features = false }
+octant-time = { path = "crates/octant-time", version = "0.1.0", default-features = false }
+octant-frames = { path = "crates/octant-frames", version = "0.1.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

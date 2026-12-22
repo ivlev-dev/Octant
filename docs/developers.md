@@ -7,7 +7,11 @@
 [`container.md`](container.md), [`data.md`](data.md), [`benchmarks.md`](benchmarks.md),
 [`system.md`](system.md), [`elp2000.md`](elp2000.md), [`elpmpp02.md`](elpmpp02.md),
 [`planetary.md`](planetary.md), [`numerical-sources.md`](numerical-sources.md),
-[`licenses.md`](licenses.md), [`../THREAT_MODEL.md`](../THREAT_MODEL.md) и
+[`astronomy.md`](astronomy.md), [`licenses.md`](licenses.md),
+[`design/time-frames.md`](design/time-frames.md),
+[`design/v6-small-bodies.md`](design/v6-small-bodies.md),
+[`design/security-astronomy.md`](design/security-astronomy.md),
+[`../THREAT_MODEL.md`](../THREAT_MODEL.md) и
 [`../SECURITY.md`](../SECURITY.md). Сгенерированная документация API доступна
 локально через `cargo doc --workspace --no-deps --all-features --open`.
 
@@ -41,6 +45,10 @@ export OCTANT_ELPMPP02_FILE="$HOME/.cache/elpmpp02-converted/elpmpp02-llr.octant
 scripts/convert-numerical-sources.sh --inpop21a --span 100
 scripts/convert-numerical-sources.sh --epm2021
 # EPM2021H (~10.9 GiB): scripts/convert-numerical-sources.sh --epm2021h --no-fetch
+
+# Время и системы отсчёта (опциональные фичи фасада time/frames):
+cargo test -p octant-time -p octant-frames --all-features --locked
+cargo xtask erfa check
 ```
 
 В релизном архиве `octant-data-v5.tar.zst` все шесть базовых контейнеров лежат
@@ -329,6 +337,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Время и системы отсчёта (`octant-time`, `octant-frames`)
+
+Опциональные крейты без данных и без `std` (фичи фасада `time`, `frames`,
+`frames-iau2000a`, все выключены по умолчанию). `frames` подразумевает
+`time`; `frames-iau2000a` зарезервирована под этап 2 (в MVP
+`PnModel::Iau2006_2000A` возвращает `FrameError::ModelUnavailable`).
+Подробные примеры — [`astronomy.md`](astronomy.md).
+
+```rust
+use octant::time::{Epoch, LeapTable, Tt, Utc};
+use octant::time::Tdb as EpochTdb;
+use octant::frames::{PnModel, icrs_to_equator_of_date};
+
+// Cargo: features = ["frames"] (включает time).
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let leap = LeapTable::iers();
+    let utc = Epoch::<Utc>::parse_utc_iso8601("2017-01-01T00:00:00Z", &leap)?;
+    let tt: Epoch<Tt> = utc.to_tai(&leap)?.to_tt();
+    let tdb: Epoch<EpochTdb> = tt.to_tdb();
+    let _julian = tdb.to_julian_date()?; // octant::JulianDate<octant::Tdb>
+
+    let _rot = icrs_to_equator_of_date(tt)?;
+    let _model = PnModel::Iau2006_2000B;
+    Ok(())
+}
+```
+
+`octant::Tdb` — маркер `octant-core` для `JulianDate<Tdb>`, а
+`octant::time::Tdb` — маркер двухчастной эпохи; между ними только явный мост
+`to_julian_date`/`from_julian_date` (один `f64` JD теряет около 40,2 мкс
+около J2000).
+
+Валидация и ограничения MVP: `Eop` имеет приватные поля и конструктор
+`Eop::new`/геттеры `ut1_minus_tai()`/`orientation()`; `EopTable::new`
+проверяет непустоту/id, диапазон дат, монотонность, конечность и
+`|UT1−UTC| <= 2` с, `|xp|,|yp| <= 1″`, `|dx|,|dy| <= 100 mas`, а `Eop::new`
+— `|UT1−TAI| <= 1000` с и те же пределы ориентации. `LeapTable::new`
+проверяет непустоту/id, диапазон дат, строгое возрастание `mjd`,
+конечность, `|offset| <= 100` с, `|rate| <= 1` с/сутки и шаг ровно `+1` с.
+Конструкторы `Epoch` возвращают `NonFinite`/`OutOfRange` на экстремальных
+значениях, а UTC `jd_parts`/`from_jd_parts` необратимы внутри `23:59:60`
+(для leap-метки используйте `new`/`from_civil`). `c2ixys`/`eors` и
+геодезические функции возвращают `Result` с проверкой домена;
+`is_orthonormal` отклоняет нефинитные матрицы и `tol <= 0`/`NaN`/`Inf`.
+Детерминированная математика использует точный IEEE `fmod`, Cody–Waite до
+`6.7e9` и Payne–Hanek для больших аргументов `sin_cos`; нефинитные входы
+`sin`/`cos`/`sin_cos` дают `NaN`.
+
 ## 2. Карта крейтов и зависимостей
 
 | Крейт | Роль | Зависимости |
@@ -342,16 +398,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `octant-planetary` | VSOP2013/2010, TOP2013/2010: эллиптические элементы → `ELLXYZ` → гелиоцентрические состояния. | то же + `alloc` |
 | `octant-spk` | Универсальный численный читатель/вычислитель v5 `OCTNUM4`: 7 кодировок, пути графа, батчи, `Workspace` (путь, табличные/MDA-брекеты, план Эрмита, записи MDA, `ChebTableCache`), `ChebFast`/`ChebVelocityFast`/`FastCheb`, трёхкомпонентные Tabular-ядра, const-generic SIMD, `no_std`/`libm`; `forbid(unsafe_code)`. Также читает преобразованные ядра INPOP21a и EPM2021/EPM2021H. | `octant-core`, `octant-data`, `octant-series`, `libm`/`rayon` (опц.) |
 | `octant-jpl` | Фасад JPL DE над `octant-spk`: `Body`, состояния в а. е./а. е.-сутки и км/км-с, покрытие/сегменты, `File`, `no_std`/`libm`; `forbid(unsafe_code)`. | `octant-core`, `octant-data`, `octant-spk` |
-| `octant` | Фасад: реэкспорт стабильного API, `Vsop87`, `system`, опц. `spk`/`jpl`/`elpmpp02`. | `octant-core`, `octant-data`, `octant-vsop87`; опц. `octant-elp2000`/`octant-elpmpp02`/`octant-planetary`/`octant-spk`/`octant-jpl` |
+| `octant-time` | Двухчастные эпохи `Epoch<S>`, шкалы Tai/Tt/Tdb/Tcg/Tcb/Utc/Ut1, `TimeDelta`, календарь Julian/Gregorian и ISO 8601, `LeapTable`/`EopTable` с валидацией дат, монотонности и физических пределов (интерполяция `UT1−TAI`; `Eop::new`/геттеры), TDB−TT ERFA `eraDtdb` (787 членов), мост к `JulianDate<Tdb>`; точный `fmod` и Payne–Hanek для больших `sin_cos`; безусловно `no_std`, без `alloc`/`libm`, `forbid(unsafe_code)`. | `octant-core` (без default features) |
+| `octant-frames` | `Mat3`/`Rot3`/`Transform`, маркеры кадров, IAU 2006 P03 + IAU 2000B, ERA/GMST06/GAST06/`eors`, CIO `s06`, GCRS↔CIRS↔ITRS (`W·Rz(ERA)·Q`), полярное движение, WGS84, `observer_gcrs`; `c2ixys`/`eors`/геодезия возвращают `Result` с проверкой домена; безусловно `no_std`, без `alloc`/`libm`, `forbid(unsafe_code)`. | `octant-core`, `octant-time` |
+| `octant` | Фасад: реэкспорт стабильного API, `Vsop87`, `system`, опц. `spk`/`jpl`/`elpmpp02`/`time`/`frames`. | `octant-core`, `octant-data`, `octant-vsop87`; опц. `octant-elp2000`/`octant-elpmpp02`/`octant-planetary`/`octant-spk`/`octant-jpl`/`octant-time`/`octant-frames` |
 | `octant-tests` | Кросс-крейтовые интеграционные тесты и бенчмарки (не публикуется). | `octant-core`, `octant-data`, `octant-vsop87`, dev `octant` |
-| `xtask` | Отдельный workspace для конвертации/проверки данных (`memmap2` для SPK-входов, `sha2 = "=0.10.9"` с SHA-NI для входных/выходных хешей, `elpmpp02` конвертер/чекер, `publish = false`). | `memmap2`, `sha2` |
+| `xtask` | Отдельный workspace для конвертации/проверки данных (`memmap2` для SPK-входов, `sha2 = "=0.10.9"` с SHA-NI для входных/выходных хешей, `elpmpp02` конвертер/чекер, `erfa gen/check` — генератор таблиц ERFA v2.0.1, `publish = false`). | `memmap2`, `sha2` |
 
 Направление зависимостей: `octant` → `octant-vsop87` (+ опционально
 `octant-elp2000`, `octant-elpmpp02`, `octant-planetary`, `octant-spk`,
-`octant-jpl`) → `octant-series`, `octant-data` → `octant-core`; `octant-jpl` →
-`octant-spk`.
+`octant-jpl`, `octant-time`, `octant-frames`) → `octant-series`, `octant-data`
+→ `octant-core`; `octant-jpl` → `octant-spk`; `octant-frames` → `octant-time`
+→ `octant-core`.
 Теории не зависят друг от друга; общий numerics — `octant-core`,
-`octant-data` и `octant-series`. `octant-tests` и `xtask` не являются частью
+`octant-data` и `octant-series`; `octant-time`/`octant-frames` не зависят от
+контейнеров и данных. `octant-tests` и `xtask` не являются частью
 публичного runtime API.
 
 ## 3. Фичи и матрица `no_std` / `std` / `libm`
@@ -369,7 +429,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `octant-planetary` | `std`, `mmap`, `simd` | `copy-fallback`, `libm`, `force-scalar`, `parallel`, `bench-kernels` |
 | `octant-spk` | `std`, `mmap`, `simd` | `copy-fallback`, `libm`, `force-scalar`, `parallel` |
 | `octant-jpl` | `std`, `mmap`, `simd` | `copy-fallback`, `libm`, `force-scalar`, `parallel` |
-| `octant` | `std`, `mmap`, `simd`, `vsop87a`…`e`, `elp2000`, `planetary`, `system`, `parallel` | `copy-fallback`, `libm`, `force-scalar`, `bench-kernels`, `spk`, `jpl`, `elpmpp02` (опциональны, не по умолчанию) |
+| `octant-time` | — | — (фич нет; безусловно `no_std`, без `libm`/`alloc`) |
+| `octant-frames` | — | `iau2000a` (зарезервирована под таблицы 2000A; в MVP `Iau2006_2000A` → `ModelUnavailable`) |
+| `octant` | `std`, `mmap`, `simd`, `vsop87a`…`e`, `elp2000`, `planetary`, `system`, `parallel` | `copy-fallback`, `libm`, `force-scalar`, `bench-kernels`, `spk`, `jpl`, `elpmpp02`, `time`, `frames`, `frames-iau2000a` (опциональны, не по умолчанию) |
 
 Пояснения:
 
@@ -391,6 +453,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   **не стабильный API**; `octant-vsop87`/`octant-elp2000`/`octant-planetary`
   используют его для выбора ядра в тестах.
 - `system` в фасаде включает `std`, `planetary` и `elp2000`.
+- `time` в фасаде реэкспортирует `octant-time` как `octant::time`,
+  `frames` — `octant-frames` как `octant::frames` (и подразумевает `time`);
+  `frames-iau2000a` включает `octant-frames/iau2000a` (и подразумевает
+  `frames`). Эти фичи не включают `std`/`libm`/`parallel` и не меняют
+  `default`; `octant-time`/`octant-frames` сами всегда `no_std` без фич
+  `std`/`libm`.
 - Фича `libm` в теориях включает `octant-series/libm` и math-shims крейта.
 
 ### Матрица `no_std`
@@ -408,13 +476,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `octant-planetary` | **нет** (`compile_error!`) | да | нужны `sqrt`/`atan2`/`hypot`/`powf`; нужен `alloc` |
 | `octant-spk` | да (encoding 1..6; encoding 7 → `UnsupportedEncoding`) | да | `Ephemeris::from_bytes`/`from_store`, батчи и `Workspace`, без аллокаций; `File` только `std` |
 | `octant-jpl` | да (то же ограничение encoding 7) | да | `Ephemeris::from_bytes`/`from_store` без аллокаций; `File` только `std` |
-| `octant` | только VSOP87-фичи без `elp2000`/`planetary`/`system` | да (кроме `system`) | `system` всегда требует `std`; `spk`/`jpl` включают соответствующие крейты; без `std` нет `File`/`DataRoot`/`LoadError` |
+| `octant-time` | да | да (фичи нет) | всегда `no_std`, без `alloc`/`libm`, детерминированная математика; `forbid(unsafe_code)` |
+| `octant-frames` | да | да (фичи нет) | всегда `no_std`, без `alloc`/`libm`; зависит от `octant-time`; `forbid(unsafe_code)` |
+| `octant` | да, включая `time`/`frames`/`frames-iau2000a` (и VSOP87-фичи без `elp2000`/`planetary`/`system`) | да (кроме `system`) | `system` всегда требует `std`; `spk`/`jpl` включают соответствующие крейты; `time`/`frames` не включают `std`/`libm`; без `std` нет `File`/`DataRoot`/`LoadError` |
 
 На `no_std` контейнеры передаются как байты или через `DataStore`:
 `Dataset::from_bytes` / `Elp82b::from_bytes` / `Elpmpp02::from_bytes` /
 `Planetary::from_bytes` / `octant_spk::Ephemeris::from_bytes` /
 `octant_jpl::Ephemeris::from_bytes` (и `from_store`). `File` и загрузчики по env доступны только при `std` и хотя бы
-одной из фич `mmap`/`copy-fallback`.
+одной из фич `mmap`/`copy-fallback`. `octant-time` и `octant-frames` не
+требуют ни контейнеров, ни `DataStore`, ни аллокатора; проверка фич фасада:
+
+```bash
+cargo check -p octant --no-default-features --features time --locked
+cargo check -p octant --no-default-features --features frames --locked
+cargo check -p octant --no-default-features --features frames-iau2000a --locked
+cargo build -p octant-time --target thumbv7em-none-eabihf --locked
+cargo build -p octant-frames --target thumbv7em-none-eabihf --locked
+```
 
 ## 4. Данные, контракт окружения и проверка
 
@@ -644,11 +723,21 @@ fn open_fast(root: &DataRoot, path: &std::path::Path)
 
 ## 5. Координаты, единицы и время
 
-Входное время везде — `octant_core::JulianDate<Tdb>` (шкала TDB, юлианская
-дата). Конвертации из UTC/TT библиотека не делает; `JulianDate::from_jd`
-отклоняет `NaN`/бесконечность (`TimeError::NonFinite`). Световое время,
-аберрация и нутация нигде не учитываются: теории заканчиваются на своих
-реперах J2000.
+Входное время теорий везде — `octant_core::JulianDate<Tdb>` (шкала TDB,
+юлианская дата); `JulianDate::from_jd` отклоняет `NaN`/бесконечность
+(`TimeError::NonFinite`). Световое время, аберрация и нутация в теориях не
+учитываются: теории заканчиваются на своих реперах J2000.
+
+Отдельный опциональный слой `octant-time`/`octant-frames` (`octant::time`,
+`octant::frames`, фичи `time`/`frames`/`frames-iau2000a`) даёт двухчастные
+эпохи `Epoch<S>`, шкалы TAI/TT/TDB/TCG/TCB/UTC/UT1, календарь/ISO 8601,
+leap seconds и EOP, полную геоцентрическую модель TDB−TT, а также чистые
+повороты систем отсчёта (ICRS/J2000/эклиптика/экватор даты/CIRS/ITRS),
+WGS84 и `observer_gcrs`. Маркер эпохи `octant::time::Tdb` отличается от
+маркера `octant::Tdb` (`octant-core`); между ними только явный мост
+`Epoch<Tdb>::to_julian_date`/`from_julian_date` (один `f64` JD теряет около
+40,2 мкс около J2000). Подробности, ограничения и примеры —
+[`astronomy.md`](astronomy.md).
 
 | Теория / модуль | Система координат и эпоха | Позиция | Скорость | Внутреннее время |
 |---|---|---|---|---|
@@ -1273,9 +1362,10 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
   - `octant-series/src/sincos/x86.rs` — 1 разрешение: интринсики AVX2/SSE4.1,
     доступные только после `is_x86_feature_detected!`.
   `octant-core`, `octant-vsop87`, `octant-elp2000`, `octant-elpmpp02`,
-  `octant-planetary`, `octant-spk`, `octant-jpl`, `octant` и `system` —
-  `#![forbid(unsafe_code)]`; `octant-data` и `octant-series` —
-  `#![deny(unsafe_code)]` только с этим белым списком. Отдельно **`xtask`**:
+  `octant-planetary`, `octant-spk`, `octant-jpl`, `octant-time`,
+  `octant-frames`, `octant` и `system` — `#![forbid(unsafe_code)]`;
+  `octant-data` и `octant-series` — `#![deny(unsafe_code)]` только с этим
+  белым списком. Отдельно **`xtask`**:
   `xtask/src/main.rs` держит `#![deny(unsafe_code)]`, единственное разрешение —
   `xtask/src/spk/mmap.rs` (mmap входов SPK только для чтения). CI-задача
   `unsafe-audit` проверяет оба белых списка.
@@ -1329,6 +1419,27 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
   `coefficients.len() == 5 * count` (checked multiply) и
   `amplitudes.len() == count`; SIMD-загрузки в `x86.rs` читают только внутри
   этих границ (unaligned load), нового `unsafe`/allow нет.
+- **Время и кадры (`octant-time`, `octant-frames`):** оба крейта
+  `#![forbid(unsafe_code)]`, безусловно `#![no_std]`, без `alloc`, `std`,
+  `libm` и внешних зависимостей (только `octant-core`/`octant-time`); в
+  библиотеке нет сети/файлового ввода-вывода и парсинга `finals2000A`/C04.
+  Входы проверяются на конечность/диапазон (`TimeError`/`FrameError`,
+  `InvalidOrientation`, `GeodeticDomain`); таблицы leap/EOP валидируются на
+  непустоту/id, диапазон дат, монотонность и физические пределы
+  (`EopTable`: `|UT1−UTC| <= 2 с`, `|xp|,|yp| <= 1″`, `|dx|,|dy| <= 100 mas`;
+  `Eop::new`: `|UT1−TAI| <= 1000 с`; `LeapTable`: `|offset| <= 100 с`,
+  `|rate| <= 1 с/сутки`, шаг `+1 с`); конструкторы `Epoch` отклоняют
+  экстремальные значения, UTC `jd_parts`/`from_jd_parts` необратимы внутри
+  leap second; вне покрытия — `MissingEop`/`LeapSecondUnknown` без
+  экстраполяции. Детерминированная математика не использует
+  `mul_add`/платформенный `libm`; `fmod` точен по IEEE, большие аргументы
+  `sin_cos` обрабатываются Payne–Hanek (нефинитные → `NaN`), бесцикловая
+  нормализация насыщает `day` и не зацикливается на экстремальных входах.
+  Вендоренный ERFA v2.0.1 (`data/erfa/`, BSD-3-Clause, 5 файлов / 108 431 Б)
+  проверяется по `SHA256SUMS` при `cargo xtask erfa gen/check`; в `.crate`
+  входят только сгенерированные `tables.rs` и `LICENSE-ERFA`, а `data/erfa/`
+  — нет. Подробности — [`astronomy.md`](astronomy.md) и
+  [`design/security-astronomy.md`](design/security-astronomy.md).
 - Полная модель угроз и остаточные риски — в
   [`../THREAT_MODEL.md`](../THREAT_MODEL.md) и [`../SECURITY.md`](../SECURITY.md).
 
@@ -1354,6 +1465,8 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
 | `cargo xtask spk dump <file.octant>` | Секции/численные банки контейнера v5 |
 | `cargo xtask dump <file.octant> [--terms N]` | Просмотр заголовка/секций/членов |
 | `cargo xtask elp82b dump <file>` | Просмотр контейнера ELP |
+| `cargo xtask erfa gen` | Проверяет `data/erfa/SHA256SUMS`, разбирает вендоренные C-файлы ERFA v2.0.1 и атомарно перезаписывает `crates/octant-time/src/tables.rs` и `crates/octant-frames/src/tables.rs` |
+| `cargo xtask erfa check` | Пересобирает таблицы ERFA в памяти и побайтово сравнивает с закоммиченными; при расхождении печатает путь/первый байт и возвращает 1 |
 
 Данные и воспроизводимость:
 
@@ -1431,6 +1544,19 @@ cargo test --release -p octant-tests --features bench-kernels --test perf -- --i
   монорепозитория, а не автономного опубликованного крейта: при публикации
   `octant-spk` отдельно от репозитория этот тест нужно исключить/заменить
   фикстурами.
+- `data/erfa/` — вендоренные исходники ERFA v2.0.1 (тег `v2.0.1`, коммит
+  `9915ba38c9365f8b0738269b8c2ac1fdd5f8dee3`): `LICENSE` (BSD-3-Clause),
+  `dat.c`, `dtdb.c`, `nut00b.c`, `s06.c`, `SHA256SUMS`, `PROVENANCE.md`
+  (5 файлов, 108 431 Б). C-файлы не компилируются; `cargo xtask erfa gen`
+  генерирует `crates/octant-time/src/tables.rs` (`DTDB_TERMS` 787,
+  `IERS_LEAP_ENTRIES` 42) и `crates/octant-frames/src/tables.rs`
+  (`NUT00B_TERMS` 77, `S06_S0`..`S06_S4` 66, `S06_SP` 6), `check` сверяет
+  побайтово. `data/erfa/` не входит в `.crate` и релизный архив; копия
+  `LICENSE-ERFA` лежит в обоих крейтах. Атрибуция/происхождение —
+  [`astronomy.md`](astronomy.md) §7 и
+  [`../data/erfa/PROVENANCE.md`](../data/erfa/PROVENANCE.md). Менять
+  ERFA-данные нужно синхронно с `SHA256SUMS`, `PROVENANCE.md` и
+  перегенерацией таблиц.
 - Манифесты (`manifest*.toml`) — происхождение/инспекция, во время выполнения не
   читаются.
 
@@ -1492,15 +1618,28 @@ cargo fmt --all -- --check
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 cargo test --doc --workspace --all-features --locked
 cargo test -p octant-tests --test oracle --locked
+cargo test -p octant-time -p octant-frames --all-features --locked
+cargo test --doc -p octant-time -p octant-frames --all-features --locked
+cargo xtask erfa gen
+cargo xtask erfa check
+cargo check -p octant --no-default-features --features time --locked
+cargo check -p octant --no-default-features --features frames --locked
+cargo check -p octant --no-default-features --features frames-iau2000a --locked
 ```
+
+Для `no_std`-проверки новых крейтов и фасада см. команды в §3 (`thumbv7em-none-eabihf`).
 
 Документы: [`architecture.md`](architecture.md) (дизайн, фичи, unsafe,
 тесты), [`container.md`](container.md) (бинарный формат), [`data.md`](data.md)
 (конвейер, архив, окружение, безопасность), [`benchmarks.md`](benchmarks.md)
 (замеры, методика, порог производительности), [`system.md`](system.md)
 (смешанные системы), [`elp2000.md`](elp2000.md), [`elpmpp02.md`](elpmpp02.md),
-[`planetary.md`](planetary.md), [`jpl.md`](jpl.md) и
+[`planetary.md`](planetary.md), [`jpl.md`](jpl.md),
 [`numerical-sources.md`](numerical-sources.md) (теории, точность, данные),
+[`astronomy.md`](astronomy.md) (время, шкалы, календарь, leap/EOP, системы
+отсчёта, ERFA), [`design/time-frames.md`](design/time-frames.md),
+[`design/v6-small-bodies.md`](design/v6-small-bodies.md),
+[`design/security-astronomy.md`](design/security-astronomy.md),
 [`licenses.md`](licenses.md) (лицензии данных/кода),
 [`../THREAT_MODEL.md`](../THREAT_MODEL.md), [`../SECURITY.md`](../SECURITY.md),
 [`../NOTICE`](../NOTICE). Rustdoc: `cargo doc --workspace --no-deps --all-features --open`.
