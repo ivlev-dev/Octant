@@ -249,6 +249,144 @@ fn build_service(kind: u8) -> Vec<u8> {
     bytes
 }
 
+/// Builds a one-record `OCTSTR1` payload (J2000, no name, no RV).
+fn minimal_star_payload() -> Vec<u8> {
+    let mut payload = vec![0_u8; 256];
+    payload[..8].copy_from_slice(b"OCTSTR1\0");
+    w16(&mut payload, 8, 1);
+    w16(&mut payload, 10, 128);
+    w16(&mut payload, 16, 1);
+    w16(&mut payload, 18, 1);
+    w16(&mut payload, 20, 1);
+    w16(&mut payload, 22, 1);
+    w32(&mut payload, 24, 1);
+    w64(&mut payload, 32, 128);
+    w64(&mut payload, 40, 128);
+    wf64(&mut payload, 72, 43_200.0);
+    wf64(&mut payload, 80, 43_200.0);
+    w64(&mut payload, 128, 32_349);
+    wf64(&mut payload, 136, 1.0);
+    wf64(&mut payload, 144, 0.5);
+    wf64(&mut payload, 168, 0.1);
+    wf64(&mut payload, 192, 43_200.0);
+    payload
+}
+
+fn build_star_service(schema: u16) -> Vec<u8> {
+    let payload = minimal_star_payload();
+    let table_len = SECTION_LEN;
+    let bank_offset = align(HEADER_LEN + table_len, 64);
+    let data_off = AUX_BANK_HEADER_LEN;
+    let bank_len = align(data_off + payload.len(), 64);
+    let content_len = align(bank_offset + bank_len, 64);
+    let mut bytes = vec![0_u8; content_len];
+    bytes[..8].copy_from_slice(&MAGIC);
+    w16(&mut bytes, 8, FORMAT_VERSION_V6);
+    w16(&mut bytes, 10, HEADER_LEN as u16);
+    w32(&mut bytes, 12, ENDIANNESS_MARKER);
+    w32(&mut bytes, 16, HEADER_FLAG_CHUNKED_SHA256);
+    w16(&mut bytes, 20, 1);
+    w64(&mut bytes, 24, content_len as u64);
+    w64(&mut bytes, 32, HEADER_LEN as u64);
+    w64(&mut bytes, 40, table_len as u64);
+    w32(&mut bytes, 48, 1);
+
+    let base = HEADER_LEN;
+    w16(&mut bytes, base + 8, TermSchema::UniversalV6.id());
+    bytes[base + 10] = BankKind::AuxTable.id();
+    wf64(&mut bytes, base + 16, 2_451_545.0);
+    wf64(&mut bytes, base + 24, 2_451_545.0);
+    w64(&mut bytes, base + 32, bank_offset as u64);
+    w64(&mut bytes, base + 40, bank_len as u64);
+    w64(&mut bytes, base + 48, 1);
+    w32(&mut bytes, base + 64, 5);
+    w16(&mut bytes, base + 68, 4);
+
+    let bank = &mut bytes[bank_offset..bank_offset + bank_len];
+    bank[..8].copy_from_slice(&AUX_BANK_MAGIC);
+    w16(bank, 8, AUX_BANK_VERSION);
+    w16(bank, 10, AUX_BANK_HEADER_LEN as u16);
+    w16(bank, 12, u16::from(BankKind::AuxTable.id()));
+    w16(bank, 14, 4);
+    w16(bank, 16, schema);
+    w32(bank, 20, 1);
+    w64(bank, 24, bank_len as u64);
+    w64(bank, 32, data_off as u64);
+    w64(bank, 40, payload.len() as u64);
+    bank[data_off..data_off + payload.len()].copy_from_slice(&payload);
+    seal_v6(&mut bytes, content_len);
+    bytes
+}
+
+#[test]
+fn star_catalog_aux_schema_is_accepted_and_broken_ones_rejected() {
+    let bytes = build_star_service(1);
+    for verify in [Verify::HeaderOnly, Verify::Payload] {
+        let container = Container::parse(&bytes, verify).expect("valid star catalog container");
+        assert_eq!(container.section_count(), 1);
+        let section = container.section(0).expect("section");
+        assert_eq!(section.series_id, 5);
+        assert_eq!(section.bank_mode_id(), 4);
+        let bank = container.star_catalog().expect("star catalog");
+        assert_eq!(bank.len(), 1);
+        assert_eq!(bank.find_by_source_id(32_349).expect("Sirius").ra_rad, 1.0);
+        assert_eq!(bank.epoch_bounds().0.jd_tdb(), 2_451_545.0);
+        assert_eq!(section.star_catalog().expect("section star catalog"), bank);
+        assert_eq!(
+            section
+                .aux_bank()
+                .expect("aux")
+                .star_catalog()
+                .expect("aux star"),
+            bank
+        );
+        assert!(matches!(
+            section.pck_bank(),
+            Err(DataError::UnsupportedAuxSchema {
+                aux_kind: 4,
+                found: 1
+            })
+        ));
+    }
+
+    // Unsupported star schema.
+    let bytes = build_star_service(2);
+    assert_eq!(
+        Container::parse(&bytes, Verify::HeaderOnly).unwrap_err(),
+        DataError::UnsupportedAuxSchema {
+            aux_kind: 4,
+            found: 2
+        }
+    );
+
+    // Broken star payload magic.
+    let mut bytes = build_star_service(1);
+    bytes[BANK_OFFSET + AUX_BANK_HEADER_LEN] = b'X';
+    reseal(&mut bytes);
+    assert_eq!(
+        Container::parse(&bytes, Verify::HeaderOnly).unwrap_err(),
+        DataError::CorruptAuxBank
+    );
+
+    // Broken service section (series_id does not match aux_kind service).
+    let mut bytes = build_star_service(1);
+    w32(&mut bytes, HEADER_LEN + 64, 4);
+    reseal(&mut bytes);
+    assert_eq!(
+        Container::parse(&bytes, Verify::HeaderOnly).unwrap_err(),
+        DataError::InvalidSection
+    );
+
+    // Header aux_kind and section bank_mode disagree.
+    let mut bytes = build_star_service(1);
+    w16(&mut bytes, BANK_OFFSET + 14, 3);
+    reseal(&mut bytes);
+    assert_eq!(
+        Container::parse(&bytes, Verify::HeaderOnly).unwrap_err(),
+        DataError::CorruptAuxBank
+    );
+}
+
 #[test]
 fn v6_constants_match_the_contract() {
     assert_eq!(FORMAT_VERSION_V3, 3);
@@ -419,8 +557,9 @@ fn old_bank_magic_inside_v6_is_rejected() {
 
 #[test]
 fn service_bank_shells_are_recognized_and_rejected_typed() {
-    // Auxiliary tables are implemented: a shell-sized zero bank with the aux
-    // kind passes service-field validation and then fails OCTAUX1 validation.
+    // Auxiliary tables are implemented (PCK and star catalog schema 1): a
+    // shell-sized zero bank with the aux kind passes service-field validation
+    // and then fails OCTAUX1 validation.
     let kind = BankKind::AuxTable.id();
     assert_eq!(u16::from(kind), BANK_KIND_AUX_TABLE);
     let bytes = build_service(kind);

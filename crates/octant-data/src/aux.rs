@@ -1,16 +1,24 @@
-//! Auxiliary table bank (`OCTAUX1`, `bank_kind = 4`) and PCK orientation
-//! payload schema 1 (`aux_kind = 3`, `aux_schema = 1`).
+//! Auxiliary table bank (`OCTAUX1`, `bank_kind = 4`), PCK orientation
+//! payload schema 1 (`aux_kind = 3`, `aux_schema = 1`, `OCTPCK1`) and star
+//! catalog payload schema 1 (`aux_kind = 4`, `aux_schema = 1`, `OCTSTR1`).
 //!
 //! `OCTAUX1` is the common little-endian 128-byte envelope for service tables
 //! that are not analytical/numerical series or the small-body catalog. The
-//! implemented schema is the PCK orientation bank:
+//! implemented schemas are:
 //!
-//! * `OCTAUX1` header at bank offset `0` (128 bytes), followed by a mandatory
-//!   payload region (`data_off`/`data_len`), a mandatory-zero `aux_index`
-//!   region for schema 1, and an optional `OCTEXT1` TLV extension region;
-//! * PCK payload (`OCTPCK1`, 128-byte header) which stores
-//!   `segment_count` 64-byte segment descriptors followed by Chebyshev
-//!   coefficients of the three Euler angles `(phi, theta, psi)` in radians.
+//! * PCK orientation bank (`aux_kind = 3`, `aux_schema = 1`): `OCTPCK1`
+//!   payload (128-byte header) which stores `segment_count` 64-byte segment
+//!   descriptors followed by Chebyshev coefficients of the three Euler angles
+//!   `(phi, theta, psi)` in radians;
+//! * star catalog bank (`aux_kind = 4`, `aux_schema = 1`): `OCTSTR1` payload
+//!   described in [`crate::star`], with a fixed 128-byte header, an aligned
+//!   structure-of-arrays astrometry block sorted by `source_id` and an
+//!   optional UTF-8 name pool.
+//!
+//! The envelope has a mandatory payload region (`data_off`/`data_len`), a
+//! mandatory-zero `aux_index` region for both supported schemas (nonzero
+//! `aux_index` fields are rejected), and an optional `OCTEXT1` TLV extension
+//! region.
 //!
 //! The parser is allocation-free, uses only safe checked arithmetic and
 //! little-endian `from_le_bytes` decoding, and returns typed [`DataError`]
@@ -22,7 +30,7 @@
 //! |---|---|
 //! | unknown `aux_kind` (not in `1..=4`) | [`DataError::UnsupportedAuxKind`] |
 //! | known `aux_kind` with unsupported `aux_schema` | [`DataError::UnsupportedAuxSchema`] |
-//! | malformed header, offsets, regions, padding, TLV placement, PCK layout/order/coverage | [`DataError::CorruptAuxBank`] |
+//! | malformed header, offsets, regions, padding, TLV placement, PCK/star layout | [`DataError::CorruptAuxBank`] |
 //! | `NaN`/`±Inf` in a payload `f64` | [`DataError::NonFiniteAuxValue`] |
 //! | unknown `flags` bit | [`DataError::BadBankFlags`] |
 //! | unknown `required_features` bit | [`DataError::UnsupportedFeature`] |
@@ -32,7 +40,7 @@
 //!
 //! `row` is `0` for the payload header, the descriptor index for descriptor
 //! fields, and the record index within its segment for coefficients. `field`
-//! is one of:
+//! is one of the following codes for PCK banks (`aux_kind = 3`):
 //!
 //! | Code | Field | Constant |
 //! |---:|---|---|
@@ -45,6 +53,9 @@
 //! | `6` | Chebyshev `theta` coefficient | [`AUX_FIELD_PCK_COEFF_THETA`] |
 //! | `7` | Chebyshev `psi` coefficient | [`AUX_FIELD_PCK_COEFF_PSI`] |
 //!
+//! Star catalog banks (`aux_kind = 4`) use codes `0..=8` documented in
+//! [`crate::star`]; the code space is interpreted together with `aux_kind`.
+//!
 //! # Example
 //!
 //! ```
@@ -53,6 +64,9 @@
 //! assert_eq!(AuxKind::from_id(3), Some(AuxKind::PckOrientation));
 //! assert_eq!(AuxKind::PckOrientation.id(), 3);
 //! assert_eq!(AuxKind::PckOrientation.service_id(), 4);
+//! assert_eq!(AuxKind::from_id(4), Some(AuxKind::StarCatalog));
+//! assert_eq!(AuxKind::StarCatalog.id(), 4);
+//! assert_eq!(AuxKind::StarCatalog.service_id(), 5);
 //! assert_eq!(AuxKind::from_id(0), None);
 //! assert_eq!(DataError::CorruptAuxBank.to_string(), "corrupt auxiliary bank");
 //! ```
@@ -64,6 +78,7 @@ use crate::container::{
 use crate::error::DataError;
 use crate::extension::{SUPPORTED_BANK_FEATURES_V6, validate_extension};
 use crate::ids::{BankKind, TermSchema};
+use crate::star::{AUX_SCHEMA_STAR_CATALOG_V1, StarCatalogBank};
 
 /// `aux_kind` of the Earth orientation parameters table.
 pub const AUX_KIND_EOP: u16 = 1;
@@ -206,8 +221,10 @@ impl<'a> AuxBank<'a> {
     ///
     /// The section must have `term_schema = 9`, `bank_kind = 4`, zero service
     /// fields, a non-zero canonical `series_id`, and `bank_mode` equal to the
-    /// header `aux_kind`. Only `(aux_kind = 3, aux_schema = 1)` is implemented;
-    /// other known kinds/schemas return [`DataError::UnsupportedAuxSchema`].
+    /// header `aux_kind`. Implemented schemas are `(aux_kind = 3,
+    /// aux_schema = 1)` for PCK orientation banks and `(aux_kind = 4,
+    /// aux_schema = 1)` for star catalog banks; other known kinds/schemas
+    /// return [`DataError::UnsupportedAuxSchema`].
     ///
     /// # Errors
     ///
@@ -312,6 +329,25 @@ impl<'a> AuxBank<'a> {
             });
         }
         PckBank::parse(self.data)
+    }
+
+    /// Returns the validated star catalog view.
+    ///
+    /// This is available only for `(aux_kind = 4, aux_schema = 1)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataError::UnsupportedAuxSchema`] for any other kind or
+    /// schema, or the star catalog validation errors of
+    /// [`StarCatalogBank::parse`].
+    pub fn star_catalog(&self) -> Result<StarCatalogBank<'a>, DataError> {
+        if self.kind != AUX_KIND_STAR_CATALOG || self.schema != AUX_SCHEMA_STAR_CATALOG_V1 {
+            return Err(DataError::UnsupportedAuxSchema {
+                aux_kind: self.kind,
+                found: self.schema,
+            });
+        }
+        StarCatalogBank::parse(self.data)
     }
 }
 
@@ -439,7 +475,12 @@ fn parse_aux_bank<'a>(section: &Section<'a>) -> Result<AuxBank<'a>, DataError> {
     if kind != section.bank_mode_id() {
         return Err(corrupt_aux());
     }
-    if aux_kind != AuxKind::PckOrientation || schema != AUX_SCHEMA_PCK_ORIENTATION_V1 {
+    let schema_supported = match aux_kind {
+        AuxKind::PckOrientation => schema == AUX_SCHEMA_PCK_ORIENTATION_V1,
+        AuxKind::StarCatalog => schema == AUX_SCHEMA_STAR_CATALOG_V1,
+        AuxKind::Eop | AuxKind::LeapSeconds => false,
+    };
+    if !schema_supported {
         return Err(DataError::UnsupportedAuxSchema {
             aux_kind: kind,
             found: schema,
@@ -495,21 +536,47 @@ fn parse_aux_bank<'a>(section: &Section<'a>) -> Result<AuxBank<'a>, DataError> {
     };
 
     if aux_index.is_some() {
-        // PCK schema 1 does not use an auxiliary index (offset/length must be 0).
+        // Neither PCK nor star schema 1 uses an auxiliary index (fields must
+        // be zero).
         return Err(corrupt_aux());
     }
     let data_bytes = data_slice(bytes, data)?;
-    let pck = PckBank::parse(data_bytes)?;
-    if pck.total_records() != row_count {
-        return Err(corrupt_aux());
-    }
-    let (coverage_start_et, coverage_end_et) = pck.coverage_et();
-    let expected_start = 2_451_545.0 + coverage_start_et / 86_400.0;
-    let expected_end = 2_451_545.0 + coverage_end_et / 86_400.0;
-    if (section.validity_start - expected_start).abs() > 1.0e-8
-        || (section.validity_end - expected_end).abs() > 1.0e-8
-    {
-        return Err(corrupt_aux());
+    match aux_kind {
+        AuxKind::PckOrientation => {
+            let pck = PckBank::parse(data_bytes)?;
+            if pck.total_records() != row_count {
+                return Err(corrupt_aux());
+            }
+            let (coverage_start_et, coverage_end_et) = pck.coverage_et();
+            let expected_start = 2_451_545.0 + coverage_start_et / 86_400.0;
+            let expected_end = 2_451_545.0 + coverage_end_et / 86_400.0;
+            if (section.validity_start - expected_start).abs() > 1.0e-8
+                || (section.validity_end - expected_end).abs() > 1.0e-8
+            {
+                return Err(corrupt_aux());
+            }
+        }
+        AuxKind::StarCatalog => {
+            let stars = StarCatalogBank::parse(data_bytes)?;
+            let expected_rows = usize::try_from(row_count).map_err(|_| corrupt_aux())?;
+            if stars.len() != expected_rows {
+                return Err(corrupt_aux());
+            }
+            let (epoch_min, epoch_max) = stars.epoch_bounds();
+            let expected_start = epoch_min.jd_tdb();
+            let expected_end = epoch_max.jd_tdb();
+            if (section.validity_start - expected_start).abs() > 1.0e-8
+                || (section.validity_end - expected_end).abs() > 1.0e-8
+            {
+                return Err(corrupt_aux());
+            }
+        }
+        AuxKind::Eop | AuxKind::LeapSeconds => {
+            return Err(DataError::UnsupportedAuxSchema {
+                aux_kind: kind,
+                found: schema,
+            });
+        }
     }
 
     Ok(AuxBank {

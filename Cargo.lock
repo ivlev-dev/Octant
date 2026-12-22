@@ -281,6 +281,7 @@ dependencies = [
  "octant-data",
  "octant-elp2000",
  "octant-elpmpp02",
+ "octant-events",
  "octant-frames",
  "octant-jpl",
  "octant-observer",
@@ -345,6 +346,15 @@ dependencies = [
  "octant-data",
  "octant-series",
  "rayon",
+]
+
+[[package]]
+name = "octant-events"
+version = "0.1.0"
+dependencies = [
+ "octant-apparent",
+ "octant-frames",
+ "octant-time",
 ]
 
 [[package]]
@@ -417,6 +427,7 @@ dependencies = [
 name = "octant-stars"
 version = "0.1.0"
 dependencies = [
+ "octant-data",
  "octant-time",
 ]
 

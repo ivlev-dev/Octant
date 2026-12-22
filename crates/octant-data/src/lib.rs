@@ -42,9 +42,10 @@
 //! (`bank_kind = 2`, [`NumericBank`]) in km and TDB seconds past J2000, or a
 //! small-body catalog bank (`bank_kind = 3`, [`CatalogBank`]).
 //! Auxiliary table banks (`bank_kind = 4`, [`AuxBank`]) validate the `OCTAUX1`
-//! envelope and the implemented PCK orientation schema (`aux_kind = 3`,
-//! `aux_schema = 1`, [`PckBank`]); known but unimplemented kinds/schemas
-//! return typed `UnsupportedAuxSchema`/`UnsupportedAuxKind`.
+//! envelope and the implemented schema 1 payloads: PCK orientation
+//! (`aux_kind = 3`, [`PckBank`]) and the star catalog (`aux_kind = 4`,
+//! [`StarCatalogBank`]); known but unimplemented kinds/schemas return typed
+//! `UnsupportedAuxKind`/`UnsupportedAuxSchema`.
 //! All views are zero-copy borrows of the input byte slice.
 //!
 //! # Container invariants
@@ -229,6 +230,7 @@ mod index;
 mod numeric;
 
 mod aux;
+mod star;
 
 #[cfg(all(feature = "std", feature = "mmap"))]
 mod mmap;
@@ -296,6 +298,16 @@ pub use numeric::{
     NUMERIC_FLAG_SPLIT_HERMITE, NUMERIC_FLAG_STORED_VELOCITY, NUMERIC_FLAG_UNIFORM_GRID,
     NUMERIC_FLAG_VELOCITY_ONLY, NUMERIC_FLAG_WINDOW18, NUMERIC_FLAGS_KNOWN, NumericBank,
     StatePlanes, UniformRecord,
+};
+pub use star::{
+    AUX_FIELD_STAR_DEC, AUX_FIELD_STAR_EPOCH_MAX_SEC, AUX_FIELD_STAR_EPOCH_MIN_SEC,
+    AUX_FIELD_STAR_EPOCH_SEC, AUX_FIELD_STAR_PARALLAX, AUX_FIELD_STAR_PM_DEC, AUX_FIELD_STAR_PM_RA,
+    AUX_FIELD_STAR_RA, AUX_FIELD_STAR_RV, AUX_SCHEMA_STAR_CATALOG_V1, MAX_ABS_PARALLAX_ARCSEC,
+    MAX_ABS_PM_RAD_PER_YEAR, MAX_ABS_RV_KM_PER_S, MAX_STAR_ENTRIES, MAX_STAR_EPOCH_DAY,
+    MAX_STAR_NAME_LEN, MAX_STAR_NAME_POOL_BYTES, MIN_STAR_EPOCH_DAY, STAR_CATALOG_GAIA,
+    STAR_CATALOG_HIPPARCOS, STAR_CATALOG_MASK, STAR_CATALOG_OTHER, STAR_CATALOG_SHIFT,
+    STAR_FLAG_HAS_NAME, STAR_FLAG_HAS_RV, STAR_FLAGS_KNOWN, STAR_PAYLOAD_HEADER_LEN,
+    STAR_PAYLOAD_MAGIC, STAR_PAYLOAD_VERSION, StarCatalogBank, StarEpoch, StarRecord, Stars,
 };
 
 #[cfg(feature = "std")]

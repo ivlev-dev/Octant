@@ -6,7 +6,9 @@ Octant: формат служебного банка `OCTAUX1` + полезно�
 конвертер `cargo xtask pck`, fetch-only скрипт загрузки, рантайм-крейт
 `octant-pck` и ограничения. Формат контейнера в целом —
 [`container.md`](container.md); архитектурный проект и обоснование —
-[`design/pck-aux.md`](design/pck-aux.md).
+[`design/pck-aux.md`](design/pck-aux.md). Второй поддерживаемый вид
+`OCTAUX1` — звёздный каталог (`aux_kind = 4`, `OCTSTR1`) — описан в
+[`stars.md`](stars.md).
 
 Важно: **PCK-файлы `.bpc` не входят в git, `data/`, `.crate` или релизный
 архив Octant**. Они доступны только через локальную загрузку вне
@@ -18,7 +20,9 @@ Octant: формат служебного банка `OCTAUX1` + полезно�
 - **`octant-data`:** разбор и валидация `OCTAUX1` (`bank_kind = 4`) с
   `aux_kind = 3` (PCK orientation) и `aux_schema = 1`; payload `OCTPCK1`
   хранит три полинома Чебышёва углов Эйлера `(phi, theta, psi)` на
-  равномерной сетке записей в TDB-секундах после J2000. Доступны
+  равномерной сетке записей в TDB-секундах после J2000. (Тот же общий
+  `OCTAUX1` поддерживает и звёздный каталог `aux_kind = 4`/`OCTSTR1`; см.
+  [`stars.md`](stars.md).) Доступны
   `AuxKind`, `AuxBank`, `PckBank`, `PckSegment`, `PckSegments`,
   `Section::aux_bank()`, `Section::pck_bank()`, `Container::aux_bank()`,
   `Container::pck_bank()` и `TermView::Aux`.
@@ -137,7 +141,7 @@ v_body = R · v_base
 | 1 | EOP | 2 | известен, но `UnsupportedAuxSchema` |
 | 2 | LeapSeconds | 3 | известен, но `UnsupportedAuxSchema` |
 | 3 | PckOrientation | 4 | **поддерживается `aux_schema = 1`** |
-| 4 | StarCatalog | 5 | известен, но `UnsupportedAuxSchema` |
+| 4 | StarCatalog | 5 | **поддерживается `aux_schema = 1`** (`OCTSTR1`; см. [`stars.md`](stars.md)) |
 
 Неизвестный `aux_kind` даёт `DataError::UnsupportedAuxKind { found }`.
 Заголовок `OCTAUX1` — 128 байт, little-endian: magic `OCTAUX1\0` (0..8),
@@ -211,10 +215,13 @@ ULP-допуском и все коэффициенты; ошибки струк
 `Container::parse` валидирует каждый `OCTAUX1` нетерпеливо (как `OCTCAT1`) и
 возвращает типизированную `DataError`; `OCTCAT1` не затронут. Новые варианты:
 `UnsupportedAuxKind`, `UnsupportedAuxSchema`, `CorruptAuxBank`,
-`NonFiniteAuxValue`. Низкоуровневые `AuxBank::from_section`,
-`AuxBank::pck_orientation` и `PckBank::parse` доступны для zero-copy
-инспекции. Ошибка структурного уровня приоритетнее `ChecksumMismatch` — как
-у всех банков v6.
+`NonFiniteAuxValue`. Помимо PCK (`aux_kind = 3`) `Container::parse`
+валидирует звёздный каталог (`aux_kind = 4`, `OCTSTR1`; см.
+[`stars.md`](stars.md)); `AuxBank::pck_orientation` применим только к
+`aux_kind = 3`. Низкоуровневые `AuxBank::from_section`,
+`AuxBank::pck_orientation`, `AuxBank::star_catalog` и `PckBank::parse` /
+`StarCatalogBank::parse` доступны для zero-copy инспекции. Ошибка
+структурного уровня приоритетнее `ChecksumMismatch` — как у всех банков v6.
 
 ## 5. `cargo xtask pck`
 
@@ -513,9 +520,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - Только `base_frame_id = 1` (J2000); другие базовые кадры не
   поддерживаются (`UnsupportedBaseFrame`).
-- Только `aux_kind = 3`, `aux_schema = 1`; EOP/leap/star-catalog и любые
-  другие схемы возвращают `UnsupportedAuxSchema`; неизвестный `aux_kind` —
-  `UnsupportedAuxKind`.
+- `octant-pck` работает только с `aux_kind = 3`, `aux_schema = 1`; звёздный
+  каталог (`aux_kind = 4`, `OCTSTR1`) обрабатывается `octant-data`/
+  `octant-stars`, а EOP/leap и любые другие схемы возвращают
+  `UnsupportedAuxSchema`; неизвестный `aux_kind` — `UnsupportedAuxKind`.
 - PCK type 3 и иные типы не поддерживаются (`UnsupportedPckType`); type 20
   интегрируется в углы, поэтому входная степень ограничена 31 (выходная ≤
   32).

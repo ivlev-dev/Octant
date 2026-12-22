@@ -16,6 +16,7 @@ octant-planetary = { path = "../crates/octant-planetary", default-features = fal
 octant-vsop87 = { path = "../crates/octant-vsop87", default-features = false, features = ["std", "vsop87a"] }
 octant-observer = { path = "../crates/octant-observer", default-features = false }
 octant-time = { path = "../crates/octant-time", default-features = false }
+octant-events = { path = "../crates/octant-events", default-features = false }
 
 [[bin]]
 name = "container"
@@ -41,6 +42,13 @@ bench = false
 [[bin]]
 name = "eop"
 path = "fuzz_targets/eop.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "events_root"
+path = "fuzz_targets/events_root.rs"
 test = false
 doc = false
 bench = false

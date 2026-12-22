@@ -478,6 +478,24 @@ fn valid_minimal_pck_bank_roundtrip() {
         assert_eq!(aux.raw_bytes(), bank.as_slice());
         assert_eq!(aux.aux_index(), None);
         assert_eq!(aux.extension(), None);
+        assert_eq!(
+            aux.star_catalog().unwrap_err(),
+            DataError::UnsupportedAuxSchema {
+                aux_kind: AUX_KIND_PCK_ORIENTATION,
+                found: AUX_SCHEMA_PCK_ORIENTATION_V1,
+            }
+        );
+        assert_eq!(
+            section.star_catalog().unwrap_err(),
+            DataError::UnsupportedAuxSchema {
+                aux_kind: AUX_KIND_PCK_ORIENTATION,
+                found: AUX_SCHEMA_PCK_ORIENTATION_V1,
+            }
+        );
+        assert_eq!(
+            container.star_catalog().unwrap_err(),
+            DataError::InvalidSection
+        );
 
         match section.terms_view().expect("term view") {
             TermView::Aux(view) => assert_eq!(view, aux),
@@ -890,11 +908,14 @@ fn aux_kind_and_schema_are_typed() {
         DataError::CorruptAuxBank
     );
 
-    // Known aux_kinds with schema 1 are not implemented yet.
+    // Known aux_kinds with unsupported schemas are typed. Star catalog
+    // schema 1 is implemented and reaches payload validation instead.
     for (kind, schema) in [
         (AUX_KIND_EOP, 1_u16),
         (AUX_KIND_LEAP, 1),
-        (AUX_KIND_STAR_CATALOG, 1),
+        (AUX_KIND_STAR_CATALOG, 2),
+        (AUX_KIND_STAR_CATALOG, 3),
+        (AUX_KIND_STAR_CATALOG, 99),
         (AUX_KIND_PCK_ORIENTATION, 0),
         (AUX_KIND_PCK_ORIENTATION, 2),
         (AUX_KIND_PCK_ORIENTATION, 99),
@@ -911,6 +932,16 @@ fn aux_kind_and_schema_are_typed() {
             "kind={kind} schema={schema}"
         );
     }
+
+    // Star catalog schema 1 is supported: a PCK payload is not a valid
+    // OCTSTR1 payload, so validation fails as corrupt data, not unsupported.
+    let payload = minimal_payload();
+    let bank = build_aux_bank(&payload, AUX_KIND_STAR_CATALOG, 1, 0, None, 0);
+    let bytes = build_container(&bank, None, None, None, None);
+    assert_eq!(
+        Container::parse(&bytes, Verify::HeaderOnly).unwrap_err(),
+        DataError::CorruptAuxBank
+    );
 }
 
 #[test]
@@ -1666,6 +1697,7 @@ fn walk_container(container: &Container<'_>) {
             let _ = aux.data();
             let _ = aux.aux_index();
             let _ = aux.extension();
+            let _ = aux.star_catalog();
             if let Ok(pck) = aux.pck_orientation() {
                 walk_pck(&pck);
             }

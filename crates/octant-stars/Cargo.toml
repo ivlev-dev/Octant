@@ -9,10 +9,14 @@ keywords = ["astronomy", "stars", "astrometry", "catalog", "no-std"]
 categories = ["science", "no-std"]
 
 [dependencies]
+octant-data = { path = "../octant-data", version = "0.1.0", default-features = false }
 octant-time = { path = "../octant-time", version = "0.1.0", default-features = false }
 
 [features]
 default = []
+std = ["octant-data/std"]
+mmap = ["std", "octant-data/mmap"]
+copy-fallback = ["std", "octant-data/copy-fallback"]
 
 [lints]
 workspace = true

@@ -6,10 +6,12 @@
 `OCTNUM5` и каталог `OCTCAT1`, `bank_version = 5/5/1`; поля
 `required_features` и TLV `OCTEXT1`; `OCTAUX1` (`bank_kind = 4`, `aux_kind =
 1..=4`, `service_id = 2..=5`) реализован для PCK-ориентации (`aux_kind = 3`,
-`aux_schema = 1`, payload `OCTPCK1`), остальные известные виды/схемы
-отклоняются `UnsupportedAuxSchema`, неизвестные — `UnsupportedAuxKind`),
+`aux_schema = 1`, payload `OCTPCK1`) и звёздного каталога (`aux_kind = 4`,
+`aux_schema = 1`, payload `OCTSTR1`); EOP/leap и остальные известные
+схемы отклоняются `UnsupportedAuxSchema`, неизвестные —
+`UnsupportedAuxKind`),
 архив данных **v6**
-(`octant-data-v6.tar.zst`, 2 980 433 Б, SHA-256 `4771b56b…1ec43`), VSOP87
+(`octant-data-v6.tar.zst`, 2 980 858 Б, SHA-256 `df6345b4…56069`), VSOP87
 A–E, ELP2000-82B, путь ELP/MPP02 только через загрузку (`octant-elpmpp02`,
 фича `elpmpp02`), VSOP2013/VSOP2010/TOP2013/TOP2010 только через загрузку,
 численный путь JPL DE/SPK только через загрузку (`octant-spk` + `octant-jpl`),
@@ -17,20 +19,27 @@ A–E, ELP2000-82B, путь ELP/MPP02 только через загрузку 
 либрационные PCK `.bpc/.tf` EPM2021/INPOP21a m100/NAIF DE421 только через
 загрузку (`octant-pck`, `xtask pck`), а также
 малые тела: Horizons SPK и каталог `small-bodies.octant` (`OCTCAT1`,
-`octant-catalog`, фича `small-bodies`), fetch-only. SPK type 21/MDA
+`octant-catalog`, фича `small-bodies`), fetch-only; звёздный каталог
+Hipparcos-2/Gaia (`OCTAUX1`/`OCTSTR1`, `octant-stars`, `xtask stars`,
+`scripts/fetch-star-catalog.sh`) — fetch-only. SPK type 21/MDA
 проверяется и вычисляется в encoding 5 (`MAXDIM` 15..=25, `DLSIZE =
 4*MAXDIM+11`). Астрономический слой включает `octant-time`/`octant-frames`
-(включая IAU 2006/2000A под фичей `iau2000a`), `octant-stars` (только типы
-`Star`/`CatalogEpoch`/`StarError`, `no_std`, без ERFA-кода),
-`octant-apparent` (видимые места звёзд/тел, `ObserverState`, порты ERFA) и
-`octant-observer` (zero-alloc парсеры `finals2000A`/C04/leap,
-`EopFile`/`LeapFile` под `std`, рефракция, горизонт, восходы/заходы и
-транзиты), а также fetch-only скрипт `scripts/fetch-iers-eop.sh` для
-EOP/leap-данных IERS (сами данные не входят в репозиторий/`.crate`/архив).
-Форматы контейнера, каталога и архива описаны в
-[`docs/container.md`](docs/container.md), [`docs/small-bodies.md`](docs/small-bodies.md)
-и [`docs/data.md`](docs/data.md); астрономический слой и парсеры —
-[`docs/astronomy.md`](docs/astronomy.md) и [`docs/observer.md`](docs/observer.md).
+(включая IAU 2006/2000A под фичей `iau2000a`), `octant-stars` (типы
+`Star`/`CatalogEpoch`/`StarError` и zero-copy `OCTSTR1`-каталог/`File`;
+ядро `no_std`, без ERFA-кода), `octant-apparent` (видимые места звёзд/тел,
+`ObserverState`, порты ERFA), `octant-events` (безусловно `no_std` поиск
+событий по замыканиям вызывающего) и `octant-observer` (zero-alloc парсеры
+`finals2000A`/C04/leap, `EopFile`/`LeapFile` под `std`, рефракция, горизонт,
+восходы/заходы и транзиты), а также fetch-only скрипты
+`scripts/fetch-iers-eop.sh` (EOP/leap-данные IERS) и
+`scripts/fetch-star-catalog.sh` (Hipparcos-2/Gaia; сами данные не входят в
+репозиторий/`.crate`/архив).
+Форматы контейнера, каталога, звёздного каталога и архива описаны в
+[`docs/container.md`](docs/container.md), [`docs/small-bodies.md`](docs/small-bodies.md),
+[`docs/stars.md`](docs/stars.md) и [`docs/data.md`](docs/data.md);
+астрономический слой, события и парсеры —
+[`docs/astronomy.md`](docs/astronomy.md), [`docs/events.md`](docs/events.md)
+и [`docs/observer.md`](docs/observer.md).
 
 Документ охватывает библиотеку, загрузчик данных, сгенерированные данные,
 релизный архив и локальный конвертер SPK. Он намеренно узкий: Octant —
@@ -48,12 +57,15 @@ EOP/leap-данных IERS (сами данные не входят в репо�
 | Релизный архив | артефакт, который пользователи реально устанавливают | `dist/octant-data-v6.tar.zst` |
 | Каталог малых тел | индексирует идентификаторы/алиасы/элементы; отдельный fetch-only контейнер | `crates/octant-data/src/catalog.rs`, `crates/octant-catalog/**`, `small-bodies.octant` |
 | Horizons/каталог-скрипты | читают сетевые API и недоверенные JSON/CSV/JSON-манифесты, пишут только в кэш вне репозитория | `scripts/fetch-horizons-spk.sh`, `scripts/fetch-small-body-catalog.sh`, `xtask/src/catalog/**`, `xtask/src/spk/source_manifest.rs` |
-| Лицензионная граница | данные VSOP/TOP, ELP/MPP02, INPOP21a/EPM, лунные PCK и NAIF/JPL нельзя перераспространять | `NOTICE`, `docs/licenses.md`, `docs/pck.md`, скрипты упаковки |
+| Лицензионная граница | данные VSOP/TOP, ELP/MPP02, INPOP21a/EPM, лунные PCK, NAIF/JPL, Hipparcos-2 и Gaia нельзя перераспространять | `NOTICE`, `docs/licenses.md`, `docs/pck.md`, `docs/stars.md`, скрипты упаковки |
 | Конвертер SPK | читает недоверенные многогигабайтные бинарные файлы SPK; атомарный вывод | `xtask/src/spk/{daf,convert,mmap}.rs` |
 | PCK-банк и конвертер | `OCTAUX1`/`OCTPCK1` (Чебышёвы углы/скорости, покрытие, сегменты), DAF/PCK type 2/20, `.tf`, `--source-manifest`; ошибки не должны давать панику/выход за границы или нефинитные углы/матрицу | `crates/octant-data/src/aux.rs`, `crates/octant-pck/**`, `xtask/src/pck/**` |
+| Звёздный каталог, парсеры и скрипт | `OCTSTR1`/`OCTAUX1` (13 SoA-колонок, имена/UTF-8, эпохи, лимиты), CSV/TSV/ECSV Gaia, fixed-width `hip2.dat`, TAP-запрос/ответ и провенанс; ошибки не должны давать панику/выход за границы/обход лимитов/запись в git | `crates/octant-data/src/star.rs`, `crates/octant-data/src/aux.rs`, `crates/octant-stars/**`, `xtask/src/stars/**`, `scripts/fetch-star-catalog.sh` |
+| События | поиск корней/экстремумов по замыканиям вызывающего: ошибки/нефинитные значения/огромные окна/быстрые или плоские функции не должны зацикливаться, паниковать или превышать лимиты | `crates/octant-events/**` |
 | Парсеры EOP/leap | обрабатывают недоверенные текстовые файлы IERS/USNO/NIST без `alloc`; не должны паниковать/читать за границами/обойти лимиты | `crates/octant-observer/src/eop/**` |
 | Наблюдатель и видимые места | валидация входов/доменов, поиск восходов/заказов/транзитов, `ObserverState`/`Star` | `crates/octant-stars/**`, `crates/octant-apparent/**`, `crates/octant-observer/**` |
 | EOP/leap скрипт загрузки | сетевой доступ только здесь, жёсткий allowlist, запись вне репозитория | `scripts/fetch-iers-eop.sh` |
+| Скрипт звёздного каталога | сетевой доступ только здесь (Hipparcos CfA pinned, Gaia TAP с `TOP N`), `--accept-license`, проверка заголовка/размера/SHA-256, запись вне git | `scripts/fetch-star-catalog.sh` |
 | Воспроизводимость сборки | пересобранный архив должен быть побайтово идентичен | `scripts/package-data.sh`, `xtask` |
 
 ## 2. Модель доверия
@@ -74,10 +86,12 @@ EOP/leap-данных IERS (сами данные не входят в репо�
   `scripts/fetch-numerical-sources.sh`, `scripts/fetch-jpl-ephemeris.sh`,
   `scripts/convert-numerical-sources.sh`,
   `scripts/convert-jpl-ephemeris.sh`, `scripts/fetch-horizons-spk.sh`,
-  `scripts/fetch-small-body-catalog.sh`, `scripts/fetch-iers-eop.sh`) —
+  `scripts/fetch-small-body-catalog.sh`, `scripts/fetch-iers-eop.sh`,
+  `scripts/fetch-star-catalog.sh`) —
   ручные отдельные действия. Они не исполняются библиотекой; данные малых тел
-  (MPCORB/SBDB/Horizons) и EOP/leap-данные IERS (`finals2000A`, EOP 20 C04,
-  `leap-seconds.list`, `tai-utc.dat`) — fetch-only и не входят в
+  (MPCORB/SBDB/Horizons), EOP/leap-данные IERS (`finals2000A`, EOP 20 C04,
+  `leap-seconds.list`, `tai-utc.dat`) и Hipparcos-2/Gaia (`hip2.dat`,
+  Gaia-выгрузки, `stars.octant`) — fetch-only и не входят в
   репозиторий/архив/крейты. Библиотека не содержит HTTP-клиента и не читает
   URL из окружения; `EopFile`/`LeapFile` под `std` читают только локальные
   регулярные файлы с лимитом размера.
@@ -107,11 +121,17 @@ EOP/leap-данных IERS (сами данные не входят в репо�
 - Конкурентная перезапись во время загрузки: файл заменён или усечён между
   `stat`, `open`, `mmap` и использованием.
 - Подменённый релизный архив, включая добавляющий данные VSOP2013/TOP,
-  ELP/MPP02, INPOP21a/EPM, JPL DE, Horizons SPK, каталог MPCORB/SBDB или
-  EOP/leap-данные IERS.
+  ELP/MPP02, INPOP21a/EPM, JPL DE, Horizons SPK, каталог MPCORB/SBDB,
+  Hipparcos-2/Gaia/`stars.octant` или EOP/leap-данные IERS.
 - Случайное лицензионное загрязнение: поставка данных IMCCE, ИПА РАН,
-  NAIF/JPL, MPC/SBDB, Horizons или IERS/USNO/Paris Observatory/NIST только
-  через загрузку.
+  NAIF/JPL, MPC/SBDB, Horizons, IERS/USNO/Paris Observatory/NIST,
+  Hipparcos-2/CDS или Gaia/ESA/Gaia/DPAC только через загрузку.
+- Вредоносные/битые входы `xtask stars` (`hip2.dat`, Gaia CSV/TSV/ECSV,
+  провенанс/метаданные JSON, ADQL-запрос), недоверенный `stars.octant`/
+  сырой `OCTSTR1`/`OCTAUX1` в `octant-data`/`octant-stars`/`check`, попытка
+  обойти guard `--out`/`--dest` или прочитать симлинк; недоверенные
+  замыкания `octant-events` (ошибки/`NaN`/огромные окна/плотные колебания) не
+  должны давать панику, зависание или превышение `max_samples`/`max_iter`.
 - Некорректный контейнер ELP/MPP02, переданный в `octant-elpmpp02` (неверные
   `theory_id`/`arg_set`/`param_set`, формы банков с 4/13 аргументами, ключи
   секций), или явный путь `OCTANT_ELPMPP02_FILE`, выходящий за
@@ -368,9 +388,15 @@ u64 LE `CHUNK_SIZE` ‖ u64 LE `hashed_len` ‖ u64 LE `chunk_count` ‖
 `aux_index` в схеме 1, `OCTPCK1` — заголовок/дескрипторы/порядок/неперекрытие/
 покрытие/конечность/лимиты `MAX_PCK_SEGMENTS = 65 536`,
 `MAX_RECORDS_PER_BANK = 10 000 000`, `MAX_PCK_DEGREE = 32`,
-`MAX_ABS_EPOCH_ET = 1e14`, `section.validity` против покрытия; неизвестный
+`MAX_ABS_EPOCH_ET = 1e14`, `section.validity` против покрытия; `OCTSTR1` —
+заголовок 128 Б, 13 SoA-колонок с выравниванием 8/64 Б, нулевые промежутки,
+сортировка/уникальность `source_id`, диапазоны/конечность, флаги, канонический
+UTF-8 пул имён без управляющих символов, `MAX_STAR_ENTRIES = 10_000_000`,
+`MAX_STAR_NAME_LEN = 256`, `MAX_STAR_NAME_POOL_BYTES = 64 МиБ`, сверка
+`epoch_min/max`/`section.validity`; неизвестный
 `aux_kind` → `UnsupportedAuxKind`, иная схема → `UnsupportedAuxSchema`,
-`NaN`/`±Inf` → `NonFiniteAuxValue`, структурные ошибки → `CorruptAuxBank`);
+`NaN`/`±Inf` → `NonFiniteAuxValue` с кодами полей по `aux_kind`,
+структурные ошибки → `CorruptAuxBank`);
 строго возрастающие ключи секций,
 согласованность аналитики по телам, непересечение диапазонов между секциями,
 структуру опционального индекса `OCTIDX1`; проверку таблицы чанков/корня при
@@ -526,8 +552,8 @@ VSOP2013, ELP/MPP02, INPOP21a/EPM или JPL DE только через загр
 планетарные данные, ELP/MPP02, INPOP/EPM, JPL/DE, Horizons SPK и каталог
 MPCORB/SBDB. Битовый шаблон архива воспроизводим, поэтому независимые
 пересборки можно сравнить вне канала; текущий артефакт — `octant-data-v6.tar.zst`
-(**2 980 433 Б**, SHA-256
-`4771b56bc5614a1e8b0631835e24dec8b13867ea7c3e6446361d7a04f761ec43`).
+(**2 980 858 Б**, SHA-256
+`df6345b4ad9e1f795312296adebb8b224a35e010986245592a157d32b3356069`).
 
 **Остаточный риск.** Подписи или журнала прозрачности нет. Зеркало,
 контролирующее оба файла, побеждает контрольную сумму. Потребителям следует
@@ -541,11 +567,13 @@ MPCORB/SBDB. Битовый шаблон архива воспроизводим
 ### T-09 — Утечка данных только через загрузку в релиз
 
 **Сценарий.** Разработчик запускает `cargo xtask planetary convert`,
-`cargo xtask elpmpp02 convert`, `cargo xtask spk convert` или
-`cargo xtask catalog build` в репозиторий, или редактирует скрипт упаковки, и
+`cargo xtask elpmpp02 convert`, `cargo xtask spk convert`, `cargo xtask catalog build` или
+`cargo xtask stars convert` в репозиторий, или редактирует скрипт упаковки, и
 контейнеры IMCCE planetary/ELP-MPP02, INPOP21a/EPM, NAIF/JPL DE, лунные
 PCK `.bpc/.tf` EPM2021/INPOP21a m100/NAIF DE421 и сконвертированный
-`lunar.octant`, Horizons SPK, каталог MPCORB/SBDB или EOP/leap-файлы IERS
+`lunar.octant`, Horizons SPK, каталог MPCORB/SBDB, реальные Hipparcos-2/Gaia
+(`hip2.dat*`, Gaia-выгрузки, `stars.octant`/`hipparcos2.octant`/
+`gaia-subset.octant`) или EOP/leap-файлы IERS
 (`finals2000A`/`eopc04`/`leap-seconds.list`/`tai-utc.dat`) попадают в архив,
 `data/` или крейт.
 
@@ -553,7 +581,9 @@ PCK `.bpc/.tf` EPM2021/INPOP21a m100/NAIF DE421 и сконвертирован�
 данных VSOP/TOP и INPOP21a и ограничивает коммерческое/профессиональное
 использование; у ELP/MPP02 нет явной открытой лицензии; EPM2021/EPM2021H
 требуют атрибуции по IAA RAS Terms of Use и не должны перераспространяться;
-ядра NAIF/JPL, Horizons SPK, MPCORB/SBDB и EOP/leap-данные IERS в этом
+ядра NAIF/JPL, Horizons SPK, MPCORB/SBDB, Hipparcos-2/CDS (неясный статус)
+и Gaia/ESA/Gaia/DPAC (CC BY-NC 3.0 IGO, некоммерческое использование и
+атрибуция) и EOP/leap-данные IERS в этом
 проекте доступны только через загрузку; MPC требует атрибуции,
 SBDB/Horizons — NASA/JPL SSD Fair Use, EOP/leap — атрибуции
 IERS/USNO/Paris Observatory и IERS/NIST. Это юридический и репутационный
@@ -577,26 +607,34 @@ INPOP до извлечения; `scripts/fetch-iers-eop.sh` требует `--a
 DE421, отказывается писать в git/`data/`, проверяет закреплённые размеры/
 SHA-256 и пишет только в кэш вне репозитория (`--dest`/`$OCTANT_PCK_CACHE`/
 `~/.cache/octant-pck`), а `.bpc/.tf`/`lunar.octant` не попадают в git,
-`.crate` и архив; `xtask pck convert` пишет только `--out` атомарно.
+`.crate` и архив; `xtask pck convert` пишет только `--out` атомарно;
+`scripts/fetch-star-catalog.sh` требует `--accept-license`, пишет только в
+кэш вне git/`data/`/`dist/`/`.crate`/symlink, а `xtask stars convert`
+отказывает `--out` в git/дереве Octant/`data/`/`dist/`/`.crate`; реальные
+Hipparcos/Gaia и `stars.octant` не коммитятся, не входят в `.crate`/fuzz/
+архив, а `octant-stars` не содержит данных.
 `NOTICE` и `docs/licenses.md` излагают
 ограничения, включая правила только через загрузку для ELP/MPP02, INPOP21a,
-EPM2021/EPM2021H, лунных PCK, JPL/SPK и EOP/leap IERS.
+EPM2021/EPM2021H, лунных PCK, JPL/SPK, EOP/leap IERS и Hipparcos-2/Gaia.
 
 **Остаточный риск.** Человек всё ещё может обойти скрипты. Контроль — ревью
 кода списка упаковки и запуск `verify-data.sh` в CI. Локальные кэши
 (`~/.cache/elpmpp02-converted`, `~/.cache/inpop21a-converted`,
 `~/.cache/epm-converted`, `~/.cache/epm2021h-kernels`,
-`~/.cache/octant-horizons`, `~/.cache/octant-small-bodies`) находятся вне
+`~/.cache/octant-horizons`, `~/.cache/octant-small-bodies`,
+`~/.cache/octant-stars`, `~/.cache/octant-pck`, `~/.cache/octant-iers`) находятся вне
 репозитория и вне релизного конвейера. MPCORB/SBDB/Horizons и производные
-`small-bodies.octant`/SPK малых тел запрещены в крейтах/архиве; их использование
-подчинено условиям MPC и NASA/JPL SSD Fair Use.
+`small-bodies.octant`/SPK малых тел, а также Hipparcos-2/Gaia/`stars.octant`,
+запрещены в крейтах/архиве; их использование
+подчинено условиям MPC, NASA/JPL SSD Fair Use, CDS/ESA и CC BY-NC 3.0 IGO.
 
 **Доказательства.** `scripts/fetch-planetary-data.sh`,
 `scripts/fetch-jpl-ephemeris.sh`, `scripts/convert-jpl-ephemeris.sh`,
 `scripts/fetch-elpmpp02.sh`, `scripts/fetch-numerical-sources.sh`,
 `scripts/convert-numerical-sources.sh`, `scripts/fetch-horizons-spk.sh`,
 `scripts/fetch-small-body-catalog.sh`, `scripts/fetch-iers-eop.sh`,
-`scripts/fetch-lunar-pck.sh`, `scripts/package-data.sh`,
+`scripts/fetch-lunar-pck.sh`, `scripts/fetch-star-catalog.sh`,
+`scripts/package-data.sh`,
 `scripts/verify-data.sh`, `scripts/check-crate-contents.sh`.
 
 ### T-10 — Лицензионное загрязнение кода
@@ -619,8 +657,8 @@ EPM2021/EPM2021H, лунные PCK `.bpc/.tf` EPM2021/INPOP21a m100/NAIF DE421 �
 загрузку никогда не помещают данные в крейт, а `octant-elpmpp02` содержит
 только код вычислителя и синтетические тесты. ERFA-производные таблицы/порты
 (включая `tables_2000a.rs` и порты в `octant-apparent`/`octant-observer`)
-несут BSD-3-Clause и `LICENSE-ERFA`; `octant-stars` содержит только
-собственный код и ERFA не требует.
+несут BSD-3-Clause и `LICENSE-ERFA`; `octant-stars` и `octant-events`
+содержат только собственный код и ERFA-файлов не требуют.
 
 **Остаточный риск.** Вышестоящие архивы VSOP87 и ELP2000-82B не несут явной
 лицензии. Проект считает их общественным достоянием по принятию риска, а не по
@@ -750,9 +788,10 @@ CI и документированы в `docs/architecture.md` §"Unsafe" и `do
 `chunk_count`/`total_len`, проверки таблицы чанков/корня
 (`OCTANT-V6-CHUNKED-SHA256`) и магии банка (`OCTBANK5`/`OCTNUM5`/`OCTCAT1`).
 `OCTAUX1`/`bank_kind = 4` реализован для `(aux_kind = 3, aux_schema = 1)`
-(PCK orientation, `OCTPCK1`); остальные известные `aux_kind`/схемы
+(PCK orientation, `OCTPCK1`) и `(aux_kind = 4, aux_schema = 1)` (звёздный
+каталог, `OCTSTR1`); EOP/leap и остальные известные `aux_kind`/схемы
 отклоняются `UnsupportedAuxSchema`, неизвестный `aux_kind` —
-`UnsupportedAuxKind`, структурные ошибки PCK — `CorruptAuxBank`,
+`UnsupportedAuxKind`, структурные ошибки — `CorruptAuxBank`,
 `NaN`/`±Inf` — `NonFiniteAuxValue`. `xtask pck convert`/`check` читают
 недоверенные DAF/PCK (type 2/20, LE/BE), проверяют `.tf` (только
 identity-`MATRIX`-цепочки) и `--source-manifest` (strict JSON ≤ 1 МиБ);
@@ -845,6 +884,73 @@ no_std/std/`iau2000a`.
 `crates/octant-observer/tests/{horizontal,rise_set,golden_erfa}.rs`,
 `scripts/fetch-iers-eop.sh`, `docs/observer.md` §3/§7.
 
+### T-16 — Звёздный каталог (`OCTSTR1`/`OCTAUX1`), парсеры `hip2.dat`/Gaia/скрипт и события
+
+**Сценарий.** Недоверенный `stars.octant`/сырой `OCTSTR1`/`OCTAUX1`
+подаётся в `Container::parse`/`StarCatalog::from_bytes`/`File`/`xtask stars
+check`: битый заголовок, огромный `entry_count`, переполнения смещений,
+невыровненные колонки/ненулевые промежутки, дубликаты/непорядок `source_id`,
+`NaN`/`Inf`, выход за диапазоны, битые флаги, некорректный UTF-8/пул имён,
+несовпадение `epoch_min/max`/`validity` или `aux_index`. Недоверенные входы
+`xtask stars convert` — `hip2.dat` (строки не 276 Б, не-ASCII, мусор в
+числах), Gaia CSV/TSV/ECSV (гигантские строки/поля/колонки, дубликаты
+заголовка, пустые/NaN обязательные поля, `NULL`/NaN RV, конфликт
+`ref_epoch`/`--gaia-epoch`), JSON провенанса/`SOURCE_DATE_EPOCH`. Для
+`scripts/fetch-star-catalog.sh` — локальный Gaia-файл/симлинк/огромный
+файл, ADQL с несколькими `TOP`/без `TOP`/слишком большим `N`/`;`,
+HTML/VOTable вместо CSV, редирект/подмена TLS, запись в git/`data/`/
+`dist/`/`.crate`/symlink, частично записанный файл, превышение лимита
+распаковки Hipparcos. Для `octant-events` — замыкания вызывающего с
+`NaN`/ошибкой/плотными колебаниями, огромное окно/нулевой шаг/нефинитные
+опции, касания/плато/быстрые функции, превышение `max_samples`/
+`max_events`/`max_iter`; ожидается типизированная ошибка/`Ambiguous`/
+`BudgetExceeded`/`TooManyEvents` без паники и зацикливания.
+
+**Влияние.** Паника/зависание/чтение за границами, обход лимитов,
+некорректные астрометрические данные/события, загрязнение репозитория или
+лицензионная утечка Hipparcos/Gaia.
+
+**Мера защиты.** Парсер `OCTSTR1` zero-copy, без `alloc`/`unsafe`, с
+checked-арифметикой, `get(..)` и закрытыми схемами (`aux_schema = 1`),
+проверяет все инварианты главы 2/4.3.1 [`stars.md`](docs/stars.md); при
+`NaN`/`±Inf` возвращает `NonFiniteAuxValue { aux_kind: 4, row, field }`.
+`octant-stars::File` использует белый список `stars.octant`/`OCTANT_STARS_FILE`/
+алиас внутри `OCTANT_DATA_DIR`, `DataRoot::new_numeric`-лимит (16 GiB по
+умолчанию), `Verify::Payload` по умолчанию, `OnceLock`-кэш и
+`HeaderOnly` только явно. `xtask stars` читает только регулярные файлы
+(отклоняет симлинки) с лимитами (Hipparcos 64 MiB, Gaia 4 GiB, строка
+64 KiB, ≤ 4096 колонок, поле ≤ 1024 Б, провенанс/метаданные ≤ 1 МиБ),
+типизированными ошибками и без паник; `--out` запрещён внутри
+git-репозитория/дерева Octant/`data/`/`dist/`/`.crate`; запись атомарна
+(`.tmp<pid>-<n>` + `fsync` + чтение/`check::verify_container` + SHA-256 +
+`rename`). Скрипт требует `--accept-license` для реального запуска,
+проверяет закреплённые URL/размер/SHA-256 Hipparcos и ограниченный gunzip,
+использует TLS без `-k` (`--proto '=https'`/`--proto-redir '=https'`,
+`--max-redirs 0`), валидирует ADQL (один `SELECT`, ровно один `TOP N`,
+лимиты 200 000 по умолчанию/10 000 000 максимум, без `;`) и один HTTPS GET
+без пагинации, проверяет заголовок Gaia CSV, отказывается писать в
+git/`data/`/`dist/`/`.crate`/по симлинкам, использует `.part` + `fsync` +
+`rename`, `SHA256SUMS(.stars)`/`manifest.json` и не скачивает полный Gaia.
+`octant-events` не использует `unsafe`/`alloc`, проверяет окно/опции,
+ограничивает сетку/глубину/итерации/события, заворачивает ошибки замыкания
+в `EventsError::Source`, а нефинитные значения — в `NonFinite`.
+
+**Остаточный риск.** `File`/скрипт доверяют локальному кэшу и upstream-хостам
+из закреплённого allowlist/TLS-цепочке; лицензионный статус Hipparcos-2
+неясен и ответственность за использование/распространение лежит на
+пользователе (Gaia — CC BY-NC 3.0 IGO). Локальные контейнеры не подписаны;
+`SHA256SUMS`/метаданные — целостность, не подлинность. `OCTSTR1`/`StarCatalogBank`
+обходится `fuzz/fuzz_targets/common.rs`/`fuzz_like`, генератор корпуса
+содержит синтетическое семя `synthetic/star-catalog.octant`; реальные
+входы — только env-gated в тестах `octant-data`/`octant-stars`/`xtask`.
+`octant-events` гарантирует только численную сходимость, а не физическую
+точность эфемериды/координатной цепочки вызывающего.
+
+**Доказательства.** `crates/octant-data/src/star.rs` и
+`crates/octant-data/tests/stars.rs`; `crates/octant-stars/**`;
+`xtask/src/stars/**`; `scripts/fetch-star-catalog.sh`;
+`crates/octant-events/**`; `docs/stars.md`; `docs/events.md`.
+
 ## 4. Инварианты безопасности
 
 Они должны оставаться истинными; изменение, нарушающее один из них, требует
@@ -852,8 +958,9 @@ no_std/std/`iau2000a`.
 
 1. Парсер никогда не паникует на произвольных байтах и никогда не читает за
    пределами переданного среза (включая аналитический `OCTBANK5`, численный
-   `OCTNUM5`, каталог `OCTCAT1`, `OCTAUX1`/`OCTPCK1`, TLV `OCTEXT1`,
-   метаданные, индекс `OCTIDX1`, DAF/PCK/`.tf` в `xtask pck` и EOP/leap-парсеры
+   `OCTNUM5`, каталог `OCTCAT1`, `OCTAUX1`/`OCTPCK1`/`OCTSTR1`, TLV `OCTEXT1`,
+   метаданные, индекс `OCTIDX1`, DAF/PCK/`.tf` в `xtask pck`, `hip2.dat`/Gaia
+   CSV/TSV/ECSV и запросы в `xtask stars`, а также EOP/leap-парсеры
    `finals2000A`/C04/`leap-seconds.list`/`tai-utc.dat`).
 2. Никакого `unsafe` в крейтах вне трёх файлов инвентаря и пяти атрибутов
    allow (`mmap.rs` 1, `container.rs` 3 хелпера `as_slice`, `sincos/x86.rs` 1);
@@ -869,15 +976,17 @@ no_std/std/`iau2000a`.
    (`payload_sha256`), когда вызывающий использует `Verify::Payload`;
    проверяльщик архива всегда проверяет каждый дайджест 4-MiB чанка и корень.
 5. Все хранимые значения `f64` в валидированном контейнере (аналитическом,
-   численном и `OCTAUX1`/`OCTPCK1`) конечны.
+   численном, `OCTAUX1`/`OCTPCK1` и `OCTAUX1`/`OCTSTR1`) конечны.
 6. Релизные архивы содержат ровно файлы из белого списка; никогда —
    VSOP2013, VSOP2010, TOP2013, TOP2010, данные JPL DE/SPK, Horizons SPK,
    каталог MPCORB/SBDB (`small-bodies.octant`), лунные PCK `.bpc/.tf`/
-   `lunar.octant` или EOP/leap-данные IERS.
+   `lunar.octant`, Hipparcos-2/Gaia/`stars.octant` или EOP/leap-данные
+   IERS.
 7. Крейты никогда не содержат `data/`, `dist/`, `*.octant`, `*.bpc`, `*.tf`,
    `*.tar.zst` или
    EOP/leap-данные IERS; библиотека не ходит в сеть, а
-   `scripts/fetch-iers-eop.sh` пишет только в кэш вне git-репозитория.
+   `scripts/fetch-iers-eop.sh` и `scripts/fetch-star-catalog.sh` пишут
+   только в кэш вне git-репозитория.
 8. Упаковка детерминирована: две сборки из одного дерева побайтово идентичны.
 9. Системы координат/единицы/шкалы времени численных банков — канонические
    экваториальные ICRF/J2000, XYZ, км/км-с, TDB; другие системы отклоняются и
@@ -905,8 +1014,10 @@ no_std/std/`iau2000a`.
 | Ограничение путей | модульные тесты в `crates/octant-data/src/path.rs` и `store.rs` |
 | Парсеры EOP/leap | `cargo test -p octant-observer --features std --test eop_parsers` (синтетические форматы, лимиты, мутации/усечения, `std`-обёртки) |
 | Видимые места/наблюдатель | `cargo test -p octant-stars -p octant-apparent -p octant-observer --all-features` (ERFA golden, `observer_chain`, `horizontal`, `rise_set`, `golden_erfa`) |
+| Звёздный каталог/события | `cargo test -p octant-data -p octant-stars -p octant-events --all-features`; `cargo test --manifest-path xtask/Cargo.toml stars`; опционально `OCTANT_STARS_OCTANT`, `OCTANT_HIPPARCOS_DAT`, `OCTANT_GAIA_CSV` |
+| Скрипт звёздного каталога | `scripts/fetch-star-catalog.sh --dry-run --hipparcos` (план/лимиты/лицензии без сети) |
 | Скрипт EOP/leap | `scripts/fetch-iers-eop.sh --dry-run --kind all` (план/allowlist без сети) |
-| Аудит `unsafe` | `unsafe-audit` в `.github/workflows/ci.yml` (включая `octant-stars`/`octant-apparent`/`octant-observer`) |
+| Аудит `unsafe` | `unsafe-audit` в `.github/workflows/ci.yml` (включая `octant-stars`/`octant-events`/`octant-apparent`/`octant-observer`) |
 
 ## 6. Триггеры пересмотра
 
@@ -922,14 +1033,17 @@ no_std/std/`iau2000a`.
 - новый источник данных, особенно с ограничениями на перераспространение
   (добавлены ELP/MPP02, INPOP21a, EPM2021/EPM2021H, лунные PCK
   EPM2021/INPOP21a m100/NAIF DE421, MPC/SBDB и Horizons как доступные только
-  через загрузку, а также EOP/leap-данные IERS через
-  `scripts/fetch-iers-eop.sh`);
+  через загрузку, Hipparcos-2/Gaia через `scripts/fetch-star-catalog.sh`,
+  а также EOP/leap-данные IERS через `scripts/fetch-iers-eop.sh`);
 - `OCTAUX1`/`OCTPCK1`, `octant-pck`, `xtask pck` (DAF/PCK/.tf/манифест) или
   скрипт `scripts/fetch-lunar-pck.sh`;
+- `OCTAUX1`/`OCTSTR1`, `octant-stars`, `File` (`stars.octant`), `xtask stars`
+  (`hip2.dat`/Gaia/провенанс), `scripts/fetch-star-catalog.sh` или
+  `octant-events`/фича `events`;
 - парсеры/обёртки `octant-observer::eop` (`EopFile`/`LeapFile`), серверная
   часть/allowlist `scripts/fetch-iers-eop.sh`, `FindRiseSet`/транзиты,
   `octant-apparent`/`octant-stars` и их фичи (`apparent`, `observer`,
-  `frames-iau2000a`);
+  `events`, `frames-iau2000a`);
 - каталог малых тел `small-bodies.octant`/`OCTCAT1`, `OCTEXT1`, Horizons SPK,
   SPK type 21/MDA или изменение правил `ALLOWED_FILE_NAMES`;
 - новый теоретический крейт/загрузчик (`octant-elpmpp02`) или запись в белом
@@ -975,7 +1089,7 @@ no_std/std/`iau2000a`.
   ошибке TLS или `OCTANT_FETCH_INSECURE_TLS=1` с проверкой размера/SHA-256;
   библиотека не читает `.bpc` в рантайме (читается только сконвертированный
   `.octant`).
-- `OCTAUX1` для EOP/leap/звёздного каталога (`aux_kind = 1/2/4`) не
+- `OCTAUX1` для EOP/leap (`aux_kind = 1/2`) не
   реализован: такие банки отклоняются `UnsupportedAuxSchema`; конкретные
   схемы появятся в будущем этапе. Текстовые EOP/leap парсеры при этом
   реализованы в `octant-observer::eop` и не используют `OCTAUX1`.
@@ -984,9 +1098,16 @@ no_std/std/`iau2000a`.
   `eop_parsers.rs`. `EopFile`/`LeapFile` не используют `O_NOFOLLOW`, поэтому
   гонка `symlink_metadata`/`open` остаётся остаточным риском для недоверенных
   каталогов (см. T-15).
-- Звёздный каталог (`OCTAUX1`, `aux_kind = 4`, Hipparcos-2/Gaia) не
-  реализован и в поверхность угроз не входит; `octant-stars` содержит только
-  валидированные типы без парсера и данных.
+- Звёздный каталог (`OCTAUX1`, `aux_kind = 4`, `OCTSTR1`, Hipparcos-2/Gaia)
+  реализован; `make-corpus.py` содержит синтетическое семя
+  `star-catalog.octant`, `fuzz/common.rs` и `fuzz_like` обходят
+  `StarCatalogBank` (см. T-16 и `fuzz/README.md`). Реальные Hipparcos/Gaia —
+  fetch-only; `octant-stars::File`
+  использует `DataRoot::new_numeric`-лимит и белый список; `octant-stars`
+  по умолчанию `no_std`, `File` — под `std`+`mmap`/`copy-fallback`.
+- `octant-events` (MVP): внешние эфемеридные golden-даты и видимая величина
+  (S3)/затмения (S4) не входят; ошибки/нефинитные значения/лимиты замыканий
+  типизированы (T-16).
 - Каталог малых тел: `small-bodies.octant`, как и Horizons SPK, доступен только
   через загрузку; `File::open_from_env` принимает явный
   `OCTANT_CATALOG_FILE`/`OCTANT_SMALL_BODIES_FILE` или

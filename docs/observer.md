@@ -12,16 +12,19 @@
 
 | Крейт | Назначение | Зависимости | Фичи |
 |---|---|---|---|
-| `octant-stars` | только каталогизационные типы `Star`, `CatalogEpoch`, `StarError` (без парсера, контейнера, загрузчика и данных); безусловно `no_std` | `octant-time` | нет |
+| `octant-stars` | `Star`, `CatalogEpoch`, `StarError` и звёздный каталог `OCTAUX1`/`OCTSTR1` (`StarCatalog`/`StarEntry`/`StarEntries`/`File`; см. [`stars.md`](stars.md)); ядро `no_std` по умолчанию | `octant-data`, `octant-time` | `default = []`, `std`, `mmap`, `copy-fallback` |
 | `octant-apparent` | астрометрия, световое время, аберрация, отклонение света Солнцем, видимые места звёзд и тел, `Site`/`ObserverState`, порты ERFA; безусловно `no_std` | `octant-core`, `octant-time`, `octant-frames`, `octant-stars` | `iau2000a` |
 | `octant-observer` | парсеры EOP/leap, `Weather`, `Refraction`/`refco`, `observe`/`ObservedPlace`, `find_rise_set`/`find_meridional_transits`; `no_std`-ядро плюс опциональный `std` | `octant-core`, `octant-time`, `octant-frames`, `octant-apparent` | `std`, `iau2000a` |
 
 Все три крейта `#![forbid(unsafe_code)]` и `#![deny(missing_docs)]`.
-`octant-stars` и `octant-apparent` не используют `alloc`/`std`/`libm`;
+`octant-stars` по умолчанию (`default = []`) и `octant-apparent` не
+используют `alloc`/`std`/`libm`; фичи `octant-stars` `std`/`mmap`/
+`copy-fallback` добавляют только загрузчик `File` и `octant-data/std`.
 `octant-observer` без фичи `std` также не использует `alloc`/`std`/`libm`,
 а `std` добавляет только владеющие `EopFile`/`LeapFile` и чтение файлов.
 Ни один крейт не содержит сетевого доступа, встроенных таблиц EOP или
-загружаемых каталогов/эфемерид.
+загружаемых каталогов/эфемерид (реальные Hipparcos-2/Gaia — только
+fetch-only вне репозитория; см. [`stars.md`](stars.md)).
 
 ## 1. Установка и фичи фасада
 
@@ -32,8 +35,8 @@
 |---|---|---|
 | `apparent` | нет | реэкспорт `octant_apparent` как `octant::apparent` и `octant_stars` как `octant::stars`; подразумевает `frames` (и `time`); не включает `std`/`libm` |
 | `observer` | нет | реэкспорт `octant_observer` как `octant::observer`; подразумевает `apparent`; не включает `std`/`libm` |
-| `frames-iau2000a` | нет | включает `octant-frames/iau2000a`, а также `octant-apparent?/iau2000a` и `octant-observer?/iau2000a`, если эти крейты подключены |
-| `std` | да (у фасада) | пробрасывает `octant-observer?/std` (владеющие `EopFile`/`LeapFile` и чтение файлов); не включает `octant-stars`/`octant-apparent` в `std` |
+| `frames-iau2000a` | нет | включает `octant-frames/iau2000a`, а также `octant-apparent?/iau2000a`, `octant-observer?/iau2000a` и `octant-events?/iau2000a`, если эти крейты подключены |
+| `std` | да (у фасада) | пробрасывает `octant-stars?/std` (типы загрузчика `File`) и `octant-observer?/std` (владеющие `EopFile`/`LeapFile` и чтение файлов); `mmap`/`copy-fallback` фасада пробрасывают `octant-stars?/mmap`/`copy-fallback` |
 
 ```toml
 [dependencies]
@@ -58,7 +61,8 @@ octant-apparent = "0.1"
 octant-observer = "0.1"
 ```
 
-Пути фасада: `octant::stars::*` (тип `Star` и эпохи),
+Пути фасада: `octant::stars::*` (`Star`, эпохи и звёздный каталог;
+`stars::File` доступен с `apparent` + `std` + `mmap`/`copy-fallback`),
 `octant::apparent::*` (включая реэкспорт `octant::apparent::Star`),
 `octant::observer::*`. Без фичи `frames-iau2000a` (или
 `octant-frames/iau2000a`) `PnModel::Iau2006_2000A` возвращает
@@ -75,13 +79,19 @@ octant-core ── octant-time ── octant-stars
       │             │        │          │
       │             │        ▼          ▼
       │             │   octant-apparent ── octant-observer
-      │             │
-      └─────────────┴── (octant-core → octant-apparent/observer)
+      │             │        ▲
+      │             │        │ (опционально events)
+      │             └── octant-events
+      └─ octant-data ── octant-stars (разбор OCTSTR1; default-features = false)
 ```
 
 Нет зависимостей на `octant-spk`, `octant-jpl`, `octant-planetary`,
-`octant-elp2000`, `octant-data` или `octant-catalog`: состояния тел
-передаются вызывающим через структуры/замыкания.
+`octant-elp2000` или `octant-catalog`: состояния тел передаются вызывающим
+через структуры/замыкания. `octant-stars` зависит от `octant-data` только
+как `no_std`-парсер контейнеров (без данных и сети); `File` включается
+только фичами `std`/`mmap`/`copy-fallback`. `octant-events` зависит от
+`octant-time`/`octant-frames`/`octant-apparent` и не тянет `octant-observer`
+или парсеры EOP/leap ([`events.md`](events.md)).
 
 ## 2. Состояния тел и единицы
 
@@ -711,10 +721,13 @@ fn rise_set_example() -> Result<(), Box<dyn std::error::Error>> {
   `EopFile`/`LeapFile` читают только регулярные файлы с лимитом размера,
   но проверка метаданных и `open` не атомарны (TOCTOU/симлинк-гонка —
   остаточный риск; используйте доверенные локальные файлы).
-- **Звёздный каталог:** в MVP есть только тип `Star` и конвертеры эпох;
-  парсер/контейнер `OCTAUX1` (`aux_kind = 4`, `service_id = 5`),
-  Hipparcos-2/Gaia-загрузчики и пакетные выборки — следующая фаза (см.
-  [`design/apparent-observer.md`](design/apparent-observer.md) §6).
+- **Звёздный каталог:** парсер/контейнер `OCTAUX1` (`aux_kind = 4`,
+  `aux_schema = 1`, `OCTSTR1`), `octant-stars` (`StarCatalog`/`File`),
+  конвертер `cargo xtask stars` и fetch-only загрузчик
+  `scripts/fetch-star-catalog.sh` (Hipparcos-2/Gaia) реализованы; данные не
+  входят в репозиторий/`.crate`/архив, полный Gaia не поддерживается,
+  фотометрия и угловой индекс — вне MVP. Подробности —
+  [`stars.md`](stars.md) и [`design/star-catalog.md`](design/star-catalog.md).
 - **Точность рефракции/наблюдаемого места:** golden-векторы ERFA
   `Refco`, `Atio13`, `Atco13` проверяют модель при согласованных
   эфемериде, погоде и EOP; фактическая точность видимого места
@@ -747,6 +760,10 @@ fn rise_set_example() -> Result<(), Box<dyn std::error::Error>> {
 
 - [`astronomy.md`](astronomy.md) — время, шкалы, календарь, EOP-таблица,
   системы отсчёта, IAU 2006/2000A, ERFA-таблицы.
+- [`stars.md`](stars.md) — звёздный каталог `OCTSTR1`/`OCTAUX1`,
+  `octant-stars`, `xtask stars`, Hipparcos-2/Gaia и fetch-only лицензии.
+- [`events.md`](events.md) — `octant-events`: фазы Луны, соединения,
+  минимальные расстояния, элонгации, освещённость.
 - [`small-bodies.md`](small-bodies.md) — каталог малых тел `OCTCAT1` и
   SPK-конвейер (не путать с `octant-stars`).
 - [`licenses.md`](licenses.md) — лицензии кода, ERFA и данных.

@@ -5,6 +5,10 @@
 `crates/octant-tests/benches/system.rs` (`[[bench]] name = "system"`). У
 `octant-elp2000` и `octant-planetary` свои бенчмарки. CI проверяет, что они
 компилируются (`cargo bench --no-run`); цифры собираются вручную.
+Звёздный каталог (`octant-stars`/`xtask stars`) и `octant-events` в этом
+этапе не добавляют оптимизаций горячего пути и собственных бенчмарков;
+измерения ниже относятся к существующим теориям/загрузчикам и сохраняются
+как историческая база.
 
 ## Запуск
 
@@ -816,8 +820,8 @@ ELP/VSOP идентичны).
 занимал **2 975 571 Б**, SHA-256
 `31be48aa7ba380491eefcef1c376101141c5c0110cbf08a509eaa7871d1bea14`
 (13 файлов). Он заменён и удалён; текущий архив v6 —
-`dist/octant-data-v6.tar.zst` — **2 980 433 Б**, SHA-256
-`4771b56bc5614a1e8b0631835e24dec8b13867ea7c3e6446361d7a04f761ec43`
+`dist/octant-data-v6.tar.zst` — **2 980 858 Б**, SHA-256
+`df6345b4ad9e1f795312296adebb8b224a35e010986245592a157d32b3356069`
 (исторический v5 был 2 976 228 Б, SHA-256 `ffda0bac…93478`; также удалён)
 (13 файлов; см. Y2 и `docs/data.md`). `scripts/verify-data.sh` проходит, а
 `cargo xtask check` / `cargo xtask elp82b check` остаются побайтово

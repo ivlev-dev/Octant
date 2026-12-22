@@ -230,6 +230,42 @@ EPM2021H (`epm2021h.bpc`) и INPOP21a m1000 PCK этим скриптом не �
   перелицензируют `.bpc/.tf` или производные контейнеры. Этот NOTICE не
   является юридической консультацией.
 
+## Звёздный каталог Hipparcos-2 и Gaia (только загрузка)
+
+Файлы **Hipparcos-2** (CDS I/311, van Leeuwen 2007: `hip2.dat`,
+`hip2.dat.gz`, `ReadMe`) и **Gaia** (ESA/Gaia/DPAC, CSV/TSV/ECSV-подвыборки
+и ответы Gaia Archive TAP), а также любые производные звёздные контейнеры
+`stars.octant`, `hipparcos2.octant`, `gaia-subset.octant` (`OCTAUX1`,
+`aux_kind = 4`, `aux_schema = 1`, payload `OCTSTR1`) **не** входят в этот
+репозиторий, ни в один опубликованный крейт, fuzz-корпус или релизный
+архив. Они загружаются/регистрируются только локально вне репозитория
+скриптом `scripts/fetch-star-catalog.sh` (`--accept-license`, кэш вне git) и
+преобразуются локально командой `cargo xtask stars convert`; сама
+библиотека и `xtask` в сеть не ходят.
+
+- **Hipparcos-2** — van Leeuwen F., 2007, *Validation of the new Hipparcos
+  reduction*, Astronomy & Astrophysics **474**, 653; CDS I/311
+  (<https://cdsarc.cds.unistra.fr/viz-bin/cat/I/311>; в проверочной сессии
+  канонический FTP-путь отдавал 404, скрипт закрепляет зеркало VizieR CfA
+  <https://vizier.cfa.harvard.edu/ftp/cats/I/311/>). В `ReadMe` нет явного
+  текста открытой лицензии; статус неясен. Использование — только
+  fetch-only с атрибуцией; не коммитить, не вендорить и не
+  распространять без самостоятельной юридической оценки. Данные происходят
+  из миссии ESA Hipparcos.
+- **Gaia** — ESA/Gaia/DPAC (<https://www.cosmos.esa.int/web/gaia-users/license>),
+  лицензия **CC BY-NC 3.0 IGO**: некоммерческое использование и атрибуция
+  ESA/Gaia/DPAC — ответственность пользователя; Octant не перелицензирует
+  данные. Полная таблица `gaia_source` (~1,8 млрд источников) не
+  скачивается и не поддерживается; допускаются только локальный экспорт
+  ≤ 256 МиБ или одна ADQL-выборка с `TOP N` (лимиты скрипта). Запросы/
+  ответы и provenance сохраняются в `manifest.json`/метаданных контейнера.
+- Код `octant-stars`, `xtask stars`, `scripts/fetch-star-catalog.sh` и
+  изменения `octant-data` распространяются под `MIT OR Apache-2.0`; это не
+  перелицензирует данные Hipparcos-2/Gaia или производные контейнеры.
+  `octant-stars` не содержит ERFA-кода/таблиц и `LICENSE-ERFA` не требует.
+  См. `docs/stars.md` и `docs/licenses.md`. Этот NOTICE не является
+  юридической консультацией.
+
 ## Сгенерированные контейнеры данных и релизный архив
 
 `data/vsop87/octant/*.octant` и `data/elp82b/octant/elp82b.octant` — это
@@ -250,9 +286,12 @@ MIT/Apache-2.0.
 EPM2021/EPM2021H, доступные только через загрузку серии IMCCE, ни одного
 ядра JPL/NAIF SPK или преобразованного DE/численного контейнера, ни Horizons
 SPK малых тел, ни каталог MPCORB/SBDB (`small-bodies.octant`), ни лунные PCK
-`.bpc/.tf` или сконвертированный `lunar.octant`, ни какой-либо эталонный код
-на Fortran, ни какой-либо исполняемый файл. Точный список файлов
+`.bpc/.tf` или сконвертированный `lunar.octant`, ни Hipparcos-2/Gaia или
+производные звёздные контейнеры (`stars.octant`), ни какой-либо эталонный
+код на Fortran, ни какой-либо исполняемый файл. Точный список файлов
 см. в `docs/data.md`, а чек-лист распространения — в `docs/licenses.md`.
+Поскольку этот `NOTICE` входит в архив, любое его изменение требует
+пересборки `octant-data-v6.tar.zst` и синхронизации `dist/SHA256SUMS`.
 
 ## Ядра JPL/NAIF SPK и преобразованные численные контейнеры (только загрузка)
 
@@ -396,9 +435,10 @@ finals|c04|leap|all`, `--force`, `--dry-run`, `.part`+атомарное
 
 Планетарные серии IMCCE (VSOP2013/2010, TOP2013/2010), ELP/MPP02, INPOP21a,
 EPM2021/EPM2021H, ядра NAIF/JPL SPK/DE, лунные PCK `.bpc/.tf` EPM2021/
-INPOP21a m100/NAIF DE421, Horizons SPK, MPCORB/SBDB и EOP/leap данные IERS
-не распространяются Octant и не перелицензируются под `MIT OR Apache-2.0`;
-см. разделы выше, `docs/licenses.md` и `docs/pck.md`.
+INPOP21a m100/NAIF DE421, Horizons SPK, каталог MPCORB/SBDB, Hipparcos-2,
+Gaia и EOP/leap данные IERS не распространяются Octant и не
+перелицензируются под `MIT OR Apache-2.0`; см. разделы выше,
+`docs/licenses.md`, `docs/pck.md` и `docs/stars.md`.
 
 ## Стороннее программное обеспечение
 

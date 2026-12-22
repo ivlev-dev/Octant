@@ -291,8 +291,10 @@ fn walk_container(container: &Container<'_>) {
             let _ = section.schema6_bank();
             let _ = section.numeric_bank();
             let _ = section.try_numeric_bank();
+            let _ = section.star_catalog();
         }
     }
+    let _ = container.star_catalog();
     if let Some(index) = container.index() {
         let _ = index.pair_count();
         let _ = index.edge_count();
@@ -464,6 +466,58 @@ fn walk_aux_bank(bank: &AuxBank<'_>) {
     let _ = bank.raw_bytes().len();
     if let Ok(pck) = bank.pck_orientation() {
         walk_pck_bank(&pck);
+    }
+    if let Ok(stars) = bank.star_catalog() {
+        walk_star_catalog(&stars);
+    }
+}
+
+fn walk_star_catalog(bank: &octant_data::StarCatalogBank<'_>) {
+    let _ = bank.len();
+    let _ = bank.is_empty();
+    let _ = bank.entry_count();
+    let _ = bank.name_pool().len();
+    let _ = bank.raw_bytes().len();
+    let (min, max) = bank.epoch_bounds();
+    let _ = min.jd_tdb();
+    let _ = max.jd_tdb();
+    let count = bank.len();
+    for probe in [
+        0,
+        count / 2,
+        count.saturating_sub(1),
+        count,
+        count.saturating_add(1),
+        usize::MAX,
+    ] {
+        let _ = bank.source_id(probe);
+        if let Some(record) = bank.get(probe) {
+            let _ = record.index;
+            let _ = record.source_id;
+            let _ = record.ra_rad;
+            let _ = record.dec_rad;
+            let _ = record.pm_ra_cosdec_rad_per_year;
+            let _ = record.pm_dec_rad_per_year;
+            let _ = record.parallax_arcsec;
+            let _ = record.radial_velocity_km_per_s;
+            let _ = record.ref_epoch.day;
+            let _ = record.ref_epoch.sec;
+            let _ = record.flags;
+            let _ = record.has_rv();
+            let _ = record.has_name();
+            let _ = record.catalog_kind();
+            let _ = record.name.len();
+        }
+    }
+    for record in bank.iter().take(8) {
+        let _ = record.source_id;
+        let _ = record.name.len();
+    }
+    for id in [0u64, 1, u64::from(u32::MAX), u64::MAX] {
+        let _ = bank.find_index(id);
+        if let Some(record) = bank.find_by_source_id(id) {
+            let _ = record.index;
+        }
     }
 }
 

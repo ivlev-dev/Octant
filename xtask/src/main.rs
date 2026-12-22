@@ -31,6 +31,7 @@ mod planetary;
 mod sha256;
 mod spec;
 mod spk;
+mod stars;
 mod sums;
 mod validate;
 mod vsop87;
@@ -54,6 +55,7 @@ commands:
   jpl <command>           alias of spk (convert)
   catalog <command>       small-body catalog OCTCAT1 (build, verify, inspect)
   pck <command>           lunar PCK converter (inspect, convert, check)
+  stars <command>         star catalog OCTSTR1 converter (inspect, convert, check)
   erfa <command>          ERFA v2.0.1 table generator (gen, check)
 
 options:
@@ -119,6 +121,12 @@ fn run() -> Result<(), String> {
 
     if arguments.first().map(String::as_str) == Some("pck") {
         let report = pck::run_cli(&arguments[1..])?;
+        print!("{report}");
+        return Ok(());
+    }
+
+    if arguments.first().map(String::as_str) == Some("stars") {
+        let report = stars::run_cli(&arguments[1..])?;
         print!("{report}");
         return Ok(());
     }
@@ -226,6 +234,7 @@ mod tests {
         assert!(USAGE.contains("jpl"));
         assert!(USAGE.contains("catalog"));
         assert!(USAGE.contains("pck"));
+        assert!(USAGE.contains("stars"));
         assert!(USAGE.contains("erfa"));
     }
 }

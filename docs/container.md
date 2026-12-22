@@ -29,11 +29,13 @@
 - `bank_kind = 4` (**вспомогательная таблица**): 128-байтовый заголовок
   `OCTAUX1` (`bank_version = 1`) + обязательная область данных
   (`data_off`/`data_len`), опциональный TLV `OCTEXT1` и (в схеме 1 не
-  используется) `aux_index`. Реализована схема `(aux_kind = 3, aux_schema =
-  1)` — PCK-ориентация (`OCTPCK1`, углы Эйлера-Чебышёва). Известные, но не
-  поддержанные виды/схемы (EOP, leap seconds, звёздный каталог, иные
+  используется) `aux_index`. Реализованы схемы `(aux_kind = 3, aux_schema =
+  1)` — PCK-ориентация (`OCTPCK1`, углы Эйлера-Чебышёва) и `(aux_kind = 4,
+  aux_schema = 1)` — звёздный каталог (`OCTSTR1`, 13 SoA-колонок и пул имён).
+  Известные, но не поддержанные виды/схемы (EOP, leap seconds, иные
   `aux_schema`) отклоняются типизированно `UnsupportedAuxSchema`; неизвестный
-  `aux_kind` — `UnsupportedAuxKind`. Подробно — §4.3 и [`pck.md`](pck.md).
+  `aux_kind` — `UnsupportedAuxKind`. Подробно — §4.3, [`pck.md`](pck.md) и
+  [`stars.md`](stars.md).
 
 Старые контейнеры отклоняются: v1..v5, старые схемы членов и
 `OCTBANK4`/`OCTNUM4` завершаются ошибкой
@@ -219,7 +221,8 @@
   `bank_mode == aux_kind`), `term_count > 0`, `term_len` кратен 64;
   `validity_start/end` конечны и упорядочены (для каталога — диапазон эпох
   элементов или `0..0`, если элементов нет; для `OCTAUX1` PCK — совпадают с
-  покрытием payload в JD TDB в пределах `1e-8` суток). `OCTCAT1` требует
+  покрытием payload в JD TDB в пределах `1e-8` суток; для `OCTAUX1` star —
+  диапазон эпох `ref_epoch` записей в JD TDB в пределах `1e-8` суток). `OCTCAT1` требует
   также `bank_kind = 3`, `bank_mode = 1`, `term_schema = 9`; `OCTAUX1`
   требует `bank_kind = 4`, `term_schema = 9`.
 - **Численные** секции должны иметь `coordinate_system = 1` (XYZ),
@@ -625,16 +628,18 @@ reserved = 0 (u32)
 
 ## 4.3. Вспомогательный банк `OCTAUX1` (`bank_kind = 4`)
 
-Реализована единственная схема — **PCK orientation**:
+Реализованы две схемы: **PCK orientation** (`aux_kind = 3`,
+`aux_schema = 1`, payload `OCTPCK1`) и **звёздный каталог** (`aux_kind = 4`,
+`aux_schema = 1`, payload `OCTSTR1`):
 
 | Поле | Значение |
 |---|---|
 | `bank_kind` | `4` |
 | `bank_version` | `1` |
-| `aux_kind` (`AuxKind`) | `1` EOP, `2` LeapSeconds, `3` PckOrientation, `4` StarCatalog; поддерживается только `3` |
+| `aux_kind` (`AuxKind`) | `1` EOP, `2` LeapSeconds, `3` PckOrientation, `4` StarCatalog; поддерживаются `3` и `4` |
 | `service_id` (`section.series_id`) | `2` EOP, `3` LeapSeconds, `4` PCK orientation, `5` StarCatalog (каталог — `1`) |
-| `section.bank_mode` | равен `aux_kind` (`3` для PCK) |
-| `aux_schema` | `1` — Chebyshev Euler angles (`OCTPCK1`); для `aux_kind = 3` иное значение и любые схемы EOP/leap/star → `UnsupportedAuxSchema` |
+| `section.bank_mode` | равен `aux_kind` (`3` для PCK, `4` для звёздного каталога) |
+| `aux_schema` | `1` — Chebyshev Euler angles (`OCTPCK1`) для `aux_kind = 3`; `1` — ICRS astrometry SoA (`OCTSTR1`) для `aux_kind = 4`; иное значение и любые схемы EOP/leap → `UnsupportedAuxSchema` |
 
 Заголовок `OCTAUX1` — 128 байт, little-endian: magic `OCTAUX1\0` (0..8),
 `bank_version = 1` (8), `header_len = 128` (10), `bank_kind = 4` (12),
@@ -654,8 +659,12 @@ section.term_len == bank.len()`, кратно 64; `data_off >= 128` выровн
 `UnsupportedExtensionTag`). Неизвестный `aux_kind` → `UnsupportedAuxKind`;
 известный, но с иной схемой → `UnsupportedAuxSchema`; структурные ошибки —
 `CorruptAuxBank`; `NaN`/`±Inf` в payload-полях — `NonFiniteAuxValue { aux_kind,
-row, field }` (`field`: 0/1 — `coverage_start_et`/`coverage_end_et`, 2–4 —
-`start_et`/`end_et`/`interval_et`, 5–7 — коэффициенты `phi`/`theta`/`psi`).
+row, field }`. Коды `field` зависят от `aux_kind`: для PCK (`3`) — `0/1` —
+`coverage_start_et`/`coverage_end_et`, `2–4` — `start_et`/`end_et`/
+`interval_et`, `5–7` — коэффициенты `phi`/`theta`/`psi`; для звёздного
+каталога (`4`) — `0` RA, `1` Dec, `2` `pm_ra_cosdec`, `3` `pm_dec`, `4`
+parallax, `5` RV, `6` `ref_epoch_sec`, `7/8` `epoch_min/max_sec` заголовка
+(`row = 0` для полей заголовка).
 
 Для `(aux_kind = 3, aux_schema = 1)` область данных — payload `OCTPCK1`:
 
@@ -700,8 +709,50 @@ coverage_et, segment, segments, raw_bytes}`; `PckSegment` — геттеры
 Секция и контейнер дают `Section::aux_bank`, `Section::pck_bank`,
 `Container::aux_bank(index)`, `Container::pck_bank(index)`, `TermView::Aux`.
 `Container::parse` валидирует `OCTAUX1` нетерпеливо (как `OCTCAT1`);
-`OCTCAT1` не изменён. Формат/конвертер/рантайм и ограничения —
+`OCTCAT1` не изменён. Формат/конвертер/рантайм и ограничения PCK —
 [`pck.md`](pck.md) и [`design/pck-aux.md`](design/pck-aux.md).
+
+### 4.3.1. Payload `OCTSTR1` (`aux_kind = 4`, `aux_schema = 1`)
+
+Звёздный каталог использует ту же оболочку `OCTAUX1` (`aux_kind = 4`,
+`aux_schema = 1`, `service_id = 5`, `bank_mode = 4`, `aux_index = 0/0`,
+`flags = 0`, `required_features = 0`). Payload — 128-байтовый заголовок
+`OCTSTR1\0` (`payload_version = 1`, `header_len = 128`, `flags = 0`,
+`representation = frame = time_scale = epoch_encoding = 1`,
+`entry_count ∈ 1..=10 000 000`, `astrometry_off = 128`, `astrometry_len`,
+`name_pool_off/len`, `epoch_min/max` split-TDB day i32 + sec f64, `reserved`
+88..128 = 0). За ним идут 13 SoA-колонок, каждая выровнена на 8 Б, блок
+дополнен нулями до кратности 64 Б, затем опциональный канонический UTF-8 пул
+имён:
+
+| # | Колонка | Тип | Единицы/флаги |
+|---:|---|---|---|
+| 0 | `source_id` | `u64` | HIP или Gaia id, `> 0`, строго возрастает (бинарный поиск) |
+| 1 | `ra_rad` | `f64` | ICRS, `[0, 2π)` |
+| 2 | `dec_rad` | `f64` | `[-π/2, π/2]` |
+| 3 | `pm_ra_cosdec_rad_per_year` | `f64` | `μ_α* = cosδ·dα/dt`, рад/год |
+| 4 | `pm_dec_rad_per_year` | `f64` | `μ_δ`, рад/год |
+| 5 | `parallax_arcsec` | `f64` | угл. сек; отрицательный/нулевой допустим |
+| 6 | `radial_velocity_km_per_s` | `f64` | км/с; при `HAS_RV = 0` ровно `0.0` |
+| 7 | `ref_epoch_day_tdb` | `i32` | день от 2000-01-01 (MJD 51544) |
+| 8 | `ref_epoch_sec_tdb` | `f64` | `[0, 86 400)` |
+| 9 | `flags` | `u8` | `0x01` `HAS_RV`, `0x02` `HAS_NAME`, `0x0C` catalog kind (`0` other, `1` Hipparcos, `2` Gaia, `3` запрещено) |
+| 10 | `name_off` | `u32` | смещение в пуле (`0` без имени) |
+| 11 | `name_len` | `u16` | `0` или `1..=256` UTF-8 без управляющих символов |
+| 12 | `reserved_u16` | `u16` | `0` |
+
+Лимиты: `MAX_STAR_ENTRIES = 10_000_000`, `MAX_STAR_NAME_LEN = 256`,
+`MAX_STAR_NAME_POOL_BYTES = 64 МиБ`, `|pm| <= 1e-3` рад/год,
+`|parallax| <= 1e4` угл. сек, `|rv| <= 1e5` км/с. Секция хранит
+`validity_start/end` как диапазон `ref_epoch` записей в JD TDB (сверка в
+пределах `1e-8` суток). API: `StarCatalogBank::{parse, len, is_empty,
+entry_count, get, iter, source_id, find_index, find_by_source_id,
+epoch_bounds, raw_bytes, name_pool}`, `StarRecord`, `StarEpoch`, `Stars`;
+`AuxBank::star_catalog`, `Section::star_catalog`, `Container::star_catalog`.
+Контейнер с этим банком (обычно `stars.octant`, имя в
+`ALLOWED_FILE_NAMES`) читается `octant-stars` (`StarCatalog`, `File`);
+полный формат, ошибки и ограничения — [`stars.md`](stars.md) и
+[`design/star-catalog.md`](design/star-catalog.md).
 
 ## 5. Опциональный индекс контейнера `OCTIDX1`
 
@@ -832,8 +883,8 @@ model_pars/coverage/SHA-256` переносятся в метаданные; н�
    `bank_kind = 3/4` — все служебные поля/расширение нулевые, `series_id != 0`
    (каталог — `series_id = 1`, `bank_mode = 1`; `OCTAUX1` —
    `bank_mode == aux_kind`, `series_id == service_id(aux_kind)`); полная
-   валидация `CatalogBank`/`AuxBank` (включая `OCTPCK1` для `aux_kind = 3`,
-   `aux_schema = 1`) выполняется здесь же;
+   валидация `CatalogBank`/`AuxBank` (включая `OCTPCK1` для `aux_kind = 3`
+   и `OCTSTR1` для `aux_kind = 4`, `aux_schema = 1`) выполняется здесь же;
 3. байты банков: заголовок/флаги/плоскости/инварианты нулевой плоскости
    `OCTBANK5`, правила чередующегося `SC`, владение/равенство общей таблицы,
    `args_count` 1..=65 536, индексы `u16`, конечные `f64`, нулевое хвостовое
@@ -843,10 +894,12 @@ model_pars/coverage/SHA-256` переносятся в метаданные; н�
    `OCTCAT1` (заголовок/SoA/строки/отсортированные индексы), `OCTAUX1`
    (`OCTAUX1`/`OCTPCK1`: заголовки, ID службы, раскладка, дескрипторы,
    покрытие, конечность коэффициентов, порядок/неперекрытие сегментов,
-   `section.validity` против покрытия), строго возрастающие неперекрывающиеся
-   дескрипторы или временные метки, нулевые разрывы/дополнение; проверка
-   `OCTEXT1` (`required_features = 0`, неизвестный критический тег →
-   `UnsupportedExtensionTag`);
+   `section.validity` против покрытия; `OCTAUX1`/`OCTSTR1`: заголовок,
+   13 SoA-колонок, выравнивание/нулевые промежутки, сортировка и диапазоны
+   `source_id`, флаги, имена/UTF-8/пул, `epoch_min/max` и `section.validity`),
+   строго возрастающие неперекрывающиеся дескрипторы или временные метки,
+   нулевые разрывы/дополнение; проверка `OCTEXT1` (`required_features = 0`,
+   неизвестный критический тег → `UnsupportedExtensionTag`);
 4. отсортированные строго возрастающие ключи секций, согласованность
    аналитики по телам (система/координата/единицы/шкала времени/валидность),
    непересечение диапазонов членов в порядке таблицы, валидацию blob индекса;
@@ -1056,8 +1109,9 @@ v6, 10 941 680 064 Б, JD −3 100 000…8 000 000, SPK type 20/2, те же ц�
   идентичны `OCTBANK4`; заголовки/записи секций остались 128-байтовыми.
   `OCTCAT1` — новый служебный банк (`bank_kind = 3`); `OCTAUX1`
   (`bank_kind = 4`) реализован для PCK-ориентации (`aux_kind = 3`,
-  `aux_schema = 1`); остальные известные `aux_kind`/схемы отклоняются
-  `UnsupportedAuxSchema`, неизвестные — `UnsupportedAuxKind`. Старые
+  `aux_schema = 1`) и звёздного каталога (`aux_kind = 4`, `aux_schema = 1`);
+  EOP/leap и иные схемы отклоняются `UnsupportedAuxSchema`, неизвестные —
+  `UnsupportedAuxKind`. Старые
   v6-контейнеры с `bank_kind = 4`, не являющиеся валидным `OCTAUX1`,
   отклоняются `CorruptAuxBank`/`UnsupportedAuxKind`/`UnsupportedAuxSchema`.
 - Ключ сортировки секций —
@@ -1069,5 +1123,6 @@ v6, 10 941 680 064 Б, JD −3 100 000…8 000 000, SPK type 20/2, те же ц�
   `series_id = 1`).
 - Имя архива `octant-data-v6.tar.zst` относится к `format_version = 6`,
   `term_schema = 9` контейнера и содержит только контейнеры VSOP87 и
-  ELP2000-82B; архив v5 заменён и удалён. Каталог малых тел и внешние
-  численные источники в архив не входят.
+  ELP2000-82B; архив v5 заменён и удалён. Каталог малых тел, звёздный
+  каталог (`stars.octant`, Hipparcos-2/Gaia) и внешние численные источники
+  в архив не входят и являются fetch-only локальными артефактами.

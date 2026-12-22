@@ -32,8 +32,9 @@
 //!  * `bank_kind = 3`: the 256-byte [`CatalogBank`] header (`OCTCAT1`,
 //!    `bank_version = 1`, schema 1) for small-body catalogs;
 //!  * `bank_kind = 4`: the 128-byte [`AuxBank`] header (`OCTAUX1`,
-//!    `bank_version = 1`) for auxiliary tables (implemented schema: PCK
-//!    orientation [`PckBank`], `aux_kind = 3`, `aux_schema = 1`; unknown
+//!    `bank_version = 1`) for auxiliary tables (implemented schemas: PCK
+//!    orientation [`PckBank`], `aux_kind = 3`, `aux_schema = 1`; star catalog
+//!    [`crate::StarCatalogBank`], `aux_kind = 4`, `aux_schema = 1`; unknown
 //!    kinds/schemas return typed [`DataError::UnsupportedAuxKind`]/
 //!    [`DataError::UnsupportedAuxSchema`]).
 //!
@@ -72,6 +73,7 @@ use crate::ids::{
 };
 use crate::index::ContainerIndex;
 use crate::numeric::{NumericBank, parse_numeric_bank};
+use crate::star::StarCatalogBank;
 
 /// Container magic bytes.
 pub const MAGIC: [u8; 8] = *b"OCTANT\0\0";
@@ -871,6 +873,18 @@ impl<'a> Section<'a> {
         self.aux_bank()?.pck_orientation()
     }
 
+    /// Returns the validated star catalog payload (`OCTSTR1`) of this
+    /// auxiliary section.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Section::aux_bank`] and
+    /// [`DataError::UnsupportedAuxSchema`] when the section is not a star
+    /// catalog bank (`aux_kind = 4`, `aux_schema = 1`).
+    pub fn star_catalog(&self) -> Result<StarCatalogBank<'a>, DataError> {
+        self.aux_bank()?.star_catalog()
+    }
+
     /// Returns whether the raw service-reserved section bytes are all zero.
     pub(crate) fn service_reserved_zero(&self) -> bool {
         self.raw
@@ -1293,6 +1307,27 @@ impl<'a> Container<'a> {
             .section(section_index)
             .ok_or(DataError::InvalidSection)?;
         section.pck_bank()
+    }
+
+    /// Returns the validated star catalog payload (`OCTSTR1`) of the service
+    /// section with `series_id = 5` (`service_id::STAR_CATALOG`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataError::InvalidSection`] when no star catalog service
+    /// section exists, [`DataError::UnsupportedBankKind`] when the service
+    /// section is not an auxiliary table bank, or any error of
+    /// [`Section::star_catalog`].
+    pub fn star_catalog(&self) -> Result<StarCatalogBank<'a>, DataError> {
+        let section = self
+            .service(crate::ids::service_id::STAR_CATALOG)
+            .ok_or(DataError::InvalidSection)?;
+        if section.bank_kind != BankKind::AuxTable.id() {
+            return Err(DataError::UnsupportedBankKind {
+                found: section.bank_kind,
+            });
+        }
+        section.star_catalog()
     }
 
     /// Finds a service section by its `service_id` (`section.series_id`) in

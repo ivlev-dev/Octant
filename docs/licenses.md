@@ -20,6 +20,11 @@ Octant различает три вещи, которые часто смеши�
 | Исходники ERFA v2.0.1 | `data/erfa/` | `BSD-3-Clause` (Copyright (C) 2013-2021, NumFOCUS Foundation; происхождение SOFA) | Да, побайтово с оригинальным `LICENSE`; **не** в `.crate` |
 | Сгенерированные таблицы и портированный код ERFA | `crates/octant-time/src/tables.rs`, `crates/octant-frames/src/tables.rs`, `crates/octant-frames/src/tables_2000a.rs` (из `nut00a.c`), портированные формулы в `octant-time`/`octant-frames`/`octant-apparent`/`octant-observer` | производные ERFA под `BSD-3-Clause`; не перелицензируются под `MIT OR Apache-2.0` | Да, в `.crate` вместе с `LICENSE-ERFA` (копии также в `octant-apparent`/`octant-observer`) |
 | Код `octant-stars` | `crates/octant-stars/**` | `MIT OR Apache-2.0` (собственный код; ERFA не используется) | Да, как код |
+| Hipparcos-2 (CDS I/311, van Leeuwen 2007) | загружается `scripts/fetch-star-catalog.sh --hipparcos` в кэш вне git | в `ReadMe` нет явной открытой лицензии; статус неясен; атрибуция van Leeuwen 2007 / CDS I/311 | **Нет**, только загрузка |
+| Gaia (ESA/Gaia/DPAC) | регистрируется/загружается `scripts/fetch-star-catalog.sh` в кэш вне git | **CC BY-NC 3.0 IGO**; атрибуция ESA/Gaia/DPAC; некоммерческое использование — ответственность пользователя; полный `gaia_source` не поддерживается | **Нет**, только загрузка |
+| Производные звёздные контейнеры `stars.octant`/`hipparcos2.octant`/`gaia-subset.octant` | локальный кэш вне git (`cargo xtask stars convert`) | условия исходных данных Hipparcos-2/Gaia; Octant не перелицензирует | **Нет**, только локальный артефакт |
+| Код `octant-stars`, `xtask stars` и `scripts/fetch-star-catalog.sh` | `crates/octant-stars/**`, `xtask/src/stars/**`, `scripts/fetch-star-catalog.sh` | `MIT OR Apache-2.0` (собственный код) | Да, как код |
+| Код `octant-events` | `crates/octant-events/**` | `MIT OR Apache-2.0` (собственный код; ERFA не используется) | Да, как код |
 | EOP и leap-second данные IERS (`finals2000A`, EOP 20 C04, `leap-seconds.list`, `tai-utc.dat`) | загружаются скриптом `scripts/fetch-iers-eop.sh` в кэш вне git | продукты IERS/USNO/Paris Observatory и IERS/NIST; Octant не перелицензирует, сохраняется атрибуция и условия upstream | **Нет**, только загрузка; парсеры `octant-observer::eop` работают с байтами вызывающего |
 | Серии VSOP87 (A–E) | `data/vsop87/` | рассматриваются как общественное достояние по принятию риска; явной лицензии вышестоящего источника нет | Да, без изменений, с атрибуцией, **не** перелицензированы |
 | Серии ELP2000-82B | `data/elp82b/ELP1`…`ELP36` | рассматриваются как общественное достояние по принятию риска; явной лицензии вышестоящего источника нет | Да, без изменений, с атрибуцией, **не** перелицензированы |
@@ -45,8 +50,8 @@ Octant различает три вещи, которые часто смеши�
 `term_schema = 9`, домен `OCTANT-V6-CHUNKED-SHA256`), три манифеста
 (`manifest-vsop87.toml`, `manifest-elp82b.toml` и объединённый индекс
 `manifest.toml`, все v6), оба файла происхождения, `NOTICE` и `SHA256SUMS`.
-Текущий архив — **2 980 433 Б**, SHA-256
-`4771b56bc5614a1e8b0631835e24dec8b13867ea7c3e6446361d7a04f761ec43`. Он
+Текущий архив — **2 980 858 Б**, SHA-256
+`df6345b4ad9e1f795312296adebb8b224a35e010986245592a157d32b3356069`. Он
 никогда не содержит планетарные данные
 VSOP2013/VSOP2010/TOP2013/TOP2010, ELP/MPP02, INPOP21a, EPM2021/EPM2021H,
 данные JPL/NAIF SPK/DE, Horizons SPK малых тел, каталог MPCORB/SBDB или
@@ -353,7 +358,47 @@ Foundation; в заголовках C-файлов — 2013-2023). Оригин�
   перелицензирует данные IERS/NIST. См. [`observer.md`](observer.md) и
   [`../NOTICE`](../NOTICE).
 
-## 11. Стороннее программное обеспечение
+## 11. Hipparcos-2 и Gaia (только загрузка)
+
+Файлы **Hipparcos-2** (`ReadMe`, `hip2.dat.gz`, `hip2.dat`) и **Gaia**
+(локальный CSV/TSV/ECSV-экспорт или ответ Gaia Archive TAP), а также любые
+производные звёздные контейнеры `stars.octant`, `hipparcos2.octant`,
+`gaia-subset.octant` (`OCTAUX1`, `aux_kind = 4`, `aux_schema = 1`,
+`OCTSTR1`) **не** входят в репозиторий, `data/`, `.crate`, fuzz-корпус или
+релизный архив. Их загружает/регистрирует только
+`scripts/fetch-star-catalog.sh` (требует `--accept-license`, пишет в кэш вне
+репозитория, `.part` + атомарное переименование, `SHA256SUMS`/
+`SHA256SUMS.stars`/`manifest.json`); `cargo xtask stars convert` отказывается
+писать в git/`data/`/`dist/`/`.crate`. Библиотека и `xtask` не ходят в сеть.
+
+- **Hipparcos-2** — CDS I/311, van Leeuwen F., 2007, A&A **474**, 653.
+  Источник: <https://cdsarc.cds.unistra.fr/viz-bin/cat/I/311>; в проверочной
+  сессии 2026-12-22 канонический FTP-путь отдавал HTTP 404, скрипт
+  закрепляет зеркало VizieR CfA
+  <https://vizier.cfa.harvard.edu/ftp/cats/I/311/> (pinned размеры/SHA-256:
+  `ReadMe` 10 375 Б, `hip2.dat.gz` 8 977 907 Б, `hip2.dat` 32 673 535 Б).
+  В `ReadMe` нет явного текста открытой лицензии; статус неясен. Проект
+  рассматривает данные как доступные только через загрузку с атрибуцией
+  van Leeuwen (2007)/CDS I/311; не коммитить, не вендорить, не включать в
+  архив/крейты и не распространять без собственной юридической оценки.
+  Данные происходят из миссии ESA Hipparcos.
+- **Gaia** — ESA/Gaia/DPAC,
+  <https://www.cosmos.esa.int/web/gaia-users/license>: **CC BY-NC 3.0 IGO**.
+  Требуется атрибуция ESA/Gaia/DPAC; некоммерческое использование —
+  ответственность пользователя; Octant не перелицензирует данные. Скрипт
+  принимает только локальный файл ≤ 256 МиБ (`--gaia-file`) или одну
+  ADQL-выборку с ровно одним `TOP N` (по умолчанию до 200 000, потолок
+  10 000 000; `--gaia-query`, один HTTPS GET, без пагинации); полный
+  `gaia_source` не скачивается и не поддерживается. URL/запрос/лицензия
+  сохраняются в `manifest.json` и метаданных контейнера.
+- **Скрипт и конвертер** `scripts/fetch-star-catalog.sh`, `xtask stars`,
+  `octant-stars` и изменения `octant-data` распространяются под
+  `MIT OR Apache-2.0`; это не перелицензирует Hipparcos-2/Gaia или
+  производные контейнеры. `octant-stars` не содержит ERFA-кода/таблиц и
+  `LICENSE-ERFA` не требует. Подробности — [`stars.md`](stars.md) и
+  `NOTICE`.
+
+## 12. Стороннее программное обеспечение
 
 Используются только разрешительные зависимости. Опциональные фичи подключают:
 
@@ -370,7 +415,7 @@ Foundation; в заголовках C-файлов — 2013-2023). Оригин�
 авторитетного списка. Их тексты лицензий в этом репозитории не
 воспроизводятся.
 
-## 12. Малые тела: MPCORB, SBDB и Horizons (только загрузка)
+## 13. Малые тела: MPCORB, SBDB и Horizons (только загрузка)
 
 - **MPCORB** (<https://minorplanetcenter.net/>) — выгрузка Minor Planet
   Center. Условия использования/авторские права MPC требуют указания
@@ -393,15 +438,18 @@ Foundation; в заголовках C-файлов — 2013-2023). Оригин�
   перелицензирует MPC/SBDB/Horizons-данные и производные контейнеры. См.
   [`small-bodies.md`](small-bodies.md) и `NOTICE`.
 
-## 13. Чек-лист распространения
+## 14. Чек-лист распространения
 
 Перед публикацией форка, архива или контейнера:
 
 1. Сохраняйте `NOTICE`, `PROVENANCE-vsop87.md`, `PROVENANCE-elp82b.md`,
    `data/erfa/PROVENANCE.md` и `LICENSE-ERFA` (в корне и в `octant-time`,
    `octant-frames`, `octant-apparent`, `octant-observer`);
-   `octant-pck` собственных ERFA-файлов/таблиц не содержит и `LICENSE-ERFA`
-   не требует.
+   `octant-pck`, `octant-stars` и `octant-events` собственных
+   ERFA-файлов/таблиц не содержат и `LICENSE-ERFA` не требуют.
+   При изменении `NOTICE` релизный архив `octant-data-v6.tar.zst`
+   пересобирается, а его размер/SHA-256 в `dist/SHA256SUMS`
+   синхронизируются.
 2. **Не** перелицензируйте данные под MIT/Apache или любую другую лицензию
    кода.
 3. **Не** добавляйте файлы, контейнеры или производные коэффициенты
@@ -430,5 +478,11 @@ Foundation; в заголовках C-файлов — 2013-2023). Оригин�
     загружайте их только `scripts/fetch-lunar-pck.sh --accept-license` в кэш
     вне репозитория и сохраняйте атрибуцию ИПА РАН/IMCCE/NASA/JPL; EPM2021H и
     INPOP21a m1000 `.bpc` не проверялись и не загружаются скриптом.
-11. Проведите собственную юридическую оценку; этот документ не является
+11. Не включайте в git/`data/`/архив/крейты Hipparcos-2 (`hip2.dat*`,
+    `ReadMe`), Gaia-выгрузки/ответы TAP и производные `stars.octant`/
+    `hipparcos2.octant`/`gaia-subset.octant`; загружайте их только
+    `scripts/fetch-star-catalog.sh --accept-license` в кэш вне репозитория и
+    сохраняйте атрибуцию van Leeuwen (2007)/CDS I/311 и ESA/Gaia/DPAC и
+    условия CC BY-NC 3.0 IGO для Gaia; полный `gaia_source` не скачивайте.
+12. Проведите собственную юридическую оценку; этот документ не является
     юридической консультацией.

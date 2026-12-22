@@ -19,8 +19,13 @@
 `OCTANT-V6-CHUNKED-SHA256`, опциональным индексом `OCTIDX1` и опциональным
 TLV-расширением `OCTEXT1` в зарезервированных полях заголовков банков,
 банком каталога `OCTCAT1` (`bank_kind = 3`), служебным банком `OCTAUX1`
-(`bank_kind = 4`) и PCK-полезной нагрузкой `OCTPCK1` (`aux_kind = 3`,
-`aux_schema = 1`; остальные известные `aux_kind`/схемы — типизированный
+(`bank_kind = 4`) и полезными нагрузками `OCTPCK1` (`aux_kind = 3`,
+`aux_schema = 1`) и `OCTSTR1` (`aux_kind = 4`, `aux_schema = 1`; парсер
+`octant-data`/`octant-stars` его поддерживает, но текущие fuzz-цели и
+`fuzz_like` обходят `StarCatalogBank` (`walk_star_catalog`: `get`/`iter`/
+`find_index`/`find_by_source_id`/аксессоры), а `make-corpus.py` содержит
+синтетическое семя `synthetic/star-catalog.octant` (`OCTAUX1` `aux_kind = 4`
++ `OCTSTR1`); EOP/leap и остальные известные схемы — типизированный
 `UnsupportedAuxSchema`, неизвестные — `UnsupportedAuxKind`).
 Старые контейнеры v1..v5 отклоняются типизированной ошибкой
 `UnsupportedVersion { found, supported: 6 }`; v5-байты
@@ -54,7 +59,7 @@ fuzz/
 | опциональный индекс | `synthetic/planetary-shared-index.octant` | таблицы пар/рёбер `OCTIDX1`, ссылки на секции, границы индекса |
 | численные банки | `synthetic/numeric-*.octant` | все кодировки `OCTNUM5` 1..7 (хранимая/вычисляемая скорость, нормализованная скорость, сетки и блочные индексы Lagrange/Lagrange18/Hermite/split-Hermite, MDA/type 1 с `DLSIZE = 71` и MDA/type 21 с `DLSIZE = 111`, Kepler равномерный/неравномерный, Elements 12/17), компактные фиксированные шаги записей с точной полезной нагрузкой, аксессоры записей и флаги |
 | неподдерживаемые legacy-id | `container`, `fuzz_like`, `negative/*` | `format_version = 5`, `term_schema = 8`, `bank_version = 4` и v5-домен отклоняются типизированной ошибкой; v5-семена никогда не принимаются |
-| служебные банки и расширения v6 | `container` | `OCTCAT1` (каталог) валидируется и отклоняет битые SoA/индексы/строки типизированно; `OCTAUX1`/`OCTPCK1` (PCK orientation) валидируется и обходится (`TermView::Aux`, `AuxBank`/`PckBank`, все аксессоры), ошибки — `UnsupportedAuxKind`/`UnsupportedAuxSchema`/`CorruptAuxBank`/`NonFiniteAuxValue`; `OCTEXT1` TLV валидируется (неизвестный критический тег — `UnsupportedExtensionTag`, битые длины/порядок/дополнение — `CorruptExtension`) |
+| служебные банки и расширения v6 | `container` | `OCTCAT1` (каталог) валидируется и отклоняет битые SoA/индексы/строки типизированно; `OCTAUX1`/`OCTPCK1` (PCK orientation) и `OCTAUX1`/`OCTSTR1` (звёздный каталог) валидируются и обходятся (`TermView::Aux`, `AuxBank`/`PckBank`/`StarCatalogBank`, все аксессоры, включая бинарный поиск и итератор), ошибки — `UnsupportedAuxKind`/`UnsupportedAuxSchema`/`CorruptAuxBank`/`NonFiniteAuxValue`; `OCTEXT1` TLV валидируется (неизвестный критический тег — `UnsupportedExtensionTag`, битые длины/порядок/дополнение — `CorruptExtension`) |
 
 Генератор корпуса записывает префиксы на каждой структурной границе: 0..128 и
 поля заголовка, конец таблицы секций, начало/заголовок/конец каждого банка,
@@ -80,12 +85,13 @@ Chiron, элементы, key/id-индексы, строковый пул), с�
 полученные из синтетических v6-семян заменой версии/схемы/магии банков и
 домена чанкового корня на v5, — они обязаны отклоняться v6-парсером.
 
-Полный корпус содержит **1 689 файлов** (30 валидных корневых семян, включая
-`synthetic/catalog-chiron.octant`, `pck-orientation.octant` и
-`pck-orientation-multi.octant`, 4 v5-негативных корня и их префиксы;
-`vsop87: 235`, `elp82b: 41`, `synthetic: 1181`, `negative: 232`; ~9,37 МБ;
-98 PCK-файлов — 2 корня + 96 префиксов, 33 936 Б); он остаётся в районе
-низких двузначных мегабайт. Синтетические контейнеры не содержат реальных
+Закоммиченный корпус содержит **1 738 файлов** (31 валидное корневое семя,
+включая `synthetic/catalog-chiron.octant`, `synthetic/star-catalog.octant`,
+`pck-orientation.octant` и `pck-orientation-multi.octant`, 4 v5-негативных
+корня и их префиксы; `vsop87: 235`, `elp82b: 41`, `synthetic: 1230`,
+`negative: 232`; 9 388 943 Б; 98 PCK-файлов — 2 корня + 96 префиксов,
+33 936 Б; группа `star-catalog` — 49 файлов: корень и 48 префиксов); он
+остаётся в районе низких двузначных мегабайт. Синтетические контейнеры не содержат реальных
 значений эфемерид; они существуют потому,
 что планетарные контейнеры IMCCE, серии ELP/MPP02, ядра INPOP21a/EPM, лунные
 PCK `.bpc/.tf` и JPL DE доступны только через загрузку и не могут быть
@@ -93,6 +99,16 @@ PCK `.bpc/.tf` и JPL DE доступны только через загрузк
 `DAF/PCK `. Синтетические PCK-семена входят в корпус; `OCTAUX1`/`OCTPCK1`
 валидируются и обходятся (`TermView::Aux`, `AuxBank`/`PckBank`) как в
 `fuzz/fuzz_targets/common.rs`, так и в `fuzz_like` (`fuzz/fuzz_like/src/main.rs`).
+Синтетическое звёздное семя `synthetic/star-catalog.octant` (`OCTAUX1` с
+`aux_kind = 4`, `aux_schema = 1`, payload `OCTSTR1`; префиксы генерируются
+автоматически) входит в закоммиченный корпус и создаётся `make-corpus.py`;
+`fuzz/fuzz_targets/common.rs` и `fuzz_like/src/main.rs` обходят
+`StarCatalogBank` (`walk_star_catalog`), а словарь `fuzz/octant.dict`
+дополнен `OCTSTR1\0` и пробами флагов/полей звёздного каталога. Реальные
+Hipparcos-2/Gaia в корпус не добавляются — только синтетика. Число файлов и
+размер в этом README соответствуют текущему корпусу; после локального
+изменения семян перегенерируйте его командой
+`python3 fuzz/scripts/make-corpus.py`.
 
 ## С cargo-fuzz (рекомендуется)
 

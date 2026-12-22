@@ -1213,6 +1213,200 @@ def synthetic_pck_seeds() -> dict[str, bytes]:
     }
 
 
+def star_catalog_container(entries: list[dict], metadata: bytes) -> bytes:
+    """Build a synthetic v6 container with `OCTAUX1` + `OCTSTR1` payload."""
+    count = len(entries)
+    if not 1 <= count <= 10_000_000:
+        raise ValueError("star catalog seed needs 1..=10_000_000 entries")
+    entries = sorted(entries, key=lambda entry: int(entry["source_id"]))
+
+    column_sizes = [8, 8, 8, 8, 8, 8, 8, 4, 8, 1, 4, 2, 2]
+    starts = []
+    cursor = 128
+    for size in column_sizes:
+        cursor = align(cursor, 8)
+        starts.append(cursor)
+        cursor += size * count
+    astrometry_len = align(cursor, 64) - 128
+
+    names = []
+    total_name_len = 0
+    for entry in entries:
+        name = entry.get("name", "")
+        offset = total_name_len if name else 0
+        names.append((offset, name))
+        total_name_len += len(name)
+
+    name_pool_off = 128 + astrometry_len if total_name_len else 0
+    name_pool_len = total_name_len
+    payload_len = 128 + astrometry_len + name_pool_len
+    payload = bytearray(payload_len)
+
+    min_epoch = min((int(e["epoch_day"]), float(e["epoch_sec"])) for e in entries)
+    max_epoch = max((int(e["epoch_day"]), float(e["epoch_sec"])) for e in entries)
+
+    payload[0:8] = b"OCTSTR1\0"
+    struct.pack_into("<HHIHHHH", payload, 8, 1, 128, 0, 1, 1, 1, 1)
+    struct.pack_into("<II", payload, 24, count, 0)
+    struct.pack_into(
+        "<QQQQ",
+        payload,
+        32,
+        128,
+        astrometry_len,
+        name_pool_off,
+        name_pool_len,
+    )
+    struct.pack_into(
+        "<iidd",
+        payload,
+        64,
+        min_epoch[0],
+        max_epoch[0],
+        min_epoch[1],
+        max_epoch[1],
+    )
+
+    for index, entry in enumerate(entries):
+        name_off, name = names[index]
+        flags = int(entry["flags"])
+        if name:
+            flags |= 0x02
+        values = (
+            ("<Q", 0, "source_id"),
+            ("<d", 1, "ra"),
+            ("<d", 2, "dec"),
+            ("<d", 3, "pm_ra"),
+            ("<d", 4, "pm_dec"),
+            ("<d", 5, "parallax"),
+            ("<d", 6, "rv"),
+            ("<i", 7, "epoch_day"),
+            ("<d", 8, "epoch_sec"),
+        )
+        for fmt, column, key in values:
+            value = entry[key]
+            if column == 7:
+                value = int(value)
+            elif column == 0:
+                value = int(value)
+            else:
+                value = float(value)
+            struct.pack_into(fmt, payload, starts[column] + index * column_sizes[column], value)
+        payload[starts[9] + index] = flags
+        struct.pack_into("<I", payload, starts[10] + index * 4, name_off)
+        struct.pack_into("<H", payload, starts[11] + index * 2, len(name))
+        struct.pack_into("<H", payload, starts[12] + index * 2, 0)
+
+    # Name pool starts at `name_pool_off` in the payload and is packed in order.
+    if name_pool_len:
+        pool = bytearray()
+        for _, name in names:
+            pool.extend(name.encode("utf-8"))
+        payload[name_pool_off:name_pool_off + name_pool_len] = pool
+
+    bank = bytearray(128 + len(payload))
+    bank[128:] = payload
+    bank_len = align(len(bank), 64)
+    bank.extend(bytes(bank_len - len(bank)))
+    bank[0:8] = b"OCTAUX1\0"
+    struct.pack_into("<HHHHHH", bank, 8, 1, 128, 4, 4, 1, 0)
+    struct.pack_into("<I", bank, 20, count)
+    struct.pack_into(
+        "<QQQQQQQ",
+        bank,
+        24,
+        bank_len,
+        128,
+        len(payload),
+        0,
+        0,
+        0,
+        0,
+    )
+    struct.pack_into("<Q", bank, 80, 0)
+
+    start_jd = 2_451_544.5 + min_epoch[0] + min_epoch[1] / 86_400.0
+    end_jd = 2_451_544.5 + max_epoch[0] + max_epoch[1] / 86_400.0
+    bank_offset = align(HEADER_LEN + SECTION_LEN, 64)
+    metadata_offset = align(bank_offset + bank_len, 8)
+    content_len = align(metadata_offset + len(metadata), 64)
+    container = bytearray(content_len)
+    container[0:8] = b"OCTANT\0\0"
+    struct.pack_into("<H", container, 8, FORMAT_VERSION)
+    struct.pack_into("<H", container, 10, HEADER_LEN)
+    struct.pack_into("<I", container, 12, 0x0102_0304)
+    struct.pack_into("<I", container, 16, 1)  # metadata flag; seal sets chunked
+    struct.pack_into("<Q", container, 24, content_len)
+    struct.pack_into("<Q", container, 32, HEADER_LEN)
+    struct.pack_into("<Q", container, 40, SECTION_LEN)
+    struct.pack_into("<I", container, 48, 1)
+    struct.pack_into("<QQ", container, 88, metadata_offset, len(metadata))
+
+    base = HEADER_LEN
+    struct.pack_into("<H", container, base + 8, TERM_SCHEMA)
+    container[base + 10] = 4  # aux table section
+    struct.pack_into("<dd", container, base + 16, start_jd, end_jd)
+    struct.pack_into("<QQQ", container, base + 32, bank_offset, bank_len, count)
+    struct.pack_into("<I", container, base + 64, 5)  # star catalog service id
+    struct.pack_into("<H", container, base + 68, 4)  # aux_kind = 4 (bank_mode)
+
+    container[bank_offset:bank_offset + bank_len] = bank
+    container[metadata_offset:metadata_offset + len(metadata)] = metadata
+    return seal_container(container)
+
+
+def synthetic_star_seeds() -> dict[str, bytes]:
+    entries = [
+        {
+            "source_id": 32349,
+            "ra": 1.7678185359,
+            "dec": -0.2916993748,
+            "pm_ra": -2.6471311802261773e-6,
+            "pm_dec": -5.929610689546401e-6,
+            "parallax": 0.37921,
+            "rv": 0.0,
+            "epoch_day": -3196,
+            "epoch_sec": 48600.0,
+            "flags": 0x04,  # Hipparcos, HAS_NAME added by the writer
+            "name": "HIP 32349",
+        },
+        {
+            "source_id": 91262,
+            "ra": 4.8735545728,
+            "dec": 0.6768909262,
+            "pm_ra": 9.741846108215017e-7,
+            "pm_dec": 1.387682199439825e-6,
+            "parallax": 0.13023,
+            "rv": 0.0,
+            "epoch_day": -3196,
+            "epoch_sec": 48600.0,
+            "flags": 0x04,
+            "name": "HIP 91262",
+        },
+        {
+            "source_id": 2947050466531873024,
+            "ra": 1.7677851035758358,
+            "dec": -0.2918353265829168,
+            "pm_ra": -2.237756958776532e-6,
+            "pm_dec": -4.433716238562344e-6,
+            "parallax": 0.37448958852876103,
+            "rv": -5.0,
+            "epoch_day": 5844,
+            "epoch_sec": 43200.0,
+            "flags": 0x09,  # Gaia | HAS_RV
+            "name": "",
+        },
+    ]
+    metadata = (
+        b'{"format_version":6,"term_schema":9,'
+        b'"generator":"fuzz/scripts/make-corpus.py",'
+        b'"source":"synthetic star catalog",'
+        b'"bank_magic":"OCTAUX1","payload_magic":"OCTSTR1",'
+        b'"entry_count":3}'
+    )
+    return {"star-catalog.octant": star_catalog_container(entries, metadata)}
+
+
 def synthetic_numeric_seeds() -> dict[str, bytes]:
     seeds: dict[str, bytes] = {}
     seeds["numeric-enc1-derived.octant"] = build_enc1(False)
@@ -1334,6 +1528,7 @@ def main() -> int:
     }
     synthetic_seeds.update(synthetic_numeric_seeds())
     synthetic_seeds.update(synthetic_pck_seeds())
+    synthetic_seeds.update(synthetic_star_seeds())
     for name, seed in synthetic_seeds.items():
         written += write_seed(output / "synthetic", name, seed)
         for offset in boundaries(seed):

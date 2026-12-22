@@ -7,11 +7,12 @@ use crate::LoadError;
 /// Container file names accepted by [`crate::DataRoot::open`].
 ///
 /// VSOP87A–E and ELP2000-82B are bundled with the data archive; the four
-/// planetary containers, `jpl_de.octant` (JPL DE numerical v4) and
-/// `lunar.octant` (lunar PCK orientation, `OCTAUX1`) are fetch-only
-/// (see `NOTICE`/`docs/jpl.md`) but are legitimate container names of this
-/// workspace, so a data directory populated by `cargo xtask planetary convert`,
-/// `cargo xtask jpl convert` or `cargo xtask pck convert` resolves them
+/// planetary containers, `jpl_de.octant` (JPL DE numerical v4),
+/// `lunar.octant` (lunar PCK orientation, `OCTAUX1`) and `stars.octant`
+/// (star catalog, `OCTAUX1`) are fetch-only (see `NOTICE`/`docs/jpl.md`) but
+/// are legitimate container names of this workspace, so a data directory
+/// populated by `cargo xtask planetary convert`, `cargo xtask jpl convert`,
+/// `cargo xtask pck convert` or `cargo xtask stars convert` resolves them
 /// through the same allowlist.
 pub const ALLOWED_FILE_NAMES: &[&str] = &[
     "vsop87a.octant",
@@ -30,6 +31,7 @@ pub const ALLOWED_FILE_NAMES: &[&str] = &[
     "jpl_de.octant",
     "small-bodies.octant",
     "lunar.octant",
+    "stars.octant",
 ];
 
 /// Returns whether `name` is one of the bundled container file names.
@@ -105,6 +107,7 @@ mod tests {
             "elpmpp02-de405.octant",
             "small-bodies.octant",
             "lunar.octant",
+            "stars.octant",
         ] {
             assert!(is_allowed_file_name(name), "rejected {name:?}");
             assert!(validate_file_name(name).is_ok(), "invalid {name:?}");
@@ -131,6 +134,11 @@ mod tests {
             "lunar.octant.bak",
             "Lunar.octant",
             "moon.octant",
+            "stars.octant.bak",
+            "stars.octant.tmp",
+            "Stars.octant",
+            "star.octant",
+            "stars.log",
         ] {
             assert!(!is_allowed_file_name(name), "accepted {name:?}");
         }

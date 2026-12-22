@@ -34,8 +34,11 @@
 //!   `frames`, off by default). The optional `frames-iau2000a` feature enables
 //!   the implemented IAU 2006/2000A tables (and propagates `iau2000a` to
 //!   `octant-apparent`/`octant-observer`).
-//! * `octant_stars` — minimal `Star`/`CatalogEpoch` types, re-exported as
-//!   [`stars`] with the `apparent` feature.
+//! * `octant_stars` — star catalog astrometry (`Star`/`CatalogEpoch`),
+//!   zero-copy catalog loader (`StarCatalog`/`StarEntry`) and the `std` file
+//!   loader (`File`, `stars.octant`, `OCTANT_STARS_FILE`), re-exported as
+//!   [`stars`] with the `apparent` feature; `std`/`mmap`/`copy-fallback`
+//!   propagate from the facade.
 //! * `octant_apparent` — astrometry, light-time, aberration, solar light
 //!   deflection and apparent places for stars and bodies, re-exported as
 //!   [`apparent`] (feature `apparent`, off by default; implies `frames`/`time`,
@@ -45,6 +48,11 @@
 //!   re-exported as [`observer`] (feature `observer`, off by default; implies
 //!   `apparent`; optional `std` adds owned `EopFile`/`LeapFile` and bounded file
 //!   reading; no network access or bundled IERS data).
+//! * `octant_events` — allocation-free event searches (lunar phases,
+//!   conjunctions/oppositions, minimum angular separations, greatest
+//!   elongations and geometric illumination), re-exported as [`events`]
+//!   (feature `events`, off by default; implies `apparent`; no `std`/`libm`
+//!   dependency). Its errors are `events::EventsError<E>`.
 //! * `octant_catalog` — the allocation-free small-body catalog reader and
 //!   resolver over `OCTCAT1` banks, re-exported as [`catalog`] (feature
 //!   `small-bodies`, off by default).
@@ -230,9 +238,9 @@
 //!
 //! | feature | default | effect |
 //! |---|---|---|
-//! | `std` | yes | `std` support; required by `mmap`, `simd`, `parallel`, `system`; forwards `octant-observer?/std` (owned `EopFile`/`LeapFile` and file reading) |
-//! | `mmap` | yes | memory-mapped file loading (propagates to theory crates) |
-//! | `copy-fallback` | no | read files into memory instead of mapping |
+//! | `std` | yes | `std` support; required by `mmap`, `simd`, `parallel`, `system`; forwards `octant-stars?/std` (catalog loader types) and `octant-observer?/std` (owned `EopFile`/`LeapFile` and file reading) |
+//! | `mmap` | yes | memory-mapped file loading (propagates to theory crates and `octant-stars?/mmap`) |
+//! | `copy-fallback` | no | read files into memory instead of mapping (propagates to `octant-stars?/copy-fallback`) |
 //! | `libm` | no | `no_std` math for ELP/planetary/SPK/Elements and platform-quality `sin`/`cos` beyond `LIMIT` |
 //! | `simd` | yes | runtime SIMD dispatch in `octant-series` |
 //! | `force-scalar` | no | never select a SIMD kernel |
@@ -247,17 +255,24 @@
 //! | `jpl` | no | re-export `octant-jpl` as [`jpl`] (JPL DE facade over `octant-spk`) |
 //! | `time` | no | re-export `octant-time` as [`time`] (epochs, scales, calendar, EOP) |
 //! | `frames` | no | re-export `octant-frames` as [`frames`] (implies `time`) |
-//! | `frames-iau2000a` | no | enable the implemented IAU 2006/2000A tables (`octant-frames/iau2000a`, plus `octant-apparent?/iau2000a` and `octant-observer?/iau2000a`; implies `frames`) |
+//! | `frames-iau2000a` | no | enable the implemented IAU 2006/2000A tables (`octant-frames/iau2000a`, plus `octant-apparent?/iau2000a`, `octant-observer?/iau2000a` and `octant-events?/iau2000a`; implies `frames`) |
 //! | `small-bodies` | no | re-export `octant-catalog` as [`catalog`] (small-body resolver) |
 //! | `pck` | no | re-export `octant-pck` as [`pck`] (lunar PCK orientations; implies `frames`/`time`) |
 //! | `apparent` | no | re-export `octant-apparent` as [`apparent`] and `octant-stars` as [`stars`] (implies `frames`/`time`; no `std`/`libm`) |
 //! | `observer` | no | re-export `octant-observer` as [`observer`] (EOP/leap parsers, refraction, rise/set; implies `apparent`; `std` adds `EopFile`/`LeapFile`) |
+//! | `events` | no | re-export `octant-events` as [`events`] (lunar phases, conjunctions, separations, elongations, illumination; implies `apparent`; no `std`/`libm`) |
 //!
 //! Default features are `std`, `mmap`, `simd`, all five VSOP87 variants,
 //! `elp2000`, `planetary`, `system` and `parallel`. The `std` feature
-//! forwards `octant-observer?/std`; it does not add `std` to the core of
-//! `octant-stars`/`octant-apparent`/`octant-observer`. See `docs/astronomy.md`
-//! and `docs/observer.md` for the time, frame, EOP/leap and observer layers.
+//! forwards `octant-stars?/std` and `octant-observer?/std`; it does not add
+//! `std` to the core of `octant-stars`/`octant-apparent`/`octant-observer`/
+//! `octant-events`, and `mmap`/`copy-fallback` forward to `octant-stars`.
+//! [`stars::File`] is therefore available with `apparent` plus
+//! `std` and `mmap` or `copy-fallback` (the default facade features include
+//! `std` and `mmap`). See `docs/astronomy.md`, `docs/observer.md` and
+//! `docs/design/events.md` for the time, frame, EOP/leap, observer and event
+//! layers; the star catalog format and loader are described in
+//! `docs/design/star-catalog.md`.
 //!
 //! # Threading and performance
 //!
@@ -301,12 +316,13 @@
 //!
 //! `File`, `DataRoot` and `LoadError` are available only with `std`; without
 //! `std` use the container bytes directly with `from_bytes`/`from_store`.
-//! The optional `time`, `frames`, `apparent` and `observer` crates are
-//! themselves unconditionally `no_std` and allocation-free (the `observer`
+//! The optional `time`, `frames`, `apparent`, `observer`, `events` and
+//! `stars` crates are `no_std` by default and allocation-free (the `observer`
 //! crate's optional `std` feature only adds owned file wrappers and bounded
-//! file reading), have no `libm` dependency, and are not tied to the facade's
-//! `std` or `libm` features. See `docs/observer.md` for the `observer` crate's
-//! feature matrix.
+//! file reading; `octant-stars` gains only its `std` file loader), have no
+//! `libm` dependency, and are not tied to the facade's `std` or `libm`
+//! features. See `docs/observer.md` for the `observer` crate's feature
+//! matrix and `docs/design/star-catalog.md` for `octant-stars`.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -356,6 +372,9 @@ pub use octant_apparent as apparent;
 
 #[cfg(feature = "observer")]
 pub use octant_observer as observer;
+
+#[cfg(feature = "events")]
+pub use octant_events as events;
 
 #[cfg(feature = "apparent")]
 pub use octant_stars as stars;
@@ -524,6 +543,46 @@ mod tests {
         assert!((star.ra_rad() - 1.0).abs() == 0.0);
         assert_eq!(stars::J2000_JULIAN_YEAR, 2000.0);
         assert_eq!(apparent::C_AU_PER_DAY, 173.144_632_674_240_35);
+    }
+
+    #[cfg(feature = "apparent")]
+    #[test]
+    fn stars_is_reexported() {
+        assert_eq!(stars::J2000_JULIAN_YEAR, 2000.0);
+        assert!(stars::StarCatalog::from_bytes(&[]).is_err());
+        let _ = stars::Star::from_julian_year_tdb(1.0, 0.5, 0.0, 0.0, 1.0, 0.0, 2000.0)
+            .expect("valid star");
+    }
+
+    #[cfg(all(
+        feature = "apparent",
+        feature = "std",
+        any(feature = "mmap", feature = "copy-fallback")
+    ))]
+    #[test]
+    fn stars_file_loader_is_reexported() {
+        let _ = core::any::type_name::<stars::File>();
+        assert_eq!(stars::File::NAME, "stars.octant");
+        assert_eq!(stars::File::ALIAS_ENV, "OCTANT_STAR_CATALOG_FILE");
+        assert_eq!(stars::FILE_NAME, "stars.octant");
+        assert_eq!(stars::FILE_ENV, "OCTANT_STARS_FILE");
+    }
+
+    #[cfg(feature = "events")]
+    #[test]
+    fn events_is_reexported() {
+        assert_eq!(events::MAX_SAMPLES_HARD, 1_000_000);
+        assert_eq!(events::Phase::NewMoon.longitude_target_rad(), 0.0);
+        let direction = events::Direction::new([1.0, 0.0, 0.0]).expect("unit");
+        let illumination = events::Illumination::from_apparent_directions(
+            direction,
+            events::Direction::new([-1.0, 0.0, 0.0]).expect("opposite"),
+        )
+        .expect("illumination");
+        assert!((illumination.fraction - 1.0).abs() < 1e-12);
+        let _ = events::SearchOptions::default();
+        let start = time::Epoch::<time::Tdb>::from_jd_parts(2_451_545.0, 0.0).expect("J2000 TDB");
+        let _ = events::EventWindow::lunar(start, start);
     }
 
     #[cfg(feature = "observer")]

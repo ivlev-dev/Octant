@@ -128,19 +128,25 @@ pub enum DataError {
         /// `aux_schema` identifier found in the bank header.
         found: u16,
     },
-    /// An `OCTAUX1` bank or its PCK payload is structurally corrupt.
+    /// An `OCTAUX1` bank or its PCK/star runtime payload is structurally
+    /// corrupt.
     ///
     /// Covers malformed headers, offsets/alignments, regions, padding,
-    /// PCK descriptor ordering/overlaps/coverage gaps/record layout, and
+    /// PCK descriptor ordering/overlaps/coverage gaps/record layout, star
+    /// catalog SoA layout/sorting/ranges/names/epoch bounds, and
     /// section/header inconsistencies.
     CorruptAuxBank,
     /// A payload field of an auxiliary bank is `NaN` or infinite.
+    ///
+    /// Field codes are interpreted together with `aux_kind`: PCK orientation
+    /// (`aux_kind = 3`) codes `0..=7` are documented in the `aux` module and
+    /// star catalog (`aux_kind = 4`) codes `0..=8` in the `star` module.
     NonFiniteAuxValue {
         /// `aux_kind` of the auxiliary bank.
         aux_kind: u16,
         /// Record/descriptor row (`0` for a payload header field).
         row: u32,
-        /// Field code documented in the `aux` module.
+        /// Field code documented in the `aux` / `star` modules.
         field: u8,
     },
     /// The term size does not match the schema.

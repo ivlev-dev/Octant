@@ -7,6 +7,133 @@
 
 ## [Не выпущено]
 
+### 2026-12-22 — звёздный каталог `OCTSTR1`/`octant-stars` и астрономические события `octant-events`
+
+#### Добавлено
+
+- **`octant-data`: звёздный каталог `OCTAUX1`/`OCTSTR1`.** Поддержана
+  схема `(aux_kind = 4, aux_schema = 1)` (`service_id = 5`,
+  `bank_mode = 4`): 128-байтовый заголовок `OCTSTR1`, 13 SoA-колонок
+  (`source_id u64`, `ra_rad`, `dec_rad`, `pm_ra_cosdec`, `pm_dec`,
+  `parallax_arcsec`, `radial_velocity_km_per_s`, split `ref_epoch` day i32 +
+  sec f64, `flags`, `name_off`/`name_len`/`reserved`), сортировка по
+  `source_id`, бинарный поиск, канонический UTF-8 пул имён, `aux_index =
+  0/0`; лимиты `10 000 000` записей, имя ≤ 256 Б, пул ≤ 64 МиБ; ошибки
+  `UnsupportedAuxKind`/`UnsupportedAuxSchema`/`CorruptAuxBank`/
+  `NonFiniteAuxValue { aux_kind: 4, row, field }` (коды полей 0..8).
+  Типы `StarCatalogBank`, `StarRecord`, `StarEpoch`, `Stars`;
+  `AuxBank::star_catalog`/`Section::star_catalog`/`Container::star_catalog`.
+  PCK (`aux_kind = 3`) не затронут; EOP/leap (`aux_kind = 1/2`) по-прежнему
+  `UnsupportedAuxSchema`. `stars.octant` добавлен в `ALLOWED_FILE_NAMES`.
+- **`octant-stars`:** `StarCatalog`/`StarEntry`/`StarEntries` (zero-copy,
+  `from_bytes`/`from_bytes_with_verify`/`from_store`/`from_store_with_verify`/
+  `from_file`, `bytes`/`bank`/`raw_bank`/`len`/`is_empty`/`entry`/`get`/
+  `iter`/`find_by_id`/`resolve_id`/`epoch_bounds`), `File` (`stars.octant`,
+  `OCTANT_STARS_FILE`, алиас `OCTANT_STAR_CATALOG_FILE`, `open*`/
+  `open_path*`/`open_copy*`/`open_from_env*`, `bytes`/`root`/`verify_mode`/
+  `payload_verified`/`verify_payload`/`catalog`), `StarError::Container`.
+  Фичи `default = []` (`no_std`-ядро, без `alloc`/`libm`), `std`, `mmap`,
+  `copy-fallback`; зависимости `octant-data`/`octant-time`; данные не
+  входят. `Star`/`CatalogEpoch` API сохранены.
+- **`xtask stars`:** `inspect --in FILE [--id ID] [--json]`,
+  `convert [--hipparcos FILE] [--gaia FILE] [--provenance FILE] --out FILE
+  [--gaia-epoch YEAR] [--strict] [--no-hipparcos-names]
+  [--gaia-delimiter auto|csv|tsv|ecsv]`, `check --in FILE`
+  (автоопределение v6-контейнера, сырого `OCTSTR1` и сырого `OCTAUX1`);
+  Hipparcos-2 — сырой `hip2.dat` (276 Б/строка; `RArad`/`DErad` в
+  радианах, J1991.25, RV отсутствует, `pmRA` = `μ_α*`); Gaia —
+  CSV/TSV/ECSV (`ra`/`dec` в градусах, `pmra`/`pmdec` в mas/год,
+  `parallax` mas, RV km/s с пусто→`HAS_RV = 0`, эпоха из `ref_epoch` или
+  `--gaia-epoch`, неполные строки пропускаются/считаются либо `--strict` →
+  `MissingAstrometry`); `mas_to_rad = π / 648 000 000` (расхождение 1–2 ulp
+  с литералами допустимо); слияние по `source_id` без кросс-матчинга;
+  guard от записи в git-репозиторий, дерево Octant, `data/`, `dist/`,
+  `.crate`; атомарная запись с `fsync`, повторной проверкой контейнера и
+  SHA-256; проверка провенанса/метаданных (≤ 1 МиБ), `SOURCE_DATE_EPOCH`.
+- **`scripts/fetch-star-catalog.sh`:** fetch-only загрузка закреплённого
+  Hipparcos-2 с CfA-зеркала VizieR (`ReadMe` 10 375 Б, `hip2.dat.gz`
+  8 977 907 Б, gunzip `hip2.dat` 32 673 535 Б; SHA-256 pinned; канонический
+  CDS URL 404 указан) и регистрация локального Gaia-файла (≤ 256 МиБ) или
+  одной ADQL-выборки с ровно одним `TOP N` (по умолчанию до 200 000,
+  потолок 10 000 000) через один HTTPS GET к TAP sync без пагинации;
+  `--dest` (по умолчанию `$OCTANT_STARS_CACHE`/`~/.cache/octant-stars`),
+  `--hipparcos`/`--gaia`/`--gaia-file`/`--gaia-query`/`--all`/`--force`/
+  `--dry-run`/`--help`, `--accept-license`; отказ писать в git/`data/`/
+  `dist/`/`.crate`/symlink; `.part`/атомарное переименование, проверка
+  заголовка Gaia CSV, `SHA256SUMS`, `SHA256SUMS.stars`, `manifest.json`
+  (совместим с `--provenance`).
+- **`octant-events`:** новый безусловно `no_std`, allocation-free,
+  `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` крейт с
+  `default = []`, фичей `iau2000a`; `EventsError`,
+  `EventWindow::{new, lunar, planetary}` (полуоткрытое `[start, end)`),
+  `SearchOptions` (`#[non_exhaustive]`), `Phase`/`PhaseEvent`/
+  `find_lunar_phases` (4 фазы), `Aspect`/`ConjunctionKind`/
+  `ConjunctionEvent`/`find_longitude_aspects`/`find_minimum_separations`/
+  `find_angle_crossings`/`find_first_angle_crossing`, `GreatestElongation`/
+  `find_greatest_elongations` (восток/запад; `|z| <= value_tol` →
+  `Ambiguous`), `Illumination::{from_observer_vectors,
+  from_apparent_directions, elongation_from_directions}` (без `acos`),
+  `Direction`/`DirectionPair`/`AngleCoordinate`/`true_equator_of_date`/
+  `true_ecliptic_of_date`/`longitude_rad`/`right_ascension_rad`/
+  `declination_rad`; adaptive guard, Brent, golden-section, лимиты
+  `max_iter`/`max_depth`/`max_samples`/`max_events`, `retrograde_a/b`,
+  `Ambiguous`/`NoConvergence`/`TooManyEvents`/`BudgetExceeded` и др.
+- **Фасад `octant`:** фича `events = ["apparent", "dep:octant-events"]`
+  (не в `default`, реэкспорт `octant::events`, не включает `std`/`libm`);
+  `frames-iau2000a` пробрасывает `octant-events?/iau2000a`;
+  `std`/`mmap`/`copy-fallback` пробрасывают `octant-stars?`;
+  `octant::stars::File` доступен при `apparent` + `std` + `mmap`/
+  `copy-fallback`.
+- **Документация:** новые [`docs/stars.md`](docs/stars.md) и
+  [`docs/events.md`](docs/events.md); обновлены `README.md`, `NOTICE`,
+  `CHANGELOG.md`, `THREAT_MODEL.md`, `SECURITY.md`,
+  `docs/{container,astronomy,architecture,developers,data,observer,pck,licenses}.md`
+  и `fuzz/README.md` (ссылки на `docs/stars.md`/`docs/events.md`, лицензии,
+  формулировки).
+
+#### Изменено
+
+- `octant-stars` получил зависимость `octant-data` (без default features),
+  фичи `std`/`mmap`/`copy-fallback`; `default = []` и no_std-ядро
+  сохранены. `octant-data::path::ALLOWED_FILE_NAMES` дополнен
+  `stars.octant`; `DataRoot::new_numeric` используется загрузчиком
+  `octant-stars::File`.
+- CI и `scripts/check-crate-contents.sh` включают `octant-events`, а
+  матрица фич проверяет `octant-stars` (`no_std`/`std`/`mmap`/
+  `copy-fallback`), `octant-events` (`no_std`/`iau2000a`) и фасад с
+  `events`/`events,frames-iau2000a`.
+- Снимается ограничение предыдущей записи о том, что звёздный каталог
+  `OCTAUX1` (`aux_kind = 4`) не реализован и отклоняется
+  `UnsupportedAuxSchema`: теперь поддерживается `(aux_kind = 4,
+  aux_schema = 1)` с payload `OCTSTR1` (EOP/leap `aux_kind = 1/2` и иные
+  схемы по-прежнему отклоняются `UnsupportedAuxSchema`).
+
+#### Ограничения
+
+- Hipparcos-2 — статус лицензии неясен; Gaia — CC BY-NC 3.0 IGO
+  (некоммерческое использование, атрибуция ESA/Gaia/DPAC). Реальные файлы и
+  производные контейнеры (`stars.octant`, `hipparcos2.octant` и т. п.) —
+  fetch-only и не входят в git/`data/`/`.crate`/fuzz/архив. Полный Gaia не
+  поддерживается (только подвыборки/локальный CSV/ADQL с `TOP N`).
+- Схема `OCTSTR1` закрытая (schema 1): фотометрия, ошибки, `ruwe`,
+  `astrometric_params_solved` и т. п. не хранятся; `aux_schema = 2` —
+  возможное расширение. Угловой индекс (`aux_index`) в схеме 1 отсутствует;
+  поиск только по `source_id`/индексу. `ref_epoch` хранится как номинальная
+  TDB-пара; DR4 (`2017.5`) на реальной выгрузке не проверялся; глубокая
+  конверсия TCB→TDB не делается. `OCTAUX1` для EOP/leap (`aux_kind = 1/2`)
+  не реализован.
+- `octant-events`: видимая величина (S3), затмения/покрытия/транзиты/
+  Besselian/лимб (S4) и внешние эфемеридные golden-даты реальных фаз/
+  соединений отложены; в MVP только синтетические/аналитические и property-
+  тесты, точность событий ограничена эфемеридой/координатной цепочкой
+  вызывающего.
+- Локальные размеры/SHA-256 сконвертированных Hipparcos/Gaia контейнеров
+  зависят от метаданных/провенанса и не являются стабильным контрактом.
+- Обновление `NOTICE` означает, что релизный архив `octant-data-v6.tar.zst`
+  должен быть пересобран интегратором, а его размер/SHA-256 в
+  `dist/SHA256SUMS` — синхронизированы; в этой задаче архив/`dist/`/`data/`
+  не менялись.
+
 ### 2026-12-22 — лунная PCK-ориентация: `OCTAUX1`/`OCTPCK1`, `octant-pck`, `xtask pck` и fetch-only загрузка
 
 #### Добавлено
@@ -242,8 +369,8 @@
   E `358574c16b60cbd5fd7d20b5228ce5555aa062abb4885690776269e354a68b06`,
   ELP82B `c43c93537b06da61a36508a103d87068dfe3404ddf8315e13959e717200ba4a3`;
   манифесты `0a86be37…9fecb27` (VSOP87) и `fcc9a88a…c760e06c31` (ELP82B).
-  Релизный архив — `dist/octant-data-v6.tar.zst`, **2 980 433 Б**, SHA-256
-  `4771b56bc5614a1e8b0631835e24dec8b13867ea7c3e6446361d7a04f761ec43`
+  Релизный архив — `dist/octant-data-v6.tar.zst`, **2 980 858 Б**, SHA-256
+  `df6345b4ad9e1f795312296adebb8b224a35e010986245592a157d32b3356069`
   (13 файлов; v5-архив заменён и удалён). Численные кэши fetch-only
   (INPOP21a/EPM2021/EPM2021H/JPL/ELP-MPP02) требуют повторной конвертации в
   v6; их прежние v5-хеши не относятся к v6-контейнерам.

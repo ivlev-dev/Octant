@@ -206,6 +206,16 @@ jobs:
             cmd: cargo test -p octant-tests --features parallel --test batch --test consistency --test kernels --locked
           - name: stars no_std
             cmd: cargo test -p octant-stars --no-default-features --locked
+          - name: stars std only
+            cmd: cargo test -p octant-stars --no-default-features --features std --locked
+          - name: stars mmap
+            cmd: cargo test -p octant-stars --no-default-features --features std,mmap --locked
+          - name: stars copy fallback
+            cmd: cargo test -p octant-stars --no-default-features --features std,copy-fallback --locked
+          - name: events no_std
+            cmd: cargo test -p octant-events --no-default-features --locked
+          - name: events iau2000a
+            cmd: cargo test -p octant-events --no-default-features --features iau2000a --locked
           - name: apparent no_std
             cmd: cargo test -p octant-apparent --no-default-features --locked
           - name: apparent iau2000a
@@ -238,6 +248,16 @@ jobs:
             cmd: cargo test -p octant --no-default-features --features apparent --locked
           - name: facade apparent + iau2000a
             cmd: cargo test -p octant --no-default-features --features apparent,frames-iau2000a --locked
+          - name: facade apparent + std
+            cmd: cargo test -p octant --no-default-features --features apparent,std --locked
+          - name: facade apparent + mmap
+            cmd: cargo test -p octant --no-default-features --features apparent,std,mmap --locked
+          - name: facade apparent + copy fallback
+            cmd: cargo test -p octant --no-default-features --features apparent,std,copy-fallback --locked
+          - name: facade events
+            cmd: cargo test -p octant --no-default-features --features events --locked
+          - name: facade events + iau2000a
+            cmd: cargo test -p octant --no-default-features --features events,frames-iau2000a --locked
           - name: facade observer
             cmd: cargo test -p octant --no-default-features --features observer --locked
           - name: facade observer + std
@@ -277,7 +297,9 @@ jobs:
       - run: cargo build -p octant-time --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant-frames --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant-frames --no-default-features --features iau2000a --target thumbv7em-none-eabihf --locked
-      - run: cargo build -p octant-stars --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant-stars --no-default-features --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant-events --no-default-features --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant-events --no-default-features --features iau2000a --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant-apparent --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant-apparent --no-default-features --features iau2000a --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant-observer --no-default-features --target thumbv7em-none-eabihf --locked
@@ -287,6 +309,8 @@ jobs:
       - run: cargo build -p octant --no-default-features --features frames --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features frames-iau2000a --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features apparent --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant --no-default-features --features events --target thumbv7em-none-eabihf --locked
+      - run: cargo build -p octant --no-default-features --features events,frames-iau2000a --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features observer --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features observer,frames-iau2000a --target thumbv7em-none-eabihf --locked
       - run: cargo build -p octant --no-default-features --features libm,elp2000,vsop87a --target thumbv7em-none-eabihf --locked
@@ -404,6 +428,7 @@ jobs:
           grep -q 'forbid(unsafe_code)' crates/octant-time/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-frames/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-stars/src/lib.rs
+          grep -q 'forbid(unsafe_code)' crates/octant-events/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-apparent/src/lib.rs
           grep -q 'forbid(unsafe_code)' crates/octant-observer/src/lib.rs
           grep -q 'deny(unsafe_code)' crates/octant-data/src/lib.rs

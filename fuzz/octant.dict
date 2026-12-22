@@ -13,6 +13,7 @@
 "OCTCAT1\x00"
 "OCTAUX1\x00"
 "OCTPCK1\x00"
+"OCTSTR1\x00"
 "DAF/PCK "
 "OCTEXT1\x00"
 "OCTIDX1\x00"
@@ -66,3 +67,15 @@
 "\x70\x00\x00\x00\x00\x00\x00\x00"  # MDA DLSIZE 112 probe (above max 111)
 "\x47\x00\x00\x00\x00\x00\x00\x00"  # MDA DLSIZE 71 (MAXDIM 15)
 "\x6f\x00\x00\x00\x00\x00\x00\x00"  # MDA DLSIZE 111 (MAXDIM 25)
+# Star catalog OCTSTR1 record flags and header probes.
+"\x01"          # STAR_FLAG_HAS_RV
+"\x02"          # STAR_FLAG_HAS_NAME
+"\x04"          # STAR_CATALOG_HIPPARCOS
+"\x08"          # STAR_CATALOG_GAIA
+"\x0c"          # reserved catalog kind 3 (rejected)
+"\x0f"          # STAR_FLAGS_KNOWN mask
+"\x04\x00\x00\x00"  # OCTAUX1 aux_kind = 4 / OCTSTR1 entry_count probe
+"\x01\x00\x00\x00"  # OCTAUX1 aux_kind = 3
+"\x04\x00"      # OCTAUX1 aux_kind 4 / bank_mode 4
+"\x05\x00"      # star catalog service_id 5 / extra u16
+"\x80\x00\x00\x00\x00\x00\x00\x00"  # star astrometry_off 128 / name_pool_off probe

@@ -9,13 +9,14 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use octant_data::ids::{BankMode, SeriesKind, TermSchema, TimeUnit, theory_id};
+use octant_data::ids::{BankKind, BankMode, SeriesKind, TermSchema, TimeUnit, theory_id};
 use octant_data::{
-    BANK_FLAG_INTERLEAVED_SC, BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE,
-    BANK_FLAG_ZERO_C, BANK_FLAG_ZERO_S, CHUNK_SIZE, Container, ENDIANNESS_MARKER,
-    FORMAT_VERSION_V6, HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, MAGIC, ROOT_DOMAIN,
-    SCHEMA6_BANK_HEADER_LEN, SCHEMA6_BANK_VERSION, SECTION_LEN_V2, SHARED_BANK_MAGIC, Schema6View,
-    TermView, Verify,
+    AUX_BANK_HEADER_LEN, AUX_BANK_MAGIC, AUX_BANK_VERSION, BANK_FLAG_INTERLEAVED_SC,
+    BANK_FLAG_LINEAR, BANK_FLAG_PER_TERM_PHI, BANK_FLAG_SHARED_TABLE, BANK_FLAG_ZERO_C,
+    BANK_FLAG_ZERO_S, CHUNK_SIZE, Container, ENDIANNESS_MARKER, FORMAT_VERSION_V6,
+    HEADER_FLAG_CHUNKED_SHA256, HEADER_LEN, MAGIC, ROOT_DOMAIN, SCHEMA6_BANK_HEADER_LEN,
+    SCHEMA6_BANK_VERSION, SECTION_LEN_V2, SHARED_BANK_MAGIC, STAR_PAYLOAD_MAGIC,
+    STAR_PAYLOAD_VERSION, Schema6View, StarCatalogBank, TermView, Verify,
 };
 
 const VALIDITY: (f64, f64) = (2_400_000.0, 2_500_000.0);
@@ -310,6 +311,73 @@ fn rev3_feature_container() -> Vec<u8> {
     bytes
 }
 
+/// Builds a valid v6 container with one `OCTAUX1` star catalog section
+/// (`aux_kind = 4`, `aux_schema = 1`, payload `OCTSTR1`, one record at J2000).
+fn star_seed() -> Vec<u8> {
+    let bank_offset = HEADER_LEN + SECTION_LEN_V2;
+    let payload_offset = bank_offset + AUX_BANK_HEADER_LEN;
+    let payload_len = 256_usize;
+    let bank_len = AUX_BANK_HEADER_LEN + payload_len;
+    let chunk_table_offset = align(bank_offset + bank_len, 64);
+    let mut bytes = vec![0_u8; chunk_table_offset];
+
+    bytes[..8].copy_from_slice(&MAGIC);
+    write_u16(&mut bytes, 8, FORMAT_VERSION_V6);
+    write_u16(&mut bytes, 10, HEADER_LEN as u16);
+    write_u32(&mut bytes, 12, ENDIANNESS_MARKER);
+    write_u32(&mut bytes, 16, HEADER_FLAG_CHUNKED_SHA256);
+    write_u16(&mut bytes, 20, 1);
+    write_u64(&mut bytes, 24, chunk_table_offset as u64);
+    write_u64(&mut bytes, 32, HEADER_LEN as u64);
+    write_u64(&mut bytes, 40, SECTION_LEN_V2 as u64);
+    write_u32(&mut bytes, 48, 1);
+
+    let section = HEADER_LEN;
+    write_u16(&mut bytes, section + 8, TermSchema::UniversalV6.id());
+    bytes[section + 10] = BankKind::AuxTable.id();
+    write_f64(&mut bytes, section + 16, 2_451_545.0);
+    write_f64(&mut bytes, section + 24, 2_451_545.0);
+    write_u64(&mut bytes, section + 32, bank_offset as u64);
+    write_u64(&mut bytes, section + 40, bank_len as u64);
+    write_u64(&mut bytes, section + 48, 1);
+    write_u32(&mut bytes, section + 64, 5);
+    write_u16(&mut bytes, section + 68, 4);
+
+    let bank = &mut bytes[bank_offset..];
+    bank[..8].copy_from_slice(&AUX_BANK_MAGIC);
+    write_u16(bank, 8, AUX_BANK_VERSION);
+    write_u16(bank, 10, AUX_BANK_HEADER_LEN as u16);
+    write_u16(bank, 12, u16::from(BankKind::AuxTable.id()));
+    write_u16(bank, 14, 4);
+    write_u16(bank, 16, 1);
+    write_u32(bank, 20, 1);
+    write_u64(bank, 24, bank_len as u64);
+    write_u64(bank, 32, AUX_BANK_HEADER_LEN as u64);
+    write_u64(bank, 40, payload_len as u64);
+
+    let payload = &mut bytes[payload_offset..payload_offset + payload_len];
+    payload[..8].copy_from_slice(&STAR_PAYLOAD_MAGIC);
+    write_u16(payload, 8, STAR_PAYLOAD_VERSION);
+    write_u16(payload, 10, 128);
+    write_u16(payload, 16, 1);
+    write_u16(payload, 18, 1);
+    write_u16(payload, 20, 1);
+    write_u16(payload, 22, 1);
+    write_u32(payload, 24, 1);
+    write_u64(payload, 32, 128);
+    write_u64(payload, 40, 128);
+    write_f64(payload, 72, 43_200.0);
+    write_f64(payload, 80, 43_200.0);
+    write_u64(payload, 128, 32_349);
+    write_f64(payload, 136, 1.0);
+    write_f64(payload, 144, 0.5);
+    write_f64(payload, 168, 0.1);
+    write_f64(payload, 192, 43_200.0);
+
+    seal_v5(&mut bytes, chunk_table_offset);
+    bytes
+}
+
 /// Small deterministic xorshift64* generator: no clock, no OS entropy.
 struct XorShift {
     state: u64,
@@ -370,6 +438,69 @@ fn walk_container(container: &Container<'_>) {
     for section in container.sections() {
         let _ = section.body_id;
         let _ = container.sections_for_body(section.body_id).count();
+        let _ = section.aux_bank();
+        let _ = section.star_catalog();
+        let _ = section.pck_bank();
+        if let Ok(bank) = section.star_catalog() {
+            walk_star_bank(&bank);
+        }
+    }
+    let _ = container.star_catalog();
+    for index in 0..=container.section_count() {
+        let _ = container.aux_bank(index);
+        let _ = container.pck_bank(index);
+    }
+    for section in container.services() {
+        let _ = section.aux_bank();
+        if let Ok(aux) = section.aux_bank() {
+            let _ = aux.star_catalog();
+            let _ = aux.pck_orientation();
+            let _ = aux.aux_index();
+            let _ = aux.extension();
+            if let Ok(bank) = aux.star_catalog() {
+                walk_star_bank(&bank);
+            }
+        }
+    }
+}
+
+fn walk_star_bank(bank: &StarCatalogBank<'_>) {
+    let _ = bank.len();
+    let _ = bank.entry_count();
+    let _ = bank.is_empty();
+    let _ = bank.epoch_bounds();
+    let _ = bank.raw_bytes();
+    let _ = bank.name_pool();
+    for index in 0..=bank.len() {
+        let _ = bank.get(index);
+        let _ = bank.source_id(index);
+        if let Some(record) = bank.get(index) {
+            let _ = record.index;
+            let _ = record.source_id;
+            let _ = record.ra_rad;
+            let _ = record.dec_rad;
+            let _ = record.pm_ra_cosdec_rad_per_year;
+            let _ = record.pm_dec_rad_per_year;
+            let _ = record.parallax_arcsec;
+            let _ = record.radial_velocity_km_per_s;
+            let _ = record.ref_epoch.day;
+            let _ = record.ref_epoch.sec;
+            let _ = record.ref_epoch.jd_tdb();
+            let _ = record.flags;
+            let _ = record.name;
+            let _ = record.has_rv();
+            let _ = record.has_name();
+            let _ = record.catalog_kind();
+            let _ = bank.find_index(record.source_id);
+            let _ = bank.find_by_source_id(record.source_id);
+        }
+    }
+    let _ = bank.find_index(0);
+    let _ = bank.find_index(u64::MAX);
+    let _ = bank.find_by_source_id(0);
+    let _ = bank.find_by_source_id(u64::MAX);
+    for record in bank.iter() {
+        let _ = record.source_id;
     }
 }
 
@@ -752,6 +883,67 @@ fn rev3_feature_prefixes_and_mutations_never_panic() {
         assert!(
             parse_and_walk(&bytes, Verify::HeaderOnly),
             "panic for rev3 mutation case {case}"
+        );
+    }
+}
+
+#[test]
+fn star_catalog_prefixes_mutations_and_random_bytes_never_panic() {
+    let seed = star_seed();
+    let container = Container::parse(&seed, Verify::Payload).expect("valid star seed");
+    assert_eq!(container.section_count(), 1);
+    let bank = container.star_catalog().expect("star catalog");
+    assert_eq!(bank.len(), 1);
+    assert_eq!(bank.get(0).expect("record").source_id, 32_349);
+    assert_eq!(bank.epoch_bounds().0.jd_tdb(), 2_451_545.0);
+    walk_container(&container);
+
+    for end in 0..=seed.len() {
+        assert!(
+            parse_and_walk(&seed[..end], Verify::HeaderOnly),
+            "panic at star container prefix {end}"
+        );
+        assert!(
+            parse_and_walk(&seed[..end], Verify::Payload),
+            "panic at star payload prefix {end}"
+        );
+    }
+
+    let payload_offset = HEADER_LEN + SECTION_LEN_V2 + AUX_BANK_HEADER_LEN;
+    let payload = &seed[payload_offset..payload_offset + 256];
+    for end in 0..=payload.len() {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if let Ok(bank) = StarCatalogBank::parse(&payload[..end]) {
+                walk_star_bank(&bank);
+            }
+        }));
+        assert!(result.is_ok(), "panic at star bank payload prefix {end}");
+    }
+
+    let mut random = XorShift::new(0x57a2_0000_0000_0001);
+    for case in 0..256 {
+        let mut bytes = seed.clone();
+        mutate(&mut bytes, &mut random);
+        assert!(
+            parse_and_walk(&bytes, Verify::HeaderOnly),
+            "panic for star mutation case {case}"
+        );
+        assert!(
+            parse_and_walk(&bytes, Verify::Payload),
+            "panic for star payload mutation case {case}"
+        );
+    }
+    for case in 0..128 {
+        let mut bytes = payload.to_vec();
+        mutate(&mut bytes, &mut random);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if let Ok(bank) = StarCatalogBank::parse(&bytes) {
+                walk_star_bank(&bank);
+            }
+        }));
+        assert!(
+            result.is_ok(),
+            "panic for star payload mutation case {case}"
         );
     }
 }

@@ -1,0 +1,22 @@
+[package]
+name = "octant-events"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Astronomical event searches (lunar phases, conjunctions, elongations, illumination) for Octant"
+keywords = ["astronomy", "ephemeris", "events", "moon-phase", "no-std"]
+categories = ["science", "no-std"]
+
+[dependencies]
+octant-time = { path = "../octant-time", version = "0.1.0", default-features = false }
+octant-frames = { path = "../octant-frames", version = "0.1.0", default-features = false }
+octant-apparent = { path = "../octant-apparent", version = "0.1.0", default-features = false }
+
+[features]
+default = []
+# Propagates IAU 2006/2000A for PnModel::Iau2006_2000A.
+iau2000a = ["octant-frames/iau2000a", "octant-apparent/iau2000a"]
+
+[lints]
+workspace = true

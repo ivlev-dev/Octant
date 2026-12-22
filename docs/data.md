@@ -284,9 +284,9 @@ uid/gid 0, mtime 0 и пустыми именами владельцев (ustar)
 плоскостей и индексы `u16`, `chunk_table_offset`, таблицу чанков и корень),
 точные размеры контейнеров и оба манифеста — объединённый и тематические
 (`container = "v6"`, `term_layout` v6).
-Текущий релизный архив — **`octant-data-v6.tar.zst` — 2 980 433 байта**,
+Текущий релизный архив — **`octant-data-v6.tar.zst` — 2 980 858 байта**,
 SHA-256
-`4771b56bc5614a1e8b0631835e24dec8b13867ea7c3e6446361d7a04f761ec43`;
+`df6345b4ad9e1f795312296adebb8b224a35e010986245592a157d32b3356069`;
 `dist/SHA256SUMS` покрывает только этот архив. Суффикс `v6` — это
 `format_version` контейнера (= `term_schema = 9`); архив v5 заменён и удалён.
 Архив собирается однопоточным `zstd -19` (детерминированно, две сборки
@@ -333,12 +333,14 @@ export OCTANT_DATA_DIR="$HOME/.local/share/octant"
   планетарных контейнера (`vsop2013/vsop2010/top2013/top2010.octant`) и
   численный контейнер только через загрузку `jpl_de.octant` (или любой
   преобразованный численный контейнер через `OCTANT_SPK_FILE`/`OCTANT_JPL_FILE`),
-  а также каталог малых тел `small-bodies.octant`.
+  каталог малых тел `small-bodies.octant`, лунный PCK `lunar.octant` и
+  звёздный каталог `stars.octant`.
 - Явные пути: `OCTANT_VSOP87A_FILE` … `OCTANT_VSOP87E_FILE`,
   `OCTANT_ELP82B_FILE`, `OCTANT_ELPMPP02_FILE`, `OCTANT_PLANETARY_FILE`,
   `OCTANT_SPK_FILE`, `OCTANT_JPL_FILE` (`OCTANT_SPK_FILE` имеет приоритет над
   `OCTANT_JPL_FILE` для численных загрузчиков), `OCTANT_CATALOG_FILE`/
-  `OCTANT_SMALL_BODIES_FILE` (каталог), или API `open_path`.
+  `OCTANT_SMALL_BODIES_FILE` (каталог), `OCTANT_STARS_FILE`/`OCTANT_STAR_CATALOG_FILE`
+  (звёздный каталог; по умолчанию `stars.octant`), или API `open_path`.
   Явные переменные окружения разрешаются через `DataRoot::from_env()`,
   поэтому `OCTANT_DATA_DIR` обязателен всегда, когда одна из них задана (иначе
   `LoadError::DataDirRequiredForExplicitPath`). Путь должен оставаться внутри
@@ -412,8 +414,10 @@ export OCTANT_DATA_DIR="$HOME/.local/share/octant"
   данных.
 - Предел на файл — **128 МиБ** для аналитических загрузчиков
   (`DEFAULT_MAX_FILE_SIZE`). Численные загрузчики (`octant-spk`/`octant-jpl`)
-  используют `DataRoot::new_numeric`, чей предел по умолчанию — **16 ГиБ**
-  (`DEFAULT_MAX_FILE_SIZE_NUMERIC`) для многогигабайтных контейнеров DE.
+  и звёздный каталог (`octant-stars::File`) используют `DataRoot::new_numeric`,
+  чей предел по умолчанию — **16 ГиБ**
+  (`DEFAULT_MAX_FILE_SIZE_NUMERIC`) для многогигабайтных контейнеров DE и
+  крупных звёздных каталогов.
   `OCTANT_MAX_FILE_SIZE` (байты) переопределяет предел для обоих. Предел —
   ресурсное ограничение, а не граница безопасности: он ограничивает адресное
   пространство `mmap` и работу парсера, тогда как граница доверия — белый
@@ -423,8 +427,9 @@ export OCTANT_DATA_DIR="$HOME/.local/share/octant"
   `term_schema = 9`, аналитический `OCTBANK5` (`bank_version = 5`) с
   обязательным флагом `CHUNKED_SHA256`; банк каталога — `OCTCAT1`
   (`bank_kind = 3`), служебный `OCTAUX1` (`bank_kind = 4`) реализован для
-  PCK-ориентации (`aux_kind = 3`, `aux_schema = 1`, payload `OCTPCK1`);
-  EOP/leap/звёздные схемы отклоняются типизированно. Численные контейнеры v6 используют
+  PCK-ориентации (`aux_kind = 3`, `aux_schema = 1`, payload `OCTPCK1`) и
+  звёздного каталога (`aux_kind = 4`, `aux_schema = 1`, payload `OCTSTR1`);
+  EOP/leap и иные схемы отклоняются типизированно. Численные контейнеры v6 используют
   `OCTNUM5` (`bank_version = 5`, кодировка 1..7) с тем же форматом
   заголовка/секций. Любая другая версия формата (v1..v5), схема членов,
   отсутствующий чанковый флаг, вид/версия банка или численная кодировка
@@ -663,8 +668,8 @@ v6.
 [`licenses.md`](licenses.md) §4. То же относится к ELP/MPP02 только через
 загрузку (явной открытой лицензии нет), INPOP21a (IMCCE Legal Notice) и
 EPM2021/EPM2021H (IAA RAS Terms of Use). Закоммиченные данные и релизный
-архив — v6: `dist/octant-data-v6.tar.zst` **2 980 433 Б**, SHA-256
-`4771b56bc5614a1e8b0631835e24dec8b13867ea7c3e6446361d7a04f761ec43`.
+архив — v6: `dist/octant-data-v6.tar.zst` **2 980 858 Б**, SHA-256
+`df6345b4ad9e1f795312296adebb8b224a35e010986245592a157d32b3356069`.
 
 ### CI: синтетическое в запросах на слияние, официальное в запланированном запуске
 
@@ -716,6 +721,55 @@ cargo test -p octant-planetary --test structural --test reference_synthetic --te
 `/tmp/octant-planetary-data`). Тест/бенчмарк `System` для `octant` по
 умолчанию использует `/tmp/opencode/planetary-out`.
 
+### Звёздный каталог Hipparcos-2 и Gaia только через загрузку
+
+Реальные данные Hipparcos-2 (CDS I/311, van Leeuwen 2007; статус лицензии
+неясен) и Gaia (CC BY-NC 3.0 IGO, ESA/Gaia/DPAC), как и производные
+контейнеры `stars.octant`/`hipparcos2.octant`/`gaia-subset.octant`
+(`OCTAUX1`, `aux_kind = 4`, `aux_schema = 1`, payload `OCTSTR1`), не входят
+в git, `data/`, `.crate`, fuzz-корпус или релизный архив. Только локальная
+загрузка/регистрация в кэш вне репозитория и локальная конвертация:
+
+```bash
+# План без сети и без записи:
+scripts/fetch-star-catalog.sh --dry-run --hipparcos
+
+# Hipparcos-2 (pinned CfA-зеркало VizieR: ReadMe, hip2.dat.gz -> hip2.dat):
+scripts/fetch-star-catalog.sh --dest "$HOME/.cache/octant-stars" \
+    --hipparcos --accept-license
+
+# Опционально локальный Gaia CSV/TSV/ECSV (<= 256 MiB) или одна ADQL-выборка:
+scripts/fetch-star-catalog.sh --dest "$HOME/.cache/octant-stars" \
+    --gaia-file /tmp/opencode/stars/gaia_sirius.csv --accept-license
+# scripts/fetch-star-catalog.sh --dest "$HOME/.cache/octant-stars" \
+#     --gaia-query /path/to/small-query.sql --accept-license
+
+# Сборка и проверка v6-контейнера (xtask откажется писать в git/data/dist/.crate):
+cargo xtask stars convert \
+    --hipparcos "$HOME/.cache/octant-stars/hipparcos2/hip2.dat" \
+    --gaia "$HOME/.cache/octant-stars/gaia/gaia-subset.csv" \
+    --provenance "$HOME/.cache/octant-stars/manifest.json" \
+    --out "$HOME/.cache/octant-stars/stars.octant"
+cargo xtask stars inspect --in "$HOME/.cache/octant-stars/stars.octant" --id 32349 --json
+cargo xtask stars check --in "$HOME/.cache/octant-stars/stars.octant"
+```
+
+Скрипт требует `--accept-license` для любого реального запуска, отказывается
+писать в git-репозиторий, `data/`, `dist/`, `.crate`, `.git` и по симлинкам,
+использует `.part`/временный файл + `rename`, проверяет SHA-256/размер и
+пишет `SHA256SUMS`, `SHA256SUMS.stars`, `manifest.json` (совместим с
+`--provenance`). TAP-запрос (`--gaia-query`) обязан содержать ровно один
+`TOP N` (по умолчанию до 200 000, потолок 10 000 000), выполняется одним
+HTTPS GET без пагинации; полная таблица `gaia_source` не поддерживается.
+Hipparcos-2: `ReadMe` 10 375 Б, `hip2.dat.gz` 8 977 907 Б, `hip2.dat`
+32 673 535 Б (117 955 строк × 276 Б), SHA-256 закреплены в скрипте
+(`c45d6325…` для `hip2.dat`); канонический CDS FTP-путь в проверочной сессии
+отдавал HTTP 404 — закреплён CfA-зеркало VizieR. Реальный локальный
+Hipparcos-контейнер — 117 955 записей, банк 10 151 680 Б, файл 10 152 896 Б
+(SHA-256 `5adec245…ddc59`); Hipparcos + Gaia (локальный пример с одной
+валидной строкой Сириуса) — 117 956 записей, `skipped_incomplete = 2`, файл
+10 155 264 Б (SHA-256 `ee804afd…00ed8`). Это не релизные артефакты.
+
 ## 9. Фаззинг и проверки целостности
 
 ```bash
@@ -734,7 +788,12 @@ fuzz/scripts/make-corpus.py` пишет корпус с покрытием се�
 реальные коэффициенты MPP02 доступны только через загрузку и никогда не
 используются как сиды), каталога (`catalog-chiron.octant`) и синтетических
 PCK-семян (`pck-orientation.octant`, `pck-orientation-multi.octant`;
-`OCTAUX1`/`OCTPCK1`). Цели cargo-fuzz — `container`, `container_v6` и
+`OCTAUX1`/`OCTPCK1`). `make-corpus.py` дополнительно генерирует
+синтетическое звёздное семя `synthetic/star-catalog.octant` (`OCTAUX1`
+`aux_kind = 4` + `OCTSTR1`), а `fuzz/fuzz_targets/common.rs` и
+`fuzz_like/src/main.rs` обходят `StarCatalogBank` (`walk_star_catalog`);
+словарь включает `OCTSTR1\0` и пробы звёздных флагов/полей. Цели cargo-fuzz
+— `container`, `container_v6` и
 `theories`; `container_v4` удалена; см.
 [`../fuzz/README.md`](../fuzz/README.md). Запасной `fuzz_like` проверяет
 валидные/негативные/префиксные/мутированные семена. CI загружает архивный
@@ -753,8 +812,12 @@ ELP/MPP02 (IMCCE/SYRTE, явной открытой лицензии нет), IN
 Notice), EPM2021/EPM2021H (IAA RAS Terms of Use), лунные PCK
 `.bpc/.tf` EPM2021/INPOP21a m100 и NAIF DE421 (ИПА РАН / IMCCE / NASA/JPL),
 ядра NAIF/JPL SPK и их
-преобразованные контейнеры, а также Horizons SPK и каталог MPC/SBDB доступны
+преобразованные контейнеры, а также Horizons SPK, каталог MPC/SBDB,
+Hipparcos-2 (CDS I/311, статус лицензии неясен) и Gaia-подвыборки
+(CC BY-NC 3.0 IGO, ESA/Gaia/DPAC) доступны
 только через загрузку и не перераспространяются проектом; MPCORB требует
 указания источника Minor Planet Center, SBDB/Horizons — NASA/JPL SSD Fair
-Use. Прочитайте [`licenses.md`](licenses.md), [`pck.md`](pck.md) и
-`NOTICE` перед распространением чего-либо.
+Use. Прочитайте [`licenses.md`](licenses.md), [`pck.md`](pck.md),
+[`stars.md`](stars.md) и `NOTICE` перед распространением чего-либо.
+Изменение `NOTICE` требует пересборки `octant-data-v6.tar.zst` и
+синхронизации его размера/SHA-256 в `dist/SHA256SUMS`.
